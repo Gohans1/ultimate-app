@@ -1,0 +1,189 @@
+namespace screen.engine
+
+priv const RANGE: win.screen.Backlight = win.screen.Backlight { min: 0, current: 80, max: 100 }
+
+priv bundle Fakes = {
+    std.tasks.PoolTasks, std.sys.Clock.Live, std.Log.Null, store.Store.Memory, action.Host.Live,
+    win.screen.Display.Test, Guard.Test, Live
+}
+
+priv fn change(fields: str) -> screen.Settings needs { screen.Actions } fails { action.Error } {
+    screen.Actions.set(action.Patch { fields: fields.clone() })?
+}
+
+/// Runs the background work as the program does while `body` runs, and then ends it.
+// Inline, so that the body may assert.
+@inline priv fn while_dimming(body: || -> ()) needs { screen.Actions, std.tasks.Tasks } {
+    let source = std.tasks.CancelSource.new()
+    scope {
+        let work = fork { screen.Actions.dim(action.Stop.of(source)) }
+        body()
+        source.cancel()
+        std.tasks.Task.join(move work)
+    }
+    std.tasks.CancelSource.close(move source)
+}
+
+/// Waits until the last change of the screen was `call`.
+priv fn await_call(call: str) needs { win.screen.Display.TestControl, std.sys.Clock, std.test.Asserts } {
+    for _ in 0..200 {
+        let calls = win.screen.Display.TestControl.calls()
+        if calls.len() > 0 && calls[calls.len() - 1] == call { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    std.test.assert_eq("last call", win.screen.Display.TestControl.calls(), [call.clone()])
+}
+
+priv fn plug() needs { win.screen.Display.TestControl } {
+    win.screen.Display.TestControl.plug(win.screen.PhysicalMonitor { handle: 7, description: "Panel" }, RANGE, true)
+}
+
+priv fn news(is_on: bool, joined: u64) needs { action.Host } { league.MATCH.publish(league.Match { is_on, joined }) }
+
+test "the first start leaves the screen alone" {
+    provide { Fakes } {
+        plug()
+        while_dimming() { std.sys.Clock.sleep(std.time.millis(50)) }
+        assert win.screen.Display.TestControl.calls().is_empty() && Guard.TestControl.held() is .None
+    }
+}
+
+@timeout(ms: 30000) test "on goes down in steps, follows the level and the mode, and gives the screen back" {
+    provide { Fakes } {
+        plug()
+        let _ = change("{\"is_on\":true,\"browsing\":60,\"gaming\":85}")?
+        while_dimming() {
+            await_call("backlight 7 = 60")
+            std.test.assert_eq("steps", win.screen.Display.TestControl.calls(), ["backlight 7 = 90", "backlight 7 = 70", "backlight 7 = 60"])
+            assert Guard.TestControl.held() == .Some(.Backlight { monitor: "Panel", value: 80 })
+            assert HELD.get().original == Guard.TestControl.held()
+            assert (try change("{\"browsing\":55}")).is_ok()
+            await_call("backlight 7 = 55")
+            assert (try change("{\"mode\":\"gaming\"}")).is_ok()
+            await_call("backlight 7 = 85")
+        }
+        let calls = win.screen.Display.TestControl.calls()
+        std.test.assert_eq("the end", calls[calls.len() - 2..].to_vec(), ["backlight 7 = 80", "release 7"])
+        assert Guard.TestControl.held() is .None && HELD.get().original is .None
+    }
+}
+
+@timeout(ms: 30000) test "a match changes the mode once, and the person may change it back" {
+    provide { Fakes } {
+        plug()
+        let _ = change("{\"is_on\":true,\"follows_matches\":true,\"browsing\":60,\"gaming\":85}")?
+        while_dimming() {
+            await_call("backlight 7 = 60")
+            news(true, 0)
+            await_call("backlight 7 = 85")
+            assert SETTINGS.get().mode == .Gaming
+            assert (try change("{\"mode\":\"browsing\"}")).is_ok()
+            await_call("backlight 7 = 60")
+            news(false, 0)
+            std.sys.Clock.sleep(std.time.millis(50))
+            assert SETTINGS.get().mode == .Browsing
+            news(true, 1)
+            await_call("backlight 7 = 85")
+            assert win.screen.Display.TestControl.calls().contains("backlight 7 = 100")
+        }
+    }
+}
+
+@timeout(ms: 30000) test "matches change nothing unless that is wanted" {
+    provide { Fakes } {
+        plug()
+        let _ = change("{\"is_on\":true,\"browsing\":60,\"gaming\":85}")?
+        while_dimming() {
+            await_call("backlight 7 = 60")
+            news(true, 1)
+            std.sys.Clock.sleep(std.time.millis(50))
+            assert SETTINGS.get().mode == .Browsing
+        }
+    }
+}
+
+@timeout(ms: 40000) test "what another program changes is set again after two checks" {
+    provide { Fakes } {
+        plug()
+        let _ = change("{\"is_on\":true,\"follows_matches\":true,\"browsing\":60}")?
+        while_dimming() {
+            await_call("backlight 7 = 60")
+            win.screen.Display.set_backlight(7, 95)
+            let start = std.sys.Clock.now()
+            for _ in 0..150 {
+                if win.screen.Display.backlight(7) is .Some(now) && now.current == 60 { break }
+                std.sys.Clock.sleep(std.time.millis(100))
+            }
+            assert std.sys.Clock.now() - start >= 9_000_000_000
+            await_call("backlight 7 = 60")
+        }
+    }
+}
+
+@timeout(ms: 30000) test "a screen that refuses is reported, and is no longer once it is given back" {
+    provide { Fakes } {
+        win.screen.Display.TestControl.set_ramp_works(false)
+        let _ = change("{\"is_on\":true,\"browsing\":60}")?
+        while_dimming() {
+            for _ in 0..100 {
+                if action.Host.statuses().len() > 0 { break }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            std.test.assert_eq("status", [s.name.clone() for s in action.Host.statuses()], ["screen.refused"])
+        }
+        assert action.Host.statuses().is_empty()
+    }
+}
+
+test "what a crashed run left is given back at the next start" {
+    provide { Fakes } {
+        plug()
+        keep_original(.Some(.Backlight { monitor: "Panel", value: 33 }))
+        while_dimming() { std.sys.Clock.sleep(std.time.millis(50)) }
+        assert win.screen.Display.TestControl.calls().contains("backlight 7 = 33") && HELD.get().original is .None
+    }
+}
+
+test "the guard gives back the last thing it was told, unless the program did it itself" {
+    let first = "${std.json.encode(win.screen.Original.Backlight { monitor: "Panel", value: 80 })}\n"
+    let second = "${std.json.encode(win.screen.Original.Backlight { monitor: "Panel", value: 70 })}\n"
+    assert last_word("") is .None
+    assert last_word("$first$second") == .Some(.Backlight { monitor: "Panel", value: 70 })
+    assert last_word("$first$second{\"Back") == .Some(.Backlight { monitor: "Panel", value: 70 })
+    assert last_word("$first$DONE\n") is .None
+}
+
+@timeout(ms: 30000) test "champion select brightens the screen only while the dimmer is on and follows matches" {
+    for fields in ["{\"is_on\":true,\"follows_matches\":false,\"browsing\":60}", "{\"is_on\":false,\"follows_matches\":true,\"browsing\":60}"] {
+        provide { Fakes } {
+            plug()
+            let settings = change(fields)?
+            while_dimming() {
+                if settings.is_on { await_call("backlight 7 = 60") }
+                news(true, 0)
+                news(true, 1)
+                std.sys.Clock.sleep(std.time.millis(100))
+                assert !win.screen.Display.TestControl.calls().contains("backlight 7 = 100")
+            }
+        }
+    }
+}
+
+@timeout(ms: 60000) test "ended at any moment of a change the screen comes back, and on again it has the kept level" {
+    provide { Fakes } {
+        plug()
+        let _ = change("{\"is_on\":true,\"follows_matches\":true,\"browsing\":60,\"gaming\":85}")?
+        for wait in 0..12 {
+            while_dimming() {
+                // The longer waits reach into the change to `gaming`, the short ones into the steps down.
+                news(wait % 2 == 1, wait)
+                std.sys.Clock.sleep(std.time.millis(wait.to_i64()))
+            }
+            let now = win.screen.Display.backlight(7)
+            assert now is .Some(range) && range.current == 80
+            assert HELD.get().original is .None && Guard.TestControl.held() is .None
+        }
+        let level: u32 = SETTINGS.get().level()
+        while_dimming() { await_call("backlight 7 = $level") }
+    }
+}

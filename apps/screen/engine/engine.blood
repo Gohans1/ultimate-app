@@ -1,0 +1,62 @@
+namespace screen.engine
+
+pub const SETTINGS: store.Kept<screen.Settings> = store.Kept { name: "screen.settings" }
+
+/// How the screen was before it was darkened, for as long as it is: also after a power cut, when no guard
+/// could give it back.
+@derive(Eq, std.Json, std.Default)
+priv struct Held { original: Option<win.screen.Original> = .None }
+
+priv const HELD: store.Kept<Held> = store.Kept { name: "screen.held" }
+
+priv fn release_pokes(move pokes: std.sync.Channel<()>) { std.sync.Channel.release(move pokes) }
+/// Says to look again: a setting changed, a match began or ended, or the work is to end.
+priv fn poke(pokes: std.sync.Channel<()>) { let _ = pokes.try_send(()) }
+
+priv bundle Around = { action.Host, store.Store, win.screen.Display, Guard, std.sys.Clock, std.tasks.Tasks, std.Log }
+
+pub layer Live: screen.Actions needs { Around } {
+    // One is enough, since whoever hears it looks at everything.
+    let pokes: std.sync.Channel<()> = std.sync.Channel.new<()>(1)
+    defer release_pokes(move pokes)
+    let order: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+
+    fn settings(out: action.Stream<screen.Settings>) { SETTINGS.watch(out) }
+    fn set(input: action.Patch<screen.Settings>) -> screen.Settings fails { action.Error } {
+        order.with { mut _held =>
+            let now = SETTINGS.change(input)?
+            let work = screen.Actions.Api.dim()
+            if now.is_on { action.Host.start(work) } else { action.Host.stop(work) }
+            poke(pokes)
+            now
+        }
+    }
+    fn dim(stop: action.Stop) {
+        if SETTINGS.get().is_on {
+            let seen = std.sync.Mutex.new(league.Match {})
+            let _ = all { wake_at(stop, pokes), follow(stop, seen, pokes), keep_dark(stop, seen, pokes) }
+            let _ = std.sync.Mutex.into_inner(move seen)
+        } else if HELD.get().original is .Some(original) {
+            win.screen.give_back(original)
+            keep_original(.None)
+        }
+    }
+}
+
+priv fn wake_at(stop: action.Stop, pokes: std.sync.Channel<()>) needs { std.tasks.Tasks } {
+    while stop.wait(std.time.seconds(3600)) {}
+    poke(pokes)
+}
+
+priv fn follow(stop: action.Stop, seen: std.sync.Mutex<league.Match>, pokes: std.sync.Channel<()>) needs { action.Host, std.tasks.Tasks } {
+    league.MATCH.each(stop) { news =>
+        seen.with { mut s => s = news }
+        poke(pokes)
+    }
+}
+
+priv fn keep_original(original: Option<win.screen.Original>) needs { store.Store, action.Host, std.Log } {
+    try { let _ = HELD.edit { mut h => h.original = original.clone() }? } catch {
+        e => std.Log.log(.Warn, "screen", "cannot keep the old brightness", [.Str("error", e.message)]),
+    }
+}

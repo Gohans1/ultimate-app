@@ -1,0 +1,99 @@
+/// A second process that gives the screen back when the program dies without doing so itself. It lives only
+/// while the screen is darkened, and sleeps in reading its input: that ends whichever way the program ends.
+namespace screen.engine
+
+/// The first argument with which the program becomes the guard.
+pub const GUARD_ROLE: str = "guard-screen"
+
+priv const DONE: str = "done"
+
+pub shareable service Guard {
+    /// From now on the screen goes back to `original` if this program dies.
+    fn hold(original: win.screen.Original);
+    /// The screen has been given back; the guard may go.
+    fn dismiss();
+}
+
+priv fn drop_child(move child: std.sync.Mutex<Option<std.sys.IoChild>>) needs { std.sys.Process } {
+    match move std.sync.Mutex.into_inner(move child) { .Some(guard) => dismiss(move guard), .None => {} }
+}
+
+priv fn start_guard() -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.argv_command([std.sys.Process.self_path()?, GUARD_ROLE])
+    // Detached, or Windows would end it together with this program.
+    std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false, detached: true })?
+}
+
+priv fn dismiss(move guard: std.sys.IoChild) needs { std.sys.Process } {
+    // When this fails the guard gives back what is there already.
+    let _ = try guard.write_all(std.bytes.of_str("$DONE\n"))
+    guard.close_stdin()
+    match move guard.detach() { .Ok(_) => {}, .Err(std.sys.IoDetachError { child, error: _ }) => child.abort() }
+}
+
+/// `role` is the first argument of this program. One that does not call [[screen.engine.guard_screen]] for
+/// [[screen.engine.GUARD_ROLE]] would otherwise start itself without end.
+pub layer Guard.Live(role: Option<str>): Guard needs { std.sys.Process, std.Log } {
+    let child: std.sync.Mutex<Option<std.sys.IoChild>> = std.sync.Mutex.new<Option<std.sys.IoChild>>(.None)
+    defer drop_child(move child)
+
+    fn hold(original: win.screen.Original) {
+        if role == .Some(GUARD_ROLE) {
+            std.Log.log(.Error, "screen", "the program runs as the guard and does not know that role", [])
+            return
+        }
+        child.with { mut c =>
+            try { tell_guard(mut c, "${std.json.encode(original)}\n")? } catch {
+                e => {
+                    let error = "$e"
+                    std.Log.log(.Warn, "screen", "no guard: after a crash the screen stays dark until the next start", [.Str("error", error)])
+                },
+            }
+        }
+    }
+    fn dismiss() {
+        child.with { mut c =>
+            match move std.mem.take(mut c) { .Some(guard) => dismiss(move guard), .None => {} }
+        }
+    }
+}
+
+/// Starts the guard with the first line. One that no longer listens is given up, and the next line starts another.
+priv fn tell_guard(mut child: Option<std.sys.IoChild>, line: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let guard = match move std.mem.take(mut child) { .Some(g) => g, .None => start_guard()? }
+    guard.write_all(std.bytes.of_str(line)) catch { e => {
+        guard.abort()
+        fail e
+    } }
+    match move std.mem.replace(mut child, .Some(guard)) { .Some(old) => old.abort(), .None => {} }
+}
+
+/// Reads back what a [[screen.engine.Guard.Test]] was told.
+pub shareable service Guard.TestControl {
+    /// What the guard would give the screen back to now.
+    fn held() -> Option<win.screen.Original>;
+}
+
+/// Starts nothing.
+pub layer Guard.Test: Guard, Guard.TestControl {
+    let state: std.sync.Mutex<Option<win.screen.Original>> = std.sync.Mutex.new<Option<win.screen.Original>>(.None)
+
+    fn hold(original: win.screen.Original) { state.with { mut s => s = .Some(original.clone()) } }
+    fn dismiss() { state.with { mut s => s = .None } }
+    fn held() -> Option<win.screen.Original> { state.with { mut s => s.clone() } }
+}
+
+//// What the screen is to go back to: the last whole line, unless that says the program did it itself.
+priv fn last_word(told: str) -> Option<win.screen.Original> {
+    let lines = std.text.split(told, "\n")
+    if lines.len() < 2 { return .None }
+    let last = lines[lines.len() - 2]
+    if last == DONE { .None } else { (try std.json.decode<win.screen.Original>(last)).ok() }
+}
+
+/// The whole life of the guard.
+pub fn guard_screen() needs { std.sys.Stdio, win.screen.Display, std.sys.Clock } {
+    let told = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut told) ?? 0) > 0 {}
+    if last_word(std.text.from_utf8_lossy(told.view_of())) is .Some(original) { win.screen.give_back(original) }
+}
