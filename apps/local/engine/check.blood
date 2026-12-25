@@ -16,31 +16,58 @@ priv fn ask_shared(port: local.Port, address: Option<str>) -> local.Answer needs
     .WebPage { title: title.clone(), code, refuses_address: is_refused }
 }
 
-/// One request that names the server `host`.
+/// One request that names the server `host`. Three seconds in all.
 priv fn ask(port: local.Port, host: str) -> local.Answer needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let deadline = std.sys.Clock.now() + CHECK_NS
-    let answer = std.bytes.Bytes.new()
+    let request = "GET / HTTP/1.1\r\nHost: $host\r\nAccept: text/html,*/*;q=0.5\r\nUser-Agent: ultimate\r\nConnection: close\r\n\r\n"
+    let heard = talk(port, std.bytes.of_str(request), deadline) ?? return .NoAnswer
+    if heard.bytes.len() > 0 { return read_answer(heard.bytes.view_of()) }
+    if !heard.has_ended { return .NoAnswer }
+    // Node hangs up without a word when it is asked without TLS.
+    let greeted = talk(port, HELLO, deadline) ?? return .NoWebServer
+    if is_tls(greeted.bytes.view_of()) { .NeedsHttps } else { .NoWebServer }
+}
+
+/// The first message of TLS 1.2 with the usual ciphers and curves. Whoever speaks TLS answers it, one that allows
+/// only 1.3 with an alert. Nothing follows it, so no certificate matters.
+priv const HELLO: [u8; 92] = [
+    22, 3, 1, 0, 87, 1, 0, 0, 83, 3, 3,
+    7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    0, 0, 12, 0xC0, 0x2B, 0xC0, 0x2F, 0xC0, 0x2C, 0xC0, 0x30, 0, 0x9C, 0, 0x2F, 1, 0,
+    0, 30, 0, 10, 0, 6, 0, 4, 0, 29, 0, 23, 0, 11, 0, 2, 1, 0, 0, 13, 0, 10, 0, 8, 4, 3, 8, 4, 4, 1, 2, 1,
+]
+
+priv struct Heard {
+    pub bytes: std.bytes.Bytes
+    /// The server closed the connection.
+    pub has_ended: bool
+}
+
+/// Sends `request` and listens until enough was said, the server hangs up or the time is over. None when nobody is there.
+priv fn talk(port: local.Port, request: [u8], deadline: u64) -> Option<Heard> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let place = std.sys.SocketAddr.localhost(local.number(port).to_u16())
     let connection = match try std.sys.Net.connect(place, .Some(std.os.Timespec { sec: 3, nsec: 0 })) {
         .Ok(open) => open,
-        .Err(_) => return .NoAnswer,
+        .Err(_) => return .None,
     }
     defer std.sys.Net.close_quiet(move connection)
-    let request = "GET / HTTP/1.1\r\nHost: $host\r\nAccept: text/html,*/*;q=0.5\r\nUser-Agent: ultimate\r\nConnection: close\r\n\r\n"
-    if (try std.sys.Net.send(connection, std.bytes.of_str(request))) is .Err(_) { return .NoWebServer }
-    if (try std.sys.Net.set_nonblocking(connection, true)) is .Err(_) { return .NoAnswer }
+    let bytes = std.bytes.Bytes.new()
+    if (try std.sys.Net.send(connection, request)) is .Err(_) { return .Some(Heard { bytes, has_ended: true }) }
+    if (try std.sys.Net.set_nonblocking(connection, true)) is .Err(_) { return .None }
     let has_ended = false
-    while !has_ended && answer.len() < MOST && !is_enough(answer.view_of()) && std.sys.Clock.now() < deadline {
-        match try std.sys.Net.recv_upto(connection, mut answer, MOST - answer.len()) {
+    while !has_ended && bytes.len() < MOST && !is_enough(bytes.view_of()) && std.sys.Clock.now() < deadline {
+        match try std.sys.Net.recv_upto(connection, mut bytes, MOST - bytes.len()) {
             .Ok(count) => has_ended = count == 0,
             .Err(e) => if e.kind is .WouldBlock {
                 if (try std.tasks.sleep(std.time.millis(20))) is .Err(_) { break }
             } else { has_ended = true },
         }
     }
-    if answer.len() == 0 && !has_ended { return .NoAnswer }
-    read_answer(answer.view_of())
+    .Some(Heard { bytes, has_ended })
 }
+
+/// The start of a TLS alert or handshake: 21 or 22, then version 3.x.
+priv fn is_tls(bytes: [u8]) -> bool { bytes.len >= 2 && (bytes[0] == 21 || bytes[0] == 22) && bytes[1] == 3 }
 
 /// Whether nothing that comes later could matter.
 priv fn is_enough(bytes: [u8]) -> bool {
@@ -52,8 +79,7 @@ priv fn starts_as_http(bytes: [u8]) -> bool { bytes.len >= 5 && bytes[..5] == b"
 
 /// What the first bytes of an answer say.
 priv fn read_answer(bytes: [u8]) -> local.Answer {
-    // A TLS alert: 21, then version 3.x.
-    if bytes.len >= 2 && bytes[0] == 21 && bytes[1] == 3 { return .NeedsHttps }
+    if is_tls(bytes) { return .NeedsHttps }
     if !starts_as_http(bytes) { return .NoWebServer }
     let text = std.text.from_utf8_lossy(bytes)
     let words = text.lines()[0].split_whitespace()
