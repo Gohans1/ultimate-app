@@ -5,38 +5,99 @@ namespace store
 @derive(Eq, Show)
 pub struct Entry {
     pub text: str,
-    /// Grows with every change of this piece.
+    /// See [[version_of]].
     pub version: u64,
 }
 
-/// The program gives engines a store on disk, tests give them [[Store.Memory]]. Names are lower-case
-/// words with dots, and begin with the mini app: `power.settings`, `notes.n.17`.
+/// The program gives engines a store on disk, tests give them [[Store.Memory]]. For names see [[check_name]].
 pub shareable service Store {
     /// None when nothing has that name. Fails when it is there and cannot be read now.
     fn load(name: str) -> Option<Entry> fails { action.Error }
     /// Keeps `text` in place of the version that was `seen` (0: there was none). False, and nothing is
-    /// written, when somebody else changed it since: load it again. True once it is safe on disk. When it
-    /// fails, the old text is still there.
-    fn save(name: str, text: str, seen: u64) -> bool fails { action.Error }
+    /// written, when it is another text by now: load it again. True once it is safe on disk. When it fails,
+    /// the old text is still there.
+    ///
+    /// `then` runs right after a text was kept, before anybody else can change this name: the place to
+    /// publish it, so that news comes in the order of the changes. It must not wait, and not use the store.
+    fn save_then(name: str, text: str, seen: u64, then: || -> ()) -> bool fails { action.Error }
     fn remove(name: str) fails { action.Error }
     /// The names that begin with `prefix`, sorted.
-    fn names(prefix: str) -> Vec<str>
+    fn names(prefix: str) -> Vec<str> fails { action.Error }
+}
+
+/// [[Store.save_then]] with nothing to do afterwards.
+pub fn Store.save(name: str, text: str, seen: u64) -> bool needs { Store } fails { action.Error } {
+    Store.save_then(name, text, seen) { () }?
+}
+
+/// Made from the text itself, so it means the same after a restart, in another process, and after an edit
+/// by hand. It tells only whether two texts are the same, not which is newer. Never 0, and small enough for
+/// the numbers of JavaScript.
+pub fn version_of(text: str) -> u64 {
+    let hash = std.crypto.sha256(text)
+    (std.bytes.load_u64_be(hash, 0) >> 12) + 1
+}
+
+/// Names become file names, so they are lower-case words with dots between them, the mini app first:
+/// `power.settings`, `notes.n.17`. Every store refuses the rest.
+pub fn check_name(name: str) fails { action.Error } {
+    if !is_name(name) {
+        fail action.Error { reason: .Invalid, message: "`$name` cannot be the name of something stored", next: "use lower-case words with dots between them", code: "store.name" }
+    }
+}
+
+/// What is no JSON would be lost at the next look, so every store refuses it.
+pub fn check_text(name: str, text: str) fails { action.Error } {
+    if !is_json(text) {
+        fail action.Error { reason: .Invalid, message: "what is to be kept as `$name` is no JSON", next: "encode it with `std.json.encode`", code: "store.text" }
+    }
+}
+
+pub fn is_json(text: str) -> bool {
+    let value: Option<std.json.Value> = try std.json.decode<std.json.Value>(text)
+    value is .Some(_)
+}
+
+pub fn is_name(name: str) -> bool {
+    if name.len() > 120 || !name.contains(".") || name.starts_with(".") || name.ends_with(".") { return false }
+    for i in 0..name.len() { if !is_plain_byte(name.byte(i)) { return false } }
+    !is_device(action.app_of(name))
+}
+
+priv fn is_plain_byte(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_' }
+
+/// Windows opens a device for these, whatever comes after the dot.
+priv fn is_device(stem: str) -> bool {
+    match stem {
+        "con" | "prn" | "aux" | "nul" => true,
+        _ => stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem.byte(3) >= '0' && stem.byte(3) <= '9',
+    }
 }
 
 pub layer Store.Memory: Store {
-    let entries: std.sync.Mutex<Map<str, Entry>> = std.sync.Mutex.new<Map<str, Entry>>(Map.new())
+    let entries: std.sync.Mutex<Map<str, str>> = std.sync.Mutex.new<Map<str, str>>(Map.new())
     defer forget(move entries)
 
-    fn load(name: str) -> Option<Entry> { entries.with { mut all => all.get_cloned(name) } }
-    fn save(name: str, text: str, seen: u64) -> bool {
+    fn load(name: str) -> Option<Entry> fails { action.Error } {
+        check_name(name)?
+        let text = entries.with({ mut all => all.get_cloned(name) }) ?? return .None
+        .Some(Entry { version: version_of(text), text })
+    }
+    fn save_then(name: str, text: str, seen: u64, then: || -> ()) -> bool fails { action.Error } {
+        check_name(name)?
+        check_text(name, text)?
         entries.with { mut all =>
-            let version = match all.get_view(name) { .Some(old) => old.version, .None => 0 }
-            if version != seen { return false }
-            all.insert(name.clone(), Entry { text: text.clone(), version: seen + 1 })
+            let now: u64 = match all.get_view(name) { .Some(old) => version_of(old), .None => 0 }
+            if now != seen { return false }
+            all.insert(name.clone(), text.clone())
+            then()
             true
         }
     }
-    fn remove(name: str) { entries.with { mut all => let _ = all.remove(name) } }
+    fn remove(name: str) fails { action.Error } {
+        check_name(name)?
+        entries.with { mut all => let _ = all.remove(name) }
+    }
     fn names(prefix: str) -> Vec<str> {
         let found = entries.with { mut all => [name.clone() for name in all.keys() if name.starts_with(prefix)] }
         found.sort()
@@ -44,12 +105,12 @@ pub layer Store.Memory: Store {
     }
 }
 
-priv fn forget(move entries: std.sync.Mutex<Map<str, Entry>>) { let _ = std.sync.Mutex.into_inner(move entries) }
+priv fn forget(move entries: std.sync.Mutex<Map<str, str>>) { let _ = std.sync.Mutex.into_inner(move entries) }
 
 /// A disk that reads and never writes, to test what a mini app does when saving fails.
 pub layer Store.Refusing: Store {
-    fn load(_name: str) -> Option<Entry> { .None }
-    fn save(_name: str, _text: str, _seen: u64) -> bool fails { action.Error } { fail refused() }
+    fn load(name: str) -> Option<Entry> fails { action.Error } { check_name(name)?; .None }
+    fn save_then(_name: str, _text: str, _seen: u64, _then: || -> ()) -> bool fails { action.Error } { fail refused() }
     fn remove(_name: str) fails { action.Error } { fail refused() }
     fn names(_prefix: str) -> Vec<str> { [] }
 }

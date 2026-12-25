@@ -5,7 +5,7 @@ priv fn refuse(field: str, move reason: str) -> std.meta.Refused {
     std.meta.Refused { field: field.clone(), reason }
 }
 
-priv const KNOWN_KEYS: [str; 6] = ["rename", "rename_all", "tag", "raw", "omit_empty", "deny_unknown_fields"]
+priv const KNOWN_KEYS: [str; 7] = ["rename", "rename_all", "tag", "raw", "omit_empty", "deny_unknown_fields", "transparent"]
 
 priv fn check_keys(owner: str, attrs: Vec<std.meta.AttrArg>) fails { std.meta.Refused } {
     for a in attrs {
@@ -36,15 +36,11 @@ priv fn default_text(value: std.meta.Default) -> str {
 }
 
 /// The bounds that a rule such as `1 <= self && self <= 60` sets on a number. What is not a bound is
-/// left out: the type refuses it all the same, and says why.
+/// left out, and so is every bound of a rule with an `||`: the type refuses it all the same, and says why.
 priv fn limits(rule: str) -> str {
+    if rule.contains("||") { return "" }
     let out: str = ""
-    for part in rule.split("&&") {
-        let words: Vec<str> = [w.clone() for w in part.split(" ") if w != ""]
-        if words.len() != 3 { continue }
-        let (sign, bound): (str, str) = if words[0] == "self" { (words[1].clone(), words[2].clone()) } else { (turned(words[1]), words[0].clone()) }
-        let number: Option<i64> = try bound.parse_i64()
-        if number is .None { continue }
+    for (sign, bound) in bounds(rule) {
         out.push(match sign {
             ">=" => ",\"minimum\":$bound",
             "<=" => ",\"maximum\":$bound",
@@ -52,6 +48,19 @@ priv fn limits(rule: str) -> str {
             "<" => ",\"exclusiveMaximum\":$bound",
             _ => "",
         })
+    }
+    out
+}
+
+/// The parts of a rule that compare the number itself with another, as `self <sign> <number>`.
+priv fn bounds(rule: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for part in rule.split("&&") {
+        let words: Vec<str> = [w.clone() for w in part.split(" ") if w != ""]
+        if words.len() != 3 { continue }
+        let (sign, bound): (str, str) = if words[0] == "self" { (words[1].clone(), words[2].clone()) } else { (turned(words[1]), words[0].clone()) }
+        let number: Option<i64> = try bound.parse_i64()
+        if number is .Some(_) { out.push((sign, bound)) }
     }
     out
 }
@@ -165,6 +174,17 @@ priv fn put_variants(mut b: std.meta.Builder, s: std.meta.Schema, mut d: Draft, 
     d.text.push("]")
 }
 
+/// The schema of the one field, in place of an object around it. Its limits go with it wherever it is used.
+priv fn inside(mut b: std.meta.Builder, s: std.meta.Schema, d: Draft, doc: str, field: std.meta.Field) -> std.meta.Expr fails { std.meta.Refused } {
+    let more = std.meta.param(mut b, 0)
+    let out = d.out
+    let trait_def = s.trait_def
+    let join = std.meta.declared_use(s, "action.join_text")?
+    let (ty, rule): (std.meta.Ty, str) = match field.refined { .Some(r) => (r.base, limits(r.rule)), .None => (field.ty, "") }
+    let own = "${description(doc)}$rule"
+    quote { if $more == "" { $trait_def.schema::<$ty>($own, mut $out) } else { $trait_def.schema::<$ty>($join($more, $rule), mut $out) } }
+}
+
 priv fn schema_body(mut b: std.meta.Builder, s: std.meta.Schema) -> std.meta.Expr fails { std.meta.Refused } {
     let header = std.meta.def_attrs(s, s.target)
     check_keys("", header)?
@@ -173,6 +193,10 @@ priv fn schema_body(mut b: std.meta.Builder, s: std.meta.Schema) -> std.meta.Exp
     if std.meta.recursive(s) { fail refuse("", "a schema cannot hold a type that holds itself") }
     match info.shape {
         .Struct { linear: false, fields } => {
+            if std.meta.attr_bool(header, "transparent")? {
+                if fields.len() != 1 { fail refuse("", "`transparent` is for a struct with one field") }
+                return inside(mut b, s, d, info.doc, fields[0])?
+            }
             if is_snake("", header)? { fail refuse("", "fields are snake_case already: leave `rename_all` out") }
             d.text.push("{\"type\":\"object\",")
             put_fields(mut b, s, mut d, fields, "", "")?
