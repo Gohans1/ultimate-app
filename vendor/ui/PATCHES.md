@@ -16,3 +16,4 @@ One commit each, so that a later version of Blood can be copied over and the cha
 
 1. **`package.blood` of every package**: no `batches`, no tests, no `Link` for other systems; `abi` comes from `.Blood`.
 2. **`win/shell_win.c`: right and middle button.** The Windows host only told of the left one, although `EV_DOWN` and `EV_UP` have room for the button and the Blood side reads it. Menus need the right button.
+3. **`win/shell_win.c`: waits as long as it was asked to.** The host woke up every 2 seconds whatever `set_idle_wait_ms` said. A window that nobody touches should cost nothing, and all that changes it wakes the host anyway.
