@@ -1,0 +1,57 @@
+/// Reading positions, marks and undo steps, shared between devices. Only the app knows what they mean; here they are just
+/// stored, apart from reading the reviewed copy to flag changed notes.
+namespace notes.files
+
+@derive(Copy, std.Eq, std.Show)
+pub enum StateKind {
+    /// Marks, undo steps and the reviewed copy. They must never be replaced unseen.
+    Note
+    /// A reading position, of which only the last value is worth something.
+    Scroll
+}
+
+priv const STATE_KINDS: [StateKind; 2] = [.Note, .Scroll]
+
+/// The kind as addresses and file names have it.
+pub fn StateKind.name(kind: StateKind) -> str { match kind { .Note => "note", .Scroll => "scroll" } }
+
+pub fn StateKind.named(name: str) -> Option<StateKind> {
+    for kind in STATE_KINDS { if kind.name() == name { return .Some(kind) } }
+    .None
+}
+
+/// What a device knows of the state it is about to replace.
+@derive(std.Eq, std.Show)
+pub enum Seen { Nothing, NoneYet, Version(str) }
+
+priv fn state_path(files: NoteFiles, note: str, kind: StateKind) -> Vec<u16> fails { NoteError } {
+    if !is_note_address(files, note) { fail .BadState }
+    state_file(files.states, kind.name(), note)
+}
+
+/// The state saved for a note, `.None` when there is none yet. `note` is the note's address, such as `/docs/my%20note.md`.
+pub fn NoteFiles.open_state(files: NoteFiles, note: str, kind: StateKind) -> Option<Opened> needs { Disk } fails { NoteError } {
+    let path = state_path(files, note, kind)?
+    if file_stat(path).is_none() { return .None }
+    .Some(Opened.of(read_file(path) catch { error => fail state_error(error) }))
+}
+
+/// Whether [[NoteFiles.save_state]] could take this, before anybody sends the state itself.
+pub fn NoteFiles.check_state(files: NoteFiles, note: str, kind: StateKind, seen: Seen) fails { NoteError } {
+    let _ = state_path(files, note, kind)?
+    if kind == .Note && seen is .Nothing { fail .NeedsVersion }
+}
+
+/// Saves the state of a note, and answers its new version.
+pub fn NoteFiles.save_state(files: NoteFiles, note: str, kind: StateKind, seen: Seen, bytes: [u8]) -> str needs { Disk } fails { NoteError } {
+    files.check_state(note, kind, seen)?
+    let path = state_path(files, note, kind)?
+    let guard: Guard = if kind == .Scroll { .Always } else {
+        .State { version: match seen { .Version(version) => .Some(version.clone()), _ => .None } }
+    }
+    make_folders(files.states) catch { error => fail state_error(error) }
+    let held = take(files.locks, [path.view_of()])
+    defer give(files.locks, held)
+    if replace_file(path, bytes, guard) catch { error => fail state_error(error) } { return version_of(bytes) }
+    fail .Changed { now: state_version(path) catch { error => fail state_error(error) } }
+}

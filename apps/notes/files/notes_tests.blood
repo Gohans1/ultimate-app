@@ -1,0 +1,251 @@
+namespace notes.files
+
+test "saves the new text when the file has not changed since it was opened, and leaves nothing else behind" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        put(desk, "docs/a.md", "old")?
+        let opened = desk.files.open_note("docs", "a.md")?
+        let version = desk.files.save_note("docs", "a.md", .Some(opened.version.clone()), "new")?
+        assert version != opened.version
+        assert text_of(desk, "docs/a.md")? == "new"
+        assert desk.files.open_note("docs", "a.md")?.version == version
+        assert names_in(desk, "docs")? == ["a.md"]
+    }
+}
+
+test "refuses the save and keeps the other writer's text when the file changed meanwhile" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        put(desk, "docs/a.md", "old")?
+        let opened = desk.files.open_note("docs", "a.md")?
+        put(desk, "docs/a.md", "written by the AI")?
+        let saved = try desk.files.save_note("docs", "a.md", .Some(opened.version), "from the phone")
+        assert saved == .Err(.Changed { now: .Some(version_of("written by the AI")) })
+        assert text_of(desk, "docs/a.md")? == "written by the AI"
+        assert names_in(desk, "docs")? == ["a.md"]
+    }
+}
+
+test "refuses a save that does not say which version it is based on" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        put(desk, "docs/a.md", "old")?
+        assert (try desk.files.save_note("docs", "a.md", .None, "new")) == .Err(.NeedsVersion)
+        assert text_of(desk, "docs/a.md")? == "old"
+    }
+}
+
+test "says the file is missing and leaves nothing behind when it was deleted before the save" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        put(desk, "docs/a.md", "old")?
+        let opened = desk.files.open_note("docs", "a.md")?
+        remove_file(in_folder(desk.folder, "docs/a.md"))?
+        assert (try desk.files.save_note("docs", "a.md", .Some(opened.version), "new")) == .Err(.Missing)
+        assert names_in(desk, "docs")? == []
+    }
+}
+
+test "accepts only one of two devices saving from the same version at once" {
+    provide { std.sys.Host, Windows, Icu, std.tasks.PoolTasks } {
+        let desk = new_desk()?
+        for round in 0..25 {
+            put(desk, "docs/a.md", "round $round")?
+            let version = desk.files.open_note("docs", "a.md")?.version
+            let (phone, pc) = scope {
+                let phone = fork { try desk.files.save_note("docs", "a.md", .Some(version.clone()), "phone") }
+                let pc = fork { try desk.files.save_note("docs", "a.md", .Some(version.clone()), "pc") }
+                (phone.join_ok(), pc.join_ok())
+            }
+            assert phone.is_ok() != pc.is_ok()
+            assert text_of(desk, "docs/a.md")? == (if phone.is_ok() { "phone" } else { "pc" })
+        }
+    }
+}
+
+test "opens the exact bytes, a byte order mark and Windows line endings included" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        put(desk, "docs/a.md", "\u{FEFF}line one\r\nline two\r\n")?
+        assert desk.files.open_note("docs", "a.md")?.bytes == b"\xEF\xBB\xBFline one\r\nline two\r\n"
+    }
+}
+
+test "refuses to open a file that is not UTF-8, so saving cannot corrupt it" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        write_file(in_folder(desk.folder, "docs/a.md"), b"caf\xE9")?
+        assert (try desk.files.open_note("docs", "a.md")) == .Err(.NotUtf8)
+        assert (try desk.files.open_note("docs", "missing.md")) == .Err(.Missing)
+    }
+}
+
+test "stays inside the allowed folders" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        put(desk, "secret.md", "secret")?
+        put(desk, "docs/a.txt", "text")?
+        put(desk, "docs/a.md", "text")?
+        assert (try desk.files.open_note("docs", "../secret.md")) == .Err(.Outside)
+        // Names another computer, which Windows would contact and send its login to.
+        for path in ["//evil/share/a.md", r"\\evil\share\a.md", "/etc/a.md"] {
+            assert (try desk.files.open_note("docs", path)) == .Err(.Outside)
+        }
+        // On Windows a colon names a hidden stream of a file.
+        assert (try desk.files.open_note("docs", "a.md:hidden.md")) == .Err(.Outside)
+        assert (try desk.files.open_note("docs", "a.txt")) == .Err(.NotNote)
+        assert (try desk.files.open_note("toString", "a.md")) == .Err(.UnknownRoot)
+        assert (try desk.files.open_note("docs", "a\0.md")) == .Err(.BadName)
+    }
+}
+
+test "refuses a link that points out of the root, and follows one inside" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        put_folder(desk, "outside")?
+        put(desk, "outside/secret.md", "secret")?
+        put_folder(desk, "docs/real")?
+        put(desk, "docs/real/a.md", "inside")?
+        link(desk, "docs/link", "outside")?
+        link(desk, "docs/near", "docs/real")?
+        assert (try desk.files.open_note("docs", "link/secret.md")) == .Err(.Outside)
+        assert desk.files.open_note("docs", "near/a.md")?.bytes == b"inside"
+        assert desk.files.list("docs", "")?.folders == ["link", "near", "real"]
+    }
+}
+
+test "creates an empty note and adds .md when the name has no extension" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        put_folder(desk, "docs/notes")?
+        assert desk.files.create_note("docs", "", "Ghi chú")? == "Ghi chú.md"
+        assert text_of(desk, "docs/Ghi chú.md")? == ""
+        assert desk.files.create_note("docs", "notes", "a.md")? == "a.md"
+        assert names_in(desk, "docs/notes")? == ["a.md"]
+    }
+}
+
+priv const BAD_NAMES: [str; 17] = [
+    "", "   ", "../escape", "a/b", "a\\b", "a:b", "CON", "nul.md", ".md", ".hidden",
+    "CONIN$$", "conout$$.md", "con .md", "nul .md", "COM¹", "lpt³.md", "CLOCK$$",
+]
+
+test "refuses names that Windows can't have or that read differently than they are" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        put(desk, "docs/a.md", "keep me")?
+        for name in BAD_NAMES {
+            assert (try desk.files.create_note("docs", "", name)) == .Err(.BadName)
+            assert (try desk.files.rename_note("docs", "a.md", name)) == .Err(.BadName)
+        }
+        assert (try desk.files.create_note("docs", "", "a\u{202E}txt.md")) == .Err(.BadName)
+        assert (try desk.files.rename_note("docs", "a.md", "a\u{202E}txt.md")) == .Err(.BadName)
+        let long = std.text.repeat("a", 300)
+        assert (try desk.files.create_note("docs", "", long)) == .Err(.LongName)
+        assert (try desk.files.rename_note("docs", "a.md", long)) == .Err(.LongName)
+        assert (try desk.files.create_note("docs", "", "a.md")) == .Err(.NameTaken)
+        assert (try desk.files.create_note("docs", "..", "b.md")) == .Err(.Outside)
+        assert text_of(desk, "docs/a.md")? == "keep me"
+        assert names_in(desk, "docs")? == ["a.md"]
+        assert names_in(desk, "")? == ["docs", "roots.json"]
+    }
+}
+
+test "shows other files as text, but not what is no text, too big, or a folder" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        put(desk, "docs/page.html", "<script>alert(1)</script>")?
+        write_file(in_folder(desk.folder, "docs/photo.png"), b"\x89P\xFF\xFE")?
+        put(desk, "docs/full.log", std.text.repeat("x", 2_000_000))?
+        put(desk, "docs/big.log", std.text.repeat("x", 2_000_001))?
+        put(desk, "secret.txt", "secret")?
+        put_folder(desk, "docs/sub")?
+        assert desk.files.read_text("docs", "page.html")? == b"<script>alert(1)</script>"
+        assert (try desk.files.read_text("docs", "photo.png")) == .Err(.NotText)
+        assert desk.files.read_text("docs", "full.log")?.len() == 2_000_000
+        assert (try desk.files.read_text("docs", "big.log")) == .Err(.TooBig)
+        assert (try desk.files.read_text("docs", "sub")) == .Err(.Missing)
+        assert (try desk.files.read_text("docs", "../secret.txt")) == .Err(.Outside)
+        assert (try desk.files.read_text("docs", "missing.txt")) == .Err(.Missing)
+    }
+}
+
+/// Another program that keeps a file open and lets nobody replace it.
+priv fn hold_open(desk: Desk, path: str) -> u64 needs { Windows } {
+    let name = in_folder(desk.folder, path)
+    name.push(0)
+    Windows.create_file(name, 0x8000_0000, 3, 0, 3, 0, 0)
+}
+
+/// Time in which the other program lets go of its file: the first wait closes the handle.
+priv layer LetsGo(handle: u64): std.sys.Clock needs { Windows } {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) { close(handle) }
+}
+
+test "waits for another program to let go of the file" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        put(desk, "docs/a.md", "old")?
+        let id = file_stat(in_folder(desk.folder, "docs/a.md")).map { move found => found.file_id }
+        let handle = hold_open(desk, "docs/a.md")
+        provide { LetsGo(handle) } {
+            let _ = desk.files.save_note("docs", "a.md", .Some(version_of("old")), "new")?
+        }
+        assert text_of(desk, "docs/a.md")? == "new"
+        // Replaced, not written over.
+        assert file_stat(in_folder(desk.folder, "docs/a.md")).map { move found => found.file_id } != id
+        assert names_in(desk, "docs")? == ["a.md"]
+    }
+}
+
+test "writes over the file itself when another program never lets go of it" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        put(desk, "docs/a.md", "old and longer")?
+        let handle = hold_open(desk, "docs/a.md")
+        provide { std.sys.Clock.Fixed } {
+            assert desk.files.save_note("docs", "a.md", .Some(version_of("old and longer")), "new")? == version_of("new")
+            assert (try desk.files.rename_note("docs", "a.md", "b.md")) == .Err(.InUse)
+        }
+        close(handle)
+        assert text_of(desk, "docs/a.md")? == "new"
+        assert names_in(desk, "docs")? == ["a.md"]
+    }
+}
+
+test "a note that can't be read is an error, never an empty note, and can't be written over" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        put(desk, "docs/a.md", "what nobody may lose")?
+        let version = desk.files.open_note("docs", "a.md")?.version
+        // For itself alone, as a program does that is writing.
+        let handle = Windows.create_file(wide(in_folder(desk.folder, "docs/a.md"))?, 0x8000_0000, 0, 0, 3, 0, 0)
+        provide { std.sys.Clock.Fixed } {
+            assert (try desk.files.open_note("docs", "a.md")) is .Err(.Failed { .. })
+            assert (try desk.files.read_text("docs", "a.md")) is .Err(.Failed { .. })
+            assert (try desk.files.save_note("docs", "a.md", .Some(version.clone()), "")) is .Err(.Failed { .. })
+        }
+        close(handle)
+        assert desk.files.open_note("docs", "a.md")? == Opened { bytes: std.bytes.of_str("what nobody may lose"), version }
+        assert names_in(desk, "docs")? == ["a.md"]
+    }
+}
+
+test "while two versions are in conflict nothing is written, however often it is tried" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        put(desk, "docs/a.md", "first")?
+        let seen = desk.files.open_note("docs", "a.md")?.version
+        put(desk, "docs/a.md", "from another program")?
+        let now = desk.files.open_note("docs", "a.md")?.version
+        for _ in 0..3 {
+            assert (try desk.files.save_note("docs", "a.md", .Some(seen.clone()), "mine")) == .Err(.Changed { now: .Some(now.clone()) })
+            assert text_of(desk, "docs/a.md")? == "from another program"
+        }
+        // Only who has seen the other text may replace it.
+        assert desk.files.save_note("docs", "a.md", .Some(now), "both")? == version_of("both")
+    }
+}

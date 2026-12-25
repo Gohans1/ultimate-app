@@ -1,0 +1,62 @@
+/// For tests: a real server on a free port, and a client that shows every byte of the answers.
+namespace server
+
+/// Everything the server sends on one connection for `sent`, until it closes it.
+pub fn talk(port: u16, sent: [u8]) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move socket)
+    let bytes = std.bytes.Bytes.from_vec(sent.to_vec())
+    let at: u64 = 0
+    while at < sent.len() { at += std.sys.Net.send_from(socket, bytes, at)? }
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(socket, mut got, 65536)? > 0 {}
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+/// One request, and the whole answer to it, or nothing when the connection failed.
+pub fn ask(port: u16, line: str, headers: str = "") -> str needs { std.sys.Net } { ask_with(port, line, headers, b"") }
+
+/// The same with a body.
+pub fn ask_with(port: u16, line: str, headers: str, body: [u8]) -> str needs { std.sys.Net } {
+    let host = if headers.contains("Host:") { "" } else { "Host: localhost:$port\r\n" }
+    let length = if body.is_empty() { "" } else { "Content-Length: ${body.len()}\r\n" }
+    let sent = std.bytes.of_str("$line HTTP/1.1\r\n$host${headers}${length}Connection: close\r\n\r\n")
+    sent.push_bytes(body)
+    talk(port, sent) ?? ""
+}
+
+/// The status code of an answer.
+pub fn code_of(answer: str) -> str {
+    let words = std.text.split(answer, " ")
+    if words.len() > 1 { words[1].clone() } else { "none" }
+}
+
+/// A thread can't take the server along, but it can be handed it.
+priv fn run_next(handed: std.sync.Channel<http.BoundServer>)
+    needs { Site, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sync.ChannelClosed, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded }
+{
+    run(handed.recv()?)?
+}
+
+/// Runs the server for the provided [[Site]] on a free port while `body` talks to it.
+@inline
+pub fn while_serving(body: |u16| -> () from { body }) needs { Site, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.test.Asserts }
+    fails { std.sys.IoError }
+{
+    let (bound, handle) = bind(0)?
+    defer handle.release()
+    let port = bound.port()
+    let handed = std.sync.Channel.new<http.BoundServer>(1)
+    if move handed.try_send(move bound) is .Err(.Full { item } | .Closed { item }) { item.close() }
+    scope {
+        let serving = fork {
+            let served: Option<()> = try run_next(handed)
+            served.is_some()
+        }
+        body(port)
+        handle.shutdown()
+        assert serving.join_ok()
+    }
+    std.sync.Channel.close_drain(move handed) { move unused => http.BoundServer.close(move unused) }
+}

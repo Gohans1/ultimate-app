@@ -1,0 +1,60 @@
+/// Answers, and what every area gets done for it: 304 for what the client already has, and gzip.
+namespace server
+
+/// A short text in plain words, such as the reason of a refusal.
+pub fn plain(status: u16, move text: str) -> http.Response {
+    http.Response.text(status, text).with_content_type("text/plain; charset=utf-8")
+}
+
+/// `text` is JSON.
+pub fn json(status: u16, move text: str) -> http.Response { http.Response.text(status, text).with_content_type("application/json") }
+
+/// Whether the body calls itself JSON. A form of another page can't.
+pub fn takes_json(request: http.Request) -> bool {
+    std.text.split(request.header("Content-Type") ?? "", ";")[0].trim().eq_ignore_ascii_case("application/json")
+}
+
+/// `response` with an ETag made of its bytes, so a client that asks again gets 304 while they stay the same.
+pub fn tagged(move response: http.Response) -> http.Response {
+    let hash = std.hash.xxh64(response.body.as_bytes(), 0)
+    response.with_header("ETag", "\"$hash\"")
+}
+
+/// A body as small as this gains nothing from gzip.
+priv const PACK_MIN_BYTES: u64 = 1024
+
+/// The answer as it goes out. An ETag names what was sent before packing, so it is the same with and without gzip.
+priv fn finish(move response: http.Response, request: http.Request) -> http.Response {
+    if response.status != 200 { return response }
+    if response.header("ETag") is .Some(tag) && is_known(request, tag) { return not_modified(response) }
+    if !is_text(response.content_type) || response.body.len() < PACK_MIN_BYTES { return response }
+    let varied = response.with_added_header("Vary", "Accept-Encoding")
+    if varied.header("Content-Encoding").is_some() || !takes_gzip(request) { return varied }
+    let packed = std.compress.gzip.compress_level(varied.body.as_bytes(), 4)
+    varied.body = .Bytes(packed)
+    varied.with_header("Content-Encoding", "gzip")
+}
+
+priv fn is_known(request: http.Request, tag: str) -> bool {
+    http.check_conditions(request.wire(), request.rx.view_of(), .None, .Some(tag.clone())) is .NotModified
+}
+
+priv fn not_modified(response: http.Response) -> http.Response {
+    http.Response { status: 304, content_type: "", headers: response.headers.clone(), body: .Empty }
+}
+
+priv fn is_text(content_type: str) -> bool {
+    content_type.starts_with("text/") || content_type.starts_with("application/json") ||
+        content_type.starts_with("application/wasm") || content_type.starts_with("application/javascript") ||
+        content_type.starts_with("image/svg+xml")
+}
+
+/// Headers of every answer that has no other value for them. No page of another site may show this one in a frame, where a
+/// lure could guide clicks.
+priv const SAFE_HEADERS: [(str, str); 5] = [
+    ("Cache-Control", "no-store")
+    ("X-Content-Type-Options", "nosniff")
+    ("Content-Security-Policy", "frame-ancestors 'none'")
+    ("X-Frame-Options", "DENY")
+    ("Referrer-Policy", "no-referrer")
+]

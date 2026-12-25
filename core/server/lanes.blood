@@ -1,0 +1,82 @@
+/// Threads and a queue for each area, behind the one lane `http` knows.
+namespace server
+
+/// Enough for the requests a phone and a PC send at once. A drive that sleeps can hold every one of them for seconds, and
+/// then only its own area waits.
+priv const THREADS_PER_AREA: u64 = 6
+/// Requests of an area that may wait or run. More are answered 503 at once.
+priv const QUEUE_PER_AREA: u64 = 128
+/// The most an answer may hold.
+priv const MAX_ANSWER: u64 = 128 << 20
+
+priv fn new_pools(areas: u32) -> Vec<http.WorkerPool> needs { std.tasks.Tasks } fails { http.WorkerLimitExceeded } {
+    let pools = Vec.new_linear<http.WorkerPool>()
+    errdefer release_pools(move pools)
+    let config = http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: QUEUE_PER_AREA }
+        workers: THREADS_PER_AREA
+        max_response_bytes: MAX_ANSWER
+    }
+    for _ in 0..areas { pools.push_linear(http.WorkerPool.new(config)?) }
+    pools
+}
+
+priv fn release_pools(move pools: Vec<http.WorkerPool>) { Vec.drain_with(move pools) { move pool => pool.release() } }
+
+/// Lets the threads of the areas end.
+priv fn close_pools(pools: Vec<http.WorkerPool>) { for i in 0..pools.len_linear() { pools[i].close() } }
+
+priv layer AreaLanes(pools: Vec<http.WorkerPool>): http.WorkerLane needs { http.SseHub } {
+    fn is_active() -> bool { true }
+
+    fn is_closed() -> bool {
+        for i in 0..pools.len_linear() {
+            if provide { http.WorkerLane.FromPool(pools[i]) } { http.WorkerLane.is_closed() } { return true }
+        }
+        false
+    }
+
+    fn max_response_bytes() -> u64 { MAX_ANSWER }
+
+    fn claim_reactor(reactor_id: u64, move wake: http.OffloadWake) -> bool {
+        defer wake.release()
+        for i in 0..pools.len_linear() {
+            if !(provide { http.WorkerLane.FromPool(pools[i]) } { http.WorkerLane.claim_reactor(reactor_id, wake.share()) }) {
+                return false
+            }
+        }
+        true
+    }
+
+    fn release_reactor(reactor_id: u64) {
+        for i in 0..pools.len_linear() {
+            provide { http.WorkerLane.FromPool(pools[i]) } { http.WorkerLane.release_reactor(reactor_id) }
+        }
+    }
+
+    fn try_submit(
+        reactor_id: u64,
+        conn: http.ConnId,
+        meta: http.RequestMeta,
+        move req: http.Request,
+        move body: http.CompletedBody,
+    ) -> Result<(), (http.Overloaded, http.Request)> {
+        provide { http.WorkerLane.FromPool(pools[route_of(meta.route_id).area.to_u64()]) } {
+            http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body)
+        }
+    }
+
+    fn drain_into(reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        let drained: u64 = 0
+        for i in 0..pools.len_linear() {
+            provide { http.WorkerLane.FromPool(pools[i]) } { drained += http.WorkerLane.drain_into(reactor_id, mut out) }
+        }
+        drained
+    }
+
+    fn in_flight() -> u64 {
+        let running: u64 = 0
+        for i in 0..pools.len_linear() { running += pools[i].in_flight() }
+        running
+    }
+}

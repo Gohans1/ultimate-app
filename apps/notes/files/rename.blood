@@ -1,0 +1,91 @@
+/// Renaming a note, and with it its pin and its state.
+namespace notes.files
+
+/// The state of a note under its old and its new address, and what it holds.
+priv struct StateMove { from: Vec<u16>, to: Vec<u16>, bytes: Option<Vec<u8>> = .None }
+
+/// Renames a note where it is, and answers its new name.
+pub fn NoteFiles.rename_note(files: NoteFiles, root: str, path: str, new_name: str) -> str needs { Disk } fails { NoteError } {
+    let root_name = js.units(root)
+    let target = locate_note(files, root_name, js.units(path))?
+    let name = clean_note_name(js.units(new_name))?
+    let folder = path_folder(target)
+    let dest = path_join(folder, name)
+    let base = base_folder(root_path(files.roots, root_name) ?? []) catch { error => fail file_error(error) }
+    let parts = folders_below(base, folder, root_name)
+    let old_parts = parts.clone()
+    old_parts.push(path_name(target).to_vec())
+    parts.push(name.clone())
+    let (old, new) = (note_address(old_parts)?, note_address(parts)?)
+    let moves: Vec<StateMove> = if old == new { [] } else {
+        [StateMove { from: state_file(files.states, kind.name(), old), to: state_file(files.states, kind.name(), new) } for kind in STATE_KINDS]
+    }
+    let busy: Vec<[u16]> = [target.view_of(), dest.view_of()]
+    if old != new { busy.push(files.pins_path.view_of()) }
+    for each in moves { busy.push(each.from.view_of()); busy.push(each.to.view_of()) }
+
+    let held = take(files.locks, busy)
+    defer give(files.locks, held)
+    if old == new { move_note(target, dest)?; return js.to_utf8(name) }
+    // Read before anything moves: whatever can't be read would be lost with the old name.
+    let pins = read_pins(files) catch { error => fail state_error(error) }
+    for each in mut moves {
+        if file_stat(each.from).is_some() { each.bytes = .Some(read_file(each.from) catch { error => fail state_error(error) }) }
+    }
+    move_note(target, dest)?
+    take_along(files, pins, moves, js.units(old), js.units(new)) catch {
+        error => { move_note(dest, target) ?? (); fail state_error(error) }
+    }
+    for each in moves { remove_file(each.from) ?? () }
+    js.to_utf8(name)
+}
+
+/// Writes pin and state under the new address. The old state stays until all of it is done.
+priv fn take_along(files: NoteFiles, pins: Pins, moves: [StateMove], old: [u16], new: [u16])
+    needs { Windows, std.sys.Random, std.sys.Clock } fails { DiskError }
+{
+    for each in moves {
+        match each.bytes {
+            .Some(bytes) => { let _ = replace_file(each.to, bytes, .Always)? }
+            // What is left there belonged to another note that once had this name.
+            .None => remove_file(each.to) ?? ()
+        }
+    }
+    move_pin(files, pins, old, new)?
+}
+
+/// The root's name and the names of the folders from there to `folder`.
+priv fn folders_below(base: [u16], folder: [u16], root_name: [u16]) -> Vec<Vec<u16>> {
+    let parts: Vec<Vec<u16>> = [root_name.to_vec()]
+    // Only a root that is itself a note has its folder above it.
+    let inside = path_inside(base, folder) ?? js.units("..")
+    if inside.is_empty() { return parts }
+    for part in js.split(inside, BACKSLASH) { parts.push(part.to_vec()) }
+    parts
+}
+
+priv fn move_note(target: [u16], dest: [u16]) needs { Windows, std.sys.Clock } fails { NoteError } {
+    let from = link_stat(target) catch { error => fail file_error(error) }
+    if !from.is_file { fail .Missing }
+    if path_name(target) == path_name(dest) { return }
+    let there: Option<FileStat> = try { .Some(link_stat(dest)?) } catch { DiskError.Missing => .None, error => fail file_error(error) }
+    // Case-insensitive NTFS reports the old file at `dest` when only letter case changes,
+    // so inode or resolved-path equality distinguishes a case-only rename from another file.
+    if there is .Some(found) && !is_same_file(from, found, target, dest) { fail .NameTaken }
+    for attempt in 1..=TRIES {
+        match try rename(target, dest) {
+            .Ok(()) => return
+            .Err(.Exists) | .Err(.NotEmpty) | .Err(.IsFolder) => fail .NameTaken
+            .Err(.Busy { .. }) => if attempt < TRIES { std.time.sleep(std.time.millis(100)) }
+            .Err(error) => fail file_error(error)
+        }
+    }
+    fail .InUse
+}
+
+priv fn is_same_file(from: FileStat, found: FileStat, target: [u16], dest: [u16]) -> bool needs { Windows } {
+    if !found.is_file { return false }
+    if from.file_id != 0 && from.file_id == found.file_id && from.volume == found.volume { return true }
+    let .Ok(real) = try real_path(dest) else { return false }
+    real == target
+}

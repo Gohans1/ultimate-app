@@ -1,0 +1,62 @@
+/// Which notes somebody else changed. The app keeps the copy of each note it last reviewed, and text that no longer
+/// matches it has changes nobody has looked at yet.
+namespace notes.files
+
+/// Answers kept until the note or its state is written again, since a folder of long notes is slow to read on every visit.
+/// Each place holds one answer: a hash of the note and of both files' times and sizes, with the answer in its last bit.
+priv struct KnownChanges { priv places: Vec<std.sync.Atomic<u64>> }
+
+priv const PLACES: u64 = 8192
+
+priv fn new_known_changes() -> KnownChanges { KnownChanges { places: std.Vec.zeroed_atomic_u64(PLACES) } }
+
+priv fn hash_of(address: str, state: FileStat, note: FileStat) -> u64 {
+    std.hash.xxh64("${state.written} ${state.size} ${note.written} ${note.size} $address", 0)
+}
+
+/// It is only a hint, so anything unreadable counts as no changes.
+priv fn changed_since_review(files: NoteFiles, address: str, path: [u16]) -> bool needs { Windows } {
+    let state_path = state_file(files.states, "note", address)
+    let .Some(state) = file_stat(state_path) else { return false }
+    let .Some(note) = file_stat(path) else { return false }
+    let hash = hash_of(address, state, note)
+    let places = files.known.places.view_of()
+    let place = hash % PLACES
+    let known = places[place].load(.Relaxed)
+    if known | 1 == hash | 1 { return known & 1 == 1 }
+    let .Some(changed) = compare_with_review(state_path, path) else { return false }
+    places[place].store((hash | 1) - (if changed { 0 } else { 1 }), .Relaxed)
+    changed
+}
+
+priv fn compare_with_review(state_path: [u16], path: [u16]) -> Option<bool> needs { Windows } {
+    let .Ok(state) = try read_json(state_path) else { return .None }
+    if state is .Null { return .None }
+    let .Some(.String(reviewed)) = state.get("reviewed") else { return .Some(false) }
+    let .Ok(bytes) = try read_file(path) else { return .None }
+    let .Ok(text) = try std.text.from_utf8_slice(bytes) else { return .None }
+    // The app reads "\r\n" as "\n", and its copy was made from what it read.
+    .Some(js.to_lf(js.units(text)) != reviewed)
+}
+
+/// Which of the notes changed since they were reviewed, by their addresses.
+pub fn NoteFiles.changed(files: NoteFiles, notes: [str]) -> Vec<str> needs { Disk } {
+    // A pin can outlive its folder in roots.json, and it must not hide the others' answers.
+    [note.clone() for note in notes if is_changed(files, note)]
+}
+
+priv fn is_changed(files: NoteFiles, note: str) -> bool needs { Windows } {
+    if !is_note_address(files, note) { return false }
+    let names: Vec<Vec<u16>> = []
+    for part in std.text.split(note, "/") {
+        let .Ok(name) = try js.decode_uri_component(part) else { return false }
+        names.push(js.units(name))
+    }
+    let inside: Vec<u16> = []
+    for i in 2..names.len() {
+        if i > 2 { inside.push('/') }
+        js.push(mut inside, names[i])
+    }
+    let .Ok(path) = try locate(files, names[1], inside) else { return false }
+    changed_since_review(files, note, path)
+}

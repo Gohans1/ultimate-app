@@ -1,0 +1,59 @@
+namespace notes.files
+
+priv fn state_text(files: NoteFiles, note: str, kind: StateKind) -> str needs { Disk } fails { NoteError } {
+    let .Some(found) = files.open_state(note, kind)? else { return "none" }
+    std.text.from_utf8_lossy(found.bytes)
+}
+
+test "keeps the state of each note and each kind apart" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        assert state_text(desk.files, "/docs/a.md", .Note)? == "none"
+        let _ = desk.files.save_state("/docs/a.md", .Note, .NoneYet, "a")?
+        let _ = desk.files.save_state("/docs/b.md", .Note, .NoneYet, "b")?
+        let _ = desk.files.save_state("/docs/a.md", .Scroll, .Nothing, "s")?
+        let _ = desk.files.save_state("/docs/a.md", .Scroll, .Nothing, "later")?
+        assert state_text(desk.files, "/docs/a.md", .Note)? == "a"
+        assert state_text(desk.files, "/docs/b.md", .Note)? == "b"
+        assert state_text(desk.files, "/docs/a.md", .Scroll)? == "later"
+        // The names the original server gave these files.
+        assert names_in(desk, "state")?.len() == 3
+        assert std.enc.hex_32(std.crypto.sha256("note:/docs/a.md")) == js.to_utf8(path_name(state_file([], "note", "/docs/a.md"))[..64])
+    }
+}
+
+test "never replaces state a device has not seen, and says which version is current" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        let seen = desk.files.save_state("/docs/a.md", .Note, .NoneYet, "one")?
+        let newer = desk.files.save_state("/docs/a.md", .Note, .Version(seen.clone()), "two")?
+        assert (try desk.files.save_state("/docs/a.md", .Note, .Version(seen.clone()), "stale")) == .Err(.Changed { now: .Some(newer.clone()) })
+        assert (try desk.files.save_state("/docs/a.md", .Note, .NoneYet, "second")) == .Err(.Changed { now: .Some(newer.clone()) })
+        assert (try desk.files.save_state("/docs/a.md", .Note, .Nothing, "x")) == .Err(.NeedsVersion)
+        assert state_text(desk.files, "/docs/a.md", .Note)? == "two"
+        assert (try desk.files.save_state("/docs/b.md", .Note, .Version("\"gone\""), "stale")) == .Err(.Changed { now: .None })
+        assert state_text(desk.files, "/docs/b.md", .Note)? == "none"
+        assert names_in(desk, "state")?.len() == 1
+    }
+}
+
+test "accepts only one of several writes from the same version" {
+    provide { std.sys.Host, Windows, Icu, std.tasks.PoolTasks } {
+        let desk = new_desk()?
+        let seen = desk.files.save_state("/docs/a.md", .Note, .NoneYet, "base")?
+        let answers = std.tasks.par_map(["a", "b", "c", "d"]) { text => (try desk.files.save_state("/docs/a.md", .Note, .Version(seen.clone()), text)).is_ok() }
+        assert (answers.filter { won => won }).len() == 1
+    }
+}
+
+test "refuses state of what is no note" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        for note in ["/other/a.md", "/docs/a.txt", "../../secret.md"] {
+            assert (try desk.files.save_state(note, .Note, .NoneYet, "x")) == .Err(.BadState)
+        }
+        assert StateKind.named("scroll") == .Some(.Scroll)
+        assert StateKind.named("toString") is .None
+        assert names_in(desk, "")? == ["docs", "roots.json"]
+    }
+}
