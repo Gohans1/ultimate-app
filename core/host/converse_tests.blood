@@ -1,0 +1,207 @@
+namespace host
+
+/// The other end of a connection: what it says, and what it heard.
+@derive(Copy)
+priv struct Wire { priv said: view std.sync.Channel<str>, priv heard: view std.sync.Channel<str> }
+
+priv fn on_wire(client: Client, part: fn(Wire) -> ()) needs { Crew, Apps, Guard, Guests, std.tasks.Tasks } {
+    let said = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move said)
+    let heard = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move heard)
+    let _ = all { talk(client, said, heard), hang_up(said, heard, part) }
+}
+
+priv fn talk(client: Client, said: std.sync.Channel<str>, heard: std.sync.Channel<str>) needs { Crew, Apps, Guard, Guests, std.tasks.Tasks } {
+    converse(client, "1", || next_said(said), { _, text => heard.try_send(text.clone()).is_ok() }, || said.close())
+    heard.close()
+}
+
+priv fn next_said(said: std.sync.Channel<str>) -> Option<str> { match try said.recv() { .Ok(text) => .Some(text), .Err(_) => .None } }
+
+priv fn hang_up(said: view std.sync.Channel<str>, heard: view std.sync.Channel<str>, part: fn(Wire) -> ()) {
+    part(Wire { said, heard })
+    said.close()
+}
+
+priv fn Wire.say(w: Wire, ask: wire.Ask) { let _ = w.said.try_send(std.json.encode(ask)) }
+
+/// What the program said next, or "" when it hung up or says nothing.
+priv fn Wire.hear(w: Wire) -> wire.Tell {
+    match w.heard.recv_timeout(10_000_000_000) {
+        .Ok(text) => std.json.decode<wire.Tell>(text) ?? .Hello { version: "unreadable", contract: "" }
+        .Err(_) => .Hello { version: "silence", contract: "" }
+    }
+}
+
+priv fn call(id: u64, action: str, input: str) -> wire.Ask { .Call { id, action: action.clone(), input: input.clone(), confirm: "" } }
+
+priv const PHONE: Client = Client { kind: .Phone, id: "p" }
+
+priv fn share_a_connection(w: Wire) {
+    assert w.hear() is .Hello { version: "1", .. }
+    w.say(call(1, "egg.watch", "{}"))
+    assert w.hear() is .Item { id: 1, item: r#"{"ready":null}"# }
+    w.say(call(2, "egg.now", "{}"))
+    assert w.hear() is .Done { id: 2, .. }
+    w.say(call(3, "egg.fry", "{}"))
+    assert w.hear() is .Failed { id: 3, error } && error.reason is .NotFound
+    w.say(.Cancel { id: 1 })
+    assert w.hear() is .Done { id: 1, .. }
+    // The number is free again.
+    w.say(call(1, "egg.now", "{}"))
+    assert w.hear() is .Done { id: 1, .. }
+}
+
+priv fn many_calls() needs { Crew, Apps, Guard, Guests, std.tasks.Tasks } {
+    defer Crew.close()
+    on_wire(Client { kind: .Window }, share_a_connection)
+}
+
+test "many calls share one connection, and each ends" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, EggOnly, Crew.Live([egg.Actions.ByName.app()]), Switches.Live([egg.Actions.ByName.app()]), Counting, Guard.Live, Guests.Live } {
+        let _ = all { run_crew(), many_calls() }
+    }
+}
+
+priv fn ask_as_agent(w: Wire) {
+    let _ = w.hear()
+    w.say(call(1, "egg.salt", "{}"))
+    assert w.hear() is .Failed { id: 1, error } && error.reason is .Denied
+    w.say(call(2, "egg.throw_away", "{}"))
+    assert w.hear() is .Failed { id: 2, error } && error.reason is .Unconfirmed && error.confirm == ""
+}
+
+priv fn agree_on_phone(w: Wire) {
+    let _ = w.hear()
+    w.say(call(1, "egg.throw_away", "{}"))
+    let code = if w.hear() is .Failed { error, .. } { error.confirm.clone() } else { "" }
+    assert code != ""
+    w.say(.Call { id: 2, action: "egg.throw_away", input: "{}", confirm: code })
+    assert w.hear() is .Done { id: 2, .. }
+}
+
+priv fn different_callers() needs { Crew, Apps, Guard, Guests, std.tasks.Tasks } {
+    defer Crew.close()
+    on_wire(Client { kind: .Mcp }, ask_as_agent)
+    on_wire(PHONE, agree_on_phone)
+}
+
+test "who calls decides what runs" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, EggOnly, Crew.Live([egg.Actions.ByName.app()]), Switches.Live([egg.Actions.ByName.app()]), Counting, Guard.Live, Guests.Live } {
+        let _ = all { run_crew(), different_callers() }
+    }
+}
+
+priv fn is_refused(w: Wire) {
+    assert w.hear() is .Refused { error } && error.code == "wire.refused"
+    assert w.hear() is .Hello { version: "silence", .. }
+}
+
+priv fn say_hello(w: Wire) { let _ = (w.hear(), w.said.try_send("hello")); is_refused(w) }
+priv fn say_half(w: Wire) { let _ = (w.hear(), w.said.try_send(r#"{"type":"call"}"#)); is_refused(w) }
+priv fn say_zero(w: Wire) { let _ = (w.hear(), w.said.try_send(r#"{"type":"call","id":0,"action":"egg.now"}"#)); is_refused(w) }
+priv fn say_deep(w: Wire) { let _ = (w.hear(), w.said.try_send("[".repeat(100000))); is_refused(w) }
+
+priv fn unreadable_messages() needs { Crew, Apps, Guard, Guests, std.tasks.Tasks } {
+    defer Crew.close()
+    let window = Client { kind: .Window }
+    on_wire(window, say_hello)
+    on_wire(window, say_half)
+    on_wire(window, say_zero)
+    on_wire(window, say_deep)
+}
+
+test "what cannot be read ends the connection with a reason" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, EggOnly, Crew.Live([egg.Actions.ByName.app()]), Switches.Live([egg.Actions.ByName.app()]), Counting, Guard.Live, Guests.Live } {
+        let _ = all { run_crew(), unreadable_messages() }
+    }
+}
+
+priv fn is_locked_out(w: Wire) {
+    let _ = w.hear()
+    w.say(call(1, "egg.watch", "{}"))
+    let _ = w.hear()
+    // It hears nothing until it is dismissed.
+    let first = w.hear()
+    assert first is .Refused { .. } || first is .Done { .. }
+}
+
+/// The other phone waits until the watch of the first one runs, dismisses that phone, and goes on.
+priv fn dismiss_and_go_on() needs { Guests, action.Host, std.tasks.Tasks } {
+    while !action.Host.is_followed("egg.changes") { let _: Option<()> = try std.tasks.sleep(std.time.millis(1)) }
+    Guests.dismiss("other", action.Error { reason: .Denied, message: "" })
+    assert action.Host.is_followed("egg.changes")
+    Guests.dismiss("p", action.Error { reason: .Denied, message: "out" })
+}
+
+priv fn lock_out() needs { Crew, Apps, Guard, Guests, action.Host, std.tasks.Tasks } {
+    defer Crew.close()
+    let _ = all { on_wire(PHONE, is_locked_out), dismiss_and_go_on() }
+    assert !action.Host.is_followed("egg.changes")
+}
+
+test "a phone that is locked out loses its connection and its streams" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, EggOnly, Crew.Live([egg.Actions.ByName.app()]), Switches.Live([egg.Actions.ByName.app()]), Counting, Guard.Live, Guests.Live } {
+        let _ = all { run_crew(), lock_out() }
+    }
+}
+
+priv fn single_calls() needs { Crew, Apps, Guard } {
+    defer Crew.close()
+    assert answer_one(PHONE, std.json.encode(call(4, "egg.now", "{}"))) is .Done { id: 4, .. }
+    assert answer_one(PHONE, std.json.encode(call(5, "egg.salt", "{}"))) is .Failed { id: 5, error } && error.reason is .Denied
+    assert answer_one(PHONE, std.json.encode(call(6, "egg.watch", "{}"))) == .Done { id: 6, output: r#"{"ready":null}"# }
+    assert answer_one(PHONE, "x") is .Refused { .. }
+}
+
+test "one call without a connection obeys the same rules" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, EggOnly, Crew.Live([egg.Actions.ByName.app()]), Switches.Live([egg.Actions.ByName.app()]), Counting, Guard.Live, Guests.Live } {
+        let _ = all { run_crew(), single_calls() }
+    }
+}
+
+priv fn open_too_many(w: Wire) {
+    let _ = w.hear()
+    for i in 1..=MAX_CALLS {
+        w.say(call(i, "egg.watch", "{}"))
+        assert w.hear() is .Item { .. }
+    }
+    w.say(call(99, "egg.now", "{}"))
+    assert w.hear() is .Failed { id: 99, error } && error.code == TOO_MANY
+    w.say(.Cancel { id: 1 })
+    assert w.hear() is .Done { id: 1, .. }
+    w.say(call(99, "egg.now", "{}"))
+    assert w.hear() is .Done { id: 99, .. }
+}
+
+priv fn too_many_calls() needs { Crew, Apps, Guard, Guests, std.tasks.Tasks } {
+    defer Crew.close()
+    on_wire(Client { kind: .Window }, open_too_many)
+}
+
+test "a client that opens too many streams is told, and its others go on" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, EggOnly, Crew.Live([egg.Actions.ByName.app()]), Switches.Live([egg.Actions.ByName.app()]), Counting, Guard.Live, Guests.Live } {
+        let _ = all { run_crew(), too_many_calls() }
+    }
+}
+
+priv fn use_link(w: Wire) {
+    let link = wire.Link.new()
+    let _ = link.receive(std.json.encode(w.hear()))
+    assert link.is_open()
+    let (id, asks) = link.call(egg.Actions.Api.now()) ?? (0, [])
+    for text in asks { let _ = w.said.try_send(text.clone()) }
+    assert link.receive(std.json.encode(w.hear())).0 == [wire.Event.Done { id, output: r#"{"ready":null}"# }]
+}
+
+priv fn call_with_link() needs { Crew, Apps, Guard, Guests, std.tasks.Tasks } {
+    defer Crew.close()
+    on_wire(Client { kind: .Window }, use_link)
+}
+
+test "a client in another package makes its own link" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, EggOnly, Crew.Live([egg.Actions.ByName.app()]), Switches.Live([egg.Actions.ByName.app()]), Counting, Guard.Live, Guests.Live } {
+        let _ = all { run_crew(), call_with_link() }
+    }
+}
