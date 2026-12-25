@@ -1,0 +1,135 @@
+/// The bust's vertices in the shapes the shaders read: one list to draw, and pictures with a dot for each
+/// vertex, where light is computed before anything is drawn.
+namespace lumen.model
+
+/// How wide the pictures are.
+pub const GRID_WIDTH: u64 = 1024
+/// Rows that one [[Band]] fills.
+pub const BAND_ROWS: u64 = 8
+/// Vertices in a band.
+pub const BAND: u64 = GRID_WIDTH * BAND_ROWS
+/// Bytes of a vertex in the list to draw: position, normal and colour.
+pub const VERTEX_BYTES: u64 = 28
+
+/// How much the scan is made smaller, to the size of a head.
+priv const SIZE: f32 = 0.49
+
+/// Some rows of the pictures, and the same vertices for the list. Reused for every step.
+pub struct Band {
+    pub count: u64,
+    /// Four numbers for each dot: position, and how open the place is.
+    pub positions: Vec<f32>,
+    /// Normal, and two more numbers in one, see `surfaceLighting.frag`.
+    pub normals: Vec<f32>,
+    pub bounce: Vec<u8>,
+    pub tensor: Vec<u8>,
+    /// Position and normal are floats, the colour is four bytes.
+    pub list: Vec<u32>,
+}
+
+pub struct Bust {
+    priv positions: Vertices,
+    priv normals: Vertices,
+    priv colours: Vertices,
+    priv bounce: Vertices,
+    priv tensor: Vertices,
+    priv axial: Vertices,
+    priv scale: f32,
+    priv offset: math.Vec3,
+}
+
+pub fn Band.new() -> Band {
+    Band {
+        count: 0
+        positions: Vec.filled(BAND * 4, 0.0f32)
+        normals: Vec.filled(BAND * 4, 0.0f32)
+        bounce: Vec.filled(BAND * 4, 0u8)
+        tensor: Vec.filled(BAND * 4, 0u8)
+        list: Vec.filled(BAND * VERTEX_BYTES / 4, 0u32)
+    }
+}
+
+/// Rows of the pictures for this many vertices.
+pub fn grid_rows(vertices: u64) -> u64 { (vertices + BAND - 1) / BAND * BAND_ROWS }
+
+/// Neighbours in the list are neighbours on the bust. Small squares keep them together in the picture too,
+/// which keeps shadow rays that run side by side alike.
+pub fn dot_of(vertex: u64) -> u64 { ((vertex & 56) << 7) + ((vertex & 8128) >> 3) + (vertex & 7) }
+
+pub fn Bust.open(file: u32, scan: Scan) -> Bust needs { lumen.model.Files } fails { Broken } {
+    Bust {
+        positions: Vertices.open(file, scan.positions)?
+        normals: Vertices.open(file, scan.normals)?
+        colours: Vertices.open(file, scan.colours)?
+        bounce: Vertices.open(file, scan.bounce)?
+        tensor: Vertices.open(file, scan.tensor)?
+        axial: Vertices.open(file, scan.axial)?
+        scale: scan.scale * SIZE
+        offset: scan.offset.scale(SIZE).add(math.Vec3.new(-lumen.SEAT_X, lumen.PLINTH_HEIGHT, -lumen.SEAT_Z))
+    }
+}
+
+/// The next vertices. `band.count` is 0 after the last one.
+pub fn Bust.next(mut b: Bust, mut band: Band) needs { lumen.model.Files } fails { Broken } {
+    band.count = 0
+    for x in mut band.positions { x = 0.0 }
+    for x in mut band.normals { x = 0.0 }
+    for x in mut band.bounce { x = 0 }
+    for x in mut band.tensor { x = 0 }
+    let positions: [u8; 2048] = [0; 2048]
+    let normals: [u8; 2048] = [0; 2048]
+    let colours: [u8; 1024] = [0; 1024]
+    let bounce: [u8; 1024] = [0; 1024]
+    let tensor: [u8; 1024] = [0; 1024]
+    let axial: [u8; 1024] = [0; 1024]
+    while band.count < BAND {
+        let count = b.positions.next(mut positions)?
+        if count == 0 { return }
+        b.normals.next(mut normals)?
+        b.colours.next(mut colours)?
+        b.bounce.next(mut bounce)?
+        b.tensor.next(mut tensor)?
+        b.axial.next(mut axial)?
+        for i in 0..count {
+            let vertex = band.count + i
+            let at = signed(positions, i).scale(b.scale).add(b.offset)
+            let normal = signed(normals, i).normalize_or_zero()
+            let open = colours[i * 4].to_f32() / 255.0
+            let relief = colours[i * 4 + 1].to_f32() / 255.0
+            let dot = dot_of(vertex) * 4
+            put(mut band.positions, dot, at, open)
+            put(mut band.normals, dot, normal, relief + 2.0 * axial[i * 4].to_f32())
+            for k in 0u64..4 {
+                band.bounce[dot + k] = bounce[i * 4 + k]
+                band.tensor[dot + k] = tensor[i * 4 + k]
+            }
+            let word = vertex * VERTEX_BYTES / 4
+            band.list[word] = at.x.to_bits()
+            band.list[word + 1] = at.y.to_bits()
+            band.list[word + 2] = at.z.to_bits()
+            band.list[word + 3] = normal.x.to_bits()
+            band.list[word + 4] = normal.y.to_bits()
+            band.list[word + 5] = normal.z.to_bits()
+            band.list[word + 6] = std.bytes.load_u32_le(colours, i * 4)
+        }
+        band.count += count
+    }
+}
+
+priv fn put(mut picture: Vec<f32>, dot: u64, v: math.Vec3, fourth: f32) {
+    picture[dot] = v.x
+    picture[dot + 1] = v.y
+    picture[dot + 2] = v.z
+    picture[dot + 3] = fourth
+}
+
+/// Three numbers from -1 to 1, each two bytes, in 8 bytes.
+priv fn signed(bytes: [u8], vertex: u64) -> math.Vec3 {
+    let at = vertex * 8
+    math.Vec3.new(fraction(bytes, at), fraction(bytes, at + 2), fraction(bytes, at + 4))
+}
+
+priv fn fraction(bytes: [u8], at: u64) -> f32 {
+    let value = (bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)).to_i16()
+    (value.to_f32() / 32767.0).max(-1.0)
+}

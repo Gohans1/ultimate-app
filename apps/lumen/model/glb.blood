@@ -1,0 +1,112 @@
+/// Where a model's streams are in its file, and how large and where the bust is.
+namespace lumen.model
+
+/// A compressed stream inside a file.
+@derive(Copy)
+pub struct Stream { pub at: u64, pub len: u64, pub stride: u64, pub count: u64 }
+
+/// The scan with everything that was computed ahead for its light.
+pub struct Scan {
+    pub vertices: u64,
+    pub corners: u64,
+    pub triangles: Stream,
+    pub positions: Stream,
+    pub normals: Stream,
+    pub colours: Stream,
+    pub bounce: Stream,
+    pub tensor: Stream,
+    pub axial: Stream,
+    pub scale: f32,
+    pub offset: math.Vec3,
+}
+
+@derive(std.Json)
+priv struct Document {
+    accessors: Vec<Accessor>,
+    @std.Json(rename: "bufferViews") views: Vec<View>,
+    meshes: Vec<Mesh>,
+    nodes: Vec<Node>,
+}
+
+@derive(Copy, std.Json)
+priv struct Accessor { count: u64, @std.Json(rename: "bufferView") view: u64 }
+
+@derive(std.Json)
+priv struct View { extensions: Extensions }
+
+@derive(std.Json)
+priv struct Extensions { @std.Json(rename: "EXT_meshopt_compression") compressed: Compressed }
+
+@derive(Copy, std.Json)
+priv struct Compressed {
+    @std.Json(rename: "byteOffset") at: u64,
+    @std.Json(rename: "byteLength") len: u64,
+    @std.Json(rename: "byteStride") stride: u64,
+    count: u64,
+}
+
+@derive(std.Json)
+priv struct Mesh { primitives: Vec<Primitive> }
+
+@derive(std.Json)
+priv struct Primitive { attributes: Attributes, indices: u64 }
+
+@derive(Copy, std.Json)
+priv struct Attributes {
+    @std.Json(rename: "POSITION") position: u64,
+    @std.Json(rename: "NORMAL") normal: u64,
+    @std.Json(rename: "COLOR_0") colour: u64,
+    @std.Json(rename: "_BOUNCE") bounce: u64,
+    @std.Json(rename: "_TENSOR") tensor: u64,
+    @std.Json(rename: "_AXIAL") axial: u64,
+}
+
+@derive(std.Json)
+priv struct Node { translation: Vec<f64>, scale: Vec<f64> }
+
+priv const BODY: u64 = 20
+
+pub fn Scan.open(file: u32) -> Scan needs { lumen.model.Files } fails { Broken } {
+    let head = Reader.open(file, 0, BODY)?
+    head.fill(BODY)
+    if head.seen()[0..4] != b"glTF"[..] { fail Broken { what: "this is not a glb file" } }
+    let len = std.bytes.load_u32_le(head.seen(), 12).to_u64()
+    let text = Reader.open(file, BODY, len)?
+    text.fill(len)
+    let document = try { std.json.decode_bytes<Document>(text.seen())? } catch {
+        std.json.Bad { .. } => fail Broken { what: "the model's description cannot be read" }
+    }
+    // Behind the description another 8 bytes name the binary part.
+    scan_of(document, BODY + len + 8) ?? fail Broken { what: "the model lacks a part" }
+}
+
+priv fn scan_of(d: Document, body: u64) -> Option<Scan> {
+    let part = d.meshes.get_view(0)?.primitives.get_view(0)?
+    let names = part.attributes
+    let node = d.nodes.get_view(0)?
+    if node.scale.len() != 3 || node.translation.len() != 3 { return .None }
+    let vertices = d.accessors.get_view(names.position)?.count
+    let triangles = stream(d, body, part.indices)?
+    let scan = Scan {
+        vertices
+        corners: triangles.count
+        triangles
+        positions: stream(d, body, names.position)?
+        normals: stream(d, body, names.normal)?
+        colours: stream(d, body, names.colour)?
+        bounce: stream(d, body, names.bounce)?
+        tensor: stream(d, body, names.tensor)?
+        axial: stream(d, body, names.axial)?
+        scale: node.scale[0].to_f32()
+        offset: math.Vec3.new(node.translation[0].to_f32(), node.translation[1].to_f32(), node.translation[2].to_f32())
+    }
+    for s in [scan.positions, scan.normals, scan.colours, scan.bounce, scan.tensor, scan.axial] {
+        if s.count != vertices { return .None }
+    }
+    .Some(move scan)
+}
+
+priv fn stream(d: Document, body: u64, accessor: u64) -> Option<Stream> {
+    let c = d.views.get_view(d.accessors.get_view(accessor)?.view)?.extensions.compressed
+    .Some(Stream { at: body + c.at, len: c.len, stride: c.stride, count: c.count })
+}
