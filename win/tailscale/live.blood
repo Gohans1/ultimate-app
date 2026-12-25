@@ -12,7 +12,7 @@ pub layer Tailscale.Live: Tailscale needs { Program } {
     fn status() -> Status { read_status() }
     fn mappings() -> Vec<Mapping> fails { TailError } {
         let config = match read_config()? { .Some(found) => found, .None => return [] }
-        config.mappings()
+        mappings_in(config)
     }
     fn share(port: Port, local: Port) -> Done fails { Taken, NeedsConsent, TailError } { changing.with { mut _ => share_now(port, local)? } }
     fn unshare(mapping: Mapping) -> Done fails { Changed, TailError } { changing.with { mut _ => unshare_now(mapping)? } }
@@ -39,7 +39,7 @@ priv fn read_status() -> Status needs { Program } {
 priv fn read_config() -> Option<Config> needs { Program } fails { TailError } {
     let printed = ask(["serve", "status", "--json"], TO_READ)? ?? return .None
     if printed.cut || printed.code != .Some(0) { fail TailError { message: sentence(printed) } }
-    .Some(Config.parse(printed.out)?)
+    .Some(parse_config(printed.out)?)
 }
 
 priv fn ask(args: [str], limit: std.time.Duration) -> Option<Printed> needs { Program } fails { TailError } {
@@ -52,7 +52,7 @@ priv fn ask(args: [str], limit: std.time.Duration) -> Option<Printed> needs { Pr
 /// What to tell the person about a run that did not work.
 priv fn sentence(p: Printed) -> str {
     if p.cut { return "Tailscale answered far too much" }
-    for text in [p.errors, p.out] {
+    for text in [p.errors.clone(), p.out.clone()] {
         for line in text.lines() {
             let words = line.trim()
             if words != "" { return words[0..words.floor_char_boundary(std.num.min(words.len, 300))].clone() }
@@ -64,16 +64,16 @@ priv fn sentence(p: Printed) -> str {
 priv fn missing() -> TailError { TailError { message: "Tailscale is not installed" } }
 
 priv fn share_now(port: Port, local: Port) -> Done needs { Program } fails { Taken, NeedsConsent, TailError } {
-    if PUBLIC_PORTS.contains(port) { fail TailError { message: "Port $port can be opened to the internet, so nothing is shared on it" } }
+    if is_public_port(port) { fail TailError { message: "Port ${port.to_u32()} can be opened to the internet, so nothing is shared on it" } }
     let before = read_config()? ?? fail missing()
-    for m in before.mappings() { if m.port == port { fail Taken { by: m } } }
-    let wanted: Target = .Proxy { url: "http://127.0.0.1:$local" }
-    let printed = ask(["serve", "--bg", "--https=$port", "http://127.0.0.1:$local"], TO_CHANGE)? ?? fail missing()
+    for m in mappings_in(before) { if m.port == port { fail Taken { by: m } } }
+    let wanted: Target = .Proxy { url: "http://127.0.0.1:${local.to_u32()}" }
+    let printed = ask(["serve", "--bg", "--https=${port.to_u32()}", "http://127.0.0.1:${local.to_u32()}"], TO_CHANGE)? ?? fail missing()
     // Its exit code proves nothing: it also ends with 0 after asking a person to allow HTTPS.
     let after = read_config()? ?? fail missing()
-    let found = [m for m in after.mappings() if m.port == port]
-    if found.len() == 1 && found[0].target == wanted && found[0].path == "/" && !found[0].public && after.serves_https(port) {
-        return Done { mapping: found[0].clone(), disturbed: after.others(port) != before.others(port) }
+    let found = [m for m in mappings_in(after) if m.port == port]
+    if found.len() == 1 && found[0].target == wanted && found[0].path == "/" && !found[0].public && serves_https(after, port) {
+        return Done { mapping: found[0].clone(), disturbed: others_in(after, port) != others_in(before, port) }
     }
     if !found.is_empty() { fail Taken { by: found[0].clone() } }
     match consent_link(printed) { .Some(url) => fail NeedsConsent { url }, .None => fail TailError { message: sentence(printed) } }
@@ -81,21 +81,21 @@ priv fn share_now(port: Port, local: Port) -> Done needs { Program } fails { Tak
 
 /// The address at which a person can allow HTTPS, as `tailscale serve` prints it.
 priv fn consent_link(p: Printed) -> Option<str> {
-    for text in [p.out, p.errors] {
-        for word in text.split_whitespace() { if word.starts_with("https://login.tailscale.com/") { return .Some(word) } }
+    for text in [p.out.clone(), p.errors.clone()] {
+        for word in text.split_whitespace() { if word.starts_with("https://login.tailscale.com/") { return .Some(word.clone()) } }
     }
     .None
 }
 
 priv fn unshare_now(mapping: Mapping) -> Done needs { Program } fails { Changed, TailError } {
     let before = read_config()? ?? fail missing()
-    let found = [m for m in before.mappings() if m.port == mapping.port && m.path == mapping.path]
+    let found = [m for m in mappings_in(before) if m.port == mapping.port && m.path == mapping.path]
     if mapping.port == 0 || mapping.path != "/" || found != [mapping] || !(mapping.target is .Proxy { .. }) || mapping.public { fail Changed {} }
     // Without a path it would remove every address of the port, and ask nobody.
     let printed = ask(["serve", "--https=${mapping.port}", "--set-path=/", "off"], TO_CHANGE)? ?? fail missing()
     let after = read_config()? ?? fail missing()
-    for m in after.mappings() { if m.port == mapping.port && m.path == "/" && m.url != "" { fail TailError { message: sentence(printed) } } }
-    Done { mapping, disturbed: after.others(mapping.port) != before.others(mapping.port) }
+    for m in mappings_in(after) { if m.port == mapping.port && m.path == "/" && m.url != "" { fail TailError { message: sentence(printed) } } }
+    Done { mapping, disturbed: others_in(after, mapping.port) != others_in(before, mapping.port) }
 }
 
 priv fn turn_on_now() needs { Program } fails { TailError } {
