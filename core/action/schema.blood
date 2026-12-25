@@ -6,8 +6,8 @@ namespace action
 ///
 /// The derived text says what `@derive(std.Json)` reads and writes, and takes the descriptions from the
 /// `///` comments. Of `@std.Json(..)` it knows `rename`, `rename_all: "snake_case"`, `tag`, `raw`,
-/// `omit_empty` and `deny_unknown_fields`, and refuses the rest.
-@deriver(derive_schema, attr_owner: std.Json, uses: [std.Option, std.Vec, push_text])
+/// `omit_empty`, `deny_unknown_fields` and `transparent`, and refuses the rest.
+@deriver(derive_schema, attr_owner: std.Json, uses: [std.Option, std.Vec, push_text, join_text])
 pub trait Schema {
     fn schema(more: str, mut out: std.bytes.Bytes)
 }
@@ -18,7 +18,8 @@ pub fn schema_of<T: Schema>() -> str {
     out.to_str() ?? ""
 }
 
-/// The input of an action that takes none, and the output of one that returns nothing.
+// The input of an action that takes none, and the output of one that returns nothing. No `///`: it would
+// stand in the schema of every such action.
 @derive(Copy, std.Json, Schema)
 @std.Json(deny_unknown_fields)
 pub struct Nothing {}
@@ -29,21 +30,59 @@ pub struct Patch<T> {
     pub fields: str,
 }
 
-impl<T> std.Json for Patch<T> {
+/// Reading one checks its fields as those of a `T`, whose fields all have defaults.
+impl<T: std.Json> std.Json for Patch<T> {
     fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_raw_or_null(mut out, mut at, x.fields) }
     fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at<Self>(bytes, mut at, 0)? }
     fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
-        Patch { fields: std.json.raw_value_at(bytes, mut at, depth)? }
+        let start = at
+        let fields = std.json.raw_value_at(bytes, mut at, depth)?
+        let _ = std.Json.from_json_at<T>(bytes, mut start, depth)?
+        Patch { fields }
     }
     fn absent() -> Self fails { std.json.Bad } { Patch { fields: "{}" } }
 }
 
 impl<T: Schema> Schema for Patch<T> {
-    fn schema(more: str, mut out: std.bytes.Bytes) { T.schema(more, mut out) }
+    fn schema(more: str, mut out: std.bytes.Bytes) {
+        let whole = std.bytes.Bytes.new()
+        T.schema(more, mut whole)
+        let text = whole.to_str() ?? ""
+        out.push_str(patch_of(text) catch { std.json.Bad { .. } => text })
+    }
+}
+
+/// The schema of a struct without what would be wrong for a part of it: no field is required, and one that
+/// is left out does not take its default.
+priv fn patch_of(schema: str) -> str fails { std.json.Bad } {
+    let members: Vec<str> = []
+    for (key, value) in members_of(schema, "required")? {
+        if key != "properties" { members.push("${json_text(key)}:$value"); continue }
+        let fields: Vec<str> = []
+        for (name, field) in members_of(value, "")? {
+            let parts: Vec<str> = ["${json_text(k)}:$v" for (k, v) in members_of(field, "default")?]
+            fields.push("${json_text(name)}:{${std.text.join(parts, ",")}}")
+        }
+        members.push("\"properties\":{${std.text.join(fields, ",")}}")
+    }
+    "{${std.text.join(members, ",")}}"
+}
+
+/// The members of the JSON object `text`, each value as its text, but not the one called `gone`.
+priv fn members_of(text: str, gone: str) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    let c = std.json.Cursor.new(text)
+    while c.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if key != gone { out.push((key, std.text.from_utf8_lossy(f.value.raw()?))) }
+    }
+    out
 }
 
 /// Pushes one piece of a derived schema.
 pub fn push_text(mut out: std.bytes.Bytes, text: str) { out.push_str(text) }
+
+pub fn join_text(more: str, limits: str) -> str { "$more$limits" }
 
 priv fn plain(kind: str, more: str, mut out: std.bytes.Bytes) {
     out.push_str("{\"type\":\"")

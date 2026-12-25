@@ -6,46 +6,68 @@ namespace store
 /// Every field of `T` has a default, and its limits are in its type (`type Percent = u32 where self <= 100`).
 /// So there always is a value: what was never set, or no longer fits a newer version of the program, reads
 /// as its default, and the other fields keep theirs. Changes are news under the same name.
+///
+/// Every change is a write to the disk that is waited for. What changes many times a second does not belong here.
 pub struct Kept<T> { pub name: str }
 
 pub fn Kept.topic<T>(kept: Kept<T>) -> action.Topic<T> { action.Topic { name: kept.name.clone() } }
 
-/// What cannot be read now (a file held by another program) reads as the defaults too, and is not lost.
+/// For looking only. What cannot be read now (a file held by another program) looks like the defaults too:
+/// never save what came from here, use [[Kept.edit]].
 pub fn Kept.get<T: std.Json + std.Default>(kept: Kept<T>) -> T needs { Store } {
     match Store.load(kept.name) ?? .None { .Some(entry) => read<T>(entry.text), .None => std.Default.default<T>() }
 }
 
-/// Puts `value` in the place of the whole.
-pub fn Kept.set<T: std.Json + std.Default>(kept: Kept<T>, value: T) needs { Store, action.Host } fails { action.Error } {
-    let _ = kept.merge(fields_of(std.json.encode(value)))?
+/// Reads the value, lets `body` change it, saves it, and answers the new one. When somebody else changed
+/// it meanwhile, `body` runs again on theirs, so it only changes the value it is given. Fails, and changes
+/// nothing, when the value cannot be read or saved.
+pub fn Kept.edit<T: std.Json + std.Default>(kept: Kept<T>, body: |mut T| -> ()) -> T needs { Store, action.Host } fails { action.Error } {
+    loop {
+        let (fields, seen) = kept.load()?
+        let value = read<T>(text_of(fields))
+        let before = fields_of(std.json.encode(value))
+        body(mut value)
+        let after = fields_of(std.json.encode(value))
+        for old in before { if !has(after, old.key) { drop_field(mut fields, old.key) } }
+        for new in after { if !holds(before, new) { put(mut fields, new) } }
+        if kept.save(fields, seen)? { return value }
+    }
 }
 
 /// Changes the fields that `patch` names and answers the whole. Nothing changes when one of them is
-/// unknown or outside its limits, or when saving fails: the old value stays in force, and there is no news.
+/// unknown or outside its limits, or when reading or saving fails: the old value stays in force, and there
+/// is no news.
 pub fn Kept.change<T: std.Json + std.Default>(kept: Kept<T>, patch: action.Patch<T>) -> T needs { Store, action.Host } fails { action.Error } {
-    let _ = action.read_json<T>(patch.fields, "the change")?
-    kept.merge(fields_of(patch.fields))?
-}
-
-/// The whole body of an action that sends the value to its caller, now and whenever it changes.
-pub fn Kept.watch<T: std.Json + std.Default>(kept: Kept<T>, out: action.Stream<T>) needs { Store, action.Host, std.tasks.Tasks } {
-    out.follow(kept.topic()) { kept.get() }
-}
-
-/// Lays `changes` over what is stored. Fields that this version does not know stay in the store, for
-/// the version that wrote them.
-pub fn Kept.merge<T: std.Json + std.Default>(kept: Kept<T>, changes: Vec<Field>) -> T needs { Store, action.Host } fails { action.Error } {
-    loop {
-        let (fields, seen): (Vec<Field>, u64) = match Store.load(kept.name)? {
-            .Some(entry) => (fields_of(entry.text), entry.version),
-            .None => ([], 0),
-        }
-        for change in changes { put(mut fields, change) }
-        let text = text_of(fields)
-        if Store.save(kept.name, text, seen)? {
-            let value = read<T>(text)
-            kept.topic().publish(value)
-            return value
-        }
+    let _ = action.read_json<T>(patch.fields, "the change") catch {
+        e => fail action.Error { next: "name only fields that `${kept.name}` has, each within its limits", ..e }
     }
+    let changes = fields_of(patch.fields)
+    loop {
+        let (fields, seen) = kept.load()?
+        for change in changes { put(mut fields, change) }
+        if kept.save(fields, seen)? { return read<T>(text_of(fields)) }
+    }
+}
+
+/// The whole body of an action that sends the value to its caller, now and whenever it changes. Fails when it
+/// cannot be read now, since the defaults would look like what the person has set.
+pub fn Kept.watch<T: std.Json + std.Default>(kept: Kept<T>, out: action.Stream<T>) needs { Store, action.Host, std.tasks.Tasks } fails { action.Error } {
+    out.follow_or_fail(kept.topic()) { try kept.now() }?
+}
+
+priv fn Kept.now<T: std.Json + std.Default>(kept: Kept<T>) -> T needs { Store } fails { action.Error } {
+    let (fields, _) = kept.load()?
+    read<T>(text_of(fields))
+}
+
+/// Fields that this version of the program does not know, or that do not fit it, are among them: they stay
+/// in the store for the version that wrote them.
+priv fn Kept.load<T>(kept: Kept<T>) -> (Vec<Field>, u64) needs { Store } fails { action.Error } {
+    match Store.load(kept.name)? { .Some(entry) => (fields_of(entry.text), entry.version), .None => ([], 0) }
+}
+
+priv fn Kept.save<T: std.Json + std.Default>(kept: Kept<T>, fields: Vec<Field>, seen: u64) -> bool needs { Store, action.Host } fails { action.Error } {
+    let text = text_of(fields)
+    let value = read<T>(text)
+    Store.save_then(kept.name, text, seen) { kept.topic().publish(value) }?
 }

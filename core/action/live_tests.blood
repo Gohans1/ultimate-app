@@ -93,3 +93,40 @@ test "one engine listens to another: the newest first, then every change, until 
     std.tasks.CancelSource.close(move source)
     std.test.assert_eq("5 + 2 + 9", std.sync.Mutex.into_inner(move total), 16)
 }
+
+priv fn stop_at_3(stop: Stop, got: std.sync.Mutex<Vec<u32>>, source: std.tasks.CancelSource) needs { Host, std.tasks.Tasks } {
+    LEVEL.each(stop) { n =>
+        got.with { mut g => g.push(n) }
+        if n == 1 { for more: u32 in 2..100 { LEVEL.publish(more) } }
+        if n == 3 { source.cancel() }
+    }
+}
+
+test "nothing is done for news after the stop, however much waits" {
+    let got = std.sync.Mutex.new<Vec<u32>>([])
+    let source = std.tasks.CancelSource.new()
+    provide { Host.Live, std.tasks.PoolTasks } {
+        LEVEL.publish(1)
+        stop_at_3(Stop.of(source), got, source)
+    }
+    std.tasks.CancelSource.close(move source)
+    std.test.assert_eq("got", std.sync.Mutex.into_inner(move got), [1, 2, 3])
+}
+
+test "after a gap nothing more is sent" {
+    let items = std.sync.Channel.new<Message>(1)
+    defer std.sync.Channel.release(move items)
+    let line = Line.new(1, items.sink(), std.tasks.CancelSource.new())
+    defer Line.close(move line)
+    provide { Host.Live } {
+        let follower = Host.follow(NUMBERS.name, line)
+        defer Host.unfollow(follower)
+        Host.begin(follower)
+        for n: u32 in 1..3 { NUMBERS.publish(n) }
+        let _ = items.recv()?
+        NUMBERS.publish(3)
+        std.test.assert_eq("nothing after the gap", items.len(), 0)
+        line.finish(.Ok("{}"))
+        assert items.recv()? is .Failed { error, .. } && error.code == BEHIND
+    }
+}

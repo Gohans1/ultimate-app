@@ -16,15 +16,21 @@ pub linear struct Line {
     priv call: u64,
     priv out: std.sync.Sink<Message>,
     priv stop: std.tasks.CancelSource,
+    /// The caller did not keep up, and was cut off.
+    priv is_behind: std.sync.Shared<std.sync.Atomic<bool>>,
 }
+
+/// The code of the error that ends a stream whose caller did not keep up. It may ask again at once.
+pub const BEHIND: str = "action.behind"
 
 /// Cancelling `stop` ends the call as soon as the action looks.
 pub fn Line.new(call: u64, move out: std.sync.Sink<Message>, move stop: std.tasks.CancelSource) -> Line {
-    Line { call, out, stop }
+    Line { call, out, stop, is_behind: std.sync.Shared.new_atomic<bool>(false) }
 }
 
 pub fn Line.close(move line: Line) {
-    let Line { out, stop, .. } = move line
+    let Line { out, stop, is_behind, .. } = move line
+    std.sync.Shared.release_atomic(move is_behind)
     std.sync.Sink.release(move out)
     std.tasks.CancelSource.close(move stop)
 }
@@ -33,7 +39,7 @@ pub fn Line.call(line: Line) -> u64 { line.call }
 
 /// Another handle to the same way back, for who keeps it longer than the call borrows it.
 pub fn Line.share(line: Line) -> Line {
-    Line { call: line.call, out: line.out.share(), stop: line.stop.share() }
+    Line { call: line.call, out: line.out.share(), stop: line.stop.share(), is_behind: line.is_behind.share() }
 }
 
 /// Sends one item, which is JSON, only when there is room.
@@ -43,6 +49,31 @@ pub fn Line.offer(line: Line, item: str) -> bool {
 
 /// Ends the call as soon as the action looks.
 pub fn Line.stop(line: Line) { line.stop.cancel() }
+
+/// The same, because the caller does not keep up.
+pub fn Line.cut(line: Line) {
+    line.is_behind.with { b => b.store(true, .Release) }
+    line.stop.cancel()
+}
+
+/// Gives the caller the end of the call: what the action answered. Whoever runs the action calls this once.
+pub fn Line.finish(line: Line, move result: Result<str, Error>) {
+    let end: Message = match move result {
+        .Err(error) => .Failed { call: line.call, error },
+        .Ok(output) => {
+            let is_behind = line.is_behind.with { b => b.load(.Acquire) }
+            if is_behind { .Failed { call: line.call, error: behind() } } else { .Done { call: line.call, output } }
+        }
+    }
+    let _ = line.out.send(move end)
+}
+
+priv fn behind() -> Error {
+    Error { reason: .Unavailable, message: "the caller did not keep up", next: "ask again to start from the present", code: BEHIND }
+}
+
+/// What ends the call, for who keeps it longer than the call borrows it.
+pub fn Line.stopper(line: Line) -> std.tasks.CancelSource { line.stop.share() }
 
 pub fn Line.is_stopped(line: Line) -> bool { line.stop.is_cancelled() }
 

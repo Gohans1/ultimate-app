@@ -1,0 +1,294 @@
+/// The tasks on which actions and background work run.
+namespace host
+
+/// All mini apps together, by the names of their actions. The program implements it with one arm for each.
+pub shareable service Apps {
+    fn list() -> Vec<action.App>
+    /// Fails as [[run]] would when the action or its input is wrong, and does nothing.
+    fn check(name: str, input: str) fails { action.Error }
+    fn run(name: str, input: str, line: action.Line) -> str fails { action.Error }
+    fn work(name: str, stop: action.Stop)
+}
+
+/// What ends the mini apps and brings them back, see `action.off` and `action.restore`. Apart from [[Apps]],
+/// because the program's own actions are among those and switch the others.
+pub shareable service MiniApps {
+    fn off(app: str) -> str fails { action.Error }
+    fn restore(app: str, left: str) fails { action.Error }
+}
+
+/// Runs things on tasks of their own. Tasks are made when all are busy, and stay for the next.
+pub shareable service Crew {
+    /// The action with this name, also of a mini app that is off.
+    fn about(name: str) -> Option<action.About>
+    /// Changes whenever any action changes its form.
+    fn contract() -> str
+    /// Runs an action that may run, and ends `line` with its answer.
+    fn call(name: str, input: str, move line: action.Line)
+    /// See [[action.Host.start]] and [[action.Host.stop]].
+    fn start(work: str)
+    fn stop(work: str)
+    /// What a mini app may do from now on. Ends nothing: see [[finish]].
+    fn allow(app: str, what: Allowed)
+    /// Ends all calls, or all background work, of a mini app. False when some still run after a while.
+    fn finish(app: str, calls: bool) -> bool
+    /// Ends everything, and takes nothing more.
+    fn close()
+    fn is_closed() -> bool
+    /// For [[run_crew]]: true each time one more task is needed, false once closed.
+    fn is_wanted() -> bool
+    /// For the tasks of [[run_crew]].
+    fn next() -> Option<Job>
+    fn done(number: u64)
+}
+
+@derive(Copy, Eq)
+pub enum Allowed {
+    Everything,
+    /// It takes no calls any more, and its background work still runs: it is on its way off.
+    Work,
+    Nothing,
+}
+
+pub linear enum Job {
+    Call { number: u64, name: str, input: str, line: action.Line },
+    Work { number: u64, name: str, stop: std.tasks.CancelSource },
+}
+
+/// Far more than one person's clients need. It stops a client gone wild from taking all memory.
+priv const MAX_TASKS: u64 = 200
+/// How long a mini app has to end what it does, in steps of `STEP_MS`.
+priv const STEPS: u32 = 250
+priv const STEP_MS: i64 = 20
+
+priv linear struct Running {
+    priv number: u64,
+    /// The name of the action or of the work.
+    priv name: str,
+    priv is_call: bool,
+    priv stop: std.tasks.CancelSource,
+    /// Work that was asked to start again after it was told to stop.
+    priv again: bool = false,
+}
+
+priv linear struct Rota {
+    priv tasks: u64,
+    /// Tasks that wait for a job, less the jobs that are on their way to them.
+    priv free: u64,
+    priv last: u64,
+    priv running: Vec<Running>,
+    /// The mini apps that may not do everything.
+    priv limits: Vec<(str, Allowed)>,
+    priv is_closed: bool,
+}
+
+/// `apps` is [[Apps.list]].
+pub layer Crew.Live(apps: Vec<action.App>): Crew needs { std.sys.Clock, std.tasks.Tasks } {
+    let forms: str = contract_of(apps)
+    let rota: std.sync.Mutex<Rota> = std.sync.Mutex.new(Rota { tasks: 0, free: 0, last: 0, running: [], limits: [], is_closed: false })
+    defer close_rota(move rota)
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded<Job>()
+    defer close_jobs(move jobs)
+    let wanted: std.sync.Channel<bool> = std.sync.Channel.unbounded<bool>()
+    defer close_wanted(move wanted)
+
+    fn about(name: str) -> Option<action.About> {
+        let app = action.app_of(name)
+        for a in apps { if a.name == app { return .Some(a.find(name)?.to_owned()) } }
+        .None
+    }
+    fn contract() -> str { forms.clone() }
+    fn call(name: str, input: str, move line: action.Line) {
+        match rota.with({ mut r => admit_call(mut r, wanted, name, line) }) {
+            .Ok(number) => push(jobs, .Call { number, name: name.clone(), input: input.clone(), line })
+            .Err(why) => refuse(move line, why)
+        }
+    }
+    fn start(work: str) { rota.with { mut r => start_work(mut r, jobs, wanted, work) } }
+    fn stop(work: str) {
+        rota.with { mut r =>
+            if place(r, work) is .Some(i) {
+                r.running[i].again = false
+                r.running[i].stop.cancel()
+            }
+        }
+    }
+    fn allow(app: str, what: Allowed) {
+        rota.with { mut r =>
+            r.limits.retain { l => l.0 != app }
+            if what != .Everything { r.limits.push((app.clone(), what)) }
+        }
+    }
+    fn finish(app: str, calls: bool) -> bool {
+        for _ in 0..STEPS {
+            if rota.with({ mut r => stop_all(mut r, app, calls) }) == 0 { return true }
+            std.time.sleep(std.time.millis(STEP_MS))
+        }
+        false
+    }
+    fn close() {
+        rota.with { mut r =>
+            r.is_closed = true
+            for i in 0..r.running.len() { r.running[i].stop.cancel() }
+        }
+        wanted.close()
+        jobs.close()
+    }
+    fn is_closed() -> bool { rota.with { mut r => r.is_closed } }
+    fn is_wanted() -> bool { wanted.recv() ?? false }
+    fn next() -> Option<Job> {
+        match move try jobs.recv() { .Ok(job) => .Some(job), .Err(_) => .None }
+    }
+    fn done(number: u64) { rota.with { mut r => end_job(mut r, jobs, wanted, number) } }
+}
+
+pub fn refuse(move line: action.Line, why: action.Error) {
+    line.finish(.Err(why.clone()))
+    line.close()
+}
+
+priv fn contract_of(apps: Vec<action.App>) -> str { std.enc.hex_32(std.crypto.sha256(std.json.encode(apps)))[..16].clone() }
+
+priv fn close_rota(move rota: std.sync.Mutex<Rota>) {
+    let Rota { running, .. } = move std.sync.Mutex.into_inner(move rota)
+    std.Vec.drain_with(move running) { move w =>
+        let Running { stop, .. } = move w
+        std.tasks.CancelSource.close(move stop)
+    }
+}
+
+priv fn close_jobs(move jobs: std.sync.Channel<Job>) { std.sync.Channel.close_drain(move jobs) { move job => job_drop(move job) } }
+
+priv fn close_wanted(move wanted: std.sync.Channel<bool>) { std.sync.Channel.release(move wanted) }
+
+priv fn push(jobs: std.sync.Channel<Job>, move job: Job) {
+    match move jobs.try_send(move job) { .Ok(_) => {}, .Err(.Full { item } | .Closed { item }) => job_drop(move item) }
+}
+
+priv fn job_drop(move job: Job) {
+    match move job {
+        .Call { line, .. } => refuse(move line, closing())
+        .Work { stop, .. } => std.tasks.CancelSource.close(move stop)
+    }
+}
+
+pub fn closing() -> action.Error { action.Error { reason: .Cancelled, message: "the program is closing", next: "start it again" } }
+
+/// A task for one more job, whether a free one or a new one.
+priv fn book_task(mut r: Rota, wanted: std.sync.Channel<bool>) -> bool {
+    if r.free > 0 { r.free -= 1; return true }
+    if r.tasks >= MAX_TASKS { return false }
+    r.tasks += 1
+    let _ = wanted.try_send(true)
+    true
+}
+
+priv fn admit_call(mut r: Rota, wanted: std.sync.Channel<bool>, name: str, line: action.Line) -> Result<u64, action.Error> {
+    if r.is_closed { return .Err(closing()) }
+    let app = action.app_of(name)
+    if allowed(r, app) != .Everything {
+        return .Err(action.Error { reason: .Unavailable, message: "`$app` is switched off", next: "a person can switch it on in Settings", code: "app.is_off" })
+    }
+    if !book_task(mut r, wanted) {
+        return .Err(action.Error { reason: .Unavailable, message: "$MAX_TASKS things run already", next: "stop some, or try again later", code: "app.busy" })
+    }
+    r.last += 1
+    r.running.push(Running { number: r.last, name: name.clone(), is_call: true, stop: line.stopper() })
+    .Ok(r.last)
+}
+
+priv fn allowed(r: Rota, app: str) -> Allowed {
+    for (name, what) in r.limits { if name == app { return what } }
+    .Everything
+}
+
+/// Where the background work with this name runs.
+priv fn place(r: Rota, work: str) -> Option<u64> {
+    for i in 0..r.running.len() { if !r.running[i].is_call && r.running[i].name == work { return .Some(i) } }
+    .None
+}
+
+/// Tells them to end, and counts those that have not.
+priv fn stop_all(mut r: Rota, app: str, calls: bool) -> u64 {
+    let left: u64 = 0
+    for i in 0..r.running.len() {
+        if r.running[i].is_call != calls || action.app_of(r.running[i].name) != app { continue }
+        r.running[i].again = false
+        r.running[i].stop.cancel()
+        left += 1
+    }
+    left
+}
+
+priv fn start_work(mut r: Rota, jobs: std.sync.Channel<Job>, wanted: std.sync.Channel<bool>, work: str) {
+    if r.is_closed || allowed(r, action.app_of(work)) == .Nothing { return }
+    if place(r, work) is .Some(i) {
+        if r.running[i].stop.is_cancelled() { r.running[i].again = true }
+        return
+    }
+    if !book_task(mut r, wanted) { return }
+    let stop = std.tasks.CancelSource.new()
+    r.last += 1
+    push(jobs, .Work { number: r.last, name: work.clone(), stop: stop.share() })
+    r.running.push(Running { number: r.last, name: work.clone(), is_call: false, stop })
+}
+
+priv fn end_job(mut r: Rota, jobs: std.sync.Channel<Job>, wanted: std.sync.Channel<bool>, number: u64) {
+    r.free += 1
+    let i = for i in 0..r.running.len() { if r.running[i].number == number { break i } } else { return }
+    match move r.running.try_remove(i) {
+        .Some(ended) => {
+            let Running { name, stop, again, .. } = move ended
+            std.tasks.CancelSource.close(move stop)
+            if again { start_work(mut r, jobs, wanted, name) }
+        }
+        .None => {}
+    }
+}
+
+/// Runs everything the crew is given, and first the background work of every mini app that is on. Returns
+/// after [[Crew.close]], once all have ended.
+pub fn run_crew() needs { Crew, Apps, Switches, action.Orders, std.tasks.Tasks } {
+    Switches.start_all()
+    let _ = all { hire(), follow_orders() }
+}
+
+priv fn hire() needs { Crew, Apps, action.Orders, std.tasks.Tasks } {
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        defer std.Vec.drain_with(move tasks) { move t => t.join_ok() }
+        while Crew.is_wanted() { tasks.push(fork { work_through() }) }
+    }
+    // Orders come from engines, and none runs any more.
+    action.Orders.end()
+}
+
+priv fn work_through() needs { Crew, Apps } {
+    loop {
+        match move Crew.next() {
+            .Some(.Call { number, name, input, line }) => {
+                line.finish(try Apps.run(name, input, line))
+                line.close()
+                Crew.done(number)
+            }
+            .Some(.Work { number, name, stop }) => {
+                Apps.work(name, action.Stop.of(stop))
+                std.tasks.CancelSource.close(move stop)
+                Crew.done(number)
+            }
+            .None => return
+        }
+    }
+}
+
+priv fn follow_orders() needs { Crew, action.Orders } {
+    // One wake-up an hour is what waiting without an end costs here.
+    loop {
+        match action.Orders.next(std.time.seconds(3600)) {
+            .Some(.Start { work }) => Crew.start(work)
+            .Some(.Stop { work }) => Crew.stop(work)
+            .Some(.News { .. }) => {}
+            .None => if Crew.is_closed() { return }
+        }
+    }
+}
