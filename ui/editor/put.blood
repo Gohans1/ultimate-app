@@ -1,0 +1,291 @@
+/// Taking words away in the Visual view, and putting others in their place, without breaking the Markdown around them.
+namespace editor
+
+/// Puts `words`, which have no line break, in the place of `from..to`.
+fn Editor.put_words(e: Editor, text: [u16], from: u64, to: u64, words: [u16]) -> Put {
+    if e.view == .Source { return Put { from, to, text: words.to_vec(), caret: from + words.len() } }
+    let a = e.line_at(from)
+    let b = e.line_at(to)
+    let start = e.lines[a].field_at(from)
+    let end = e.lines[b].field_at(to)
+    if a == b && start == end {
+        let put = e.put_in_field(text, a, start, from, to, words)
+        if e.lines[a].kind.is_thing() || e.lines[a].kind is .Code { return put }
+        let mended = e.mend(text, a, start, from, to, words, put)
+        return if e.lines[a].kind is .Paragraph { e.keep_row(text, a, mended) } else { mended }
+    }
+    let is_one_block = e.block_start(a) == e.block_start(b)
+    if is_one_block && e.lines[a].kind is .Row { .. } { return e.put_over_cells(text, a, b, from, to, words) }
+    if is_one_block { return e.keep_fence(text, a, Put { from, to, text: words.to_vec(), caret: from + words.len() }) }
+    if e.lines[a].kind.is_prose() && e.lines[b].kind.is_prose() {
+        return e.join(text, a, b, from, to, words)
+    }
+    e.put_over_blocks(text, a, b, from, to, words)
+}
+
+fn Editor.block_start(e: Editor, line: u64) -> u64 { e.lines[line].from + e.lines[line].block_from.to_u64() }
+
+fn Editor.block_end(e: Editor, line: u64) -> u64 { e.lines[line].from + e.lines[line].block_to.to_u64() }
+
+/// The signs in `from..to` of a field whose other half stays: those that close a mark, and those that open one.
+struct Halves { closing: Vec<u16>, opening: Vec<u16> }
+
+fn Line.halves(line: Line, field: u64, text: [u16], from: u64, to: u64) -> Halves {
+    let halves = Halves { closing: [], opening: [] }
+    let open: Vec<(u64, u64)> = []
+    for run in line.fields[field].runs {
+        let start = line.from + run.from.to_u64()
+        let end = line.from + run.to.to_u64()
+        if start < from || end > to { continue }
+        match run.kind {
+            .Open(_) => open.push((start, end))
+            .Close(_) => { if open.try_pop() is .None { js.push(mut halves.closing, text[start..end]) } }
+            _ => {}
+        }
+    }
+    for sign in open { js.push(mut halves.opening, text[sign.0..sign.1]) }
+    halves
+}
+
+/// Marks whose signs count only with a letter at their inner side.
+fn is_tight(kind: markdown.MarkKind) -> bool { kind is .Strong | .Emphasis | .Strike | .Highlight }
+
+fn Editor.put_in_field(e: Editor, text: [u16], at: u64, field: u64, a: u64, b: u64, words: [u16]) -> Put {
+    let from = a
+    let to = b
+    let line = e.lines[at]
+    let base = line.from
+    let runs = line.fields[field].runs.view_of()
+    let first = base + line.fields[field].from.to_u64()
+    let last = base + line.fields[field].to.to_u64()
+    if line.kind.is_thing() { return e.put_beside_thing(text, at, from, to, words) }
+    let is_code = line.kind is .Code
+    if first == last {
+        let w = Rewrite.new(from)
+        if words.is_empty() { return w.end() }
+        w.write_str(line.fields[field].lead)
+        w.write(words)
+        w.set_caret()
+        w.write_str(line.fields[field].tail)
+        if line.kind is .Empty { e.end_paragraph(text, at, mut w) }
+        return if is_code { e.keep_fence(text, at, w.end()) } else { w.end() }
+    }
+    if from < to {
+        for run in runs {
+            let start = base + run.from.to_u64()
+            let end = base + run.to.to_u64()
+            // Half a sign or half a swapped text is none.
+            if run.kind != .Text && start < from && from < end { from = start }
+            if run.kind != .Text && start < to && to < end { to = end }
+            // The `\` of a letter that goes.
+            if run.kind is .Sign && end == from && text[start] == '\\' { from = start }
+        }
+    }
+    if from < to { fit_marks(runs, base, mut from, mut to, words.is_empty()) }
+    let halves = line.halves(field, text, from, to)
+    let is_prose = line.kind.is_prose()
+    if words.is_empty() && !is_code {
+        // Blanks and line breaks at either end of a paragraph are not shown, and four blanks would make it code.
+        if is_prose && from < to {
+            if from == first { while to < last && (is_blank(text[to]) || text[to] == '\n') { to += 1 } }
+            if to == last {
+                for i in 0..runs.len() {
+                    let run = runs[runs.len() - 1 - i]
+                    if run.kind is .SoftBreak | .HardBreak && base + run.to.to_u64() == from { from = base + run.from.to_u64() }
+                }
+            }
+        }
+        if from == first && to == last && line.kind is .Paragraph { return e.make_empty(text, at, from, to) }
+    }
+    let w = Rewrite.new(from)
+    w.skip(to)
+    if is_code {
+        w.write(words)
+        w.set_caret()
+        return e.keep_fence(text, at, w.end())
+    }
+    // Blanks go out of a mark at both its ends.
+    let ahead = words.len()
+    while ahead > 0 && is_blank(words[ahead - 1]) { ahead -= 1 }
+    let closes = halves.closing.clone()
+    let closes_to = to
+    let has_tight = !halves.closing.is_empty()
+    if halves.opening.is_empty() {
+        for run in runs {
+            if base + run.from.to_u64() != closes_to { continue }
+            let .Close(kind) = run.kind else { break }
+            if is_tight(kind) { has_tight = true }
+            js.push(mut closes, text[closes_to..base + run.to.to_u64()])
+            closes_to = base + run.to.to_u64()
+        }
+    }
+    let blanks_from = from
+    if words.is_empty() { while blanks_from > first && is_blank(text[blanks_from - 1]) { blanks_from -= 1 } }
+    if has_tight && (ahead < words.len() || (words.is_empty() && blanks_from < from)) {
+        if words.is_empty() { w = Rewrite.new(blanks_from) }
+        w.write(words[0..ahead])
+        w.write(closes)
+        w.write(if words.is_empty() { text[blanks_from..from] } else { words[ahead..words.len()] })
+        w.set_caret()
+        w.skip(closes_to)
+        return w.end()
+    }
+    let opens_from = from
+    let opens_tight = false
+    for i in 0..runs.len() {
+        let run = runs[runs.len() - 1 - i]
+        if base + run.to.to_u64() != opens_from { continue }
+        let .Open(kind) = run.kind else { break }
+        if is_tight(kind) { opens_tight = true }
+        opens_from = base + run.from.to_u64()
+    }
+    if opens_tight && halves.closing.is_empty() {
+        let blanks: u64 = 0
+        while blanks < words.len() && is_blank(words[blanks]) { blanks += 1 }
+        let blanks_to = to
+        if words.is_empty() { while blanks_to < last && is_blank(text[blanks_to]) { blanks_to += 1 } }
+        if blanks > 0 || blanks_to > to {
+            let w = Rewrite.new(opens_from)
+            w.write(words[0..blanks])
+            w.write(text[to..blanks_to])
+            if blanks == words.len() { w.set_caret() }
+            w.write(text[opens_from..from])
+            w.write(halves.opening)
+            w.write(words[blanks..words.len()])
+            if blanks < words.len() { w.set_caret() }
+            w.skip(blanks_to)
+            return w.end()
+        }
+    }
+    if is_prose && words.is_empty() && from == first && halves.closing.is_empty() {
+        let rest = halves.opening.clone()
+        js.push(mut rest, text[to..last])
+        if escape_place(rest) is .Some(place) {
+            w.write(rest[0..place])
+            w.write_str("\\")
+            w.write(rest[place..rest.len()])
+            w.skip(last)
+            return w.end()
+        }
+    }
+    w.write(words)
+    w.set_caret()
+    w.write(halves.closing)
+    w.write(halves.opening)
+    w.end()
+}
+
+/// A blank line behind the first words of an empty paragraph, if the paragraph below would run on from them.
+priv fn Editor.end_paragraph(e: Editor, text: [u16], at: u64, mut w: Rewrite) {
+    if at + 1 == e.lines.len() || w.at + 1 >= text.len() || is_blank_line_from(text, w.at + 1) { return }
+    let next = e.lines[at + 1]
+    if next.kind is .Paragraph && next.opens == 0 { w.write_str("\n${std.text.trim_end(prefix_of(next.frames))}") }
+}
+
+/// Moves the ends of `from..to` over signs next to them. A mark of which some words stay keeps both its signs, and a
+/// mark that loses all its words, and gets no others, goes with them.
+priv fn fit_marks(runs: [Run], base: u64, mut from: u64, mut to: u64, is_empty: bool) {
+    let mates = mates_of(runs)
+    let has_moved = true
+    while has_moved && from < to {
+        has_moved = false
+        for i in 0..runs.len() {
+            let .Some(mate) = mates[i] else { continue }
+            if !(runs[i].kind is .Open(_)) { continue }
+            let open = (base + runs[i].from.to_u64(), base + runs[i].to.to_u64())
+            let close = (base + runs[mate].from.to_u64(), base + runs[mate].to.to_u64())
+            if is_empty && open.1 >= from && open.0 < from && close.0 <= to && close.0 >= from {
+                from = open.0
+                to = std.num.max(to, close.1)
+                has_moved = true
+            } else if is_empty && open.0 >= from && open.1 <= to && close.0 == to {
+                to = close.1
+                has_moved = true
+            } else if close.1 == to && close.0 >= from && open.0 < from {
+                to = close.0
+                has_moved = true
+            } else if open.0 == from && open.1 <= to && close.1 > to {
+                from = open.1
+                has_moved = true
+            }
+        }
+    }
+}
+
+/// Leaves an empty paragraph where a paragraph was: it needs a blank line above and below.
+priv fn Editor.make_empty(e: Editor, text: [u16], at: u64, from: u64, to: u64) -> Put {
+    let line = e.lines[at]
+    let w = Rewrite.new(from)
+    let prefix = prefix_of(line.frames)
+    if e.is_underline(text, at) {
+        w = Rewrite.new(e.lines[at - 1].end())
+        w.write_str("\n${std.text.trim_end(prefix_of(e.lines[at - 1].frames))}")
+        w.keep(text, from)
+    }
+    if line.opens == 0 && from > 0 {
+        let start = if js.last_index_of(text[0..from], ['\n'], from) is .Some(found) { found + 1 } else { 0 }
+        if start > 0 && !is_blank_line(text, start - 1) { w.write_str("\n$prefix") }
+    }
+    w.set_caret()
+    w.skip(to)
+    if line.is_item() {
+        // What else is in the item has to follow without a blank line, or it would not belong to the item any more.
+        while e.continues(at, line.frames.len()) && w.at < text.len() && is_blank_line_from(text, w.at + 1) { w.skip(line_end(text, w.at + 1)) }
+    } else if to < text.len() && text[to] == '\n' && to + 1 < text.len() && !is_blank_line_from(text, to + 1) {
+        w.write_str("\n${std.text.trim_end(prefix)}")
+    }
+    w.end()
+}
+
+/// Typing beside a picture of a rule or formula starts a paragraph of its own; with the thing selected it goes.
+priv fn Editor.put_beside_thing(e: Editor, text: [u16], at: u64, from: u64, to: u64, words: [u16]) -> Put {
+    let first = e.block_start(at)
+    let last = e.block_end(at)
+    if from < to { return Put { from: first, to: last, text: words.to_vec(), caret: first + words.len() } }
+    if words.is_empty() { return Put { from, to, text: [], caret: from } }
+    let w = Rewrite.new(if from == first { first } else { last })
+    let prefix = prefix_of(e.lines[at].frames)
+    let gap = "\n${std.text.trim_end(prefix)}\n$prefix"
+    if from != first { w.write_str(gap) }
+    w.write(words)
+    w.set_caret()
+    if from == first { w.write_str(gap) }
+    w.end()
+}
+
+/// Where a `\` has to go so that the start of a paragraph is not read as the sign of another block.
+fn escape_place(words: [u16]) -> Option<u64> {
+    let doc = markdown.Document.new(words)
+    if doc.parts.is_empty() || doc.parts[0].block.kind == .Paragraph { return .None }
+    let at: u64 = 0
+    while at < words.len() && words[at] >= '0' && words[at] <= '9' { at += 1 }
+    .Some(if at < words.len() { at } else { 0 })
+}
+
+/// Whether the line stands right behind the marker of an item.
+fn Line.is_item(line: Line) -> bool { line.opens > 0 && line.frames[line.frames.len() - 1] is .Item(_) }
+
+/// `put` starts a paragraph, with the caret in front of its words.
+fn keep_as_words(text: [u16], move put: Put) -> Put {
+    let rest = put.text.clone()
+    let stop = js.index_of_unit(text, '\n', put.to) ?? text.len()
+    js.push(mut rest, text[put.to..stop])
+    let end = js.index_of_unit(rest, '\n') ?? rest.len()
+    let .Some(place) = escape_place(rest.view_of()[0..end]) else { return put }
+    let out = rest[0..place].to_vec()
+    out.push('\\')
+    js.push(mut out, rest[place..rest.len()])
+    Put { from: put.from, to: stop, text: out, caret: put.caret }
+}
+
+fn Editor.first_of_block(e: Editor, line: u64) -> u64 {
+    let at = line
+    while at > 0 && e.lines[at].kind is .Code | .Row { .. } && e.block_start(at - 1) == e.block_start(line) { at -= 1 }
+    at
+}
+
+fn Editor.last_of_block(e: Editor, line: u64) -> u64 {
+    let at = line
+    while at + 1 < e.lines.len() && e.lines[at].kind is .Code | .Row { .. } && e.block_start(at + 1) == e.block_start(line) { at += 1 }
+    at
+}
