@@ -17,6 +17,8 @@ priv struct Game {
     broken: Option<str> = .None,
     /// Changes are refused with this status, unless it is 0.
     refuses: u16 = 0,
+    /// Changes are accepted, but nothing comes of them.
+    is_deaf: bool = false,
     is_closed: bool = false,
 }
 
@@ -68,6 +70,7 @@ priv fn Game.answer(mut g: Game, request: win.http.HttpRequest) -> str fails { w
     if g.is_closed { fail .Failed { text: "no server listens" } }
     if request.method != "GET" {
         if g.refuses != 0 { fail .Status { code: g.refuses } }
+        if g.is_deaf { return "" }
         if request.json is .Some(json) { g.change(request.path, json) }
         return ""
     }
@@ -323,6 +326,163 @@ test "the second game of a run is played as if there had been none before" {
     }
 }
 
+/// STOP, and START again once the work has ended.
+priv fn restart(mut w: Watch) needs { Watching, std.sys.Clock.TestControl } fails { StillStopping } {
+    let run = Switch.run() ?? return
+    let _ = Switch.stop()
+    rounds(mut w, 1)
+    Switch.ended(run)
+    let _ = Switch.start()?
+}
+
+priv enum StopAt { Lobby, BanSeen, BanSet, PickSeen, PickSet }
+
+test "after STOP and START the automation works on, and takes what stands on the board for the player's choice" {
+    let cases: Vec<(StopAt, Vec<str>, Vec<str>)> = [
+        (StopAt.Lobby, [], [BAN, PICK]),
+        (StopAt.BanSeen, [], [BAN, PICK]),
+        (StopAt.BanSet, [BAN], [PICK]),
+        (StopAt.PickSeen, [BAN], [PICK]),
+        (StopAt.PickSet, [BAN, PICK], []),
+    ]
+    for (stop_at, before, after) in cases {
+        provide { Played, NotedOutside(arena_settings()), win.process.Processes.Fixed([PROGRAM]) } {
+            make_lockfile()?
+            let _ = Switch.start()?
+            let watch = Watch {}
+            rounds(mut watch, 2)
+            if stop_at is .Lobby { restart(mut watch)? }
+            let from = if stop_at is .Lobby { count_requests() } else { 0 }
+
+            let game = bans_open([0, 2, 4])
+            if stop_at is .BanSeen { for i in 0..game.turns.len() { game.turns[i].is_active = false } }
+            Client.Control.play(move game)
+            rounds(mut watch, 2)
+            if stop_at is .BanSeen || stop_at is .BanSet {
+                std.test.assert_eq("before STOP", writes(0), before)
+                from = count_requests()
+                restart(mut watch)?
+                play { mut g => for i in 0..3 { g.turns[i].is_active = true } }
+                rounds(mut watch, 2)
+            }
+            play { mut g =>
+                g.open_picks()
+                if stop_at is .PickSeen { g.turns[4].is_active = false }
+            }
+            rounds(mut watch, 2)
+            if stop_at is .PickSeen || stop_at is .PickSet {
+                std.test.assert_eq("before STOP", writes(0), before)
+                from = count_requests()
+                restart(mut watch)?
+                play { mut g => g.turns[4].is_active = true }
+            }
+            rounds(mut watch, 6)
+            std.test.assert_eq("after START", writes(from), after)
+            std.test.assert_eq("BAN told", count_notes("tell BAN đã xác minh: Blitzcrank"), 1)
+            std.test.assert_eq("PICK told", count_notes("tell PICK đã xác minh: Annie"), 1)
+            std.test.assert_eq("alarms", count_notes("ring"), 0)
+
+            // The game after it knows nothing of all this.
+            Client.Control.play(Game { phase: "InProgress" })
+            rounds(mut watch, 3)
+            std.test.assert_eq("game told", count_notes("tell Đã vào trận Arena"), 1)
+            from = count_requests()
+            good_game(mut watch, [0, 2, 4])
+            std.test.assert_eq("the next game", writes(from), [BAN, PICK])
+        }
+    }
+}
+
+test "in the second game a pick the player cleared stays theirs" {
+    for before in [Before.Good, .Lost, .Refused, .NothingLeft, .BansHidden, .Emptied, .ByPlayer, .BanRefused, .BanGone] {
+        for is_first_pick_taken in [false, true] {
+            provide { Played, NotedOutside(arena_settings()), win.process.Processes.Fixed([PROGRAM]) } {
+                make_lockfile()?
+                let _ = Switch.start()?
+                let watch = Watch {}
+                first_game(mut watch, before)
+                Client.Control.play(Game { phase: "InProgress" })
+                rounds(mut watch, 12)
+                let (from, rings, notes) = (count_requests(), count_notes("ring"), Notes.all().len())
+                Client.Control.play(bans_open([0, 2, 4]))
+                rounds(mut watch, 3)
+                play { mut g =>
+                    g.open_picks()
+                    g.put(22, 3)
+                }
+                rounds(mut watch, 1)
+                play { mut g =>
+                    g.put(22, 0)
+                    if is_first_pick_taken { g.put(20, 1) }
+                }
+                rounds(mut watch, 8)
+                std.test.assert_eq("$before, writes", writes(from), [BAN])
+                std.test.assert_eq("$before, alarms", count_notes("ring"), rings)
+                for note in Notes.all()[notes..] { std.test.assert_eq(note, note.contains("PICK"), false) }
+            }
+        }
+    }
+}
+
+test "every message is sent once in a whole evening" {
+    provide { Played, NotedOutside(arena_settings()), win.process.Processes.Fixed([PROGRAM]) } {
+        make_lockfile()?
+        let _ = Switch.start()?
+        let watch = Watch {}
+        for games in 1u64..4 {
+            good_game(mut watch, [0, 2, 4])
+            rounds(mut watch, 5)
+            for phase in ["GameStart", "InProgress", "EndOfGame", "Lobby"] {
+                Client.Control.play(Game { phase: phase.clone() })
+                rounds(mut watch, 4)
+            }
+            for text in ["BAN đã xác minh: Blitzcrank", "PICK đã xác minh: Annie", "Đã vào trận Arena"] {
+                std.test.assert_eq(text, count_notes("tell $text"), games)
+            }
+        }
+    }
+}
+
+test "once the player has locked the pick, it is not watched any more" {
+    provide { Played, NotedOutside(arena_settings()), win.process.Processes.Fixed([PROGRAM]) } {
+        make_lockfile()?
+        let _ = Switch.start()?
+        let watch = Watch {}
+        good_game(mut watch, [0, 2, 4])
+        play { mut g => for i in 0..g.turns.len() { if g.turns[i].id == 22 { g.turns[i].is_locked = true } } }
+        rounds(mut watch, 2)
+        play { mut g =>
+            g.put(20, 1)
+            g.put(22, 0)
+        }
+        rounds(mut watch, 6)
+        std.test.assert_eq("writes", writes(0), [BAN, PICK])
+        std.test.assert_eq("alarms", count_notes("ring"), 0)
+    }
+}
+
+test "a ban the player sets while the automation's own does not show is left to them" {
+    provide { Played, NotedOutside(arena_settings()), win.process.Processes.Fixed([PROGRAM]) } {
+        make_lockfile()?
+        let _ = Switch.start()?
+        let watch = Watch {}
+        let game = bans_open([0, 2, 4])
+        game.is_deaf = true
+        Client.Control.play(move game)
+        rounds(mut watch, 1)
+        play { mut g =>
+            g.is_deaf = false
+            g.put(12, 4)
+        }
+        rounds(mut watch, 3)
+        play { mut g => g.open_picks() }
+        rounds(mut watch, 3)
+        std.test.assert_eq("writes", writes(0), [BAN, PICK])
+        std.test.assert_eq("alarms", count_notes("ring"), 0)
+        std.test.assert_eq("BAN told", count_notes("tell BAN đã xác minh: Blitzcrank"), 0)
+    }
+}
+
 /// Counts the requests of a good game, or stops the automation during one of them.
 priv fn stopped_game(stop_during: u64) needs { Watching, Client.Control, std.sys.Clock.TestControl } {
     Client.Control.stop_during(stop_during)
@@ -422,5 +582,35 @@ test "after STOP no match is accepted" {
             let accepts = writes(0).len()
             if n == 0 { std.test.assert_eq("never stopped", accepts >= 1, true) } else { std.test.assert_eq("$n", writes(n), []) }
         }
+    }
+}
+
+test "a new match found while the last one is awaited is accepted, not reported as cancelled" {
+    provide { Played, NotedOutside(league.Settings {}), win.process.Processes.Fixed([PROGRAM]) } {
+        make_lockfile()?
+        accept_through([
+            // `c` asks whether to take a match, `w` waits for the others.
+            match step {
+                'c' => Game { phase: "Matchmaking", has_check: true },
+                _ => Game { phase: "ReadyCheck" },
+            } for step in "cwwwwwwc".chars()
+        ])?
+        std.test.assert_eq("accepted", writes(0).len(), 2)
+        std.test.assert_eq("cancelled", count_notes("status Match cancelled, back in the queue"), 0)
+    }
+}
+
+test "after STOP and START an accepted match of the last run is not awaited any more" {
+    provide { Played, NotedOutside(league.Settings {}), win.process.Processes.Fixed([PROGRAM]) } {
+        make_lockfile()?
+        accept_through([Game { phase: "ReadyCheck", has_check: true }, Game { phase: "ReadyCheck" }])?
+        let run = Switch.run() ?? fail std.NotFound {}
+        let _ = Switch.stop()
+        Switch.ended(run)
+        let notes = Notes.all().len()
+        accept_through([Game { phase: "Matchmaking" }, Game { phase: "ReadyCheck", has_check: true }, Game { phase: "ChampSelect" }])?
+        std.test.assert_eq("accepted", writes(0).len(), 2)
+        std.test.assert_eq("first words", Notes.all()[notes + 1].clone(), "status Searching for a match")
+        std.test.assert_eq("joined", count_notes("moment MatchJoined"), 1)
     }
 }
