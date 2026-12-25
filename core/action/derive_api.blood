@@ -67,6 +67,7 @@ priv fn op_of(s: std.meta.Schema, mut b: std.meta.Builder, app: str, op: std.met
         let stop = std.meta.named_ty(mut b, std.meta.declared_use(s, "action.Stop")?)
         let fits = op.sig.params.len() == 1 && op.sig.fails.len() == 0 && same_type(b, op.sig.params[0].ty, stop) && is_unit(b, op.sig.return_type)
         if !fits { fail refuse(op.sig.name, "work in the background is written `fn name(stop: action.Stop)`") }
+        if result.private || result.who != "Anyone" { fail refuse(op.sig.name, "nobody calls work in the background, so it has no mark for who may") }
         return result
     }
     if result.doc == "" { fail refuse(op.sig.name, "an action needs a `///` comment: it is all that people and agents know about it") }
@@ -81,6 +82,7 @@ priv fn op_of(s: std.meta.Schema, mut b: std.meta.Builder, app: str, op: std.met
             if result.input is .Some(_) || result.streams {
                 fail refuse(op.sig.name, "an action takes one struct, and after it an `action.Stream` when it streams")
             }
+            if !is_struct(s, p.ty) { fail refuse(op.sig.name, "an action takes a struct (or an `action.Patch` of one), because agents only know inputs with named fields") }
             result.input = .Some(p.ty)
         }
     }
@@ -91,6 +93,11 @@ priv fn op_of(s: std.meta.Schema, mut b: std.meta.Builder, app: str, op: std.met
 }
 
 priv fn is_unit(b: std.meta.Builder, ty: std.meta.Ty) -> bool { b.types[ty.id] is .Unit }
+
+priv fn is_struct(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    if std.meta.instance_item(s, ty, "action.Patch") is .Some(whole) { return is_struct(s, whole) }
+    if std.meta.ty_node(s, ty) is .Named { def, args: _ } { std.meta.def_info(s, def).shape is .Struct } else { false }
+}
 
 priv fn same_type(b: std.meta.Builder, a: std.meta.Ty, c: std.meta.Ty) -> bool {
     if b.types[a.id] is .Named { def: x, args: _ } && b.types[c.id] is .Named { def: y, args: _ } { x.id == y.id } else { false }
@@ -140,6 +147,29 @@ priv fn run_body(mut b: std.meta.Builder, s: std.meta.Schema, ops: Vec<Op>) -> s
     let name = std.meta.param(mut b, 0)
     let pat = std.meta.wild_pat(mut b)
     let refused = quote { $unknown($name)? }
+    arms.push(std.meta.arm(mut b, pat, refused))
+    let name_again = std.meta.param(mut b, 0)
+    std.meta.match_expr(mut b, name_again, arms)
+}
+
+/// The same names, and only whether the input can be read.
+priv fn check_body(mut b: std.meta.Builder, s: std.meta.Schema, ops: Vec<Op>) -> std.meta.Expr fails { std.meta.Refused } {
+    let check = std.meta.declared_use(s, "action.internal.check")?
+    let missing = std.meta.declared_use(s, "action.internal.missing")?
+    let nothing = std.meta.named_ty(mut b, std.meta.declared_use(s, "action.Nothing")?)
+    let arms: Vec<std.meta.MatchArm> = []
+    for op in ops {
+        if op.kind is .Work { continue }
+        let name = std.meta.param(mut b, 0)
+        let text = std.meta.param(mut b, 1)
+        let input_ty = op.input ?? nothing
+        let pat = std.meta.str_pat(mut b, op.full)
+        let body = quote { $check::<$input_ty>($name, $text)? }
+        arms.push(std.meta.arm(mut b, pat, body))
+    }
+    let name = std.meta.param(mut b, 0)
+    let pat = std.meta.wild_pat(mut b)
+    let refused = quote { $missing($name)? }
     arms.push(std.meta.arm(mut b, pat, refused))
     let name_again = std.meta.param(mut b, 0)
     std.meta.match_expr(mut b, name_again, arms)
@@ -215,13 +245,17 @@ priv fn api_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Ref
 
     let listed = app_body(mut b, s, app, std.text.join(doc.lines(), " ").trim(), ops)?
     let run = run_body(mut b, s, ops)?
+    let check = check_body(mut b, s, ops)?
     let work = work_body(mut b, s, ops)
     let at = "${info.name}.Api"
+    let by_name = "${info.name}.ByName"
     let items: Vec<std.meta.Item> = [
         .Struct { name: at.clone(), fields: [] },
-        function("$at.app", [], app_ty, [], listed),
-        function("$at.run", [read_param("name", text), read_param("input", text), read_param("line", line_ty)], text, [target], run),
-        function("$at.work", [read_param("name", text), read_param("stop", stop_ty)], unit, [target], work),
+        .Struct { name: by_name.clone(), fields: [] },
+        function("$by_name.app", [], app_ty, [], listed),
+        function("$by_name.check", [read_param("name", text), read_param("input", text)], unit, [], check),
+        function("$by_name.run", [read_param("name", text), read_param("input", text), read_param("line", line_ty)], text, [target], run),
+        function("$by_name.work", [read_param("name", text), read_param("stop", stop_ty)], unit, [target], work),
     ]
     for op in ops {
         let .Act { danger } = op.kind else {

@@ -1,0 +1,121 @@
+/// The paired phones.
+namespace host
+
+pub shareable service Devices {
+    /// A code that pairs one phone. The one before it ends.
+    fn pair() -> app.Pairing fails { action.Error }
+    /// A phone shows the code. Gives the key that it keeps, which is written down nowhere here.
+    fn admit(code: str, name: str) -> str fails { action.Error }
+    /// The id of the phone with this key.
+    fn known(key: str) -> Option<str>
+    fn list() -> Vec<app.Device>
+    fn forget(id: str) fails { action.Error }
+}
+
+priv const PAIR_MS: i64 = 5 * 60_000
+/// Then the code is dead: guessing is hopeless with 40 bits and this few tries.
+priv const TRIES: u32 = 10
+priv const CODE_LEN: u64 = 8
+/// Without characters that look alike.
+priv const LETTERS: str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+priv const MAX_NAME: u64 = 40
+/// `seen` is written at most this often.
+priv const SEEN_MS: i64 = 60 * 60_000
+
+@derive(Eq, Show, std.Json)
+priv struct Paired {
+    priv id: str,
+    priv name: str,
+    priv added: i64,
+    priv seen: i64,
+    /// SHA-256 of the key, so whoever reads this file still cannot connect.
+    priv hash: str,
+}
+
+@derive(Eq, Show, Default, std.Json)
+priv struct Phones { priv devices: Vec<Paired> = [] }
+
+priv const PHONES: store.Kept<Phones> = store.Kept { name: "app.phones" }
+
+priv struct Offered { priv code: str, priv until: i64, priv tries: u32 }
+
+pub layer Devices.Live: Devices needs { action.Host, store.Store, std.sys.Clock, std.sys.Random } {
+    let offered: std.sync.Mutex<Option<Offered>> = std.sync.Mutex.new<Option<Offered>>(.None)
+    defer close_offer(move offered)
+
+    fn pair() -> app.Pairing fails { action.Error } {
+        let bytes = std.sys.Random.bytes(CODE_LEN) catch { _ => fail no_random() }
+        let code = ""
+        for b in bytes { code.push_byte(LETTERS.byte(b.to_u64() % LETTERS.len())) }
+        let until = now_ms() + PAIR_MS
+        offered.with { mut o => o = .Some(Offered { code: code.clone(), until, tries: 0 }) }
+        app.Pairing { code, until }
+    }
+    fn admit(code: str, name: str) -> str fails { action.Error } {
+        let now = now_ms()
+        if !offered.with({ mut o => use_offer(mut o, code, now) }) { fail wrong_code() }
+        let key = random_hex(32)?
+        let phone = Paired { id: random_hex(8)?, name: name_of(name), added: now, seen: now, hash: hash_of(key) }
+        let phones = PHONES.get()
+        phones.devices.push(phone)
+        PHONES.set(phones)?
+        app.DEVICES.publish(shown(phones))
+        key
+    }
+    fn known(key: str) -> Option<str> {
+        let hash = hash_of(key)
+        let phones = PHONES.get()
+        for i in 0..phones.devices.len() {
+            if !std.crypto.ct_eq(phones.devices[i].hash, hash) { continue }
+            let now = now_ms()
+            if now - phones.devices[i].seen >= SEEN_MS {
+                phones.devices[i].seen = now
+                // Only for the person's eyes: the phone is let in all the same when it cannot be written.
+                let _ = try PHONES.set(phones)
+            }
+            return .Some(phones.devices[i].id.clone())
+        }
+        .None
+    }
+    fn list() -> Vec<app.Device> { shown(PHONES.get()) }
+    fn forget(id: str) fails { action.Error } {
+        let phones = PHONES.get()
+        let before = phones.devices.len()
+        phones.devices.retain { d => d.id != id }
+        if phones.devices.len() == before {
+            fail action.Error { reason: .NotFound, message: "no paired phone has the id `$id`", next: "look at `app.devices`" }
+        }
+        PHONES.set(phones)?
+        app.DEVICES.publish(shown(phones))
+    }
+}
+
+priv fn close_offer(move offered: std.sync.Mutex<Option<Offered>>) { let _ = std.sync.Mutex.into_inner(move offered) }
+
+/// A code is good for one phone.
+priv fn use_offer(mut offered: Option<Offered>, code: str, now: i64) -> bool {
+    let given = std.text.ascii_upper_str(code.trim())
+    let o = std.mem.replace<Option<Offered>>(mut offered, .None) ?? return false
+    if o.until <= now { return false }
+    if std.crypto.ct_eq(o.code, given) { return true }
+    o.tries += 1
+    if o.tries < TRIES { offered = .Some(o) }
+    false
+}
+
+priv fn name_of(name: str) -> str {
+    let trimmed = name.trim()
+    if trimmed == "" { "Phone" } else { trimmed[..trimmed.floor_char_boundary(std.num.min(MAX_NAME, trimmed.len()))].clone() }
+}
+
+priv fn hash_of(key: str) -> str { std.enc.hex_32(std.crypto.sha256(key)) }
+
+priv fn shown(phones: Phones) -> Vec<app.Device> {
+    [app.Device { id: d.id.clone(), name: d.name.clone(), added: d.added, seen: d.seen } for d in phones.devices]
+}
+
+priv fn no_random() -> action.Error { action.Error { reason: .Broken, message: "Windows gave no random numbers", next: "try again" } }
+
+priv fn wrong_code() -> action.Error {
+    action.Error { reason: .Denied, message: "this code is wrong or too old", next: "make a new one in the window on the computer", code: "app.wrong_code" }
+}
