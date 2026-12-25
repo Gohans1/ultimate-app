@@ -18,18 +18,36 @@ pub linear struct Line {
     priv stop: std.tasks.CancelSource,
     /// The caller did not keep up, and was cut off.
     priv is_behind: std.sync.Shared<std.sync.Atomic<bool>>,
+    /// How many more items may wait for the caller, over all calls that share it. Only items need room: the
+    /// end of a call is always taken, so a caller that reads nothing holds nobody up.
+    priv room: Option<std.sync.Shared<std.sync.Semaphore>>,
 }
+
+priv fn take_room(room: std.sync.Shared<std.sync.Semaphore>, time: std.time.Duration) -> bool { room.with { f => f.acquire_timeout(1, time) } }
+
+/// How soon a call that waits for room sees that it is cancelled.
+priv const LOOK_MS: i64 = 250
 
 /// The code of the error that ends a stream whose caller did not keep up. It may ask again at once.
 pub const BEHIND: str = "action.behind"
 
 /// Cancelling `stop` ends the call as soon as the action looks.
 pub fn Line.new(call: u64, move out: std.sync.Sink<Message>, move stop: std.tasks.CancelSource) -> Line {
-    Line { call, out, stop, is_behind: std.sync.Shared.new_atomic<bool>(false) }
+    Line { call, out, stop, is_behind: std.sync.Shared.new_atomic<bool>(false), room: .None }
 }
 
+/// The same line, whose items wait for `room`. Its sink then has to take everything at once.
+pub fn Line.within(move line: Line, room: std.sync.Shared<std.sync.Semaphore>) -> Line {
+    let Line { call, out, stop, is_behind, room: before } = move line
+    release_room(move before)
+    Line { call, out, stop, is_behind, room: .Some(room.share()) }
+}
+
+priv fn release_room(move room: Option<std.sync.Shared<std.sync.Semaphore>>) { match move room { .Some(r) => std.sync.Shared.release(move r), .None => {} } }
+
 pub fn Line.close(move line: Line) {
-    let Line { out, stop, is_behind, .. } = move line
+    let Line { out, stop, is_behind, room, .. } = move line
+    release_room(move room)
     std.sync.Shared.release_atomic(move is_behind)
     std.sync.Sink.release(move out)
     std.tasks.CancelSource.close(move stop)
@@ -39,11 +57,13 @@ pub fn Line.call(line: Line) -> u64 { line.call }
 
 /// Another handle to the same way back, for who keeps it longer than the call borrows it.
 pub fn Line.share(line: Line) -> Line {
-    Line { call: line.call, out: line.out.share(), stop: line.stop.share(), is_behind: line.is_behind.share() }
+    let room: Option<std.sync.Shared<std.sync.Semaphore>> = match line.room { .Some(r) => .Some(r.share()), .None => .None }
+    Line { call: line.call, out: line.out.share(), stop: line.stop.share(), is_behind: line.is_behind.share(), room }
 }
 
 /// Sends one item, which is JSON, only when there is room.
 pub fn Line.offer(line: Line, item: str) -> bool {
+    if line.room is .Some(room) && !take_room(room, std.time.millis(0)) { return false }
     line.out.try_send(.Item { call: line.call, item: item.clone() }).is_ok()
 }
 
@@ -86,6 +106,9 @@ pub fn Stream.of<T>(line: view Line) -> Stream<T> { Stream { line } }
 /// Sends one item, and waits while the caller cannot keep up. False once nobody wants more: return then.
 pub fn Stream.send<T: std.Json>(out: Stream<T>, item: T) -> bool {
     if out.line.stop.is_cancelled() { return false }
+    if out.line.room is .Some(room) {
+        while !take_room(room, std.time.millis(LOOK_MS)) { if out.line.stop.is_cancelled() { return false } }
+    }
     out.line.out.send(.Item { call: out.line.call, item: std.json.encode(item) }).is_ok()
 }
 
