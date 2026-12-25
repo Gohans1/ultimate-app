@@ -1,0 +1,147 @@
+namespace notes.rules
+
+/// Undo steps as they are stored. They fit only the text whose hash they carry.
+@derive(Eq)
+pub struct SavedSteps {
+    pub done: Vec<Step>
+    pub undone: Vec<Step>
+    /// See `hash_text`.
+    pub hash: str
+}
+
+/// What the PC stores for each note besides its text, shared by all devices.
+@derive(Eq)
+pub struct NoteState {
+    pub marks: Vec<Mark>
+    /// Keys of marks someone removed, so a device that comes back with an old copy cannot bring them back.
+    pub removed_marks: Vec<Vec<u16>>
+    /// The text as far as the reader has seen it.
+    pub reviewed: Option<Vec<u16>>
+    /// Someone read or pressed for it, and it was not just made by opening the note.
+    pub review_confirmed: bool
+    pub steps: Option<SavedSteps>
+}
+
+/// The state in stored JSON. `.None` for one that is malformed: then the note opens as if there were none, because
+/// otherwise it could never be edited again.
+pub fn NoteState.from_json(value: js.Json) -> Option<NoteState> {
+    let .Some(marks) = read_marks(value.get("marks")) else { return .None }
+    let .Some(steps) = read_steps(value.get("history")) else { return .None }
+    .Some(NoteState {
+        marks
+        removed_marks: read_keys(value.get("removedMarks"))
+        reviewed: read_text(value.get("reviewed"))
+        review_confirmed: read_flag(value.get("reviewConfirmed"))
+        steps: .Some(steps)
+    })
+}
+
+pub fn NoteState.to_json(state: NoteState) -> js.Json {
+    let fields = js.Json.Fields.new()
+    fields.set("marks", marks_to_json(state.marks))
+    fields.set("removedMarks", .Array(state.removed_marks.map { key => js.Json.String(key.clone()) }))
+    fields.set("reviewed", text_to_json(state.reviewed))
+    fields.set("reviewConfirmed", .Bool(state.review_confirmed))
+    fields.set("history", steps_to_json(state.steps))
+    .Object(fields)
+}
+
+priv fn mark_to_json(mark: Mark) -> js.Json {
+    let fields = js.Json.Fields.new()
+    if mark.id is .Some(id) { fields.set("id", .String(id.clone())) }
+    fields.set("offset", .Number(mark.offset.to_f64()))
+    fields.set("before", .String(mark.before.clone()))
+    fields.set("after", .String(mark.after.clone()))
+    .Object(fields)
+}
+
+priv fn marks_to_json(marks: Vec<Mark>) -> js.Json { .Array(marks.map { mark => mark_to_json(mark) }) }
+
+priv fn text_to_json(text: Option<Vec<u16>>) -> js.Json {
+    if text is .Some(units) { .String(units.clone()) } else { .Null }
+}
+
+priv fn step_to_json(step: Step) -> js.Json {
+    let fields = js.Json.Fields.new()
+    fields.set("start", .Number(step.edit.start.to_f64()))
+    fields.set("removed", .String(step.edit.removed.clone()))
+    fields.set("inserted", .String(step.edit.inserted.clone()))
+    fields.set("block", .Bool(step.block))
+    fields.set("fromPc", .Bool(step.from_pc))
+    fields.set("keepsReview", .Bool(step.keeps_review))
+    .Object(fields)
+}
+
+priv fn steps_to_json(steps: Option<SavedSteps>) -> js.Json {
+    let .Some(saved) = steps else { return .Null }
+    let fields = js.Json.Fields.new()
+    fields.set("done", .Array(saved.done.map { step => step_to_json(step) }))
+    fields.set("undone", .Array(saved.undone.map { step => step_to_json(step) }))
+    fields.set("hash", .String(js.units(saved.hash)))
+    .Object(fields)
+}
+
+priv fn read_flag(value: Option<view js.Json>) -> bool {
+    match value {
+        .Some(.Bool(on)) => on
+        _ => false
+    }
+}
+
+priv fn read_text(value: Option<view js.Json>) -> Option<Vec<u16>> {
+    match value {
+        .Some(.String(text)) => .Some(text.clone())
+        _ => .None
+    }
+}
+
+priv fn read_offset(value: Option<view js.Json>) -> Option<u64> {
+    let .Some(.Number(x)) = value else { return .None }
+    // Every whole number up to here has its own `f64`.
+    if x >= 0.0 && x <= 9_007_199_254_740_991.0 && x.to_u64().to_f64() == x { .Some(x.to_u64()) } else { .None }
+}
+
+priv fn read_keys(value: Option<view js.Json>) -> Vec<Vec<u16>> {
+    let keys: Vec<Vec<u16>> = []
+    if value is .Some(.Array(items)) {
+        for item in items { if item is .String(key) { keys.push(key.clone()) } }
+    }
+    keys
+}
+
+priv fn read_marks(value: Option<view js.Json>) -> Option<Vec<Mark>> {
+    let marks: Vec<Mark> = []
+    let .Some(.Array(items)) = value else { return .None }
+    for item in items {
+        let .Some(offset) = read_offset(item.get("offset")) else { return .None }
+        let .Some(before) = read_text(item.get("before")) else { return .None }
+        let .Some(after) = read_text(item.get("after")) else { return .None }
+        marks.push(Mark { id: read_text(item.get("id")), offset, before, after })
+    }
+    .Some(marks)
+}
+
+priv fn read_step_list(value: Option<view js.Json>) -> Option<Vec<Step>> {
+    let steps: Vec<Step> = []
+    let .Some(.Array(items)) = value else { return .None }
+    for item in items {
+        let .Some(start) = read_offset(item.get("start")) else { return .None }
+        let .Some(removed) = read_text(item.get("removed")) else { return .None }
+        let .Some(inserted) = read_text(item.get("inserted")) else { return .None }
+        steps.push(Step {
+            edit: Edit { start, removed, inserted }
+            block: read_flag(item.get("block"))
+            from_pc: read_flag(item.get("fromPc"))
+            keeps_review: read_flag(item.get("keepsReview"))
+        })
+    }
+    .Some(steps)
+}
+
+priv fn read_steps(value: Option<view js.Json>) -> Option<SavedSteps> {
+    let .Some(history) = value else { return .None }
+    let .Some(done) = read_step_list(history.get("done")) else { return .None }
+    let .Some(undone) = read_step_list(history.get("undone")) else { return .None }
+    let hash = if read_text(history.get("hash")) is .Some(text) { js.to_utf8(text) } else { "" }
+    .Some(SavedSteps { done, undone, hash })
+}

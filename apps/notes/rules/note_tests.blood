@@ -1,0 +1,186 @@
+namespace notes.rules
+
+priv const OPENED: i64 = 1_700_000_000_000
+
+priv fn open_note(text: str, remote: Option<NoteState> = .None) -> Note {
+    let units = js.units(text)
+    let note = Note.open(units, units, remote, .None, false, OPENED)
+    let body = note.make_upload()
+    note.sent(note.state(), body)
+    note.unsent = false
+    note
+}
+
+priv fn type_into(mut note: Note, next: str) { note.type_text(js.units(next), OPENED) }
+
+priv fn text_of(note: Note) -> str { js.to_utf8(note.text()) }
+
+priv fn reviewed_of(note: Note) -> str { js.to_utf8(note.reviewed) }
+
+test "a note never seen before counts as read and wants to be stored" {
+    let text = js.units("one\ntwo")
+    let note = Note.open(text, text, .None, .None, false, OPENED)
+    assert !note.has_changes()
+    assert note.unsent
+    assert !note.review_confirmed
+}
+
+test "own typing is no change to review" {
+    let note = open_note("one\ntwo")
+    type_into(mut note, "one!\ntwo")
+    assert !note.has_changes()
+    assert note.unsent
+}
+
+test "a write from the PC is unread and one undo step" {
+    let note = open_note("one\ntwo")
+    note.take_from_pc(js.units("one\nTWO"), OPENED)
+    assert note.has_changes()
+    assert reviewed_of(note) == "one\ntwo"
+    assert note.undo().is_some()
+    assert text_of(note) == "one\ntwo"
+    assert !note.has_changes()
+    assert note.redo().is_some()
+    assert !note.has_changes()
+}
+
+test "own typing beside an unread change leaves only that one unread" {
+    let note = open_note("one\ntwo\nthree\nfour")
+    note.take_from_pc(js.units("ONE\ntwo\nthree\nfour"), OPENED)
+    type_into(mut note, "ONE\ntwo\nthree\nfour!")
+    assert reviewed_of(note) == "one\ntwo\nthree\nfour!"
+    assert note.undo().is_some()
+    assert reviewed_of(note) == "one\ntwo\nthree\nfour"
+}
+
+test "reviewing accepts the text, and discarding can be undone unread" {
+    let note = open_note("one")
+    note.take_from_pc(js.units("two"), OPENED)
+    note.discard_changes(OPENED)
+    assert text_of(note) == "one"
+    assert !note.has_changes()
+    assert note.undo().is_some()
+    assert text_of(note) == "two"
+    assert note.has_changes()
+    note.mark_reviewed()
+    assert !note.has_changes()
+    assert note.review_confirmed
+}
+
+test "changes made while the note was closed are unread and can be undone" {
+    let before = open_note("one\ntwo").state()
+    let text = js.units("one")
+    let note = Note.open(text, text, .Some(before), .None, false, OPENED)
+    assert text_of(note) == "one"
+    assert note.has_changes()
+    assert note.undo().is_some()
+    assert text_of(note) == "one\ntwo"
+}
+
+test "undo steps outlive closing" {
+    let note = open_note("one")
+    type_into(mut note, "one two")
+    let text = js.units("one two")
+    let again = Note.open(text, text, .Some(note.state()), .None, false, OPENED)
+    assert !again.has_changes()
+    assert again.undo().is_some()
+    assert text_of(again) == "one"
+}
+
+test "text typed on another device is no change, and its steps come along" {
+    let here = open_note("one")
+    let there = open_note("one", .Some(here.state()))
+    type_into(mut there, "one two")
+    let next = js.units("one two")
+    assert here.is_from_device(next, there.state())
+    assert !here.is_from_device(js.units("one 2"), there.state())
+    here.take_from_device(next, there.state())
+    assert !here.has_changes()
+    assert here.undo().is_some()
+    assert text_of(here) == "one"
+}
+
+test "a mark is set, taken away at the same place, and stays away" {
+    let note = open_note("one two")
+    assert note.toggle_mark(4, js.units("m1"))
+    let body = note.make_upload()
+    assert body.marks.len() == 1
+    note.sent(note.state(), body)
+    assert !note.toggle_mark(4, js.units("m2"))
+    assert note.make_upload().marks.is_empty()
+    assert note.make_upload().removed_marks.contains(js.units("m1"))
+    assert !note.remove_mark(4)
+}
+
+test "keeping the own text leaves the PC's text in undo, unread" {
+    let base = open_note("base")
+    let file = js.units("from the PC")
+    let note = Note.open(js.units("my own"), file, .Some(base.state()), .None, true, OPENED)
+    note.keep_mine(file, OPENED)
+    assert text_of(note) == "my own"
+    assert !note.in_conflict
+    assert note.undo().is_some()
+    assert text_of(note) == "from the PC"
+    assert note.has_changes()
+}
+
+test "taking the PC's version leaves the own text in undo" {
+    let note = open_note("base")
+    type_into(mut note, "my own")
+    note.in_conflict = true
+    let before = open_note("base").state()
+    note.use_pc(js.units("from the PC"), .Some(before), OPENED)
+    assert text_of(note) == "from the PC"
+    assert reviewed_of(note) == "base"
+    assert note.undo().is_some()
+    assert text_of(note) == "my own"
+}
+
+test "in a conflict the PC keeps its steps and review, and marks still go out" {
+    let note = open_note("base")
+    let there = note.state()
+    type_into(mut note, "my own")
+    note.in_conflict = true
+    assert note.toggle_mark(0, js.units("m"))
+    let body = note.make_upload()
+    assert body.reviewed == there.reviewed
+    assert body.steps == there.steps
+    assert body.marks.len() == 1
+}
+
+test "a review made on another device is taken over while the text stays" {
+    let start = open_note("one").state()
+    let text = js.units("two")
+    let here = Note.open(text, text, .Some(start.clone()), .None, false, OPENED)
+    let first = here.make_upload()
+    here.sent(here.state(), first.clone())
+    here.unsent = false
+    let there = Note.open(text, text, .Some(first), .None, false, OPENED)
+    there.mark_reviewed()
+    assert here.has_changes()
+    assert here.pull(there.make_upload())
+    assert !here.has_changes()
+    assert here.review_confirmed
+}
+
+test "a state for a text that is not here yet waits" {
+    let here = open_note("one")
+    let there = open_note("one", .Some(here.state()))
+    type_into(mut there, "one two")
+    assert !here.pull(there.state())
+    assert text_of(here) == "one"
+    assert !here.has_changes()
+}
+
+test "steps kept from an older text are not used" {
+    let note = open_note("one")
+    let synced = note.synced.clone()
+    type_into(mut note, "one two")
+    let pending = Pending { synced, mine: note.state() }
+    let start = open_note("one").state()
+    let text = js.units("something else")
+    let again = Note.open(text, text, .Some(start), .Some(pending), false, OPENED)
+    assert text_of(again) == "something else"
+    assert again.undo().is_some()
+    assert text_of(again) == "one two"
+}
