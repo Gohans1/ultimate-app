@@ -74,7 +74,8 @@ pub shareable service egg.Actions {
 
   Its `///` comment, the comments of the fields, their defaults and the limits in their types (`type Minutes = u32 where 1 <= self && self <= 60`) become the JSON Schema that agents read. Give every input `@std.Json(deny_unknown_fields)`, so a misspelt field is an error and not a surprise. Limits with numbers go into the schema; a limit through a named constant holds just as well, but agents only learn it from the error.
 - **Danger**: `@action.read` only looks, and may be asked again without thinking. No mark means that it changes something. `@action.dangerous` cannot be taken back or takes something away; it runs only once a person agreed.
-- **Who may run it**, next to the danger. `@action.private`: the answer holds something private, such as command lines, addresses or serial numbers. `@action.local`: only the window on this computer, because Windows asks on that screen or the person has to sit there. `@action.person`: window and phones, never an agent. Clients see these in the list and show them. See "Access".
+- **Who may run it**, next to the danger. `@action.private`: the answer holds something private, such as command lines, addresses or serial numbers. `@action.local`: only the window on this computer, because Windows asks on that screen or the person has to sit there. `@action.person`: window and phones, never an agent. `@action.at_computer`: anybody, once a person at this computer has allowed it. Clients see these in the list and show them. See "Access".
+- **The question**: whatever can ask the person carries `@action.asks(en: "Turn the computer off now?", vi: "Tắt máy ngay bây giờ?")`. The window, the phone and the tray show it before the action runs (`question` in the list), and when an agent asks. The `///` comment is for agents, and no person has to agree to that.
 - **Errors** are `action.Error`: `reason` (what kind), `message` (what is wrong), `next` (what to do now), `code`, a stable name by which an interface translates the message, and `confirm`, see "Access".
 - **Streams**: `out.send(item)` answers false once nobody wants more. A sampler is `while out.send(sample()) && out.wait(std.time.seconds(1)) {}`: it shows something at once, and nothing is measured while nobody looks. Whatever can take longer than a second should stream its progress.
 - **The first item.** A stream with `@action.read` begins with what is true now, and every later item is a change. So it is also the way to read once: take one item, as `ultimate egg.settings --first 1`, the MCP tool and a call over plain HTTP do. If the items only tell what happens (messages, the results of a search), say so with `@action.events`. The list tells the two apart (`now`), and so does the description that agents read.
@@ -91,7 +92,14 @@ pub shareable service egg.Actions {
   fn restore(left: Egg) fails { action.Error }
   ```
 
-  `off` ends and drops everything, and answers with one struct that says what it was. The program keeps that in memory while "Undo" is offered, writes it nowhere, and gives it to `restore` when the person takes the switching off back. Time has passed by then, so `restore` checks everything anew: an egg that got ready meanwhile does not cook again, the person is told. Switching on later, without Undo, calls neither. The order: calls in progress end, `off`, then the program ends the background work, takes away the statuses and alarms of the mini app, and does nothing for its `Host.start` any more. And back: `restore`, then calls come in and all background work starts.
+  `off` ends what **runs or is planned**, and answers with one struct that says what that was. What the person **made** stays on the disk, untouched: `off` never deletes from `store.Store`. An example with both, reminders:
+
+  - Stored: the list of reminders. Off and on again without Undo, and all of them are still there. That is what everybody expects of a switch.
+  - Running: a reminder that was put off for five minutes, held in memory. `off` answers with it and drops it, `restore` brings back only this.
+
+  The egg has only the second kind: the egg that cooks. Its settings stay. A mini app where nothing runs outside its calls and background work writes neither operation, however much it stores.
+
+  The program keeps that in memory while "Undo" is offered, writes it nowhere, and gives it to `restore` when the person takes the switching off back. Time has passed by then, so `restore` checks everything anew: an egg that got ready meanwhile does not cook again, the person is told. Switching on later, without Undo, calls neither. The order: calls in progress end, `off`, then the program ends the background work, takes away the statuses and alarms of the mini app, and does nothing for its `Host.start` any more. And back: `restore`, then calls come in and all background work starts.
 
 `@derive(action.Api)` writes for the program, under `egg.Actions.ByName`, the list (`.app`) and the way in by name (`.run`, `.work`, `.off`, `.restore`, and `.check`, which only tries the input). For clients it writes one function per action that makes a typed call: `egg.Actions.Api.boil(Boil { minutes: 5 })`.
 
@@ -111,7 +119,7 @@ pub layer Live: egg.Actions needs { action.Host, std.sys.Clock, std.tasks.Tasks 
 
 Several calls run at the same time, each on its own task: guard what they share with a `Mutex`.
 
-**News comes in the order of the changes.** Publish, show a status, start and stop work while you still hold the lock under which the change was made: one lock over change and news. None of these waits. After the lock, another change could overtake yours, and everybody would go on seeing the older one. `Kept` does this by itself. Nothing slow belongs under a lock: no files, no network, no Windows.
+**News comes in the order of the changes.** Publish, show a status, start and stop work while you still hold the lock under which the change was made: one lock over change and news. None of these waits. After the lock, another change could overtake yours, and everybody would go on seeing the older one. `Kept` does this by itself. Nothing slow belongs under a lock: no network, no Windows, no files. One exception: when a topic of your own tells of a change in a `Kept`, hold one lock over `edit` and `publish`, although `edit` writes to the disk. Often the topic of the `Kept` itself is enough, and then you need no lock.
 
 What an engine asks of the program (`action.Host`, `store.Store`, `std.Log`):
 
@@ -128,12 +136,12 @@ What an engine asks of the program (`action.Host`, `store.Store`, `std.Log`):
   fn set(input: action.Patch<egg.Settings>) -> egg.Settings fails { action.Error } { SETTINGS.change(input)? }
   ```
 
-  The engine itself looks with `SETTINGS.get()` and changes with `SETTINGS.edit { mut s => s.volume = 10 }`, which reads, changes and saves as one step and fails when it cannot. Never save what came from `get`.
+  The engine itself looks with `SETTINGS.get()` and changes with `SETTINGS.edit({ mut s => s.volume = egg.Percent(10) })?`, which reads, changes and saves as one step and fails when it cannot. What depends on the value is decided inside, with an error of your own, and then nothing is written: `LIST.edit({ mut l => if l.items.len() >= 100 { fail full() }; l.items.push(new.clone()) })?`. Never save what came from `get`.
 
   Every change is written to the disk before it counts, about 13 ms. What changes many times a second does not belong in `Kept`: keep it in memory, and save it once it rests.
 
   `egg.Settings` also derives `Default`, and every field has one. A patch names only the fields to change, and is checked against the settings before the action runs. A stored field that no longer fits reads as its default, the others stay, and fields written by a newer version are kept for it.
-- **Lists.** A short list that is always shown whole (reminders, permissions, paired phones) is a `Kept` as well: a struct with one field, `pub devices: Vec<Device> = []`, changed with `edit { mut l => l.devices.push(d.clone()) }`. Give every entry an id of its own, since places in a list move. Many or large things (notes) are one piece each in `store.Store`, as `notes.n.17`, found with `Store.names("notes.n.")`: then a change writes only one of them.
+- **Lists.** A short list that is always shown whole (reminders, permissions, paired phones) is a `Kept` as well: a struct with one field, `pub devices: Vec<Device> = []`, changed with `edit({ mut l => l.devices.push(d.clone()) })?`. Give every entry an id of its own, since places in a list move. Many or large things (notes) are one piece each in `store.Store`, as `notes.n.17`, found with `Store.names("notes.n.")`: then a change writes only one of them.
 - **Other data.** `store.Store` keeps JSON under a name. A save says which `version` it saw, and is refused when the text is another by now. The version is made from the text itself, so this also holds after a restart and for a file that was edited by hand.
 - **Log.** Blood's own `std.Log`, with the mini app as target: `std.Log.log(.Warn, "egg", "the pot is dry", [.Int("minutes", 7)])`. All engines share one log. Never log what is private: titles, addresses, contents.
 
@@ -192,7 +200,7 @@ program  {"type":"done","id":1,"output":{}}
 
 It is not JSON-RPC: that has no answer in pieces, so half of the messages would be our own inside a wrapper. MCP clients never see it; the MCP role translates.
 
-- **Lost connection.** `wire.Link` is the client's end, without socket or clock. Calls that only look are asked again by themselves. A change whose answer is lost ends with the code `wire.lost`: it may have been done, so nobody repeats it blindly. Changes made while there is no connection fail at once.
+- **Lost connection.** `wire.Link` is the client's end, without socket or clock. Calls that only look are asked again by themselves. A change whose answer is lost, also after a cancel, ends with the reason `unknown` and the code `wire.lost`: it may have been done. So there are three ends, done, failed and not known. After the third the client looks again at what is true now and shows that, and nobody repeats the change blindly. Changes made while there is no connection fail at once.
 - **Too long, or unreadable.** `Link.call` refuses a message over 32 MiB. When the program cannot read a message, it answers `refused` and closes the connection. All open calls of that client end with the code `wire.refused`, and nobody may send them again without a change: the next connection would go the same way.
 - **Other version.** `contract` is made from the list of all actions. When it differs, the phone page loads itself again, and a newer window or command line asks the older host to end and starts its own.
 
@@ -206,10 +214,13 @@ The program decides by **who calls**, and knows that from how the caller connect
 | `@action.dangerous` | asks here | asks here | a person allows it elsewhere |
 | `@action.private` | runs | asks here | a person allows it elsewhere |
 | `@action.person` | runs | runs | refused |
+| `@action.at_computer` | as without it | a person allows it at the computer | a person allows it at the computer |
 | `@action.local` | runs | refused | refused |
 
-- **Asks here**: the first call does nothing. It answers `unconfirmed` with a sentence that says what would happen, and `error.confirm`: a code for this action with exactly this input. After the person's tap the same call with the code runs, once. For something private that only looks, the code stays good for the page that has it, so a stream goes on after a break without another tap. It is gone with the page and when the program ends.
+- **Asks here**: the first call does nothing. It answers `unconfirmed`, and the client shows the action's `question` in the person's language. The answer also has `error.confirm`: a code for this action with exactly this input. After the person's tap the same call with the code runs, once. For something private that only looks, the code stays good for the page that has it, so a stream goes on after a break without another tap. It is gone with the page and when the program ends.
 - **A person allows it elsewhere**: an agent would confirm to itself, so it gets no code. It is told at once that the person has been asked, and may ask again with the same input. Each permission that is not for good holds for one call. The question stands as a status in the window, tray and phone: allow once, always allow this action, or no. Permissions for good are given per action and kind of caller, none exists from the start, and all are seen and taken back in one place.
+- **A person allows it at the computer**: the same, but the caller may be a phone, and only the window on the computer may answer. It is for what opens the computer to others, such as sharing a folder. Phones see the question and have no buttons for it (`offers[].at_computer`): they say "waiting for a yes on the computer". The program refuses an answer from a phone, whatever that phone shows.
+- **A permission for good is given at the computer only**, for any action. It can cover phones too, so that something works while the person is away. A phone may take permissions back.
 - **How the caller is known**: the program starts the window itself and hands it a secret that is written nowhere. A phone has the key it got when it was paired. Command line and MCP read a key from a file in the user's folder.
 - **The limit**: all programs of the same Windows user can read each other's files and memory. So an agent that is out to cheat could take the window's secret, and it could as well turn the computer off without this program. These rules hold back mistakes and hasty agents. They are no wall against malware.
 - **Not dangerous**: turning the computer off in an hour, because everybody sees the countdown and can cancel it. Turning it off now is.

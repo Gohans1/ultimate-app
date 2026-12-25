@@ -31,6 +31,9 @@ priv const MAX_ASKS: u64 = 5
 /// How much of an input the question shows.
 priv const SHOWN: u64 = 300
 
+/// The one action whose input decides who may run it: a phone answers questions, but not all of them.
+priv const ANSWER: str = "app.answer"
+
 /// What exactly was agreed to.
 @derive(Eq)
 priv struct Deed { priv action: str, priv input: str, priv client: Client }
@@ -41,7 +44,8 @@ priv struct Code { priv code: str, priv deed: Deed, priv until: i64, priv is_use
 @derive(Copy, Eq)
 priv enum Mark { Open, Allowed, Refused }
 
-priv struct Question { priv number: u64, priv deed: Deed, priv until: i64, priv mark: Mark }
+/// `at_computer`: only the window may answer.
+priv struct Question { priv number: u64, priv deed: Deed, priv until: i64, priv mark: Mark, priv at_computer: bool }
 
 priv struct Book { priv codes: Vec<Code> = [], priv questions: Vec<Question> = [], priv last: u64 = 0 }
 
@@ -51,6 +55,10 @@ pub layer Guard.Live: Guard needs { action.Host, store.Store, std.sys.Clock, std
 
     fn admit(about: action.About, input: str, confirm: str, client: Client) fails { action.Error } {
         let deed = Deed { action: about.name.clone(), input: input.clone(), client: client.clone() }
+        if about.name == ANSWER && !(client.kind is .Window) {
+            let given = action.read_json<app.Answer>(input, "the answer")?
+            if book.with({ mut b => is_for_computer(b, given) }) { fail at_computer(given) }
+        }
         match about.access(client.kind) {
             .Free => {}
             .Refused => fail refused(about)
@@ -150,10 +158,17 @@ priv fn ask(mut book: Book, about: action.About, deed: Deed, now: i64) -> (Resul
     for q in book.questions { if q.mark is .Open && q.until > now { open += 1 } }
     if open >= MAX_ASKS { return (.Err(too_many()), false) }
     book.last += 1
-    let question = Question { number: book.last, deed: deed.clone(), until: now + ASK_MS, mark: .Open }
+    let question = Question { number: book.last, deed: deed.clone(), until: now + ASK_MS, mark: .Open, at_computer: about.who is .AtComputer }
     action.Host.show(status_of(question, about, now))
     book.questions.push(question)
     (.Err(asked(about, "needs")), true)
+}
+
+/// A permission for good is always given at the computer, whatever the question is.
+priv fn is_for_computer(book: Book, given: app.Answer) -> bool {
+    if given.verdict is .Always { return true }
+    for q in book.questions { if q.number == given.ask { return q.at_computer } }
+    false
 }
 
 /// Writes the answer down, and gives what it was about.
@@ -183,24 +198,32 @@ priv fn status_name(number: u64) -> str { "app.ask.$number" }
 priv fn status_of(question: Question, about: action.About, now: i64) -> action.Status {
     let (who_en, who_vi): (str, str) = match question.deed.client.kind {
         .Mcp => ("An AI agent", "Một AI")
+        .Phone => ("A paired phone", "Một điện thoại đã ghép")
         _ => ("The command line", "Dòng lệnh")
     }
+    let asked = about.question ?? action.Words { en: "Run ${about.name}?", vi: "Chạy ${about.name}?" }
     let shown = shorten(question.deed.input)
     action.Status {
         name: status_name(question.number),
         text: action.Words {
-            en: "$who_en wants to run ${about.name}$shown. ${about.description}",
-            vi: "$who_vi muốn chạy ${about.name}$shown. ${about.description}",
+            en: "$who_en asks: ${asked.en}$shown",
+            vi: "$who_vi hỏi: ${asked.vi}$shown",
         },
         mood: .Alert,
         since: now,
         until: .Some(question.until),
-        offers: [button(question.number, .Once, "Allow", "Cho phép"), button(question.number, .No, "No", "Không"), button(question.number, .Always, "Always allow", "Luôn cho phép")],
+        offers: [
+            button(question, .Once, "Allow", "Cho phép"),
+            button(question, .No, "No", "Không"),
+            button(question, .Always, "Always allow", "Luôn cho phép"),
+        ],
     }
 }
 
-priv fn button(ask: u64, verdict: app.Verdict, en: str, vi: str) -> action.Offer {
-    app.Actions.Api.answer(app.Answer { ask, verdict }).offer(action.Words { en: en.clone(), vi: vi.clone() })
+priv fn button(question: Question, verdict: app.Verdict, en: str, vi: str) -> action.Offer {
+    let offer = app.Actions.Api.answer(app.Answer { ask: question.number, verdict }).offer(action.Words { en: en.clone(), vi: vi.clone() })
+    offer.at_computer = question.at_computer || verdict is .Always
+    offer
 }
 
 /// Says so when it leaves something out: the person agrees to all of it.
@@ -225,10 +248,16 @@ priv fn unconfirmed(about: action.About, code: str) -> action.Error {
     }
 }
 
+priv fn at_computer(given: app.Answer) -> action.Error {
+    let message = if given.verdict is .Always { "a permission for good is given at the computer only" } else { "this question is answered at the computer only" }
+    action.Error { reason: .Denied, message, next: "answer it in the window on the computer", code: "app.at_computer" }
+}
+
 priv fn asked(about: action.About, verb: str) -> action.Error {
+    let place = if about.who is .AtComputer { "in the window on the computer" } else { "in the window and on the phone" }
     action.Error {
         reason: .Unconfirmed,
-        message: "`${about.name}` $verb the person's yes, and nothing was done yet. The question stands in the window and on the phone for ten minutes",
+        message: "`${about.name}` $verb the person's yes, and nothing was done yet. The question stands $place for ten minutes",
         next: "tell the person, and later make the same call with the same input again",
         code: "app.asked",
     }
