@@ -35,7 +35,8 @@ priv const SHOWN: u64 = 300
 @derive(Eq)
 priv struct Deed { priv action: str, priv input: str, priv client: Client }
 
-priv struct Code { priv code: str, priv deed: Deed, priv until: i64 }
+/// `is_used`: the person agreed to look, and the page that has the code may go on looking.
+priv struct Code { priv code: str, priv deed: Deed, priv until: i64, priv is_used: bool = false }
 
 @derive(Copy, Eq)
 priv enum Mark { Open, Allowed, Refused }
@@ -55,7 +56,7 @@ pub layer Guard.Live: Guard needs { action.Host, store.Store, std.sys.Clock, std
             .Refused => fail refused(about)
             .Confirm => {
                 let now = now_ms()
-                if confirm != "" && book.with({ mut b => use_code(mut b, deed, confirm, now) }) { return }
+                if confirm != "" && book.with({ mut b => use_code(mut b, deed, about.danger, confirm, now) }) { return }
                 let code = random_hex(16)?
                 book.with { mut b => add_code(mut b, Code { code: code.clone(), deed: deed.clone(), until: now + CODE_MS }) }
                 fail unconfirmed(about, code)
@@ -75,23 +76,17 @@ pub layer Guard.Live: Guard needs { action.Host, store.Store, std.sys.Clock, std
     }
     fn answer(answer: app.Answer) fails { action.Error } {
         let deed = book.with({ mut b => settle(mut b, answer) }) ?? fail no_question()
-        if answer.verdict is .Always {
-            let permissions = PERMISSIONS.get()
-            let permission = app.Permission { action: deed.action.clone(), caller: deed.client.kind }
-            if !holds(permissions, permission) {
-                permissions.granted.push(permission)
-                PERMISSIONS.set(permissions)?
-            }
-        }
         action.Host.clear(status_name(answer.ask))
+        if answer.verdict is .Always {
+            let permission = app.Permission { action: deed.action.clone(), caller: deed.client.kind }
+            let _ = PERMISSIONS.edit({ mut p => if !holds(p, permission) { p.granted.push(permission.clone()) } })?
+        }
     }
     fn revoke(permission: app.Permission) fails { action.Error } {
-        let permissions = PERMISSIONS.get()
-        if !holds(permissions, permission) {
+        if !holds(PERMISSIONS.get(), permission) {
             fail action.Error { reason: .NotFound, message: "there is no such permission", next: "look at `app.permissions`" }
         }
-        permissions.granted.retain { p => p != permission }
-        PERMISSIONS.set(permissions)?
+        let _ = PERMISSIONS.edit({ mut p => p.granted.retain { g => g != permission } })?
     }
     fn expire() -> Option<std.time.Duration> {
         let now = now_ms()
@@ -122,14 +117,13 @@ priv fn is_granted(name: str, caller: action.Caller) -> bool needs { store.Store
     holds(PERMISSIONS.get(), app.Permission { action: name.clone(), caller })
 }
 
-/// A code is good for one call.
-priv fn use_code(mut book: Book, deed: Deed, code: str, now: i64) -> bool {
-    book.codes.retain { c => c.until > now }
+/// A code is good for one call, and for looking as long as the page that has it lives.
+priv fn use_code(mut book: Book, deed: Deed, danger: action.Danger, code: str, now: i64) -> bool {
+    book.codes.retain { c => c.is_used || c.until > now }
     for i in 0..book.codes.len() {
-        if std.crypto.ct_eq(book.codes[i].code, code) && book.codes[i].deed == deed {
-            let _ = book.codes.try_remove(i)
-            return true
-        }
+        if !std.crypto.ct_eq(book.codes[i].code, code) || book.codes[i].deed != deed { continue }
+        if danger is .Read { book.codes[i].is_used = true } else { let _ = book.codes.try_remove(i) }
+        return true
     }
     false
 }
@@ -191,7 +185,6 @@ priv fn status_of(question: Question, about: action.About, now: i64) -> action.S
         .Mcp => ("An AI agent", "Một AI")
         _ => ("The command line", "Dòng lệnh")
     }
-    let input = question.deed.input
     let shown = shorten(question.deed.input)
     action.Status {
         name: status_name(question.number),
