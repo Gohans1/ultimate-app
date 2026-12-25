@@ -11,14 +11,17 @@ One program, `ultimate.exe`, plays several roles. The **host** stays resident, o
 | `core/wire` | the messages between the program and its clients |
 | `core/egg/api`, `core/egg/engine` | an egg timer: the example below, and what the tests of the program run on |
 
-A mini app has up to four packages. Each may use the ones above it, never the ones below.
+A mini app has up to five packages.
 
-| Package | Namespace | Holds |
-|---|---|---|
-| `apps/power/api` | `power` | the service that lists its actions, with their inputs and outputs |
-| `apps/power/engine` | `power.engine` | the work behind them: a layer that implements the service |
-| `apps/power/client` | `power.client` | what is on the screen, as one state and one `update` |
-| `apps/power/view` | `power.view` | how it looks |
+| Package | Namespace | Holds | Uses |
+|---|---|---|---|
+| `apps/power/api` | `power` | the service that lists its actions, with their inputs and outputs | nothing of the mini app |
+| `apps/power/engine` | `power.engine` | the work behind them: a layer that implements the service | `api` |
+| `apps/power/client` | `power.client` | what is on the screen, as one state and one `update` | `api` |
+| `apps/power/view` | `power.view` | how the window on the computer draws it | `client`, `api` |
+| `apps/power/page` | `power.page` | how the page on the phone draws it | `client`, `api` |
+
+Nobody uses `engine` except the program, and `client` knows neither of the two that draw.
 
 `api` stands alone because the client is also compiled for the phone's browser: it needs the types of the actions, and must not pull in files, Windows or network.
 
@@ -47,14 +50,25 @@ pub shareable service egg.Actions {
 ```
 
 - The mini app is named by its package and the action by its operation: `egg.boil`. The name never changes.
-- An action takes one struct or nothing. Its `///` comment, the comments of the fields, their defaults and the limits in their types (`type Minutes = u32 where 1 <= self && self <= 60`) become the JSON Schema that agents read. Give every input `@std.Json(deny_unknown_fields)`, so a misspelt field is an error and not a surprise.
+- An action takes one struct, an `action.Patch` of one, or nothing. The derive refuses anything else. Its `///` comment, the comments of the fields, their defaults and the limits in their types (`type Minutes = u32 where 1 <= self && self <= 60`) become the JSON Schema that agents read. Give every input `@std.Json(deny_unknown_fields)`, so a misspelt field is an error and not a surprise.
 - **Danger**: `@action.read` only looks, and may be asked again without thinking. No mark means that it changes something. `@action.dangerous` cannot be taken back or takes something away; it runs only once a person agreed.
 - **Who may run it**, next to the danger. `@action.private`: the answer holds something private, such as command lines, addresses or serial numbers. `@action.local`: only the window on this computer, because Windows asks on that screen or the person has to sit there. `@action.person`: window and phones, never an agent. Clients see these in the list and show them. See "Access".
-- **Errors** are `action.Error`: `reason` (what kind), `message` (what is wrong), `next` (what to do now), and `code`, a stable name by which an interface translates the message.
+- **Errors** are `action.Error`: `reason` (what kind), `message` (what is wrong), `next` (what to do now), `code`, a stable name by which an interface translates the message, and `confirm`, see "Access".
 - **Streams**: `out.send(item)` answers false once nobody wants more. A sampler is `while out.wait(std.time.seconds(1)) { out.send(sample()) }`, so nothing is measured while nobody looks. Whatever can take longer than a second should stream its progress.
 - **Background work** starts with the program and returns when there is nothing to do. `Host.start(egg.Actions.Api.timer())` starts it again, `Host.stop(..)` ends it.
 
-`@derive(action.Api)` writes the list (`egg.Actions.Api.app()`), the way in by name (`.run`, `.work`), and for clients one function per action that makes a typed call: `egg.Actions.Api.boil(Boil { minutes: 5 })`.
+- **Switched off and on.** A person can switch every mini app off in Settings. It then has no actions, no background work, no process and no place in the list. Most need to write nothing for this. One that has something running or planned adds two operations, which only the program calls:
+
+  ```blood
+  @action.off
+  fn off() -> Egg
+  @action.restore
+  fn restore(left: Egg) fails { action.Error }
+  ```
+
+  `off` ends and drops everything, and answers with one struct that says what it was. The program keeps that in memory while "Undo" is offered, writes it nowhere, and gives it to `restore` when the person takes the switching off back. Time has passed by then, so `restore` checks everything anew: an egg that got ready meanwhile does not cook again, the person is told. Switching on later, without Undo, calls neither. The order: calls in progress end, `off`, then background work ends; and back: `restore`, then background work starts, then calls come in.
+
+`@derive(action.Api)` writes for the program, under `egg.Actions.ByName`, the list (`.app`) and the way in by name (`.run`, `.work`, `.off`, `.restore`, and `.check`, which only tries the input). For clients it writes one function per action that makes a typed call: `egg.Actions.Api.boil(Boil { minutes: 5 })`.
 
 ## The engine
 
@@ -70,15 +84,17 @@ pub layer Live: egg.Actions needs { action.Host, std.sys.Clock, std.tasks.Tasks 
 }
 ```
 
-Several calls run at the same time, each on its own task: guard what they share with a `Mutex`, and hold it only for a moment.
+Several calls run at the same time, each on its own task: guard what they share with a `Mutex`.
+
+**News comes in the order of the changes.** Publish, show a status, start and stop work while you still hold the lock under which the change was made. None of these waits. After the lock, another change could overtake yours, and everybody would go on seeing the older one. Nothing slow belongs under a lock: no files, no network, no Windows.
 
 What an engine asks of the program (`action.Host`, `store.Store`, `std.Log`):
 
-- **News.** `pub const CHANGES: action.Topic<Egg> = action.Topic { name: "egg.changes" }`, and `egg.CHANGES.publish(egg)`. A client gets them through a stream action whose body is `out.follow(egg.CHANGES) { first }`: first what is true now, then every change. A client that is too slow is cut off and starts again from the present, so a slow phone never holds an engine up. News should be small: say that something changed, and let the client ask for it.
-- **Another mini app's news.** A topic with `keeps: true` holds on to its newest piece and gives it first to whoever comes later. Another engine follows it from its background work, `egg.CHANGES.each(stop) { egg => .. }`, and needs only the package `egg` for that. When the feature is off, the work returns and nothing is left running.
+- **News.** `pub const CHANGES: action.Topic<Egg> = action.Topic { name: "egg.changes" }`, and `egg.CHANGES.publish(egg)`. A client gets them through a stream action whose body is `out.follow(egg.CHANGES) { first }`: first what is true now, then every change. A client that is too slow is cut off: a call that only looks starts again from the present, and any other ends as `wire.lost`. So a slow phone never holds an engine up. News should be small: say that something changed, and let the client ask for it.
+- **Another mini app's news.** A topic with `keeps: true` holds on to its newest piece and gives it first to whoever comes later. Another engine follows it from its background work, `egg.CHANGES.each(stop) { egg => .. }`, and needs only the package `egg` for that. It is for what is true now, not for counting: a listener that is hundreds of pieces behind goes on with the newest. When the feature is off, the work returns and nothing is left running.
 - **Status and alarm.** `Host.show(Status { name: "egg.timer", text, mood, since, until, offers, alarm })` until `Host.clear("egg.timer")`. The program keeps every status, and all clients show them outside the mini app: sidebar, tray, phone, `ultimate status`. `offers` are buttons, each an action with its input: `egg.Actions.Api.cancel().offer(Words { en: "Stop", vi: "Dừng" })`. `until` is counted down by the client. `alarm: true` is for when only seconds are left to act.
-- **Notice.** `action.NOTICES.publish(Notice { app: "egg", text })`: a few words that show for a moment.
-- **Settings.** A struct whose fields all have defaults and limits, kept by `store.Kept<T>`: `get`, `set`, `change(patch)`, `watch(out)`. Two operations offer them:
+- **Notice.** `action.NOTICES.publish(Notice { app: "egg", text })`: a few words that show for a moment. Statuses and notices reach phones and agents without asking, so they hold nothing private: no titles, names or contents.
+- **Settings.** A struct whose fields all have defaults and limits, kept by `store.Kept<T>`. Two operations offer them:
 
   ```blood
   priv const SETTINGS: store.Kept<egg.Settings> = store.Kept { name: "egg.settings" }
@@ -87,7 +103,10 @@ What an engine asks of the program (`action.Host`, `store.Store`, `std.Log`):
   fn set(input: action.Patch<egg.Settings>) -> egg.Settings fails { action.Error } { SETTINGS.change(input)? }
   ```
 
+  The engine itself looks with `SETTINGS.get()` and changes with `SETTINGS.edit { mut s => s.volume = 10 }`, which reads, changes and saves as one step and fails when it cannot. Never save what came from `get`.
+
   A patch names only the fields to change. A stored field that no longer fits reads as its default, the others stay, and fields written by a newer version are kept for it.
+- **Other data.** `store.Store` keeps JSON under a name. A save says which `version` it saw, and is refused when the text is another by now. The version is made from the text itself, so this also holds after a restart and for a file that was edited by hand.
 - **Log.** Blood's own `std.Log`, with the mini app as target: `std.Log.log(.Warn, "egg", "the pot is dry", [.Int("minutes", 7)])`. All engines share one log. Never log what is private: titles, addresses, contents.
 
 ## The wire
@@ -108,6 +127,7 @@ program  {"type":"done","id":1,"output":{}}
 It is not JSON-RPC: that has no answer in pieces, so half of the messages would be our own inside a wrapper. MCP clients never see it; the MCP role translates.
 
 - **Lost connection.** `wire.Link` is the client's end, without socket or clock. Calls that only look are asked again by themselves. A change whose answer is lost ends with the code `wire.lost`: it may have been done, so nobody repeats it blindly. Changes made while there is no connection fail at once.
+- **Too long, or unreadable.** `Link.call` refuses a message over 32 MiB. When the program cannot read a message, it answers `refused` and closes the connection. All open calls of that client end with the code `wire.refused`, and nobody may send them again without a change: the next connection would go the same way.
 - **Other version.** `contract` is made from the list of all actions. When it differs, the phone page loads itself again, and a newer window or command line asks the older host to end and starts its own.
 
 ## Access
@@ -122,8 +142,8 @@ The program decides by **who calls**, and knows that from how the caller connect
 | `@action.person` | runs | runs | refused |
 | `@action.local` | runs | refused | refused |
 
-- **Asks here**: the first call does nothing. It answers `unconfirmed` with a sentence that says what would happen and a code for this action with exactly this input. After the person's tap the same call with the code runs.
-- **A person allows it elsewhere**: an agent would confirm to itself, so it gets no code. It is told at once that the person has been asked, and may ask again with the same input. The question stands as a status in the window, tray and phone: allow once, always allow this action, or no. Permissions for good are given per action and kind of caller, none exists from the start, and all are seen and taken back in one place.
+- **Asks here**: the first call does nothing. It answers `unconfirmed` with a sentence that says what would happen, and `error.confirm`: a code for this action with exactly this input. After the person's tap the same call with the code runs, once. For something private that only looks, the code stays good for the page that has it, so a stream goes on after a break without another tap. It is gone with the page and when the program ends.
+- **A person allows it elsewhere**: an agent would confirm to itself, so it gets no code. It is told at once that the person has been asked, and may ask again with the same input. Each permission that is not for good holds for one call. The question stands as a status in the window, tray and phone: allow once, always allow this action, or no. Permissions for good are given per action and kind of caller, none exists from the start, and all are seen and taken back in one place.
 - **How the caller is known**: the program starts the window itself and hands it a secret that is written nowhere. A phone has the key it got when it was paired. Command line and MCP read a key from a file in the user's folder.
 - **The limit**: all programs of the same Windows user can read each other's files and memory. So an agent that is out to cheat could take the window's secret, and it could as well turn the computer off without this program. These rules hold back mistakes and hasty agents. They are no wall against malware.
 - **Not dangerous**: turning the computer off in an hour, because everybody sees the countdown and can cancel it. Turning it off now is.
