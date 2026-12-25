@@ -1,0 +1,197 @@
+/// The few HTML tags that a note may use. All others show as text, and so do these without their closing tag.
+namespace markdown
+
+/// A tag in the text: `<name a="b">`, `<name/>` or `</name>`.
+pub struct HtmlTag {
+    /// In lower case.
+    priv name: str
+    priv is_closing: bool
+    priv attributes: Vec<HtmlAttribute>
+    /// Behind the `>`.
+    priv to: u64
+}
+
+priv struct HtmlAttribute { name: str, value: Vec<u16> }
+
+priv const MAX_ATTRIBUTES: u64 = 16
+/// Longer tags are no tags, so that a text full of `<` is read in one go.
+priv const MAX_TAG: u64 = 4000
+priv const MAX_TAG_NAME: u64 = 10
+
+/// The tag at `at`, where a `<` is.
+priv fn tag_at(text: [u16], at: u64, limit: u64) -> Option<HtmlTag> {
+    let end = std.num.min(limit, at + MAX_TAG)
+    let is_closing = unit_at(text, at + 1) == '/'
+    let from = if is_closing { at + 2 } else { at + 1 }
+    let next = from
+    while next < end && is_ascii_alnum(text[next]) { next += 1 }
+    if next == from || next - from > MAX_TAG_NAME || !is_ascii_letter(text[from]) { return .None }
+    let tag = HtmlTag { name: lower_name(text[from..next]), is_closing, attributes: [], to: 0 }
+    loop {
+        let before = next
+        next = skip_white(text, next, end)
+        if next >= end { return .None }
+        if text[next] == '/' && next + 1 < end && text[next + 1] == '>' && !is_closing { next += 1 }
+        if text[next] == '>' {
+            tag.to = next + 1
+            return .Some(tag)
+        }
+        if next == before || is_closing || tag.attributes.len() == MAX_ATTRIBUTES { return .None }
+        let .Some(attribute) = read_attribute(text, mut next, end) else { return .None }
+        tag.attributes.push(attribute)
+    }
+}
+
+priv fn lower_name(name: [u16]) -> str { js.to_utf8(js.to_lower_case(name)) }
+
+/// `name`, `name=value` or `name="value"` at `at`, which goes behind it.
+priv fn read_attribute(text: [u16], mut at: u64, end: u64) -> Option<HtmlAttribute> {
+    let from = at
+    while at < end && (is_ascii_alnum(text[at]) || text[at] == '-') { at += 1 }
+    if at == from { return .None }
+    let name = lower_name(text[from..at])
+    if at >= end || text[at] != '=' { return .Some(HtmlAttribute { name, value: [] }) }
+    at += 1
+    let start = at
+    if at < end && (text[at] == '"' || text[at] == '\'') {
+        let .Some(to) = js.index_of_unit(text[0..end], text[at], at + 1) else { return .None }
+        at = to + 1
+        return .Some(HtmlAttribute { name, value: resolved(text[start + 1..to]) })
+    }
+    while at < end && !js.is_space(text[at]) && text[at] != '>' && text[at] != '<' && text[at] != '"' { at += 1 }
+    .Some(HtmlAttribute { name, value: resolved(text[start..at]) })
+}
+
+pub fn HtmlTag.attribute(tag: HtmlTag, name: str) -> Option<Vec<u16>> {
+    for attribute in tag.attributes { if attribute.name == name { return .Some(attribute.value.clone()) } }
+    .None
+}
+
+/// The number in an attribute, such as a width in pixels.
+pub fn HtmlTag.number(tag: HtmlTag, name: str) -> Option<u32> {
+    let .Some(value) = tag.attribute(name) else { return .None }
+    if value.is_empty() || value.len() > 5 || value.any({ unit => !is_digit(unit) }) { return .None }
+    let number: u32 = 0
+    for unit in value { number = number * 10 + (unit - '0').to_u32() }
+    .Some(number)
+}
+
+/// The value of one rule in the tag's `style`, in lower case.
+pub fn HtmlTag.style(tag: HtmlTag, name: str) -> Option<str> {
+    let .Some(style) = tag.attribute("style") else { return .None }
+    for rule in js.split(style, ';') {
+        let .Some(colon) = js.index_of_unit(rule, ':') else { continue }
+        if lower_name(js.trim(rule[0..colon])) == name { return .Some(lower_name(js.trim(rule[colon + 1..rule.len()]))) }
+    }
+    .None
+}
+
+/// `<br>`, `<img src="">`, `<!-- words -->`, and tags around words such as `<kbd>` and `<span style="color: red">`.
+pub fn Inline.read_tag(mut s: Inline, text: [u16], definitions: Definitions, is_dry: bool) -> bool {
+    if unit_at(text, s.at + 1) == '!' { return s.read_comment(text, is_dry) }
+    let .Some(tag) = tag_at(text, s.at, s.end) else { return false }
+    if tag.is_closing { return false }
+    if tag.name == "br" {
+        if !is_dry { s.push_piece(.HardBreak, s.at, tag.to) }
+        s.at = tag.to
+        return true
+    }
+    if tag.name == "img" {
+        let .Some(image) = image_of(tag) else { return false }
+        if !is_dry { s.push_piece(.Image(image), s.at, tag.to) }
+        s.at = tag.to
+        return true
+    }
+    let .Some(mark) = mark_of(tag) else { return false }
+    if s.is_in_link && mark is .Link(_) { return false }
+    let .Some(closing) = s.closing_tag(text, definitions, tag) else { return false }
+    if !is_dry { s.read_marked(text, definitions, mark, s.at, tag.to, closing.0, closing.1) }
+    s.at = closing.1
+    true
+}
+
+priv fn image_of(tag: HtmlTag) -> Option<Image> {
+    let .Some(source) = tag.attribute("src") else { return .None }
+    let .Some(checked) = checked_target(source) else { return .None }
+    .Some(Image {
+        source: checked, title: tag.attribute("title") ?? [], alt: tag.attribute("alt") ?? [],
+        width: tag.number("width"), height: tag.number("height"),
+    })
+}
+
+priv fn mark_of(tag: HtmlTag) -> Option<Mark> {
+    match tag.name {
+        "kbd" => .Some(.Key)
+        "mark" => .Some(.Highlight)
+        "b" | "strong" => .Some(.Strong)
+        "i" | "em" => .Some(.Emphasis)
+        "s" | "del" => .Some(.Strike)
+        "code" => .Some(.Code)
+        "span" => {
+            let .Some(colour) = tag.style("color") else { return .None }
+            if is_colour(colour) { .Some(.Colour(colour)) } else { .None }
+        }
+        "a" => {
+            let .Some(target) = tag.attribute("href") else { return .None }
+            let .Some(href) = checked_target(target) else { return .None }
+            .Some(.Link(Link { href, title: tag.attribute("title") ?? [], is_address: false }))
+        }
+        _ => .None
+    }
+}
+
+/// A name, `#` with hex digits, or `rgb()` or `hsl()` with numbers.
+priv fn is_colour(value: str) -> bool {
+    let bytes: [u8] = value
+    let count = bytes.len()
+    if count == 0 || count > 40 { return false }
+    if bytes[0] == '#' {
+        return (count == 4 || count == 5 || count == 7 || count == 9) && !bytes[1..count].any({ byte => digit_of(byte.to_u16()).is_none() })
+    }
+    let open = std.bytes.find_byte_opt(bytes, '(') ?? count
+    if bytes[0..open].any({ byte => byte < 'a' || byte > 'z' }) { return false }
+    if open == count { return true }
+    let is_function = value.starts_with("rgb(") || value.starts_with("rgba(") || value.starts_with("hsl(") || value.starts_with("hsla(")
+    is_function && bytes[count - 1] == ')' && !bytes[open + 1..count - 1].any({ byte => !is_number_byte(byte) })
+}
+
+priv fn is_number_byte(byte: u8) -> bool {
+    is_digit(byte.to_u16()) || byte == ' ' || byte == ',' || byte == '.' || byte == '%' || byte == '/'
+}
+
+/// The first closing tag for `tag` outside of code and links: where it starts and ends.
+priv fn Inline.closing_tag(mut s: Inline, text: [u16], definitions: Definitions, tag: HtmlTag) -> Option<(u64, u64)> {
+    let last = s.last_closing(text, tag.name)
+    let before = s.at
+    let found: Option<(u64, u64)> = .None
+    s.at = tag.to
+    while s.at < s.end && s.at < last {
+        if text[s.at] == '<' && unit_at(text, s.at + 1) == '/' {
+            if tag_at(text, s.at, s.end) is .Some(other) {
+                if other.name == tag.name {
+                    found = .Some((s.at, other.to))
+                    break
+                }
+            }
+        }
+        s.skip_token(text, definitions)
+    }
+    s.at = before
+    found
+}
+
+/// Behind the last closing tag of this name in the whole text, or 0. Without it each opening tag would search to the end.
+priv fn Inline.last_closing(mut s: Inline, text: [u16], name: str) -> u64 {
+    for known in s.last_tags { if known.0 == name { return known.1 } }
+    let last: u64 = 0
+    let at = text.len()
+    while at > 0 && last == 0 {
+        at -= 1
+        if text[at] != '<' || unit_at(text, at + 1) != '/' { continue }
+        if tag_at(text, at, text.len()) is .Some(tag) {
+            if tag.name == name { last = tag.to }
+        }
+    }
+    s.last_tags.push((name.clone(), last))
+    last
+}

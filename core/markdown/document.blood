@@ -1,0 +1,128 @@
+namespace markdown
+
+/// A text read as Markdown. After an edit only the parts around it are read again.
+pub struct Document {
+    pub parts: Vec<Part>
+    priv definitions: Definitions
+}
+
+/// `Original` is what the old app read, and only the comparison with it uses that. `Full` has everything else too:
+/// callouts, footnotes, highlights, emoji by name, mathematics, properties and a few HTML tags.
+@derive(Copy, Eq, Show)
+priv enum Dialect { Full, Original }
+
+/// A block that is in no other block.
+@derive(Eq)
+pub struct Part {
+    /// Where its first line starts in the text, and which line that is.
+    pub from: u64
+    pub line: u64
+    pub block: Block
+    /// From its first line to the start of the first line that does not belong to it.
+    priv length: u64
+    /// How far the text had a say in it, counted from `from`; more than `length`, as lines behind can go on with a block.
+    priv reach: u64
+    priv lines: u64
+    priv definitions: Vec<Definition>
+    /// Whether it has text in `[]` that a definition could make a link.
+    priv asks: bool
+}
+
+/// Which parts are new after an edit.
+@derive(Eq, Show)
+pub struct Redrawn {
+    /// `removed` parts from `at` on were replaced by `added` new ones.
+    pub at: u64
+    pub removed: u64
+    pub added: u64
+    /// Other parts that changed, because a definition they use did. Places are those after the edit.
+    pub others: Vec<u64>
+}
+
+/// Reads all of `text`, whose lines end in `\n`.
+pub fn Document.new(text: [u16]) -> Document { read_as(.Full, text) }
+
+priv fn read_as(dialect: Dialect, text: [u16]) -> Document {
+    let doc = Document { parts: [], definitions: Definitions.new(dialect) }
+    let _ = doc.update(text, 0, 0, text.len())
+    doc
+}
+
+/// Follows an edit: `removed` units at `at` became `added` others, which makes `text`.
+pub fn Document.update(mut doc: Document, text: [u16], at: u64, removed: u64, added: u64) -> Redrawn {
+    let first = doc.parts.find_index({ part => part.from + part.reach > at }) ?? doc.parts.len()
+    let reading = Reading { from: 0, line: 0, old: first, parts: [], contents: [] }
+    if first > 0 {
+        let before = doc.parts[first - 1]
+        reading.from = before.from + before.length
+        reading.line = before.line + before.lines
+    }
+    let edit = Edit { at, removed, added }
+    let window = added + FIRST_WINDOW
+    while !reading.read_window(doc.definitions.dialect, doc.parts, text, edit, window) { window *= 4 }
+    let old = reading.old
+    let has_new_definitions = !same_definitions(doc.parts.view_of()[first..old], reading.parts)
+    let redrawn = Redrawn { at: first, removed: old - first, added: reading.parts.len(), others: [] }
+    if old < doc.parts.len() {
+        let old_line = doc.parts[old].line
+        for i in old..doc.parts.len() {
+            doc.parts[i].from = doc.parts[i].from + added - removed
+            doc.parts[i].line = doc.parts[i].line + reading.line - old_line
+        }
+    }
+    let contents = std.mem.take(mut reading.contents)
+    replace_parts(mut doc.parts, first, old, std.mem.take(mut reading.parts))
+    if has_new_definitions { doc.collect_definitions() }
+    for i in 0..contents.len() { doc.parts[first + i].read_texts(contents[i], doc.definitions) }
+    if has_new_definitions {
+        for i in 0..doc.parts.len() {
+            if !doc.parts[i].asks || (i >= first && i < first + redrawn.added) { continue }
+            doc.parts[i].read_again(text, doc.definitions)
+            redrawn.others.push(i)
+        }
+    }
+    redrawn
+}
+
+/// More than most blocks around an edit need. It grows when it was not enough.
+priv const FIRST_WINDOW: u64 = 4000
+
+@derive(Copy)
+priv struct Edit { at: u64, removed: u64, added: u64 }
+
+priv fn same_definitions(old: [Part], new: [Part]) -> bool {
+    let a: Vec<Definition> = []
+    let b: Vec<Definition> = []
+    for part in old { for definition in part.definitions { a.push(definition.clone()) } }
+    for part in new { for definition in part.definitions { b.push(definition.clone()) } }
+    a == b
+}
+
+priv fn Document.collect_definitions(mut doc: Document) {
+    doc.definitions = Definitions.new(doc.definitions.dialect)
+    for part in doc.parts {
+        for definition in part.definitions { doc.definitions.add(definition) }
+    }
+}
+
+/// Puts `new` in the place of `from..to`.
+priv fn replace_parts(mut parts: Vec<Part>, from: u64, to: u64, move new: Vec<Part>) {
+    if new.len() == to - from {
+        let at = from
+        for part in move new {
+            parts[at] = move part
+            at += 1
+        }
+        return
+    }
+    let all = Vec.with_capacity<Part>(parts.len() + new.len())
+    let fresh = new
+    let at: u64 = 0
+    for part in move std.mem.take(mut parts) {
+        if at == from { all.append_move(std.mem.take(mut fresh)) }
+        if at < from || at >= to { all.push(move part) }
+        at += 1
+    }
+    all.append_move(fresh)
+    parts = all
+}
