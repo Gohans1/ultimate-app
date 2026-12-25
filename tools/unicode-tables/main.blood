@@ -1,0 +1,117 @@
+/// Writes the tables of `core/js/unicode_data.blood`. Put `UnicodeData.txt` and `DerivedCoreProperties.txt` from
+/// `https://www.unicode.org/Public/<version>/ucd/` in a folder; the version is the one of `std.text.unicode_version()`,
+/// since `core/js` takes lower case letters from there. Then, at the root of the repository:
+/// `blood run tools/unicode-tables/main.blood -- <folder> core/js/unicode_data.blood`
+namespace unicode_tables
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2 {
+            std.sys.Stdio.write_out("two arguments: the folder of the Unicode files and the file to write\n")?
+            return
+        }
+        let characters = std.sys.Fs.read_text("${args[0]}/UnicodeData.txt")?
+        let properties = std.sys.Fs.read_text("${args[0]}/DerivedCoreProperties.txt")?
+        let version = std.text.unicode_version()
+        if !properties.starts_with("# DerivedCoreProperties-$version.txt") {
+            std.sys.Stdio.write_out("the files are not those of Unicode $version\n")?
+            return
+        }
+        std.sys.write_text(args[1], tables(version, characters, properties)?)?
+    }
+}
+
+priv fn tables(version: str, characters: str, properties: str) -> str fails { std.Malformed, std.Overflow } {
+    let is_mark = Vec.filled<bool>(0x110000, false)
+    let parts_of: Map<u64, Vec<u64>> = []
+    for line in characters.lines() {
+        let fields = line.split(";")
+        let c = std.num.parse_u64_radix(fields[0], 16)?
+        is_mark[c] = fields[2].starts_with("M")
+        // `<` starts the kind of a compatibility decomposition, which NFD leaves alone.
+        if fields[5].is_empty() || fields[5].starts_with("<") { continue }
+        let parts: Vec<u64> = []
+        for part in fields[5].split(" ") { parts.push(std.num.parse_u64_radix(part, 16)?) }
+        parts_of.insert(c, move parts)
+    }
+
+    let marks: Vec<u64> = []
+    let base_of: Vec<u64> = []
+    let base_at: Vec<u64> = [0]
+    let base_units: Vec<u64> = []
+    for c in 0..is_mark.len() {
+        if is_mark[c] { add_to_ranges(mut marks, c, c) }
+        if is_mark[c] || !parts_of.contains(c) { continue }
+        base_of.push(c)
+        push_base(mut base_units, c, parts_of, is_mark)
+        base_at.push(base_units.len())
+    }
+
+    let out = "/// Unicode $version, written by `tools/unicode-tables`; do not edit by hand. License: `licenses/unicode.txt`.\n"
+    out.push("/// A range table lists where membership starts and stops, in turn.\nnamespace js\n")
+    push_table(mut out, "`\\p{M}`.", "MARKS", "u32", marks)
+    out.push("\n/// Code points whose canonical decomposition, without marks, is something else. Hangul syllables are left out.")
+    push_table(mut out, "The one at index `i` turns into `BASE_UNITS[BASE_AT[i]..BASE_AT[i + 1]]`.", "BASE_OF", "u32", base_of)
+    push_table(mut out, "", "BASE_AT", "u16", base_at)
+    push_table(mut out, "", "BASE_UNITS", "u16", base_units)
+    push_table(mut out, "`\\p{Cased}`.", "CASED", "u32", property_ranges(properties, "Cased")?)
+    push_table(mut out, "`\\p{Case_Ignorable}`.", "CASE_IGNORABLE", "u32", property_ranges(properties, "Case_Ignorable")?)
+    out
+}
+
+/// The canonical decomposition of `c`, in UTF-16 and without marks.
+priv fn push_base(mut out: Vec<u64>, c: u64, parts_of: Map<u64, Vec<u64>>, is_mark: Vec<bool>) {
+    if parts_of.get_view(c) is .Some(parts) {
+        for i in 0..parts.len() { push_base(mut out, parts[i], parts_of, is_mark) }
+    } else if is_mark[c] {
+        return
+    } else if c < 0x10000 {
+        out.push(c)
+    } else {
+        out.push(0xD800 + ((c - 0x10000) >> 10))
+        out.push(0xDC00 + ((c - 0x10000) & 0x3FF))
+    }
+}
+
+/// Lines such as `0041..005A    ; Cased # L&  [26] LATIN CAPITAL LETTER A..LATIN CAPITAL LETTER Z`.
+priv fn property_ranges(properties: str, name: str) -> Vec<u64> fails { std.Malformed, std.Overflow } {
+    let ranges: Vec<u64> = []
+    for line in properties.lines() {
+        let fields = line.split("#")[0].split(";")
+        if fields.len() != 2 || fields[1].trim() != name { continue }
+        let ends = fields[0].trim().split("..")
+        let first = std.num.parse_u64_radix(ends[0], 16)?
+        add_to_ranges(mut ranges, first, std.num.parse_u64_radix(ends[ends.len() - 1], 16)?)
+    }
+    ranges
+}
+
+/// The files count up, so a range can only touch the one before it.
+priv fn add_to_ranges(mut ranges: Vec<u64>, first: u64, last: u64) {
+    if !ranges.is_empty() && ranges[ranges.len() - 1] == first {
+        let stop = ranges.len() - 1
+        ranges[stop] = last + 1
+    } else {
+        ranges.push(first)
+        ranges.push(last + 1)
+    }
+}
+
+priv fn push_table(mut out: str, about: str, name: str, unit: str, items: Vec<u64>) {
+    out.push("\n")
+    if !about.is_empty() { out.push("/// $about\n") }
+    out.push("priv const $name: [$unit; ${items.len()}] = [\n")
+    let line: str = "   "
+    for item in items {
+        let text: str = " 0x"
+        std.text.push_hex_u64_upper(mut text, item, 1)
+        text.push(",")
+        if line.len() + text.len() > 118 {
+            out.push("$line\n")
+            line = "   "
+        }
+        line.push(text)
+    }
+    out.push("$line\n]\n")
+}

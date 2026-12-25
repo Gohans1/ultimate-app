@@ -1,0 +1,287 @@
+/// Addresses as `mdurl` 2.1.0 reads them for markdown-it, with `punycode.js` for names with other letters than a to z.
+namespace markdown
+
+priv struct Url {
+    /// With its `:`.
+    protocol: Vec<u16>
+    has_slashes: bool
+    auth: Vec<u16>
+    host: Vec<u16>
+    port: Vec<u16>
+    /// The path, what follows `?` and what follows `#`, with those signs.
+    rest: Vec<u16>
+}
+
+/// The address to go to, encoded, or `.None` if a note may not lead there: nothing that runs code or opens a file.
+priv fn checked_target(target: [u16]) -> Option<str> {
+    let url = Url.parse(target)
+    if url.may_have_other_letters() { url.host = ascii_host(url.host) }
+    let out = std.bytes.Bytes.with_capacity(target.len() + 8)
+    push_encoded(mut out, url.protocol)
+    if url.has_slashes { out.push_bytes(b"//") }
+    push_encoded(mut out, url.auth)
+    if !url.auth.is_empty() { out.push_byte('@') }
+    let has_brackets = js.index_of_unit(url.host, ':').is_some()
+    if has_brackets { out.push_byte('[') }
+    push_encoded(mut out, url.host)
+    if has_brackets { out.push_byte(']') }
+    if !url.port.is_empty() { out.push_byte(':') }
+    push_encoded(mut out, url.port)
+    push_encoded(mut out, url.rest)
+    // Only ASCII was written.
+    let href = out.to_str() ?? ""
+    if is_safe(std.text.ascii_lower_str(href)) { .Some(href) } else { .None }
+}
+
+/// `target` is in lower case.
+priv fn is_safe(target: str) -> bool {
+    if target.starts_with("data:") {
+        return target.starts_with("data:image/gif;") || target.starts_with("data:image/png;")
+            || target.starts_with("data:image/jpeg;") || target.starts_with("data:image/webp;")
+    }
+    !target.starts_with("javascript:") && !target.starts_with("vbscript:") && !target.starts_with("file:")
+}
+
+/// An address as a reader wants to see it.
+priv fn shown_address(address: [u16]) -> Vec<u16> {
+    let url = Url.parse(address)
+    if url.may_have_other_letters() { url.host = readable_host(url.host) }
+    let out: Vec<u16> = []
+    js.push(mut out, url.protocol)
+    if url.has_slashes { js.push_str(mut out, "//") }
+    js.push(mut out, url.auth)
+    if !url.auth.is_empty() { out.push('@') }
+    let has_brackets = js.index_of_unit(url.host, ':').is_some()
+    if has_brackets { out.push('[') }
+    js.push(mut out, url.host)
+    if has_brackets { out.push(']') }
+    if !url.port.is_empty() { out.push(':') }
+    js.push(mut out, url.port)
+    js.push(mut out, url.rest)
+    without_escapes(out)
+}
+
+priv fn Url.may_have_other_letters(url: Url) -> bool {
+    url.protocol.is_empty() || js.is(url.protocol, "http:") || js.is(url.protocol, "https:") || js.is(url.protocol, "mailto:")
+}
+
+priv fn Url.parse(address: [u16]) -> Url {
+    let url = Url { protocol: [], has_slashes: false, auth: [], host: [], port: [], rest: [] }
+    let rest = js.trim(address)
+    let end: u64 = 0
+    while end < rest.len() && (is_ascii_alnum(rest[end]) || rest[end] == '.' || rest[end] == '+' || rest[end] == '-') { end += 1 }
+    if end > 0 && unit_at(rest, end) == ':' {
+        url.protocol = rest[0..end + 1].to_vec()
+        rest = rest[end + 1..rest.len()]
+    }
+    url.has_slashes = js.starts_with(rest, js.units("//"))
+    if url.has_slashes { rest = rest[2..rest.len()] }
+    if url.has_slashes || (!url.protocol.is_empty() && !needs_slashes(url.protocol)) {
+        let path = first_of(rest, "/?#") ?? rest.len()
+        if js.last_index_of(rest, js.units("@"), path) is .Some(at) {
+            url.auth = rest[0..at].to_vec()
+            rest = rest[at + 1..rest.len()]
+        }
+        let to = first_of(rest, "%/?;#'{}|\\^`<>\" \r\n\t") ?? rest.len()
+        if to > 0 && rest[to - 1] == ':' { to -= 1 }
+        url.take_host(rest[0..to])
+        rest = rest[to..rest.len()]
+    }
+    js.push(mut url.rest, rest)
+    url
+}
+
+priv const MAX_HOST: u64 = 255
+priv const MAX_HOST_PART: u64 = 63
+
+/// Takes apart `name:port`. What cannot be a name goes into `rest`.
+priv fn Url.take_host(mut url: Url, host: [u16]) {
+    let name = host
+    let digits = host.len()
+    while digits > 0 && is_digit(host[digits - 1]) { digits -= 1 }
+    if digits > 0 && host[digits - 1] == ':' {
+        url.port = host[digits..host.len()].to_vec()
+        name = host[0..digits - 1]
+    }
+    let is_ipv6 = name.len() > 1 && name[0] == '[' && name[name.len() - 1] == ']'
+    if is_ipv6 {
+        if name.len() <= MAX_HOST { url.host = name[1..name.len() - 1].to_vec() }
+        return
+    }
+    let end = name.len()
+    let from: u64 = 0
+    while from < name.len() {
+        let to = js.index_of_unit(name, '.', from) ?? name.len()
+        let part = name[from..to]
+        if part.len() > MAX_HOST_PART || part.any({ unit => unit < 128 && !is_host_unit(unit) }) {
+            end = from
+            while end < to && end - from < MAX_HOST_PART && is_host_unit(name[end]) { end += 1 }
+            break
+        }
+        from = to + 1
+    }
+    if end <= MAX_HOST { url.host = name[0..end].to_vec() }
+    js.push(mut url.rest, name[end..name.len()])
+}
+
+priv fn is_host_unit(unit: u16) -> bool { is_ascii_alnum(unit) || unit == '+' || unit == '-' || unit == '_' }
+
+/// The dots of a name, which can also be those of East Asian writing.
+priv fn host_parts(host: [u16]) -> Vec<Vec<u16>> {
+    let parts: Vec<Vec<u16>> = []
+    let from: u64 = 0
+    for i in 0..host.len() {
+        if host[i] == '.' || host[i] == 0x3002 || host[i] == 0xFF0E || host[i] == 0xFF61 {
+            parts.push(host[from..i].to_vec())
+            from = i + 1
+        }
+    }
+    parts.push(host[from..host.len()].to_vec())
+    parts
+}
+
+/// `bücher.example` as `xn--bcher-kva.example`.
+priv fn ascii_host(host: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let parts = host_parts(host)
+    for i in 0..parts.len() {
+        let part = parts[i].view_of()
+        if i > 0 { out.push('.') }
+        if part.any({ unit => unit >= 128 }) {
+            let written = std.url.punycode_encode(js.to_utf8(part)) catch { std.Malformed { .. } => return host.to_vec() }
+            js.push_str(mut out, "xn--")
+            js.push_str(mut out, written)
+        } else {
+            js.push(mut out, part)
+        }
+    }
+    out
+}
+
+/// `xn--bcher-kva.example` as `bücher.example`.
+priv fn readable_host(host: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let parts = host_parts(host)
+    for i in 0..parts.len() {
+        let part = parts[i].view_of()
+        if i > 0 { out.push('.') }
+        if js.starts_with(part, js.units("xn--")) {
+            let written = js.to_utf8(js.to_lower_case(part[4..part.len()]))
+            let read = std.url.punycode_decode(written) catch { std.Malformed { .. } => return host.to_vec() }
+            js.push_str(mut out, read)
+        } else {
+            js.push(mut out, part)
+        }
+    }
+    out
+}
+
+/// Writes `text` with everything escaped that has no place in an address. Escapes that are there already stay.
+priv fn push_encoded(mut out: std.bytes.Bytes, text: [u16]) {
+    let utf8 = js.to_utf8(text)
+    let bytes: [u8] = utf8
+    for i in 0..bytes.len() {
+        let byte = bytes[i]
+        let is_escape = byte == '%' && i + 2 < bytes.len() && digit_of(bytes[i + 1].to_u16()).is_some() && digit_of(bytes[i + 2].to_u16()).is_some()
+        if is_escape || stays_in_address(byte) {
+            out.push_byte(byte)
+        } else {
+            out.push_byte('%')
+            out.push_byte(HEX[(byte >> 4).to_u64()])
+            out.push_byte(HEX[(byte & 15).to_u64()])
+        }
+    }
+}
+
+priv const HEX: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F']
+
+priv fn stays_in_address(byte: u8) -> bool {
+    match byte {
+        ';' | '/' | '?' | ':' | '@' | '&' | '=' | '+' | '$' | ',' | '-' | '_' | '.' | '!' | '~' | '*' | '\'' | '(' | ')' | '#' => true
+        _ => is_ascii_alnum(byte.to_u16())
+    }
+}
+
+/// Shows the characters behind `%C3%A4` and the like. Signs that mean something in an address stay escaped.
+priv fn without_escapes(address: [u16]) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(address.len())
+    let escaped: Vec<u8> = []
+    let at: u64 = 0
+    while at < address.len() {
+        escaped.clear()
+        while unit_at(address, at) == '%' {
+            let .Some(high) = digit_of(unit_at(address, at + 1)) else { break }
+            let .Some(low) = digit_of(unit_at(address, at + 2)) else { break }
+            escaped.push((high * 16 + low).to_u8())
+            at += 3
+        }
+        push_decoded(mut out, escaped)
+        if at < address.len() {
+            // What stopped the run is no escape, unless the run was empty.
+            out.push(address[at])
+            at += 1
+        }
+    }
+    out
+}
+
+/// Reads UTF-8 with one U+FFFD for each byte of a character that may not be.
+priv fn push_decoded(mut out: Vec<u16>, bytes: [u8]) {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let first = bytes[at].to_u32()
+        if first < 128 {
+            if is_address_sign(bytes[at]) {
+                out.push('%')
+                out.push(HEX[(first >> 4).to_u64()].to_u16())
+                out.push(HEX[(first & 15).to_u64()].to_u16())
+            } else {
+                out.push(first.to_u16())
+            }
+            at += 1
+            continue
+        }
+        let len: u64 = if first >= 0xC0 && first < 0xE0 { 2 } else if first >= 0xE0 && first < 0xF0 { 3 } else if first >= 0xF0 && first < 0xF8 { 4 } else { 1 }
+        let c: u32 = if len == 2 { first & 0x1F } else if len == 3 { first & 0x0F } else { first & 0x07 }
+        let is_whole = len > 1 && at + len <= bytes.len()
+        if is_whole {
+            for byte in bytes[at + 1..at + len] {
+                if byte & 0xC0 != 0x80 { is_whole = false }
+                c = c << 6 | (byte & 0x3F).to_u32()
+            }
+        }
+        if !is_whole {
+            out.push(0xFFFD)
+            at += 1
+            continue
+        }
+        let least: u32 = if len == 2 { 0x80 } else if len == 3 { 0x800 } else { 0x10000 }
+        if c < least || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF) {
+            for _ in 0..len { out.push(0xFFFD) }
+        } else {
+            push_code_point(mut out, c)
+        }
+        at += len
+    }
+}
+
+/// Protocols that name a host only behind `//`.
+priv fn needs_slashes(protocol: [u16]) -> bool {
+    js.is(protocol, "http:") || js.is(protocol, "https:") || js.is(protocol, "ftp:") || js.is(protocol, "gopher:") || js.is(protocol, "file:")
+}
+
+priv fn first_of(text: [u16], signs: str) -> Option<u64> {
+    let wanted: [u8] = signs
+    for i in 0..text.len() {
+        if wanted.any({ sign => sign.to_u16() == text[i] }) { return .Some(i) }
+    }
+    .None
+}
+
+/// Signs that stand between the parts of an address.
+priv fn is_address_sign(byte: u8) -> bool {
+    match byte {
+        ';' | '/' | '?' | ':' | '@' | '&' | '=' | '+' | '$' | ',' | '#' | '%' => true
+        _ => false
+    }
+}

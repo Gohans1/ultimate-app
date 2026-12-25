@@ -1,0 +1,148 @@
+namespace notes.rules
+
+priv const MAX_REMOVED: u64 = 200
+
+/// A part of this device's state as it was when the PC last had it.
+@derive(Copy, Eq)
+pub enum Agreed<T> {
+    Was(T)
+    /// It is this device's own by now, whatever it says.
+    Changed
+}
+
+/// This device's copy and the PC's as of the last time they agreed.
+@derive(Eq)
+pub struct Synced {
+    pub marks: Vec<Mark>
+    pub reviewed: Agreed<Option<Vec<u16>>>
+    pub review_confirmed: Agreed<bool>
+    pub steps: Agreed<Option<SavedSteps>>
+    pub remote: NoteState
+}
+
+/// `local` and `remote` agree now.
+pub fn Synced.new(local: NoteState, move remote: NoteState) -> Synced {
+    Synced {
+        marks: local.marks.clone()
+        reviewed: .Was(local.reviewed.clone())
+        review_confirmed: .Was(local.review_confirmed)
+        steps: .Was(local.steps.clone())
+        remote
+    }
+}
+
+/// What both have together. Marks merge one by one. The review and the undo steps belong to one version of the text and
+/// cannot be mixed: this device's only win when nothing changed on the PC, and never while its text is in conflict.
+pub fn merge_state(synced: Option<Synced>, local: NoteState, remote: Option<NoteState>, in_conflict: bool) -> NoteState {
+    let .Some(there) = remote else { return local.clone() }
+    let .Some(last) = synced else {
+        let merged = merge_marks([], local, there)
+        merged.reviewed = there.reviewed.clone()
+        merged.review_confirmed = there.review_confirmed
+        merged.steps = there.steps.clone()
+        return merged
+    }
+    let merged = merge_marks(last.marks, local, there)
+    let mine = !in_conflict && last.reviewed != Agreed.Was(local.reviewed.clone()) && there.reviewed == last.remote.reviewed
+    merged.reviewed = if mine { local.reviewed.clone() } else { there.reviewed.clone() }
+    mine = !in_conflict && last.review_confirmed != Agreed.Was(local.review_confirmed)
+        && there.review_confirmed == last.remote.review_confirmed
+    merged.review_confirmed = if mine { local.review_confirmed } else { there.review_confirmed }
+    mine = !in_conflict && last.steps != Agreed.Was(local.steps.clone()) && there.steps == last.remote.steps
+    merged.steps = if mine { local.steps.clone() } else { there.steps.clone() }
+    merged
+}
+
+/// The marks of both, less those either has removed since `last`.
+priv fn merge_marks(last: Vec<Mark>, local: NoteState, remote: NoteState) -> NoteState {
+    let known = keys_of(last)
+    let here = keys_of(local.marks)
+    let there = keys_of(remote.marks)
+    // A mark can also go by falling together with another one. That is not remembered, only marks someone removed are.
+    let removed: Vec<Vec<u16>> = []
+    for key in remote.removed_marks { if !removed.contains(key) { removed.push(key.clone()) } }
+    for key in local.removed_marks { if !removed.contains(key) { removed.push(key.clone()) } }
+    if removed.len() > MAX_REMOVED { removed.drop_front(removed.len() - MAX_REMOVED) }
+
+    let marks: Vec<Mark> = []
+    for i in 0..there.len() {
+        let key = there[i]
+        if removed.contains(key) || (known.contains(key) && !here.contains(key)) { continue }
+        marks.push(if last_place(here, key) is .Some(at) { local.marks[at].clone() } else { remote.marks[i].clone() })
+    }
+    for i in 0..here.len() {
+        let key = here[i]
+        if !known.contains(key) && !there.contains(key) && !removed.contains(key) { marks.push(local.marks[i].clone()) }
+    }
+    NoteState { marks, removed_marks: removed, reviewed: .None, review_confirmed: false, steps: .None }
+}
+
+priv fn keys_of(marks: Vec<Mark>) -> Vec<Vec<u16>> { marks.map { mark => mark.key() } }
+
+priv fn last_place(keys: Vec<Vec<u16>>, key: Vec<u16>) -> Option<u64> {
+    let at = keys.len()
+    while at > 0 {
+        at -= 1
+        if keys[at] == key { return .Some(at) }
+    }
+    .None
+}
+
+/// State the PC has not got yet, kept on the device until it has.
+@derive(Eq)
+pub struct Pending { pub synced: Option<Synced>, pub mine: NoteState }
+
+pub fn Pending.to_json(pending: Pending) -> js.Json {
+    js.Json.object([
+        ("synced", if pending.synced is .Some(synced) { synced_to_json(synced) } else { .Null }),
+        ("mine", pending.mine.to_json()),
+    ])
+}
+
+/// `.None` for a damaged one, which counts as nothing pending.
+pub fn Pending.from_json(value: js.Json) -> Option<Pending> {
+    let .Some(stored) = value.get("mine") else { return .None }
+    let .Some(mine) = read_mine(stored) else { return .None }
+    let synced: Option<Synced> = .None
+    if value.get("synced") is .Some(last) { synced = read_synced(last) }
+    .Some(Pending { synced, mine })
+}
+
+priv fn synced_to_json(synced: Synced) -> js.Json {
+    let local: Vec<(str, js.Json)> = []
+    local.push(("marks", marks_to_json(synced.marks)))
+    // A part that is not there counts as changed.
+    if synced.reviewed is .Was(reviewed) { local.push(("reviewed", text_to_json(reviewed))) }
+    if synced.review_confirmed is .Was(confirmed) { local.push(("reviewConfirmed", .Bool(confirmed))) }
+    if synced.steps is .Was(steps) { local.push(("history", steps_to_json(steps))) }
+    js.Json.object([
+        ("local", js.Json.object(move local)),
+        ("remote", synced.remote.to_json()),
+    ])
+}
+
+priv fn read_synced(value: js.Json) -> Option<Synced> {
+    let .Some(local) = value.get("local") else { return .None }
+    let .Some(stored) = value.get("remote") else { return .None }
+    let .Some(remote) = NoteState.from_json(stored) else { return .None }
+    let .Some(marks) = read_marks(local.get("marks")) else { return .None }
+    let reviewed = Agreed.Changed<Option<Vec<u16>>>
+    if local.get("reviewed") is .Some(text) { reviewed = .Was(read_text(.Some(text))) }
+    let review_confirmed = Agreed.Changed<bool>
+    if local.get("reviewConfirmed") is .Some(flag) { review_confirmed = .Was(read_flag(.Some(flag))) }
+    let steps = Agreed.Changed<Option<SavedSteps>>
+    if local.get("history") is .Some(history) { steps = .Was(read_steps(.Some(history))) }
+    .Some(Synced { marks, reviewed, review_confirmed, steps, remote })
+}
+
+/// Like a stored state, but one without steps is good too.
+priv fn read_mine(value: js.Json) -> Option<NoteState> {
+    let .Some(marks) = read_marks(value.get("marks")) else { return .None }
+    .Some(NoteState {
+        marks
+        removed_marks: read_keys(value.get("removedMarks"))
+        reviewed: read_text(value.get("reviewed"))
+        review_confirmed: read_flag(value.get("reviewConfirmed"))
+        steps: read_steps(value.get("history"))
+    })
+}

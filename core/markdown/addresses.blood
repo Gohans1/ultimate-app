@@ -1,0 +1,315 @@
+/// Finds bare addresses in text, as linkify-it 6.1.0 does for the old app: `http://`, `https://`, `ftp://`, `//` and
+/// `mailto:` in front, or `name@example.com` alone. `example.com` alone is no address.
+namespace markdown
+
+@derive(Copy, Eq)
+priv enum Scheme { Web, Slashes, Mail }
+
+@derive(Copy)
+priv struct Address {
+    from: u64
+    to: u64
+    /// A mail address without `mailto:`.
+    is_bare: bool
+}
+
+/// The start of a possible address: `http:` and the like at `from..to`.
+@derive(Copy)
+priv struct Prefix { scheme: Scheme, from: u64, to: u64 }
+
+/// The addresses in `text`, in order and without overlaps.
+priv fn addresses_in(text: [u16]) -> Vec<Address> {
+    let found: Vec<Address> = []
+    let mails = MailSearch { from: 0, next: .None, is_done: false }
+    let prefixes = PrefixSearch { from: 0, next: .None, is_done: false }
+    let at: u64 = 0
+    loop {
+        mails.go_to(text, at)
+        let best = mails.next
+        loop {
+            prefixes.go_to(text, at)
+            let .Some(prefix) = prefixes.next else { break }
+            if best is .Some(mail) {
+                if prefix.from > mail.from { break }
+            }
+            prefixes.next = .None
+            if address_end(text, prefix) is .Some(to) {
+                if best is .Some(mail) {
+                    if mail.from == prefix.from && mail.to > to { break }
+                }
+                best = .Some(Address { from: prefix.from, to, is_bare: false })
+                break
+            }
+        }
+        let .Some(address) = best else { return found }
+        if address.is_bare { mails.next = .None }
+        found.push(address)
+        at = address.to
+    }
+}
+
+/// Looks for mail addresses by their `@`.
+@derive(Copy)
+priv struct MailSearch {
+    from: u64
+    next: Option<Address>
+    is_done: bool
+}
+
+/// Makes `next` the first mail address from `at` on.
+priv fn MailSearch.go_to(mut search: MailSearch, text: [u16], at: u64) {
+    while !search.is_done {
+        if search.next is .Some(mail) {
+            if mail.from >= at { return }
+        }
+        search.next = .None
+        search.from = std.num.max(search.from, at.saturating_sub(1))
+        let .Some(sign) = js.index_of_unit(text, '@', search.from) else {
+            search.is_done = true
+            return
+        }
+        search.from = sign + 1
+        let .Some(to) = mail_host_end(text, sign + 1, text.len(), false) else { continue }
+        search.from = to
+        if mail_name_start(text, sign) is .Some(from) { search.next = .Some(Address { from, to, is_bare: true }) }
+    }
+}
+
+/// Looks for schemes behind a character that separates words, or at the start.
+@derive(Copy)
+priv struct PrefixSearch {
+    from: u64
+    next: Option<Prefix>
+    is_done: bool
+}
+
+/// Makes `next` the first scheme from `at` on.
+priv fn PrefixSearch.go_to(mut search: PrefixSearch, text: [u16], at: u64) {
+    while !search.is_done {
+        if search.next is .Some(prefix) {
+            if prefix.from >= at { return }
+        }
+        search.from = std.num.max(search.from, at.saturating_sub(1))
+        search.next = prefix_from(text, search.from)
+        if search.next is .Some(prefix) { search.from = prefix.to } else { search.is_done = true }
+    }
+}
+
+/// The first scheme whose separating character is at `from` or behind.
+priv fn prefix_from(text: [u16], from: u64) -> Option<Prefix> {
+    for end in from..text.len() {
+        if text[end] != ':' && text[end] != '/' { continue }
+        let .Some(prefix) = scheme_before(text, end + 1) else { continue }
+        if prefix.from == 0 && from == 0 { return .Some(prefix) }
+        if prefix.from == 0 || text[prefix.from - 1] == '_' { continue }
+        let before = character_before(text, prefix.from)
+        let start = prefix.from - if before < 0x10000 { 1 } else { 2 }
+        if start >= from && separates(before) { return .Some(prefix) }
+    }
+    .None
+}
+
+/// The scheme that ends at `to`.
+priv fn scheme_before(text: [u16], to: u64) -> Option<Prefix> {
+    if to >= 2 && text[to - 1] == '/' && text[to - 2] == '/' { return .Some(Prefix { scheme: .Slashes, from: to - 2, to }) }
+    for name in ["http:", "https:", "ftp:", "mailto:"] {
+        if !js.ends_with_any_case(text[0..to], name) { continue }
+        let from = to - name.len()
+        if from > 0 && is_ascii_letter(text[from - 1]) { continue }
+        return .Some(Prefix { scheme: if name == "mailto:" { Scheme.Mail } else { Scheme.Web }, from, to })
+    }
+    .None
+}
+
+/// Where the address behind `prefix` ends, if it is one.
+priv fn address_end(text: [u16], prefix: Prefix) -> Option<u64> {
+    let end = std.num.min(prefix.to + MAX_ADDRESS, text.len())
+    match prefix.scheme {
+        .Web => {
+            if unit_at(text, prefix.to) != '/' || unit_at(text, prefix.to + 1) != '/' { return .None }
+            web_end(text, prefix.to + 2, end, false)
+        }
+        .Slashes => {
+            let is_part_of_other = prefix.from > 0 && (text[prefix.from - 1] == ':' || text[prefix.from - 1] == '/')
+            if is_part_of_other { .None } else { web_end(text, prefix.to, end, true) }
+        }
+        .Mail => {
+            let at = prefix.to
+            while at < end && (is_mail_unit(text[at]) || text[at] == '.') { at += 1 }
+            if at >= end || text[at] != '@' || !is_mail_name(text[prefix.to..at]) { return .None }
+            mail_host_end(text, at + 1, end, true)
+        }
+    }
+}
+
+/// An address is not read further than this behind its scheme.
+priv const MAX_ADDRESS: u64 = 10_000
+
+/// The end of `host:port/path` at `from`. Without a scheme it has to look like a name with a domain.
+priv fn web_end(text: [u16], from: u64, end: u64, is_bare: bool) -> Option<u64> {
+    let host: Option<u64> = .None
+    if unit_at(text, from) == '[' {
+        host = ipv6_end(text, from + 1, end)
+    } else {
+        if is_bare && js.ends_with_any_case(text[0..std.num.min(from + 9, end)], "localhost") && from + 9 <= end {
+            if port_end(text, from + 9, end) is .Some(port) { return .Some(path_end(text, port, end)) }
+        }
+        host = if is_bare { host_end(text, from, end, 2, 11, true) } else { host_end(text, from, end, 1, 11, false) }
+    }
+    let .Some(to) = host else { return .None }
+    let .Some(port) = port_end(text, to, end) else { return .None }
+    .Some(path_end(text, port, end))
+}
+
+/// The end of the host of a mail address. `has_scheme` allows a host without a domain.
+priv fn mail_host_end(text: [u16], from: u64, end: u64, has_scheme: bool) -> Option<u64> {
+    let host: Option<u64> = .None
+    if unit_at(text, from) == '[' {
+        if from + 6 <= end && js.ends_with_any_case(text[0..from + 6], "[ipv6:") { host = ipv6_end(text, from + 6, end) }
+    } else {
+        host = if has_scheme { host_end(text, from, end, 1, 5, false) } else { host_end(text, from, end, 2, 5, true) }
+    }
+    let .Some(to) = host else { return .None }
+    if ends_host(text, to, end) { .Some(to) } else { .None }
+}
+
+/// The end of names with dots between, `least` to `most` of them. The last one can be a `domain`, which has no `-`.
+priv fn host_end(text: [u16], from: u64, end: u64, least: u64, most: u64, is_domain_last: bool) -> Option<u64> {
+    let at = from
+    let count: u64 = 0
+    loop {
+        let start = at
+        let characters: u64 = 0
+        let has_dash = false
+        while at < end {
+            if text[at] == '-' {
+                has_dash = true
+                at += 1
+            } else {
+                let c = code_point_at(text[0..end], at)
+                if separates(c) { break }
+                at += if c < 0x10000 { 1 } else { 2 }
+            }
+            characters += 1
+        }
+        count += 1
+        let is_last = at + 1 >= end || text[at] != '.' || separates(code_point_at(text[0..end], at + 1))
+        let name = text[start..at]
+        if !is_punycode(name) {
+            if characters == 0 || characters > MAX_HOST_PART || name[0] == '-' || name[name.len() - 1] == '-' { return .None }
+            if is_last && is_domain_last && has_dash { return .None }
+        }
+        if is_last { return if count >= least { Option.Some(at) } else { .None } }
+        if count == most { return .None }
+        at += 1
+    }
+}
+
+/// `xn--` with 1 to 59 letters, digits and dashes.
+priv fn is_punycode(name: [u16]) -> bool {
+    name.len() > 4 && name.len() <= MAX_HOST_PART && js.ends_with_any_case(name[0..4], "xn--") && !name.any({ unit => !is_ascii_alnum(unit) && unit != '-' })
+}
+
+/// Whether a host or port may end at `at`.
+priv fn ends_host(text: [u16], at: u64, end: u64) -> bool {
+    if at >= end { return true }
+    let unit = text[at]
+    if unit == '-' || unit == '_' || !separates(code_point_at(text[0..end], at)) { return false }
+    if at + 1 >= end { return true }
+    let next = text[at + 1]
+    if unit == ':' { return !is_digit(next) }
+    if unit != '.' { return true }
+    next != '-' && next != '<' && next != '>' && next != 0xFF5C && separates(code_point_at(text[0..end], at + 1))
+}
+
+/// Behind the port at `from`, or `from` without one.
+priv fn port_end(text: [u16], from: u64, end: u64) -> Option<u64> {
+    let to = from
+    if from + 1 < end && text[from] == ':' && is_digit(text[from + 1]) {
+        to = from + 1
+        let port: u32 = 0
+        while to < end && is_digit(text[to]) {
+            if to - from > 5 { return .None }
+            port = port * 10 + (text[to] - '0').to_u32()
+            to += 1
+        }
+        if to - from == 6 && (port > 65535 || text[from + 1] == '0') { return .None }
+    }
+    if ends_host(text, to, end) { .Some(to) } else { .None }
+}
+
+/// The start of the name before the `@` at `at`.
+priv fn mail_name_start(text: [u16], at: u64) -> Option<u64> {
+    let first = at.saturating_sub(MAX_MAIL_NAME + 1)
+    let from = at
+    while from > first && (is_mail_unit(text[from - 1]) || text[from - 1] == '.') { from -= 1 }
+    if !is_mail_name(text[from..at]) { return .None }
+    if from > first {
+        let before = text[from - 1]
+        let is_apart = before == '<' || before == '>' || before == 0xFF5C || before == '"' || before == '(' || is_space_or_control(before)
+        if !is_apart { return .None }
+    }
+    .Some(from)
+}
+
+priv const MAX_MAIL_NAME: u64 = 64
+
+/// Units of a mail name, with single dots between them.
+priv fn is_mail_name(name: [u16]) -> bool {
+    if name.is_empty() || name.len() > MAX_MAIL_NAME || name[0] == '.' || name[name.len() - 1] == '.' { return false }
+    for i in 1..name.len() {
+        if name[i] == '.' && name[i - 1] == '.' { return false }
+    }
+    true
+}
+
+/// Behind the `]` of the IPv6 address that starts at `from`.
+priv fn ipv6_end(text: [u16], from: u64, end: u64) -> Option<u64> {
+    let .Some(to) = js.index_of_unit(text[0..end], ']', from) else { return .None }
+    if is_ipv6(text[from..to]) { .Some(to + 1) } else { .None }
+}
+
+/// Eight groups of up to four hex digits, of which `::` can stand for one or more. The last two can be an IPv4 address.
+priv fn is_ipv6(address: [u16]) -> bool {
+    if address.len() < 2 || address.len() > 45 { return false }
+    let groups: u64 = 0
+    let has_gap = false
+    let at: u64 = 0
+    if address[0] == ':' {
+        if address[1] != ':' { return false }
+        has_gap = true
+        at = 2
+    }
+    while at < address.len() {
+        let to = js.index_of_unit(address, ':', at) ?? address.len()
+        let group = address[at..to]
+        if to == address.len() && js.index_of_unit(group, '.').is_some() {
+            if !is_ipv4(group) { return false }
+            groups += 2
+        } else {
+            if group.is_empty() || group.len() > 4 || group.any({ unit => digit_of(unit).is_none() }) { return false }
+            groups += 1
+        }
+        if to == address.len() { break }
+        at = to + 1
+        if at == address.len() { return false }
+        if address[at] == ':' {
+            if has_gap { return false }
+            has_gap = true
+            at += 1
+        }
+    }
+    if has_gap { groups <= 7 } else { groups == 8 }
+}
+
+priv fn is_ipv4(address: [u16]) -> bool {
+    let parts = js.split(address, '.')
+    if parts.len() != 4 { return false }
+    for part in parts {
+        if part.is_empty() || part.len() > 3 || (part.len() > 1 && part[0] == '0') || part.any({ unit => !is_digit(unit) }) { return false }
+        let value: u32 = 0
+        for unit in part { value = value * 10 + (unit - '0').to_u32() }
+        if value > 255 { return false }
+    }
+    true
+}

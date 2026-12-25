@@ -1,0 +1,180 @@
+namespace markdown
+
+/// Reads blocks line by line. The rules are those of markdown-it 15.0.3, and so are their order and names of old.
+pub struct Blocks {
+    priv dialect: Dialect
+    priv lines: Vec<Line>
+    /// How many lines count at the moment; a quote ends them where it ends.
+    priv count: u64
+    priv line: u64
+    /// Columns that belong to the list items around.
+    priv indent: i64
+    /// The same for the list around the innermost one, -1 outside lists.
+    priv list_indent: i64
+    priv is_tight: bool
+    /// The blocks around the current line; finished ones move into the one before. The first is the part itself.
+    priv open: Vec<Block>
+    /// The texts of the finished blocks that have one, in order.
+    priv contents: Vec<Content>
+    priv definitions: Vec<Definition>
+    /// How many lines had a say in what was read.
+    priv seen: u64
+    /// Where the part starts that places are counted from.
+    priv base: u64
+    priv base_line: u64
+    /// See `details_ends`.
+    priv details: Vec<u64>
+    /// Before these lines there is nothing that ends mathematics or a comment.
+    priv no_math_before: u64
+    priv no_comment_before: u64
+}
+
+/// Deeper blocks are left out.
+priv const MAX_DEPTH: u64 = 100
+
+/// What is going on when a line comes that could start something else.
+@derive(Copy, Eq)
+priv enum Going { Paragraph, Definition, Quote, List }
+
+pub fn Blocks.new(text: [u16], dialect: Dialect) -> Blocks {
+    let lines = lines_of(text)
+    let count = lines.len() - 1
+    let details = if dialect == .Full { details_ends(text, lines) } else { [] }
+    Blocks {
+        dialect, lines, count, line: 0, indent: 0, list_indent: -1, is_tight: false, open: [], contents: [], definitions: [],
+        seen: 0, base: 0, base_line: 0, details, no_math_before: 0, no_comment_before: 0,
+    }
+}
+
+pub fn Blocks.look(mut b: Blocks, line: u64) { b.seen = std.num.max(b.seen, line + 1) }
+
+pub fn Blocks.is_blank(mut b: Blocks, line: u64) -> bool {
+    b.look(line)
+    let l = b.lines[line]
+    l.from + l.lead >= l.to
+}
+
+pub fn Blocks.skip_blank(mut b: Blocks, from: u64) -> u64 {
+    let line = from
+    while line < b.count && b.is_blank(line) { line += 1 }
+    line
+}
+
+/// Where the line's own signs start.
+pub fn Blocks.start_of(b: Blocks, line: u64) -> u64 { b.lines[line].from + b.lines[line].lead }
+
+/// Four columns further in than the blocks around: a line of code, if it is not part of something else.
+pub fn Blocks.is_deep(b: Blocks, line: u64) -> bool { b.lines[line].indent - b.indent >= 4 }
+
+/// Starts a block that others go into, until `close`.
+pub fn Blocks.enter(mut b: Blocks, move kind: BlockKind, line: u64, from: u64) {
+    b.open.push(Block { from: b.place(from), first_line: (line - b.base_line).to_u32(), ..Block.new(kind) })
+}
+
+pub fn Block.new(move kind: BlockKind) -> Block {
+    Block { kind, from: 0, to: 0, first_line: 0, end_line: 0, blocks: [], pieces: [] }
+}
+
+pub fn Blocks.place(b: Blocks, at: u64) -> u32 { (at - b.base).to_u32() }
+
+/// Keeps the text of the block that is added next.
+pub fn Blocks.keep(mut b: Blocks, move content: Content) {
+    let kept = content
+    kept.place -= b.base
+    for run in mut kept.runs { run.source -= b.base }
+    b.contents.push(kept)
+}
+
+/// Ends the innermost open block before `end_line`, at `to`.
+pub fn Blocks.close(mut b: Blocks, end_line: u64, to: u64) {
+    let block = b.open.try_pop() ?? return
+    block.end_line = (end_line - b.base_line).to_u32()
+    block.to = b.place(to)
+    let outer = b.open.len() - 1
+    b.open[outer].blocks.push(block)
+}
+
+/// The end of the last line before `end_line` that is not blank.
+pub fn Blocks.end_of(mut b: Blocks, first: u64, end_line: u64) -> u64 {
+    let line = end_line - 1
+    while line > first && b.is_blank(line) { line -= 1 }
+    b.lines[line].to
+}
+
+/// A block without others inside, over `line..end_line`.
+pub fn Blocks.add(mut b: Blocks, move kind: BlockKind, line: u64, end_line: u64) {
+    b.enter(move kind, line, b.start_of(line))
+    b.close(end_line, b.lines[end_line - 1].to)
+    b.line = end_line
+}
+
+/// Reads the blocks of `start..end` into the innermost open one.
+pub fn Blocks.read_inside(mut b: Blocks, text: [u16], start: u64, end: u64) {
+    let line = start
+    let has_blank = false
+    while line < end {
+        line = b.skip_blank(line)
+        b.line = line
+        b.look(line)
+        if line >= end || b.lines[line].indent < b.indent { break }
+        if b.open.len() > MAX_DEPTH {
+            b.line = end
+            break
+        }
+        b.read_one(text, line, end)
+        b.is_tight = !has_blank
+        if b.is_blank(b.line - 1) { has_blank = true }
+        line = b.line
+        if line < end && b.is_blank(line) {
+            has_blank = true
+            line += 1
+            b.line = line
+        }
+    }
+}
+
+/// Reads the block that starts at `line`, which is not blank, and leaves `b.line` behind it.
+pub fn Blocks.read_one(mut b: Blocks, text: [u16], line: u64, end: u64) {
+    b.look(line)
+    let done = b.read_added(text, line, end) || b.read_table(text, line, end) || b.read_indented_code(text, line, end) || b.read_fence(text, line, end)
+        || b.read_quote(text, line, end) || b.read_rule(text, line) || b.read_list(text, line, end)
+        || b.read_definition(text, line) || b.read_heading(text, line)
+    if !done { b.read_paragraph(text, line, end) }
+}
+
+/// Whether `line` starts a block that ends what is `going` without a blank line between.
+pub fn Blocks.ends(mut b: Blocks, text: [u16], line: u64, end: u64, going: Going) -> bool {
+    b.look(line)
+    if b.is_deep(line) { return false }
+    if going == .Paragraph || going == .Definition {
+        if b.table_aligns(text, line, end) is .Some(_) || b.starts_added(text, line, end) { return true }
+    }
+    if fence_at(text, b.start_of(line), b.lines[line].to).is_some() { return true }
+    if unit_at(text, b.start_of(line)) == '>' || is_rule(text, b.start_of(line), b.lines[line].to) { return true }
+    if going == .List { return false }
+    b.starts_list(text, line, going) || heading_level(text, b.start_of(line), b.lines[line].to) > 0
+}
+
+/// Lines `start..end` without `indent` columns at the front of each, and with the last line break if `keeps_last`.
+pub fn Blocks.content_of(b: Blocks, text: [u16], start: u64, end: u64, indent: i64, keeps_last: bool) -> Content {
+    let content = Content.new(if start < end { b.lines[start].from } else { b.lines[start - 1].to })
+    for i in start..end {
+        let line = b.lines[i]
+        let last = if i + 1 < end || keeps_last { std.num.min(line.to + 1, text.len()) } else { line.to }
+        let at = line.from
+        let columns: i64 = 0
+        while at < last && columns < indent {
+            if text[at] == '\t' {
+                columns += 4 - (columns + line.column) % 4
+            } else if text[at] == ' ' || at - line.from < line.lead {
+                columns += 1
+            } else {
+                break
+            }
+            at += 1
+        }
+        if columns > indent { content.add_rest_of_tab(at - 1, (columns - indent).to_u64()) }
+        content.add(text, at, last)
+    }
+    content
+}

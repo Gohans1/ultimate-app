@@ -1,0 +1,136 @@
+namespace edits
+
+priv const MERGE_WINDOW_MS: i64 = 1000
+priv const MAX_MERGED_EDIT: u64 = 32
+priv const MAX_STEPS: u64 = 100
+priv const MAX_CHARS: u64 = 200_000
+
+/// One press of Undo.
+@derive(Eq)
+pub struct Step {
+    pub edit: Edit
+    /// Nothing typed afterwards may join it.
+    pub block: bool
+    pub origin: Origin
+}
+
+pub struct History {
+    pub text: Vec<u16>
+    pub done: Vec<Step>
+    pub undone: Vec<Step>
+    /// When the last change came, in ms; 0 after an undo, a redo or a load, so typing starts a new step.
+    pub at: i64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Origin {
+    /// The user's own typing: a burst of it becomes one step.
+    Typed
+    /// Someone else's text. Always a step of its own.
+    Outside
+    /// A whole text that the user chose again, such as the one before all changes. Also a step of its own.
+    PutBack
+}
+
+/// What an undo or redo asks the editor to do: put `text` at `start..end`, and the caret behind it.
+@derive(Eq)
+pub struct Change {
+    pub start: u64
+    pub end: u64
+    pub text: Vec<u16>
+    pub caret: u64
+    /// Where the step came from.
+    pub origin: Origin
+}
+
+pub fn History.new(text: [u16]) -> History { History { text: text.to_vec(), done: [], undone: [] } }
+
+/// Takes in that the text now is `next`, at `now` in ms.
+pub fn History.record(mut history: History, next: [u16], now: i64, origin: Origin) {
+    if history.text.view_of() == next { return }
+    let edit = Edit.between(history.text, next)
+    let joined: Option<Edit> = .None
+    if origin == .Typed && now.saturating_sub(history.at) < MERGE_WINDOW_MS && !history.done.is_empty() {
+        joined = join_steps(history.done[history.done.len() - 1], edit)
+    }
+    if joined is .Some(whole) {
+        history.done.truncate(history.done.len() - 1)
+        history.done.push(Step { edit: whole.clone(), block: false, origin })
+    } else {
+        let block = origin != .Typed || is_block(edit)
+        history.done.push(Step { edit, block, origin })
+    }
+    history.text.clear()
+    js.push(mut history.text, next)
+    history.undone.clear()
+    history.at = now
+    drop_oldest(mut history.done)
+}
+
+/// `.None` when there is no step to undo.
+pub fn History.undo(mut history: History) -> Option<Change> {
+    let .Some(step) = history.done.try_pop() else { return .None }
+    let change = make_change(history.text, step, step.edit.inserted.len(), step.edit.removed)
+    history.undone.push(step)
+    apply(mut history, change)
+    .Some(change)
+}
+
+pub fn History.redo(mut history: History) -> Option<Change> {
+    let .Some(step) = history.undone.try_pop() else { return .None }
+    let change = make_change(history.text, step, step.edit.removed.len(), step.edit.inserted)
+    history.done.push(step)
+    apply(mut history, change)
+    .Some(change)
+}
+
+/// Stored steps are only as good as the file they came from, so places are kept inside the text.
+priv fn make_change(text: [u16], step: Step, gone: u64, put: [u16]) -> Change {
+    let start = std.num.min(step.edit.start, text.len())
+    Change {
+        start
+        end: std.num.min(start + gone, text.len())
+        text: put.to_vec()
+        caret: start + put.len()
+        origin: step.origin
+    }
+}
+
+priv fn apply(mut history: History, change: Change) {
+    history.text = replace_range(history.text, change.start, change.end, change.text)
+    history.at = 0
+}
+
+priv fn is_block(edit: Edit) -> bool {
+    edit.removed.len() > MAX_MERGED_EDIT || edit.inserted.len() > MAX_MERGED_EDIT || edit.removed.contains('\n')
+        || edit.inserted.contains('\n')
+}
+
+/// `last` and the `edit` after it as one, when they belong to one burst of typing.
+priv fn join_steps(last: Step, edit: Edit) -> Option<Edit> {
+    if last.block || is_block(edit) { return .None }
+    let before = last.edit
+    if edit.start >= before.start && edit.start - before.start + edit.removed.len() <= before.inserted.len() {
+        let offset = edit.start - before.start
+        let inserted = replace_range(before.inserted, offset, offset + edit.removed.len(), edit.inserted)
+        return .Some(Edit { start: before.start, removed: before.removed.clone(), inserted })
+    }
+    if edit.inserted.is_empty() && before.inserted.is_empty() && edit.start + edit.removed.len() == before.start {
+        let removed = edit.removed.clone()
+        js.push(mut removed, before.removed)
+        return .Some(Edit { start: edit.start, removed, inserted: [] })
+    }
+    .None
+}
+
+/// One step always stays, however big it is.
+priv fn drop_oldest(mut steps: Vec<Step>) {
+    let gone = steps.len().saturating_sub(MAX_STEPS)
+    let chars: u64 = 0
+    for i in gone..steps.len() { chars += steps[i].edit.removed.len() + steps[i].edit.inserted.len() }
+    while steps.len() - gone > 1 && chars > MAX_CHARS {
+        chars -= steps[gone].edit.removed.len() + steps[gone].edit.inserted.len()
+        gone += 1
+    }
+    if gone > 0 { steps.drop_front(gone) }
+}

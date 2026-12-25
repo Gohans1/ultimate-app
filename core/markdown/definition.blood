@@ -1,0 +1,159 @@
+namespace markdown
+
+/// What `[label]: target "title"` says; the first one of a label counts.
+@derive(Eq)
+priv struct Definition {
+    /// See `label_key`.
+    key: Vec<u16>
+    href: str
+    title: Vec<u16>
+    /// `[^label]: words`, which has no target.
+    is_footnote: bool
+}
+
+priv const MAX_LABEL: u64 = 999
+
+/// Labels are the same if they differ only in letter case and white space.
+priv fn label_key(label: [u16]) -> Vec<u16> {
+    let spaced: Vec<u16> = []
+    for unit in js.trim(label) {
+        if !js.is_space(unit) {
+            spaced.push(unit)
+        } else if spaced[spaced.len() - 1] != ' ' {
+            spaced.push(' ')
+        }
+    }
+    let small = js.to_lower_case(spaced)
+    let key = Vec.with_capacity<u16>(small.len())
+    let at: u64 = 0
+    while at < small.len() {
+        let c = code_point_at(small, at)
+        push_capital(mut key, c)
+        at += if c < 0x10000 { 1 } else { 2 }
+    }
+    key
+}
+
+pub fn Blocks.read_definition(mut b: Blocks, text: [u16], line: u64) -> bool {
+    if b.is_deep(line) || unit_at(text, b.start_of(line)) != '[' { return false }
+    let s = Scan { at: b.start_of(line) + 1, line, to: b.behind(text, line) }
+    let .Some(label) = b.scan_label(text, mut s) else { return false }
+    b.scan_space(text, mut s)
+    let .Some(target) = target_at(text, s.at, s.to) else { return false }
+    let href = checked_target(target.text)
+    if href is .None { return false }
+    s.at = target.to
+    let behind_target = s
+    b.scan_space(text, mut s)
+    let title = if s.at == behind_target.at { Option.None<Vec<u16>> } else { b.scan_title(text, mut s) }
+    if title is .None { s = behind_target }
+    s.at = skip_blank_units(text, s.at)
+    if !s.is_done(text) && title is .Some(words) {
+        if words.is_empty() { return false }
+        // What looked like a title is the start of a paragraph.
+        title = .None
+        s = behind_target
+        s.at = skip_blank_units(text, s.at)
+    }
+    if !s.is_done(text) { return false }
+    let key = label_key(label)
+    if key.is_empty() { return false }
+    b.definitions.push(Definition { key, href: href ?? "", title: title ?? [], is_footnote: false })
+    b.add(.Definition, line, s.line + 1)
+    true
+}
+
+/// A place in a definition, which can go over several lines.
+@derive(Copy)
+priv struct Scan {
+    at: u64
+    line: u64
+    /// Behind the line's break.
+    to: u64
+}
+
+priv fn Scan.is_done(s: Scan, text: [u16]) -> bool { s.at >= s.to || text[s.at] == '\n' }
+
+priv fn Blocks.behind(b: Blocks, text: [u16], line: u64) -> u64 { std.num.min(b.lines[line].to + 1, text.len()) }
+
+/// Goes on in the next line, if that belongs to the same paragraph.
+priv fn Blocks.next_line(mut b: Blocks, text: [u16], mut s: Scan) -> bool {
+    let line = s.line + 1
+    b.look(line)
+    if line >= b.count || b.is_blank(line) { return false }
+    if !b.is_deep(line) && b.lines[line].indent >= 0 && b.ends(text, line, b.count, .Definition) { return false }
+    s = Scan { at: b.start_of(line), line, to: b.behind(text, line) }
+    true
+}
+
+/// Goes over spaces and line breaks.
+priv fn Blocks.scan_space(mut b: Blocks, text: [u16], mut s: Scan) {
+    while s.at < s.to {
+        if is_blank_unit(text[s.at]) {
+            s.at += 1
+        } else if text[s.at] != '\n' || !b.next_line(text, mut s) {
+            break
+        }
+    }
+}
+
+/// The label up to `]:`, and leaves `s` behind that.
+priv fn Blocks.scan_label(mut b: Blocks, text: [u16], mut s: Scan) -> Option<Vec<u16>> {
+    let label: Vec<u16> = []
+    let from = s.at
+    while s.at < s.to {
+        if label.len() + s.at - from > MAX_LABEL * 2 { return .None }
+        let unit = text[s.at]
+        if unit == '[' { return .None }
+        if unit == ']' {
+            if unit_at(text, s.at + 1) != ':' { return .None }
+            js.push(mut label, text[from..s.at])
+            if label.len() > MAX_LABEL && count_code_points(label) > MAX_LABEL { return .None }
+            s.at += 2
+            return .Some(label)
+        }
+        if unit == '\\' {
+            s.at += 1
+            unit = unit_at(text, s.at)
+        }
+        if unit == '\n' && s.at < s.to {
+            js.push(mut label, text[from..s.to])
+            if !b.next_line(text, mut s) { return .None }
+            from = s.at
+            continue
+        }
+        s.at += 1
+    }
+    .None
+}
+
+priv fn count_code_points(text: [u16]) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        at += if code_point_at(text, at) < 0x10000 { 1 } else { 2 }
+        count += 1
+    }
+    count
+}
+
+/// The title at `s`, resolved, and leaves `s` behind it.
+priv fn Blocks.scan_title(mut b: Blocks, text: [u16], mut s: Scan) -> Option<Vec<u16>> {
+    let .Some(end_sign) = title_end_sign(text, s.at, s.to) else { return .None }
+    s.at += 1
+    let title: Vec<u16> = []
+    loop {
+        match title_to(text, s.at, s.to, end_sign) {
+            .Ends(to) => {
+                js.push(mut title, resolved(text[s.at..to]))
+                s.at = to + 1
+                return .Some(title)
+            }
+            .Broken => return .None
+            .GoesOn => {
+                js.push(mut title, resolved(text[std.num.min(s.at, s.to)..s.to]))
+                if !b.next_line(text, mut s) { return .None }
+            }
+        }
+    }
+}

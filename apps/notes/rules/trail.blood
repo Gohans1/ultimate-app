@@ -1,0 +1,205 @@
+namespace notes.rules
+
+/// A folder that is open: a list with, at most, one row leading on to the next column or to the open file.
+@derive(Eq)
+pub struct Column {
+    /// Also what tells columns apart.
+    pub href: str
+    pub depth: u64
+    /// Empty for home, which has no folder's name.
+    pub title: str
+    /// `.None` for home.
+    pub root: Option<str>
+    /// The folders below the root.
+    pub parts: Vec<str>
+    pub active_href: Option<str>
+    pub active_label: Option<str>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Trail.Kind { Home, Folder, Note, Raw }
+
+/// The file open to the right of the columns.
+@derive(Eq)
+pub struct OpenFile {
+    pub is_note: bool
+    pub depth: u64
+    pub href: str
+    pub title: str
+    pub root: str
+    pub parts: Vec<str>
+}
+
+/// Everything open, from home to the folder or file of the address.
+@derive(Eq)
+pub struct Trail {
+    pub kind: Trail.Kind
+    /// Home first; never empty.
+    pub columns: Vec<Column>
+    pub file: Option<OpenFile>
+}
+
+/// The trail of an address. `query` is what follows it, such as `?raw` for a file that is no note.
+pub fn Trail.new(path: str, query: str = "") -> Trail {
+    let names = split_href(path)
+    let home = Column { href: "/", depth: 0, title: "", root: .None, parts: [], active_href: .None, active_label: .None }
+    if names.is_empty() { return Trail { kind: .Home, columns: [home], file: .None } }
+
+    let root = names[0].clone()
+    let folders = names.slice(1, names.len())
+    let file: Option<OpenFile> = .None
+    let kind = Trail.Kind.Folder
+    if !folders.is_empty() {
+        let is_raw = asks_for_raw(query)
+        let name = folders[folders.len() - 1].clone()
+        if is_raw || is_note(name) {
+            kind = if is_raw { .Raw } else { .Note }
+            let href = make_href(root, folders)
+            if is_raw { href.push("?raw") }
+            file = .Some(OpenFile {
+                is_note: !is_raw
+                depth: folders.len() + 1
+                href
+                title: name
+                root: root.clone()
+                parts: folders.clone()
+            })
+            folders.truncate(folders.len() - 1)
+        }
+    }
+
+    let columns: Vec<Column> = [home]
+    for i in 0..=folders.len() {
+        let parts = folders.slice(0, i)
+        let title = if i == 0 { root.clone() } else { folders[i - 1].clone() }
+        let href = make_href(root, parts)
+        columns[i].active_href = .Some(href.clone())
+        columns[i].active_label = .Some(title.clone())
+        columns.push(Column {
+            href
+            depth: i + 1
+            title
+            root: .Some(root.clone())
+            parts
+            active_href: .None
+            active_label: .None
+        })
+    }
+    if file is .Some(open) {
+        let last = columns.len() - 1
+        columns[last].active_href = .Some(open.href.clone())
+        columns[last].active_label = .Some(open.title.clone())
+    }
+    Trail { kind, columns, file }
+}
+
+/// The folder whose list is open, or home.
+pub fn Trail.last(trail: Trail) -> view Column { trail.columns[trail.columns.len() - 1] }
+
+/// Where a tap on the row `row_href` in the column `column_href` leads: the row that is open already closes.
+pub fn Trail.resolve_tap(trail: Trail, column_href: str, row_href: str) -> str {
+    for column in trail.columns {
+        if column.href == column_href && column.active_href == Option.Some(row_href.clone()) { return column.href.clone() }
+    }
+    row_href.clone()
+}
+
+@derive(Copy, Eq, Show)
+pub enum Transition.Kind { None, CloseRight, OpenRight }
+
+@derive(Copy, Eq, Show)
+pub struct Transition {
+    pub kind: Transition.Kind
+    pub kept_columns: u64
+    pub closes_file: bool
+}
+
+/// How the screen moves from one trail to the next.
+pub fn Transition.between(old: Trail, new: Trail) -> Transition {
+    let kept: u64 = 0
+    while kept < old.columns.len() && kept < new.columns.len() && old.columns[kept].href == new.columns[kept].href {
+        kept += 1
+    }
+    if kept == old.columns.len() && kept == new.columns.len() && old.file == new.file {
+        return Transition { kind: .None, kept_columns: kept, closes_file: false }
+    }
+    let closes_file = old.file.is_some() && new.file.is_none()
+    let is_inside = new.file.is_none() && kept == new.columns.len()
+    let kind = if is_inside && (kept < old.columns.len() || closes_file) { Transition.Kind.CloseRight } else { Transition.Kind.OpenRight }
+    Transition { kind, kept_columns: kept, closes_file }
+}
+
+/// What was open last to the right of each column, so a swipe can open it again.
+pub struct RecentTabs { priv tabs: Vec<Tab> }
+
+priv struct Tab { column: str, href: str }
+
+pub fn RecentTabs.new() -> RecentTabs { RecentTabs { tabs: [] } }
+
+pub fn RecentTabs.get(recent: RecentTabs, column_href: str) -> Option<str> {
+    for tab in recent.tabs {
+        if tab.column == column_href { return .Some(tab.href.clone()) }
+    }
+    .None
+}
+
+pub fn RecentTabs.set(mut recent: RecentTabs, column_href: str, href: str) {
+    for tab in mut recent.tabs {
+        if tab.column == column_href {
+            tab.href = href.clone()
+            return
+        }
+    }
+    recent.tabs.push(Tab { column: column_href.clone(), href: href.clone() })
+}
+
+/// Takes in what is open now. A file opened straight from home on a small screen belongs to home, not to its folders.
+pub fn RecentTabs.remember(mut recent: RecentTabs, trail: Trail, from_home: bool) {
+    if from_home && trail.file is .Some(file) {
+        recent.set("/", file.href)
+        return
+    }
+    for column in trail.columns {
+        if column.active_href is .Some(href) { recent.set(column.href, href) }
+    }
+}
+
+/// A note was renamed.
+pub fn RecentTabs.rename(mut recent: RecentTabs, old: str, new: str) {
+    for tab in mut recent.tabs {
+        if tab.href == old { tab.href = new.clone() }
+    }
+}
+
+@derive(Eq)
+pub struct SwipeTargets {
+    /// A swipe to the right goes back to it.
+    pub back: Option<str>
+    /// A swipe to the left opens it again.
+    pub forward: Option<str>
+}
+
+/// Where swipes lead. `file_back` is where the open note's own back button leads, if it has one.
+pub fn RecentTabs.targets(recent: RecentTabs, trail: Trail, file_back: Option<str> = .None) -> SwipeTargets {
+    let last = trail.last()
+    if trail.file.is_some() {
+        let back = if file_back is .Some(href) { href.clone() } else { last.href.clone() }
+        return SwipeTargets { back: .Some(back), forward: .None }
+    }
+    let count = trail.columns.len()
+    SwipeTargets {
+        back: if count > 1 { .Some(trail.columns[count - 2].href.clone()) } else { .None }
+        forward: recent.get(last.href)
+    }
+}
+
+/// `new URLSearchParams(query).has("raw")`.
+priv fn asks_for_raw(query: str) -> bool {
+    let start: u64 = if query.starts_with("?") { 1 } else { 0 }
+    let fields = query[start..query.len()].clone()
+    for field in fields.split("&") {
+        let name = field[0..field.find("=") ?? field.len()].clone()
+        if decode_part(name) == "raw" { return true }
+    }
+    false
+}

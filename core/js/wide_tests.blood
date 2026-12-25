@@ -1,0 +1,145 @@
+/// The loops that take 16 units at a time against loops that take one, over texts of 0 to 50 units with something to
+/// find at every place.
+namespace js
+
+priv fn plain_index_of(text: [u16], needle: [u16], from: u64) -> Option<u64> {
+    let at = std.num.min(from, text.len())
+    while at + needle.len() <= text.len() {
+        if starts_with(text[at..text.len()], needle) { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn plain_last_index_of(text: [u16], needle: [u16], from: u64) -> Option<u64> {
+    let last: Option<u64> = .None
+    for at in 0..=text.len() { if at <= from && starts_with(text[at..text.len()], needle) { last = .Some(at) } }
+    last
+}
+
+priv fn plain_quoted(text: [u16]) -> Vec<u16> {
+    let out = units("\"")
+    for i in 0..text.len() {
+        let unit = text[i]
+        let has_low = i + 1 < text.len() && std.utf16.is_low_surrogate(text[i + 1])
+        let has_high = i > 0 && std.utf16.is_high_surrogate(text[i - 1])
+        if unit == '"' || unit == '\\' {
+            out.push('\\')
+            out.push(unit)
+        } else if unit == '\n' {
+            push_str(mut out, "\\n")
+        } else if unit == 1 {
+            push_str(mut out, "\\u0001")
+        } else if std.utf16.is_high_surrogate(unit) && !has_low {
+            push_str(mut out, "\\ud83e")
+        } else if std.utf16.is_low_surrogate(unit) && !has_high {
+            push_str(mut out, "\\udd81")
+        } else { out.push(unit) }
+    }
+    out.push('"')
+    out
+}
+
+/// `len` units, each one of `letters`.
+priv fn random_text(mut random: u64, letters: [u16], len: u64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for _ in 0..len { out.push(letters[below(mut random, letters.len())]) }
+    out
+}
+
+priv fn below(mut random: u64, limit: u64) -> u64 {
+    random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+    (random >> 33) % limit
+}
+
+test "find anything anywhere" {
+    let random: u64 = 1
+    for round in 0..6000 {
+        let letters: Vec<u16> = if round % 2 == 0 { ['a', 'b'] } else { ['a', 'a', 'a', 'a', 'b', 0xD83E] }
+        let text = random_text(mut random, letters, below(mut random, 51))
+        let start = below(mut random, text.len() + 1)
+        let needle = text[start..start + below(mut random, text.len() - start + 1)].to_vec()
+        if round % 5 == 0 { needle = random_text(mut random, letters, below(mut random, 6)) }
+        let from = below(mut random, 60)
+        assert index_of(text, needle, from) == plain_index_of(text, needle, from)
+        assert last_index_of(text, needle, from) == plain_last_index_of(text, needle, from)
+        assert index_of_unit(text, 'b', from) == plain_index_of(text, ['b'], from)
+        assert includes(text, needle) == plain_index_of(text, needle, 0).is_some()
+    }
+}
+
+test "split at every place" {
+    let random: u64 = 2
+    for _ in 0..3000 {
+        let text = random_text(mut random, ['a', 'b', 'c', '\n'], below(mut random, 51))
+        let parts: Vec<Vec<u16>> = [[]]
+        for unit in text {
+            let last = parts.len() - 1
+            if unit == '\n' { parts.push([]) } else { parts[last].push(unit) }
+        }
+        let got = split(text, '\n')
+        assert got.len() == parts.len()
+        for i in 0..got.len() { assert got[i] == parts[i] }
+        assert join(got, ['\n']) == text
+    }
+}
+
+test "line endings at every place" {
+    let random: u64 = 3
+    for _ in 0..3000 {
+        let text = random_text(mut random, ['a', 'b', 'c', 'd', '\r', '\n'], below(mut random, 51))
+        let wanted: Vec<u16> = []
+        for i in 0..text.len() {
+            if text[i] == '\r' {
+                wanted.push('\n')
+            } else if text[i] != '\n' || i == 0 || text[i - 1] != '\r' { wanted.push(text[i]) }
+        }
+        assert to_lf(text) == wanted
+    }
+}
+
+test "common ends of every length" {
+    let random: u64 = 4
+    for len in 0..=50 {
+        for place in 0..len {
+            let a = random_text(mut random, ['a', 'b'], len)
+            let b = a.clone()
+            b[place] = 'x'
+            // Of different lengths too, so that the two ends are not at the same place.
+            let more = random_text(mut random, ['a', 'b'], place % 5)
+            assert common_prefix(a, join([b, more], [])) == place
+            assert common_suffix(a, join([more, b], [])) == len - 1 - place
+        }
+        let same = random_text(mut random, ['a', 'b'], len)
+        assert common_prefix(same, same) == len && common_suffix(same, same) == len
+    }
+}
+
+test "JSON strings with anything anywhere" {
+    let random: u64 = 5
+    for round in 0..6000 {
+        let letters: Vec<u16> = ['a', 0xE9, 'a', 'a', 'a', 'a', 'a', 'a', '"', '\\', '\n', 1, 0xD83E, 0xDD81]
+        let text = random_text(mut random, letters, round % 51)
+        let quoted = Json.stringify(.String(text.clone()))
+        assert quoted == plain_quoted(text)
+        let .String(read) = Json.parse(quoted)? else { fail std.Malformed { at: round } }
+        assert read == text
+    }
+}
+
+test "a control unit in a string is refused at every place" {
+    for len in 1..=50 {
+        for place in 0..len {
+            let text = Vec.filled<u16>(len + 2, 'a')
+            text[0] = '"'
+            text[len + 1] = '"'
+            assert Json.parse(text)? is .String(_)
+            text[place + 1] = 0x1F
+            let refused = try {
+                Json.parse(text)?
+                false
+            } catch { std.Malformed { .. } => true }
+            assert refused
+        }
+    }
+}

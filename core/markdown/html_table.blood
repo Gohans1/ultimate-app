@@ -1,0 +1,188 @@
+/// `<table>`, for reading: pasted tables have merged cells, which Markdown has no signs for. Cells are read like those
+/// of Markdown tables, with the tags of `mark_of`. A table with anything else between its cells stays text.
+namespace markdown
+
+priv const MAX_COLUMN_SPAN: u32 = 64
+priv const MAX_ROW_SPAN: u32 = 256
+priv const MAX_COLUMNS: u64 = 1000
+
+priv struct HtmlTable {
+    rows: Vec<HtmlRow>
+    /// Its last line.
+    last: u64
+}
+
+priv struct HtmlRow { from: u64, to: u64, cells: Vec<HtmlCell> }
+
+@derive(Copy)
+priv struct HtmlCell {
+    /// With its tags.
+    from: u64
+    to: u64
+    /// Between them.
+    text_from: u64
+    text_to: u64
+    align: Align
+    is_head: bool
+    column: u32
+    columns: u32
+    rows: u32
+}
+
+/// What was read of a table so far.
+pub struct TableScan {
+    priv rows: Vec<HtmlRow>
+    priv is_in_row: bool
+    priv is_in_cell: bool
+    /// For each column the first row that no cell from above reaches into.
+    priv free_from: Vec<u64>
+    priv column: u64
+}
+
+/// The table that starts at `line` and ends with its line.
+pub fn Blocks.html_table(mut b: Blocks, text: [u16], line: u64, end: u64) -> Option<HtmlTable> {
+    let start = b.start_of(line)
+    let .Some(first) = tag_at(text, start, text.len()) else { return .None }
+    if first.name != "table" || first.is_closing { return .None }
+    let s = TableScan { rows: [], is_in_row: false, is_in_cell: false, free_from: [], column: 0 }
+    let to = s.read(text, first.to)
+    let last = line
+    while b.lines[last].to < to.0 { last += 1 }
+    b.look(if to.1 { last } else { last + 1 })
+    if !to.1 || s.rows.is_empty() || last >= end || !js.trim(text[to.0..b.lines[last].to]).is_empty() || !b.holds(line, last) { return .None }
+    let count = s.rows.len()
+    for i in 0..count {
+        for cell in mut s.rows[i].cells { cell.rows = std.num.min(cell.rows.to_u64(), count - i).to_u32() }
+    }
+    .Some(HtmlTable { rows: std.mem.take(mut s.rows), last })
+}
+
+/// Reads tags up to `</table>`: how far that went, and whether it came to a good end.
+pub fn TableScan.read(mut s: TableScan, text: [u16], from: u64) -> (u64, bool) {
+    let at = from
+    // Outside cells there may only be white space from here on.
+    let behind = from
+    loop {
+        let .Some(next) = js.index_of_unit(text, '<', at) else { return (text.len(), false) }
+        if !s.is_in_cell && !js.trim(text[behind..next]).is_empty() { return (next, false) }
+        at = next + 1
+        let .Some(tag) = tag_at(text, next, text.len()) else {
+            if s.is_in_cell { continue }
+            return (next, false)
+        }
+        match tag.name {
+            "table" => {
+                s.end_row(next)
+                return (tag.to, tag.is_closing)
+            }
+            "tr" | "thead" | "tbody" | "tfoot" => {
+                s.end_row(next)
+                if tag.name == "tr" && !tag.is_closing { s.start_row(next, tag.to) }
+            }
+            "td" | "th" => {
+                s.end_cell(next, if tag.is_closing { tag.to } else { next })
+                if !tag.is_closing && !s.start_cell(tag, next) { return (next, false) }
+            }
+            _ => {
+                if !s.is_in_cell { return (next, false) }
+                continue
+            }
+        }
+        at = tag.to
+        behind = tag.to
+    }
+}
+
+priv fn TableScan.start_row(mut s: TableScan, from: u64, to: u64) {
+    s.rows.push(HtmlRow { from, to, cells: [] })
+    s.is_in_row = true
+    s.column = 0
+}
+
+priv fn TableScan.end_row(mut s: TableScan, at: u64) {
+    s.end_cell(at, at)
+    s.is_in_row = false
+}
+
+priv fn TableScan.start_cell(mut s: TableScan, tag: HtmlTag, from: u64) -> bool {
+    if !s.is_in_row { s.start_row(from, from) }
+    let row = s.rows.len() - 1
+    while s.column < s.free_from.len() && s.free_from[s.column] > row { s.column += 1 }
+    if s.column >= MAX_COLUMNS { return false }
+    let columns = std.num.min(std.num.max(tag.number("colspan") ?? 1, 1), MAX_COLUMN_SPAN)
+    let rows = std.num.min(std.num.max(tag.number("rowspan") ?? 1, 1), MAX_ROW_SPAN)
+    let column = s.column.to_u32()
+    for _ in 0..columns {
+        if s.column == s.free_from.len() { s.free_from.push(0) }
+        s.free_from[s.column] = row + rows.to_u64()
+        s.column += 1
+    }
+    s.rows[row].cells.push(HtmlCell {
+        from, to: from, text_from: tag.to, text_to: tag.to, align: align_of(tag), is_head: tag.name == "th", column, columns, rows,
+    })
+    s.is_in_cell = true
+    true
+}
+
+/// Ends the open cell, if there is one: its text at `text_to`, and all of it at `to`.
+priv fn TableScan.end_cell(mut s: TableScan, text_to: u64, to: u64) {
+    if !s.is_in_row { return }
+    let row = s.rows.len() - 1
+    s.rows[row].to = to
+    if !s.is_in_cell { return }
+    let cell = s.rows[row].cells.len() - 1
+    s.rows[row].cells[cell].text_to = text_to
+    s.rows[row].cells[cell].to = to
+    s.is_in_cell = false
+}
+
+priv fn align_of(tag: HtmlTag) -> Align {
+    let name = tag.style("text-align") ?? lower_name(tag.attribute("align") ?? [])
+    match name {
+        "left" => .Left
+        "center" => .Center
+        "right" => .Right
+        _ => .Unset
+    }
+}
+
+pub fn Blocks.read_html_table(mut b: Blocks, text: [u16], line: u64, end: u64) -> bool {
+    let .Some(table) = b.html_table(text, line, end) else { return false }
+    b.enter(.Table, line, b.start_of(line))
+    let at = line
+    for row in table.rows {
+        at = b.line_at(at, row.from)
+        b.enter(.Row, at, row.from)
+        for cell in row.cells {
+            at = b.line_at(at, cell.from)
+            let last = b.line_at(at, cell.to)
+            let content = b.cell_content(text, at, last, cell)
+            let size = cell_size(content.text.len())
+            b.enter(.Cell(Cell {
+                align: cell.align, size, is_head: cell.is_head, column: cell.column, columns: cell.columns, rows: cell.rows,
+            }), at, cell.from)
+            b.keep(content)
+            b.close(last + 1, cell.to)
+        }
+        b.close(b.line_at(at, row.to) + 1, row.to)
+    }
+    b.close(table.last + 1, b.lines[table.last].to)
+    b.line = table.last + 1
+    true
+}
+
+/// The line that `at` stands in, looked for from `line` on.
+priv fn Blocks.line_at(b: Blocks, line: u64, at: u64) -> u64 {
+    let found = line
+    while b.lines[found].to < at { found += 1 }
+    found
+}
+
+priv fn Blocks.cell_content(b: Blocks, text: [u16], first: u64, last: u64, cell: HtmlCell) -> Content {
+    let content = Content.new(cell.text_from)
+    for i in first..last + 1 {
+        content.add(text, std.num.max(cell.text_from, b.start_of(i)), std.num.min(cell.text_to, b.lines[i].to + 1))
+    }
+    content.trim()
+    content
+}

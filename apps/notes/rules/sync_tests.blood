@@ -1,0 +1,161 @@
+namespace notes.rules
+
+priv fn mark_named(id: str, offset: u64 = 0) -> Mark { Mark { id: .Some(js.units(id)), offset, before: [], after: js.units(id) } }
+
+priv fn typed_step(inserted: str) -> edits.Step {
+    edits.Step { edit: edits.Edit { start: 0, removed: [], inserted: js.units(inserted) }, block: false, origin: .Typed }
+}
+
+priv fn steps_for(hash: str, done: Vec<edits.Step> = []) -> Option<SavedSteps> {
+    .Some(SavedSteps { done: done.clone(), undone: [], hash: hash.clone() })
+}
+
+priv fn state_with(marks: Vec<Mark>, reviewed: str = "text", steps: Option<SavedSteps> = .None) -> NoteState {
+    NoteState {
+        marks: marks.clone()
+        removed_marks: []
+        reviewed: .Some(js.units(reviewed))
+        review_confirmed: false
+        steps: if steps is .Some(own) { .Some(own.clone()) } else { steps_for("h1") }
+    }
+}
+
+/// What to send when both last agreed on one state with the mark `a`.
+priv fn merge_from_start(here: NoteState, there: NoteState, in_conflict: bool = false) -> NoteState {
+    let start = state_with([mark_named("a")])
+    merge_state(.Some(Synced.new(start, start.clone())), here, .Some(there.clone()), in_conflict)
+}
+
+priv fn ids_of(state: NoteState) -> str {
+    let ids: Vec<str> = state.marks.map { mark => js.to_utf8(mark.key()) }
+    std.text.join(ids, " ")
+}
+
+test "this device's state goes out as it is when the PC has none" {
+    let start = state_with([mark_named("a")])
+    assert merge_state(.None, start, .None, false) == start
+}
+
+test "marks added on both sides all stay" {
+    let here = state_with([mark_named("a"), mark_named("here")])
+    let there = state_with([mark_named("a"), mark_named("there")])
+    assert ids_of(merge_from_start(here, there)) == "a there here"
+}
+
+test "a mark removed on either side goes" {
+    let start = state_with([mark_named("a")])
+    let none = state_with([])
+    assert ids_of(merge_from_start(none, start)) == ""
+    assert ids_of(merge_from_start(start, none)) == ""
+}
+
+test "a mark on both sides stands where this device has it" {
+    assert merge_from_start(state_with([mark_named("a", 9)]), state_with([mark_named("a")])).marks == [mark_named("a", 9)]
+}
+
+test "a review of another device stays when this one only added a mark" {
+    let here = state_with([mark_named("a"), mark_named("here")])
+    assert merge_from_start(here, state_with([mark_named("a")], "there")).reviewed == .Some(js.units("there"))
+}
+
+test "undo steps of another device that moved the text on stay" {
+    let there = state_with([mark_named("a")], "text", steps_for("h2", [typed_step("theirs")]))
+    assert merge_from_start(state_with([mark_named("a")]), there).steps == there.steps
+}
+
+test "a review and steps made here go out when nothing changed on the PC" {
+    let start = state_with([mark_named("a")])
+    let here = state_with([mark_named("a")], "here", steps_for("h2", [typed_step("mine")]))
+    let merged = merge_from_start(here, start)
+    assert merged.reviewed == here.reviewed
+    assert merged.steps == here.steps
+}
+
+test "the PC's review and steps win when both sides changed them" {
+    let here = state_with([mark_named("a")], "here", steps_for("h-here", [typed_step("mine")]))
+    let there = state_with([mark_named("a")], "there", steps_for("h-there", [typed_step("theirs")]))
+    let merged = merge_from_start(here, there)
+    assert merged.reviewed == there.reviewed
+    assert merged.steps == there.steps
+}
+
+test "in a conflict only marks go out" {
+    let start = state_with([mark_named("a")])
+    let here = state_with([mark_named("a"), mark_named("here")], "here", steps_for("h-here", [typed_step("mine")]))
+    let merged = merge_from_start(here, start, true)
+    assert merged.reviewed == start.reviewed
+    assert merged.steps == start.steps
+    assert ids_of(merged) == "a here"
+}
+
+test "an old copy does not bring a removed mark back" {
+    let empty = state_with([])
+    let there = NoteState { removed_marks: [js.units("here")], ..empty.clone() }
+    let merged = merge_state(.Some(Synced.new(empty, empty.clone())), state_with([mark_named("here")]), .Some(there), false)
+    assert ids_of(merged) == ""
+}
+
+test "only marks that someone removed are remembered as removed" {
+    let start = state_with([mark_named("a")])
+    let gone = state_with([])
+    assert merge_from_start(gone, start).removed_marks.is_empty()
+    let removed = NoteState { removed_marks: [js.units("a")], ..gone }
+    assert merge_from_start(removed, start).removed_marks == [js.units("a")]
+}
+
+test "past two hundred removed marks the oldest are forgotten" {
+    let old: Vec<Vec<u16>> = []
+    for i in 0..200 { old.push(js.units("old$i")) }
+    let there = NoteState { removed_marks: old, ..state_with([mark_named("a")]) }
+    let here = NoteState { removed_marks: [js.units("a")], ..state_with([]) }
+    let removed = merge_from_start(here, there).removed_marks
+    assert removed.len() == 200
+    assert removed[0] == js.units("old1")
+    assert removed[199] == js.units("a")
+}
+
+test "both sides know a mark without an id by the text around it" {
+    let old = Mark { id: .None, offset: 3, before: js.units("ab"), after: js.units("cd") }
+    let moved = Mark { offset: 8, ..old.clone() }
+    let base = state_with([old])
+    let merged = merge_state(.Some(Synced.new(base, base.clone())), state_with([moved]), .Some(base), false)
+    assert merged.marks.len() == 1
+}
+
+test "a stored state reads back as it was" {
+    let state = NoteState { removed_marks: [js.units("x")], review_confirmed: true, ..state_with([mark_named("a", 4)]) }
+    assert NoteState.from_json(state.to_json()) == .Some(state)
+}
+
+test "a state is stored as the old app stored it" {
+    let state = NoteState { removed_marks: [js.units("x")], ..state_with([mark_named("a", 4)], "text", steps_for("4:x", [typed_step("hi")])) }
+    std.test.assert_eq("json", js.to_utf8(state.to_json().stringify()), "{\"marks\":[{\"id\":\"a\",\"offset\":4,\"before\":\"\",\"after\":\"a\"}],\"removedMarks\":[\"x\"],\"reviewed\":\"text\",\"reviewConfirmed\":false,\"history\":{\"done\":[{\"start\":0,\"removed\":\"\",\"inserted\":\"hi\",\"block\":false,\"fromPc\":false,\"keepsReview\":false}],\"undone\":[],\"hash\":\"4:x\"}}")
+}
+
+priv fn read_state(json: str) -> Option<NoteState> {
+    let value = js.Json.parse(js.units(json)) catch { std.Malformed { .. } => { return .None } }
+    NoteState.from_json(value)
+}
+
+test "a malformed state counts as none" {
+    assert read_state("null") == .None
+    assert read_state("{}") == .None
+    assert read_state("{\"marks\":[]}") == .None
+    assert read_state("{\"marks\":[],\"history\":{\"done\":[]}}") == .None
+    assert read_state("{\"marks\":[{\"offset\":-1,\"before\":\"\",\"after\":\"\"}],\"history\":{\"done\":[],\"undone\":[]}}") == .None
+    assert read_state("{\"marks\":[{\"offset\":1.5,\"before\":\"\",\"after\":\"\"}],\"history\":{\"done\":[],\"undone\":[]}}") == .None
+    let bare = NoteState { marks: [], removed_marks: [], reviewed: .None, review_confirmed: false, steps: steps_for("") }
+    assert read_state("{\"marks\":[],\"history\":{\"done\":[],\"undone\":[]}}") == .Some(bare)
+}
+
+test "what waits to be sent reads back as it was" {
+    let mine = state_with([mark_named("a", 4)], "mine")
+    let synced = Synced.new(state_with([]), state_with([mark_named("b")]))
+    let changed = Synced { reviewed: .Changed, review_confirmed: .Changed, steps: .Changed, ..synced.clone() }
+    let states: Vec<Option<Synced>> = [.None, .Some(synced), .Some(changed)]
+    for last in states {
+        let pending = Pending { synced: last.clone(), mine: mine.clone() }
+        assert Pending.from_json(pending.to_json()) == .Some(pending)
+    }
+    assert Pending.from_json(.Null) == .None
+}
