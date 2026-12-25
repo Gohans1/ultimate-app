@@ -1,0 +1,142 @@
+namespace notes.rules
+
+priv fn mark(text: str, offset: u64) -> Mark { Mark.new(js.units(text), offset, js.units("id-$offset")) }
+
+priv fn bare(offset: u64, before: str, after: str) -> Mark {
+    Mark { id: .None, offset, before: js.units(before), after: js.units(after) }
+}
+
+priv fn offsets(marks: Vec<Mark>) -> Vec<u64> { marks.map { one => one.offset } }
+
+/// One mark at `offset` of `before`, after `removed` at `start` became `inserted`.
+priv fn follow(offset: u64, before: str, start: u64, removed: str, inserted: str) -> Vec<Mark> {
+    let old = js.units(before)
+    let edit = Edit { start, removed: js.units(removed), inserted: js.units(inserted) }
+    let now = replace_range(old, start, start + edit.removed.len(), edit.inserted)
+    let marks: Vec<Mark> = [mark(before, offset)]
+    follow_edit(marks, edit, now) ?? marks
+}
+
+test "a mark remembers the character and the text on both sides" {
+    let made = mark("hello world", 5)
+    assert made.offset == 5
+    assert js.is(made.before, "hello") && js.is(made.after, " world")
+}
+
+test "a mark keeps only a short piece of the text around it" {
+    let made = mark("${"a".repeat(100)}${"b".repeat(100)}", 100)
+    assert js.is(made.before, "a".repeat(32)) && js.is(made.after, "b".repeat(32))
+}
+
+test "a mark moves right when text is typed before it" {
+    let marks = follow(6, "hello world", 0, "", "oh ")
+    assert marks[0].offset == 9
+    assert js.is(marks[0].before, "oh hello ") && js.is(marks[0].after, "world")
+}
+
+test "a mark moves left when text before it is deleted" {
+    assert offsets(follow(6, "hello world", 0, "hello ", "")) == [0]
+}
+
+test "a mark stays when text is typed after it or exactly at it" {
+    assert offsets(follow(2, "hello", 4, "", "x")) == [2]
+    assert offsets(follow(5, "hello world", 5, "", "!")) == [5]
+}
+
+test "a mark inside a deleted block goes to where the block was" {
+    assert offsets(follow(6, "hello world", 2, "llo wo", "")) == [2]
+}
+
+test "an edit far from every mark changes none" {
+    let text = "${"a".repeat(40)}${"b".repeat(40)}"
+    let edit = Edit { start: 70, removed: [], inserted: js.units("x") }
+    let now = replace_range(js.units(text), 70, 70, edit.inserted)
+    assert follow_edit([mark(text, 5)], edit, now).is_none()
+}
+
+test "marks that land on one character become one" {
+    let edit = Edit { start: 1, removed: js.units("bcde"), inserted: [] }
+    let .Some(marks) = follow_edit([mark("abcdef", 2), mark("abcdef", 4)], edit, js.units("af")) else {
+        return std.test.fail_msg("nothing moved")
+    }
+    assert offsets(marks) == [1]
+}
+
+test "a mark is found again by the text around it" {
+    assert offsets(relocate([mark("hello world", 6)], js.units("hello world"))) == [6]
+    assert offsets(relocate([mark("hello world", 6)], js.units("new first line\nhello world"))) == [21]
+}
+
+test "of several copies the nearest wins" {
+    assert offsets(relocate([bare(12, "ab", "cd")], js.units("abcd--------abcd----------------abcd"))) == [14]
+}
+
+test "a mark whose text is gone keeps its place, inside the note" {
+    assert offsets(relocate([bare(3, "gone", "text")], js.units("completely different"))) == [3]
+    assert offsets(relocate([bare(99, "gone", "")], js.units("short"))) == [5]
+}
+
+test "found marks are in text order" {
+    let text = "one two three"
+    assert offsets(relocate([mark(text, 8), mark(text, 4)], js.units(text))) == [4, 8]
+}
+
+priv fn heading(offset: u64) -> Heading { Heading { level: 1, title: [], offset, line: 0, bullets: 0 } }
+
+test "a mark counts for the last heading before it" {
+    let headings: Vec<Heading> = [heading(10), heading(20), heading(30)]
+    let marks: Vec<Mark> = [bare(3, "", ""), bare(10, "", ""), bare(15, "", ""), bare(25, "", ""), bare(999, "", "")]
+    assert count_per_heading(headings, marks) == [2, 1, 1]
+    assert heading_at(headings, 20) == .Some(1)
+    assert heading_at(headings, 9) == .None
+}
+
+test "a mark keeps its id through edits and searches" {
+    let made = mark("hello world", 6)
+    let edit = Edit { start: 0, removed: [], inserted: js.units("oh ") }
+    let .Some(followed) = follow_edit([made.clone()], edit, js.units("oh hello world")) else {
+        return std.test.fail_msg("nothing moved")
+    }
+    let found = relocate(followed, js.units("x oh hello world"))
+    assert found[0].key() == made.key()
+    assert found[0].offset == 11
+}
+
+test "a mark without an id is known by the text around it" {
+    assert js.is(bare(3, "ab", "cd").key(), "abcd")
+    assert js.is(relocate([bare(2, "ab", "cd")], js.units("xabcd"))[0].key(), "abcd")
+}
+
+test "the text on one side is enough when the other side changed" {
+    let head = "short line\n".repeat(5)
+    let text = "${head}The quick brown fox jumps over the lazy dog today\nend"
+    let place = text.find("jumps") ?? 0
+    let edited = "${"added line\n".repeat(20)}${head}The quick brown fox leaps over the lazy dog today\nend"
+    assert offsets(relocate([mark(text, place)], js.units(edited))) == [edited.find("leaps") ?? 0]
+}
+
+priv fn numbered(first: str, last: str) -> str {
+    let out = first.clone()
+    for i in 1..39 { out.push("\nThis is line number $i of the script") }
+    out.push("\n$last")
+    out
+}
+
+test "marks between two outside edits stay on their lines" {
+    let before = numbered("This is line number 0 of the script", "This is line number 39 of the script")
+    let after = numbered("FIRST EDIT", "LAST EDIT")
+    let wanted: Vec<u64> = []
+    let marks: Vec<Mark> = []
+    for line in [10u64, 20, 30] {
+        marks.push(mark(before, before.find("line number $line ") ?? 0))
+        wanted.push(after.find("line number $line ") ?? 0)
+    }
+    let edit = Edit { start: 0, removed: js.units(before), inserted: js.units(after) }
+    assert offsets(follow_edit(marks, edit, js.units(after)) ?? []) == wanted
+}
+
+test "marks in text that was really replaced gather at the edit" {
+    let edit = Edit { start: 11, removed: js.units("something unique here"), inserted: js.units("X") }
+    let marks: Vec<Mark> = [mark("aaaaaaaaaa something unique here bbbbbbbbbb", 20)]
+    assert offsets(follow_edit(marks, edit, js.units("aaaaaaaaaa X bbbbbbbbbb")) ?? []) == [11]
+}
