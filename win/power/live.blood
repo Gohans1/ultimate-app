@@ -1,0 +1,55 @@
+namespace win.power
+
+priv shareable extern service PowerApi {
+    fn exit_windows(flags: u32, reason: u32) -> i32 = "ExitWindowsEx";
+    fn suspend(hibernate: u8, force: u8, no_wake_events: u8) -> u8 = "SetSuspendState";
+    fn is_suspend_allowed() -> u8 = "IsPwrSuspendAllowed";
+    /// In units of 100 ns, without sleep.
+    fn awake_time(@ptr mut time: [u64]) -> i32 = "QueryUnbiasedInterruptTime";
+    /// In milliseconds, with sleep.
+    fn tick_count() -> u64 = "GetTickCount64";
+    fn current_process() -> u64 = "GetCurrentProcess";
+    fn open_token(process: u64, access: u32, @ptr mut token: [u64]) -> i32 = "OpenProcessToken";
+    fn find_privilege(system: u64, @ptr name: [u16], @ptr mut id: [u32]) -> i32 = "LookupPrivilegeValueW";
+    fn adjust(token: u64, disables_all: i32, @ptr privileges: [u32], size: u32, before: u64, before_size: u64) -> i32 = "AdjustTokenPrivileges";
+}
+
+/// The real computer. Nothing here but [[Power.run]] changes anything, and no test may call that.
+pub layer Power.Live: Power needs { PowerApi, win.sys.Kernel } {
+    fn can_sleep() -> bool { PowerApi.is_suspend_allowed() != 0 }
+    fn slept_ms() -> i64 {
+        let awake = [0u64]
+        let _ = PowerApi.awake_time(mut awake)
+        PowerApi.tick_count().to_i64() - (awake[0] / 10_000).to_i64()
+    }
+    fn run(step: Step, closes_unsaved: bool) fails { win.sys.OsError } {
+        let token = [0u64]
+        win.sys.check(PowerApi.open_token(PowerApi.current_process(), 0x28, mut token))? // TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY
+        defer win.sys.Kernel.close_handle(token[0])
+        allow_shutdown(token[0])?
+        if step == .Sleep {
+            win.sys.check(PowerApi.suspend(0, 0, 0).to_i32())?
+            return
+        }
+        win.sys.check(PowerApi.exit_windows(exit_flags(step, closes_unsaved), 0x80000000))? // SHTDN_REASON_FLAG_PLANNED
+    }
+}
+
+/// All that a program provides to get [[win.power.Power]] on the real Windows.
+pub bundle Live = { win.sys.Kernel, PowerApi, Power.Live }
+
+/// EWX_REBOOT or EWX_POWEROFF, and EWX_FORCE.
+priv fn exit_flags(step: Step, closes_unsaved: bool) -> u32 {
+    (if step == .Restart { 2 } else { 8 }) | (if closes_unsaved { 4 } else { 0 })
+}
+
+/// Every program of a user has the right to shut down, switched off until it asks.
+priv fn allow_shutdown(token: u64) needs { PowerApi, win.sys.Kernel } fails { win.sys.OsError } {
+    let id = [0u32, 0]
+    win.sys.check(PowerApi.find_privilege(0, win.sys.wide("SeShutdownPrivilege"), mut id))?
+    // TOKEN_PRIVILEGES with one entry: count, the two halves of the id, SE_PRIVILEGE_ENABLED.
+    win.sys.check(PowerApi.adjust(token, 0, [1, id[0], id[1], 2], 16, 0, 0))?
+    // It answers with success also when the user does not have the right.
+    let code = win.sys.Kernel.last_error()
+    if code != 0 { fail win.sys.OsError.of(code) }
+}
