@@ -1,0 +1,119 @@
+/// Letters, words, and the caret's way through a note.
+namespace editor
+
+/// The letter around a place: with the marks on it, and an emoji as a whole.
+fn letter_before(words: [u16], at: u64) -> u64 {
+    if at == 0 { return 0 }
+    // No letter goes over a line break, and none is longer than this.
+    let from = std.num.max(line_start(words, at - 1), at.saturating_sub(64))
+    if from < at && from > 0 && is_low(words[from]) { from += 1 }
+    let last = from
+    let next = from
+    while next < at {
+        last = next
+        next = letter_behind(words, next)
+    }
+    std.num.min(last, at - 1)
+}
+
+fn letter_behind(words: [u16], at: u64) -> u64 {
+    if at >= words.len() { return words.len() }
+    if words[at] < 0x300 && (at + 1 == words.len() || words[at + 1] < 0x300) { return at + 1 }
+    let to = std.num.min(at + 64, words.len())
+    let part = js.to_utf8(words[at..to])
+    std.num.min(at + js.units(part[0..std.text.next_grapheme(part, 0)]).len(), words.len())
+}
+
+priv fn is_low(unit: u16) -> bool { unit >= 0xDC00 && unit < 0xE000 }
+
+@derive(Copy, Eq)
+priv enum Sort { Blank, Break, Word, Sign }
+
+priv fn sort_of(unit: u16) -> Sort {
+    if unit == '\n' { return .Break }
+    if js.is_space(unit) { return .Blank }
+    let is_ascii_word = (unit >= '0' && unit <= '9') || (unit >= 'a' && unit <= 'z') || (unit >= 'A' && unit <= 'Z') || unit == '_'
+    // General punctuation and its neighbours; all other signs above ASCII count as letters.
+    if is_ascii_word || (unit >= 0xC0 && !(unit >= 0x2000 && unit < 0x2070) && !(unit >= 0x3000 && unit < 0x3020) && unit != THING) { return .Word }
+    .Sign
+}
+
+/// Where the word before `at` starts.
+fn word_before(words: [u16], at: u64) -> u64 {
+    if at == 0 { return 0 }
+    let from = at
+    while from > 0 && sort_of(words[from - 1]) == .Blank { from -= 1 }
+    if from == 0 { return 0 }
+    let sort = sort_of(words[from - 1])
+    if sort == .Break { return if from == at { from - 1 } else { from } }
+    while from > 0 && sort_of(words[from - 1]) == sort { from -= 1 }
+    from
+}
+
+/// Where the word behind `at` ends, together with the blanks behind it.
+fn word_behind(words: [u16], at: u64) -> u64 {
+    if at >= words.len() { return words.len() }
+    let to = at
+    let sort = sort_of(words[to])
+    if sort == .Break { return at + 1 }
+    while to < words.len() && sort_of(words[to]) == sort { to += 1 }
+    while to < words.len() && sort_of(words[to]) == .Blank { to += 1 }
+    to
+}
+
+@derive(Copy, Eq, Show)
+pub enum Step { Letter, Word, Line, Note }
+
+/// Where the caret comes to stand one step back. Up and down are the drawing's part, which knows the rows.
+pub fn Editor.before(e: Editor, text: [u16], at: u64, step: Step) -> u64 {
+    if step == .Note { return e.lines[0].start() }
+    let index = e.line_at(at)
+    let line = e.lines[index]
+    let i = line.field_at(at)
+    let field = line.fields[i]
+    if step == .Line { return line.from + field.from.to_u64() }
+    let shown = field.to_shown((at - line.from).to_u32())
+    if shown == 0 {
+        if i > 0 { return line.from + line.fields[i - 1].to.to_u64() }
+        return if index > 0 { e.lines[index - 1].end() } else { line.start() }
+    }
+    let words = line.shown(i, text)
+    line.from + field.to_source(if step == .Word { word_before(words, shown) } else { letter_before(words, shown) }).to_u64()
+}
+
+pub fn Editor.behind(e: Editor, text: [u16], at: u64, step: Step) -> u64 {
+    if step == .Note { return e.lines[e.lines.len() - 1].end() }
+    let index = e.line_at(at)
+    let line = e.lines[index]
+    let i = line.field_at(at)
+    let field = line.fields[i]
+    if step == .Line { return line.from + field.to.to_u64() }
+    let words = line.shown(i, text)
+    let shown = field.to_shown((at - line.from).to_u32())
+    if shown >= words.len() {
+        if i + 1 < line.fields.len() { return line.from + line.fields[i + 1].from.to_u64() }
+        return if index + 1 < e.lines.len() { e.lines[index + 1].start() } else { line.end() }
+    }
+    line.from + field.to_source(if step == .Word { word_behind(words, shown) } else { letter_behind(words, shown) }).to_u64()
+}
+
+/// The word around a place, for a double click.
+pub fn Editor.word_at(e: Editor, text: [u16], at: u64) -> (u64, u64) {
+    let line = e.lines[e.line_at(at)]
+    let i = line.field_at(at)
+    let field = line.fields[i]
+    let words = line.shown(i, text)
+    if words.is_empty() { return (at, at) }
+    let from = std.num.min(field.to_shown((at - line.from).to_u32()), words.len() - 1)
+    let to = from + 1
+    let sort = sort_of(words[from])
+    while from > 0 && sort_of(words[from - 1]) == sort { from -= 1 }
+    while to < words.len() && sort_of(words[to]) == sort { to += 1 }
+    (line.from + field.before_next(field.to_source(from)).to_u64(), line.from + field.to_source(to).to_u64())
+}
+
+/// The whole note, for Ctrl+A.
+pub fn Editor.select_all(mut e: Editor) {
+    e.anchor = e.lines[0].start()
+    e.caret = e.lines[e.lines.len() - 1].end()
+}

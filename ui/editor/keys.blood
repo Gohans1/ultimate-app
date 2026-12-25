@@ -1,0 +1,238 @@
+/// What typing, Backspace, Delete and Tab do. Nothing here changes the editor: a `Put` goes to the owner of the text.
+namespace editor
+
+/// Words from the keyboard, in the place of the selection if there is one.
+pub fn Editor.type_text(e: Editor, text: [u16], words: [u16]) -> Put {
+    if js.is(words, "\n") { return e.line_break(text, .Paragraph) }
+    if js.index_of_unit(words, '\n').is_some() { return e.paste(text, words) }
+    let (from, to) = e.selection()
+    e.type_at(text, from, to, words)
+}
+
+/// `words` have no line break.
+fn Editor.type_at(e: Editor, text: [u16], from: u64, to: u64, words: [u16]) -> Put {
+    let line = e.lines[e.line_at(from)]
+    if from == to {
+        if e.close_fence(text, line, from, words) is .Some(put) { return put }
+        if e.view == .Visual && line.kind.is_prose() && !words.is_empty() && !words.any({ unit => !is_blank(unit) }) {
+            if hidden_blank(line, from) is .Some(caret) { return go(caret) }
+        }
+    }
+    if line.kind is .Row { .. } && e.view == .Visual { return e.put_words(text, from, to, cell_words(words)) }
+    e.put_words(text, from, to, words)
+}
+
+/// Where the caret goes instead of a blank that nobody would see: at the start of a paragraph, where four of them would
+/// even make it code, and beside a line break, which shows as a blank already.
+priv fn hidden_blank(line: Line, at: u64) -> Option<u64> {
+    let field = line.fields[0]
+    if field.to_shown((at - line.from).to_u32()) == 0 { return .Some(at) }
+    for run in field.runs {
+        if !(run.kind is .SoftBreak | .HardBreak) { continue }
+        let start = line.from + run.from.to_u64()
+        let end = line.from + run.to.to_u64()
+        if start <= at && at <= end { return .Some(end) }
+    }
+    .None
+}
+
+/// The third sign of a fence brings the closing one with it. Without that the rest of the note would turn into code.
+priv fn Editor.close_fence(e: Editor, text: [u16], line: Line, at: u64, words: [u16]) -> Option<Put> {
+    if !(line.kind is .Paragraph) || words.is_empty() || (at < text.len() && text[at] != '\n') { return .None }
+    let sign = words[0]
+    if (sign != '`' && sign != '~') || words.len() > 3 || words.any({ unit => unit != sign }) { return .None }
+    let from = at
+    while from > 0 && text[from - 1] == sign { from -= 1 }
+    if at - from + words.len() != 3 { return .None }
+    let start = line_start(text, from)
+    for i in start..from { if !is_blank(text[i]) && text[i] != '>' { return .None } }
+    let fence = if sign == '`' { "```" } else { "~~~" }
+    let out = words.to_vec()
+    if e.view == .Source {
+        js.push_str(mut out, "\n${quote_of(text, at)}$fence")
+        return .Some(Put { from: at, to: at, text: out, caret: at + words.len() })
+    }
+    let prefix = prefix_of(line.frames)
+    js.push_str(mut out, "\n$prefix")
+    let caret = at + out.len()
+    js.push_str(mut out, "\n$prefix$fence")
+    .Some(Put { from: at, to: at, text: out, caret })
+}
+
+/// The signs of quotes at the start of the line `at` is in, with their blanks.
+priv fn quote_of(text: [u16], at: u64) -> str {
+    let start = line_start(text, at)
+    let to = start
+    while to < at && (is_blank(text[to]) || text[to] == '>') { to += 1 }
+    js.to_utf8(text[start..to])
+}
+
+fn line_start(text: [u16], at: u64) -> u64 {
+    let start = at
+    while start > 0 && text[start - 1] != '\n' { start -= 1 }
+    start
+}
+
+fn line_end(text: [u16], at: u64) -> u64 { js.index_of_unit(text, '\n', at) ?? text.len() }
+
+/// `words` as a cell of a table can hold them: on one line, with a `\` before each bar.
+fn cell_words(words: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for i in 0..words.len() {
+        if words[i] == '|' && !(i > 0 && words[i - 1] == '\\') { out.push('\\') }
+        if words[i] == '\n' { js.push_str(mut out, "<br>") } else { out.push(words[i]) }
+    }
+    out
+}
+
+/// A `Put` that only moves the caret.
+fn go(at: u64) -> Put { Put { from: at, to: at, text: [], caret: at } }
+
+/// Takes away the selection, or what stands before the caret.
+pub fn Editor.backspace(e: Editor, text: [u16], to_word: bool = false) -> Put {
+    let (from, to) = e.selection()
+    if from < to { return e.put_words(text, from, to, []) }
+    if e.view == .Source {
+        let start = if to_word { word_before(text, from) } else { letter_before(text, from) }
+        return Put { from: start, to: from, text: [], caret: start }
+    }
+    let at = e.line_at(from)
+    let line = e.lines[at]
+    let index = line.field_at(from)
+    let field = line.fields[index]
+    let shown = field.to_shown((from - line.from).to_u32())
+    if shown == 0 { return e.backspace_at_start(text, at, index) }
+    let words = line.shown(index, text)
+    let start = if to_word { word_before(words, shown) } else { letter_before(words, shown) }
+    let a = line.from + field.before_next(field.to_source(start)).to_u64()
+    let b = line.from + field.to_source(shown).to_u64()
+    e.put_words(text, std.num.min(a, b), b, [])
+}
+
+/// Takes away the selection, or what stands behind the caret.
+pub fn Editor.delete(e: Editor, text: [u16], to_word: bool = false) -> Put {
+    let (from, to) = e.selection()
+    if from < to { return e.put_words(text, from, to, []) }
+    if e.view == .Source {
+        let end = if to_word { word_behind(text, from) } else { letter_behind(text, from) }
+        return Put { from, to: end, text: [], caret: from }
+    }
+    let at = e.line_at(from)
+    let line = e.lines[at]
+    let index = line.field_at(from)
+    let field = line.fields[index]
+    let shown = field.to_shown((from - line.from).to_u32())
+    let words = line.shown(index, text)
+    if shown < words.len() {
+        let end = if to_word { word_behind(words, shown) } else { letter_behind(words, shown) }
+        let a = line.from + field.before_next(field.to_source(shown)).to_u64()
+        let b = line.from + field.to_source(end).to_u64()
+        return e.put_words(text, std.num.min(a, b), b, [])
+    }
+    if line.kind is .Row { .. } || at + 1 == e.lines.len() { return go(from) }
+    let next = e.lines[at + 1]
+    if line.kind is .Empty && line.opens == 0 && !(next.kind is .Empty) { return e.drop_empty(text, at, from) }
+    if next.kind.is_thing() { return e.drop_thing(text, at + 1, from) }
+    if e.hides_something(text, at) { return go(from) }
+    let is_code = line.kind is .Code && next.kind is .Code && e.block_start(at) == e.block_start(at + 1)
+    if !is_code && !(line.kind.is_prose() && next.kind.is_prose()) { return go(from) }
+    e.put_words(text, from, next.start(), [])
+}
+
+/// At the start of a line the first press takes away what the line is, and the next one joins it to the line above.
+priv fn Editor.backspace_at_start(e: Editor, text: [u16], at: u64, field: u64) -> Put {
+    let line = e.lines[at]
+    let here = line.start()
+    if line.kind is .Row { .. } | .Summary { return go(line.from + line.fields[field].from.to_u64()) }
+    if line.kind is .Heading(_) {
+        let start = e.block_start(at)
+        let end = std.num.max(e.block_end(at), line.end())
+        return keep_as_words(text, Put { from: start, to: end, text: text[here..line.end()].to_vec(), caret: start })
+    }
+    if line.kind is .Code {
+        if e.first_of_block(at) < at { return e.put_words(text, e.lines[at - 1].end(), here, []) }
+        if e.last_of_block(at) > at || !line.fields[0].is_empty() { return go(here) }
+        return Put { from: e.block_start(at), to: e.block_end(at), text: [], caret: e.block_start(at) }
+    }
+    if line.opens > 0 { return e.lift(text, at) }
+    if at == 0 { return go(here) }
+    if line.kind is .Empty { return e.drop_empty(text, at, e.lines[at - 1].end()) }
+    if e.lines[at - 1].kind.is_thing() { return e.drop_thing(text, at - 1, here) }
+    if !line.kind.is_prose() || !e.lines[at - 1].kind.is_prose() || e.hides_something(text, at - 1) { return go(here) }
+    e.put_words(text, e.lines[at - 1].end(), here, [])
+}
+
+/// Whether the text between a line and the next holds more than blanks and the signs of blocks, such as a comment.
+priv fn Editor.hides_something(e: Editor, text: [u16], line: u64) -> bool {
+    let next = e.lines[line + 1]
+    let to = e.block_start(line + 1)
+    for frame in next.frames.view_of()[next.frames.len() - next.opens..next.frames.len()] {
+        if frame is .Item(marker) { to = std.num.min(to, next.from + marker.from.to_u64()) }
+    }
+    let from = e.end_of(line)
+    for i in from..std.num.max(to, from) {
+        if !is_blank(text[i]) && text[i] != '\n' && text[i] != '>' { return true }
+    }
+    false
+}
+
+/// Takes an empty paragraph away with the line break before it. `caret` is a place above it, or its own.
+priv fn Editor.drop_empty(e: Editor, text: [u16], at: u64, caret: u64) -> Put {
+    let here = e.lines[at].start()
+    // Two line breaks make an empty paragraph, and the first of them follows the line above.
+    let first = js.index_of_unit(text[0..here], '\n', if at > 0 { e.end_of(at - 1) } else { 0 })
+    if first is .Some(found) && at > 0 { return Put { from: found, to: here, text: [], caret: std.num.min(caret, found) } }
+    let to = here
+    while to < text.len() && text[to] == '\n' && to - here < 2 { to += 1 }
+    Put { from: line_start(text, here), to, text: [], caret: line_start(text, here) }
+}
+
+priv fn Editor.drop_thing(e: Editor, text: [u16], at: u64, caret: u64) -> Put {
+    let from = e.block_start(at)
+    let end = e.block_end(at)
+    let to = end
+    while to < text.len() && to - end < 2 && text[to] == '\n' { to += 1 }
+    Put { from, to, text: [], caret: if caret >= to { caret - (to - from) } else { std.num.min(caret, from) } }
+}
+
+/// Tab goes to the next cell, and moves an item of a list or lines of the source one step to the right.
+pub fn Editor.tab(e: Editor, text: [u16], is_back: bool = false) -> Put {
+    let (from, to) = e.selection()
+    let at = e.line_at(from)
+    let line = e.lines[at]
+    if e.view == .Visual {
+        if line.kind is .Row { .. } { return e.next_cell(text, at, line.field_at(from), is_back) }
+        if line.kind is .Code && e.block_start(e.line_at(to)) != e.block_start(at) { return go(e.caret) }
+        if !(line.kind is .Code) { return if is_back { e.lift_item(text, at) } else { e.nest(text, at) } }
+    }
+    let is_item = e.view == .Source && marker_of(text, line_start(text, from)).is_some()
+    if from == to && !is_back && !is_item { return e.put_words(text, from, to, js.units("    ")) }
+    e.shift_lines(text, from, to, is_back, if is_item { 2 } else { 4 })
+}
+
+/// Moves whole lines of the source, or of code, by up to `width` blanks.
+priv fn Editor.shift_lines(e: Editor, text: [u16], from: u64, to: u64, is_back: bool, width: u64) -> Put {
+    let row = e.line_at(from)
+    let last = e.line_at(to)
+    let w = Rewrite.new(e.lines[row].start())
+    let caret = from
+    while row <= last {
+        let start = e.lines[row].start()
+        let end = e.lines[row].end()
+        w.keep(text, start)
+        if is_back {
+            let gone = start
+            while gone < end && gone - start < width && text[gone] == ' ' { gone += 1 }
+            w.skip(gone)
+            if start <= from { caret = std.num.max(from, gone) - (gone - start) }
+        } else if start < end || from == to {
+            for _ in 0..width { w.write_str(" ") }
+            if start <= from { caret = from + width }
+        }
+        w.keep(text, end)
+        row += 1
+    }
+    let put = w.end()
+    put.caret = if from == to { caret } else { put.from + put.text.len() }
+    put
+}

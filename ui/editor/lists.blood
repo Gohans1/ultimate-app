@@ -1,0 +1,169 @@
+/// Moving items of lists and quotes one step out or in.
+namespace editor
+
+/// Takes the innermost block away from around a line: an item goes one step out, a quote loses its signs.
+fn Editor.lift(e: Editor, text: [u16], at: u64) -> Put {
+    let depth = e.lines[at].frames.len()
+    if depth == 0 { return go(e.caret) }
+    match e.lines[at].frames[depth - 1] {
+        .Item(_) => e.lift_item(text, at)
+        .Quote | .Callout(_) => e.unquote(text, at)
+        .Details | .Footnote(_) => go(e.caret)
+    }
+}
+
+fn Editor.lift_item(e: Editor, text: [u16], at: u64) -> Put {
+    let line = e.lines[at]
+    let depth = line.frames.len()
+    if depth == 0 || line.opens == 0 { return go(e.caret) }
+    let .Item(marker) = line.frames[depth - 1] else { return go(e.caret) }
+    let outer = line.frames.view_of()[0..depth - 1]
+    if depth < 2 { return e.unmark(text, at, marker, outer) }
+    let .Item(parent) = outer[outer.len() - 1] else { return e.unmark(text, at, marker, outer) }
+    // Out of the item around it: all its lines lose the blanks of that one.
+    let column = prefix_of(outer[0..outer.len() - 1]).len()
+    let start = line.from + marker.from.to_u64()
+    // An item that starts on the line of the one around it has no blanks to lose.
+    if line.opens > 1 { return e.unmark(text, at, marker, outer) }
+    let w = Rewrite.new(line_start(text, start))
+    let caret = e.caret
+    let end = e.end_of(e.last_in_frame(at))
+    loop {
+        let row = w.at
+        let stop = line_end(text, row)
+        let from = std.num.min(row + column, stop)
+        let to = from
+        while to < stop && to - from < parent.width.to_u64() && text[to] == ' ' { to += 1 }
+        w.keep(text, from)
+        w.skip(to)
+        if to <= e.caret { caret -= to - from }
+        w.keep(text, std.num.max(stop, to))
+        if stop >= end { break }
+        w.keep(text, stop + 1)
+    }
+    w.caret = caret
+    w.end()
+}
+
+/// One step in: the item goes under the one above it.
+fn Editor.nest(e: Editor, text: [u16], at: u64) -> Put {
+    let line = e.lines[at]
+    let depth = line.frames.len()
+    if at == 0 || line.opens != 1 { return go(e.caret) }
+    let .Item(marker) = line.frames[depth - 1] else { return go(e.caret) }
+    // The line above is in the item above, or this is the first item of its list.
+    let above = e.lines[at - 1]
+    if above.from != line.from || above.frames.len() < depth { return go(e.caret) }
+    let .Item(over) = above.frames[depth - 1] else { return go(e.caret) }
+    let column = prefix_of(line.frames.view_of()[0..depth - 1]).len()
+    let first = line_start(text, line.from + marker.from.to_u64())
+    let w = Rewrite.new(first)
+    let caret = e.caret
+    if line.kind is .Empty && text[line.from + marker.from.to_u64()] == '-' && above.kind is .Paragraph && above.end() + 1 == first {
+        // See `is_underline`.
+        let blank = "${std.text.trim_end(prefix_of(above.frames))}\n"
+        w.write_str(blank)
+        caret += blank.len()
+    }
+    let end = e.end_of(e.last_in_frame(at))
+    loop {
+        let row = w.at
+        let stop = line_end(text, row)
+        if stop > row + column {
+            w.keep(text, row + column)
+            for _ in 0..over.width { w.write_str(" ") }
+            if row + column <= e.caret { caret += over.width.to_u64() }
+        }
+        w.keep(text, stop)
+        if stop >= end { break }
+        w.keep(text, stop + 1)
+    }
+    w.caret = caret
+    w.end()
+}
+
+/// The last line in the innermost frame that starts with the line `at`.
+priv fn Editor.last_in_frame(e: Editor, at: u64) -> u64 {
+    let depth = e.lines[at].frames.len()
+    let last = at
+    while last + 1 < e.lines.len() {
+        let next = e.lines[last + 1]
+        if next.from != e.lines[at].from || next.frames.len() - next.opens < depth { break }
+        last += 1
+    }
+    last
+}
+
+/// Where a line ends together with its block.
+fn Editor.end_of(e: Editor, line: u64) -> u64 { std.num.max(e.block_end(line), e.lines[line].end()) }
+
+/// The item becomes ordinary blocks between the items around it, which stay lists.
+priv fn Editor.unmark(e: Editor, text: [u16], at: u64, marker: Marker, outer: [Frame]) -> Put {
+    let line = e.lines[at]
+    let start = line.from + marker.from.to_u64()
+    let first = line_start(text, start)
+    let prefix = prefix_of(outer)
+    let blank = std.text.trim_end(prefix)
+    let end = e.end_of(e.last_in_frame(at))
+    let has_outer_marker = line.opens > 1
+    let w = Rewrite.new(if has_outer_marker { start } else { first })
+    if first > 0 && !has_outer_marker && !is_blank_line(text, first - 1) { w.write_str("$blank\n") }
+    w.keep(text, start)
+    w.skip(line.start())
+    w.set_caret()
+    let stop = line_end(text, line.start())
+    if line.kind is .Paragraph && escape_place(text[line.start()..stop]) is .Some(place) {
+        w.keep(text, line.start() + place)
+        w.write_str("\\")
+    }
+    w.keep(text, stop)
+    while w.at < end {
+        let row = w.at + 1
+        let row_end = line_end(text, row)
+        let from = std.num.min(row + prefix.len(), row_end)
+        let to = from
+        while to < row_end && to - from < marker.width.to_u64() && text[to] == ' ' { to += 1 }
+        w.keep(text, from)
+        w.skip(to)
+        w.keep(text, row_end)
+    }
+    if w.at + 1 < text.len() && !is_blank_line_from(text, w.at + 1) { w.write_str("\n$blank") }
+    w.end()
+}
+
+/// Takes the `> ` of a quote away from all its lines, and with it the sign of a callout.
+priv fn Editor.unquote(e: Editor, text: [u16], at: u64) -> Put {
+    let line = e.lines[at]
+    let depth = line.frames.len()
+    let column = prefix_of(line.frames.view_of()[0..depth - 1]).len()
+    let first = line_start(text, line.start())
+    let is_callout = line.frames[depth - 1] is .Callout(_)
+    // The sign of a callout has a line of its own above its words.
+    if is_callout {
+        while first > line.from && js.index_of(text[first..line_end(text, first)], js.units("[!")).is_none() { first = line_start(text, first - 1) }
+    }
+    let end = e.end_of(e.last_in_frame(at))
+    let w = Rewrite.new(first)
+    if is_callout && line_end(text, first) < end { w.skip(line_end(text, first) + 1) }
+    loop {
+        let row = w.at
+        let stop = line_end(text, row)
+        let from = std.num.min(row + column, stop)
+        w.keep(text, from)
+        let to = from
+        while to < stop && is_blank(text[to]) { to += 1 }
+        if to < stop && text[to] == '>' {
+            to += 1
+            if to < stop && text[to] == ' ' { to += 1 }
+            w.skip(to)
+        }
+        if row <= line.start() && line.start() <= stop {
+            w.keep(text, line.start())
+            w.set_caret()
+        }
+        w.keep(text, stop)
+        if stop >= end { break }
+        w.keep(text, stop + 1)
+    }
+    w.end()
+}

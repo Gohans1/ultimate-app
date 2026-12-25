@@ -1,0 +1,126 @@
+/// Keeps marks and paragraphs what they are when words change beside their signs.
+namespace editor
+
+/// `put`, or something else to the same effect if with `put` the signs beside the edit would stop to count: `_a_b` is
+/// no mark and `==a==b` neither. An HTML tag works anywhere. Signs that were typed are meant as Markdown.
+fn Editor.mend(e: Editor, text: [u16], at: u64, field: u64, from: u64, to: u64, words: [u16], move put: Put) -> Put {
+    if words.any({ unit => sort_of(unit) == .Sign }) { return put }
+    let line = e.lines[at]
+    let runs = line.fields[field].runs.view_of()
+    let near_from = from
+    let near_to = to
+    for i in 0..runs.len() {
+        let run = runs[runs.len() - 1 - i]
+        if run.kind is .Open(_) | .Close(_) && line.from + run.to.to_u64() == near_from { near_from = line.from + run.from.to_u64() }
+    }
+    for run in runs {
+        if run.kind is .Open(_) | .Close(_) && line.from + run.from.to_u64() == near_to { near_to = line.from + run.to.to_u64() }
+    }
+    if near_from == from && near_to == to { return put }
+    let shown = line.shown(field, text)
+    let a = line.fields[field].to_shown((from - line.from).to_u32())
+    let b = line.fields[field].to_shown((to - line.from).to_u32())
+    let expected = edits.replace_range(shown, a, b, words)
+    if e.shows(text, put, at, field, expected) { return put }
+    let tags: Vec<str> = []
+    let mates = mates_of(runs)
+    for i in 0..runs.len() {
+        tags.push("")
+        let start = line.from + runs[i].from.to_u64()
+        let .Close(kind) = runs[i].kind else { continue }
+        let .Some(first) = mates[i] else { continue }
+        let is_near = start >= near_from && line.from + runs[i].to.to_u64() <= near_to
+        let is_first_near = line.from + runs[first].from.to_u64() >= near_from && line.from + runs[first].to.to_u64() <= near_to
+        if !(is_near || is_first_near) || !is_tight(kind) || text[start] == '<' { continue }
+        let name = match kind { .Strong => "strong", .Emphasis => "em", .Strike => "del", _ => "mark" }
+        tags[first] = "<$name>"
+        tags[i] = "</$name>"
+    }
+    let w = Rewrite.new(line.from + line.fields[field].from.to_u64())
+    let is_done = false
+    for i in 0..runs.len() {
+        let start = line.from + runs[i].from.to_u64()
+        if start >= to && !is_done {
+            w.keep(text, from)
+            w.write(words)
+            w.set_caret()
+            w.skip(to)
+            is_done = true
+        }
+        if tags[i].is_empty() { continue }
+        // The edit takes half of a mark away.
+        if start >= from && start < to { return put }
+        w.keep(text, start)
+        w.write_str(tags[i])
+        w.skip(line.from + runs[i].to.to_u64())
+    }
+    if !is_done {
+        w.keep(text, from)
+        w.write(words)
+        w.set_caret()
+        w.skip(to)
+    }
+    let other = w.end()
+    if e.shows(text, other, at, field, expected) { other } else { put }
+}
+
+/// For each run that opens or closes a mark, the run at its other end.
+fn mates_of(runs: [Run]) -> Vec<Option<u64>> {
+    let mates: Vec<Option<u64>> = []
+    let open: Vec<u64> = []
+    for i in 0..runs.len() {
+        mates.push(.None)
+        if runs[i].kind is .Open(_) { open.push(i) }
+        if runs[i].kind is .Close(_) {
+            if open.try_pop() is .Some(first) {
+                mates[first] = .Some(i)
+                mates[i] = .Some(first)
+            }
+        }
+    }
+    mates
+}
+
+/// Whether a field reads as `expected` after `put`.
+priv fn Editor.shows(e: Editor, text: [u16], put: Put, at: u64, field: u64, expected: [u16]) -> bool {
+    let base = e.lines[at].from
+    let first = at
+    while first > 0 && e.lines[first - 1].from == base { first -= 1 }
+    let last = at
+    while last + 1 < e.lines.len() && e.lines[last + 1].from == base { last += 1 }
+    let end = if last + 1 < e.lines.len() { e.lines[last + 1].from } else { text.len() }
+    if put.from < base || put.to > end { return true }
+    let part = edits.replace_range(text[base..end], put.from - base, put.to - base, put.text)
+    let after = Editor.new(part, .Visual)
+    let i = at - first
+    if i >= after.lines.len() || field >= after.lines[i].fields.len() { return false }
+    js.trim(after.lines[i].shown(field, part)) == js.trim(expected)
+}
+
+/// A row of only `-` or `=` below other words of a paragraph would make a heading of them and vanish itself.
+fn Editor.keep_row(e: Editor, text: [u16], at: u64, move put: Put) -> Put {
+    let first = line_start(text, put.from)
+    if first <= e.lines[at].start() { return put }
+    let row = text[first..put.from].to_vec()
+    js.push(mut row, put.text)
+    js.push(mut row, text[put.to..line_end(text, put.to)])
+    let from: u64 = 0
+    while from < row.len() && (is_blank(row[from]) || row[from] == '>') { from += 1 }
+    let signs = js.trim_end(row[from..row.len()])
+    if signs.is_empty() || (signs[0] != '-' && signs[0] != '=') || signs.any({ unit => unit != signs[0] }) { return put }
+    let caret = if put.caret > first + from { put.caret + 1 } else { put.caret }
+    let out = row[0..from].to_vec()
+    out.push('\\')
+    js.push(mut out, signs)
+    Put { from: first, to: line_end(text, put.to), text: out, caret }
+}
+
+/// Whether the line `at` is an item of a `-` list right below words. With nothing in it, its sign would be read as the
+/// underline of a heading, so it needs a blank line above.
+fn Editor.is_underline(e: Editor, text: [u16], at: u64) -> bool {
+    let line = e.lines[at]
+    if at == 0 || line.opens == 0 || e.lines[at - 1].from != line.from || !(e.lines[at - 1].kind is .Paragraph) { return false }
+    let .Item(marker) = line.frames[line.frames.len() - line.opens] else { return false }
+    let start = line.from + marker.from.to_u64()
+    text[start] == '-' && e.lines[at - 1].frames.len() <= line.frames.len() - line.opens && line_start(text, start) == e.lines[at - 1].end() + 1
+}

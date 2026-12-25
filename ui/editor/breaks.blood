@@ -1,0 +1,244 @@
+/// Return in both views: lists go on with the next item, quotes and code with their signs.
+namespace editor
+
+@derive(Copy, Eq, Show)
+pub enum Break {
+    /// Return: a new paragraph, item, row or line of code.
+    Paragraph
+    /// Shift and Return: a new line in the same paragraph.
+    Line
+}
+
+/// The marker of a list in a line of the source.
+@derive(Copy)
+struct SourceMarker {
+    /// The first digit or the sign.
+    from: u64
+    /// Where the digits end, or `from`.
+    number_to: u64
+    /// Behind the marker and its blanks, and behind the box of a task.
+    text_from: u64
+    is_task: bool
+}
+
+fn marker_of(text: [u16], start: u64) -> Option<SourceMarker> {
+    let from = start
+    while from < text.len() && (is_blank(text[from]) || text[from] == '>') { from += 1 }
+    marker_at(text, from)
+}
+
+fn marker_at(text: [u16], from: u64) -> Option<SourceMarker> {
+    let end = line_end(text, from)
+    let at = from
+    while at < end && text[at] >= '0' && text[at] <= '9' { at += 1 }
+    let number_to = at
+    if at == end || number_to - from > 9 { return .None }
+    let sign = text[at]
+    let is_marker = if number_to > from { sign == '.' || sign == ')' } else { sign == '-' || sign == '*' || sign == '+' }
+    at += 1
+    if !is_marker || at == end || !is_blank(text[at]) { return .None }
+    while at < end && is_blank(text[at]) { at += 1 }
+    let is_task = at + 3 <= end && text[at] == '[' && text[at + 2] == ']'
+        && (text[at + 1] == ' ' || text[at + 1] == 'x' || text[at + 1] == 'X') && (at + 3 == end || is_blank(text[at + 3]))
+    if is_task { at = std.num.min(at + 4, end) }
+    .Some(SourceMarker { from, number_to, text_from: at, is_task })
+}
+
+/// The marker of the item after one: the next number, with zeros up to the same length, and an open box.
+fn push_next_marker(mut out: Vec<u16>, text: [u16], marker: SourceMarker) {
+    if marker.number_to > marker.from {
+        let next: u64 = 1
+        let place: u64 = 1
+        for i in marker.from..marker.number_to {
+            let digit = (text[marker.number_to - 1 - (i - marker.from)] - '0').to_u64()
+            next += digit * place
+            place *= 10
+        }
+        let digits = "$next"
+        for _ in digits.len()..std.num.max(digits.len(), marker.number_to - marker.from) { out.push('0') }
+        js.push_str(mut out, digits)
+    }
+    let to = marker.number_to + 1
+    while to < marker.text_from && is_blank(text[to]) { to += 1 }
+    js.push(mut out, text[marker.number_to..to])
+    if marker.is_task { js.push_str(mut out, "[ ] ") }
+}
+
+pub fn Editor.line_break(e: Editor, text: [u16], kind: Break) -> Put {
+    let (from, to) = e.selection()
+    if from < to { return e.and_then(text, e.put_words(text, from, to, []), { next, middle => next.line_break(middle, kind) }) }
+    let at = e.line_at(from)
+    let line = e.lines[at]
+    if e.view == .Source { return source_break(text, from, kind, line.kind) }
+    if line.kind is .Row { .. } {
+        return if kind == .Line { e.put_words(text, from, to, js.units("<br>")) } else { e.next_row(text, at, line.field_at(from)) }
+    }
+    if line.kind is .Code { return e.code_break(text, at, from) }
+    if line.kind.is_thing() || line.kind is .Summary { return e.paragraph_below(text, at) }
+    // Markdown has no line break at either end of a paragraph.
+    let is_inside = line.fields[0].to_shown((from - line.from).to_u32()) > 0 && from < line.end()
+    if kind == .Line && line.kind is .Paragraph && is_inside {
+        return e.split(text, at, from, "\\\n${prefix_of(line.frames)}")
+    }
+    e.paragraph_break(text, at, from)
+}
+
+/// `then` on the text that `first` makes, and both as one change.
+fn Editor.and_then(e: Editor, text: [u16], first: Put, then: |Editor, [u16]| -> Put) -> Put {
+    let middle = edits.replace_range(text, first.from, first.to, first.text)
+    let next = Editor.new(middle, e.view)
+    next.select(first.caret, first.caret)
+    let second = then(next, middle)
+    let edit = edits.Edit.between(text, edits.replace_range(middle, second.from, second.to, second.text))
+    Put { from: edit.start, to: edit.start + edit.removed.len(), text: edit.inserted.clone(), caret: second.caret }
+}
+
+priv fn source_break(text: [u16], at: u64, kind: Break, line: Line.Kind) -> Put {
+    let start = line_start(text, at)
+    let out: Vec<u16> = ['\n']
+    if kind == .Line { return Put { from: at, to: at, text: out, caret: at + 1 } }
+    if line is .Code | .Properties | .Formula {
+        let to = start
+        while to < at && is_blank(text[to]) { to += 1 }
+        js.push(mut out, text[start..to])
+        return Put { from: at, to: at, text: out, caret: at + out.len() }
+    }
+    if marker_of(text, start) is .Some(marker) && at >= marker.text_from {
+        // Return on an item with nothing in it ends the list.
+        if js.trim(text[marker.text_from..line_end(text, at)]).is_empty() {
+            return Put { from: marker.from, to: line_end(text, at), text: [], caret: marker.from }
+        }
+        js.push(mut out, text[start..marker.from])
+        push_next_marker(mut out, text, marker)
+        return Put { from: at, to: at, text: out, caret: at + out.len() }
+    }
+    let quote = start
+    while quote < at && (is_blank(text[quote]) || text[quote] == '>') { quote += 1 }
+    if js.index_of_unit(text[start..quote], '>').is_some() {
+        if quote == line_end(text, at) { return Put { from: start, to: quote, text: [], caret: start } }
+        js.push(mut out, text[start..quote])
+    }
+    Put { from: at, to: at, text: out, caret: at + out.len() }
+}
+
+priv fn Editor.code_break(e: Editor, text: [u16], at: u64, from: u64) -> Put {
+    let line = e.lines[at]
+    let field = line.fields[0]
+    // Code that is only indented ends with its last word.
+    if !e.is_fenced(at) && from == line.end() && e.last_of_block(at) == at { return e.paragraph_below(text, at) }
+    let out: Vec<u16> = []
+    if field.lead.is_empty() {
+        out = js.units("\n${prefix_of(line.frames)}")
+        // The new line starts as far in as this one. Blanks of indented code are signs before its first text.
+        let to = line.start()
+        for run in field.runs {
+            if run.kind is .Text { break }
+            to = line.from + run.to.to_u64()
+        }
+        js.push(mut out, text[line.start()..std.num.min(to, from)])
+        while to < from && is_blank(text[to]) {
+            out.push(text[to])
+            to += 1
+        }
+    } else {
+        // The code has no line yet, and this makes two.
+        js.push_str(mut out, "${field.lead}${field.lead}")
+    }
+    Put { from, to: from, text: out, caret: from + out.len() }
+}
+
+/// Splits the words of a line at `at`. Marks that go over that place are closed before `between` and open again
+/// behind it, and blanks at the two new ends go.
+fn Editor.split(e: Editor, text: [u16], line: u64, at: u64, between: str) -> Put {
+    let l = e.lines[line]
+    let field = l.fields[0]
+    let from = at
+    let to = at
+    // A mark that would be left with nothing in it goes whole to one side.
+    loop {
+        let start = from
+        for run in field.runs {
+            if l.from + run.to.to_u64() == from && run.kind is .Open(_) {
+                from = l.from + run.from.to_u64()
+                break
+            }
+        }
+        if from == start { break }
+        to = from
+    }
+    if from == at {
+        for run in field.runs {
+            if l.from + run.from.to_u64() == to && run.kind is .Close(_) { to = l.from + run.to.to_u64() }
+        }
+        from = to
+    }
+    let ends = l.halves(0, text, from, l.end())
+    let starts = l.halves(0, text, l.start(), to)
+    while from > l.start() && (is_blank(text[from - 1]) || text[from - 1] == '\n') { from -= 1 }
+    while to < l.end() && (is_blank(text[to]) || text[to] == '\n') { to += 1 }
+    let w = Rewrite.new(from)
+    w.write(ends.closing)
+    w.write_str(between)
+    w.set_caret()
+    w.write(starts.opening)
+    w.skip(to)
+    w.end()
+}
+
+/// The line break, blank line and signs between two paragraphs inside `frames`.
+fn gap_of(frames: [Frame]) -> str {
+    let prefix = prefix_of(frames)
+    "\n${std.text.trim_end(prefix)}\n$prefix"
+}
+
+priv fn Editor.paragraph_break(e: Editor, text: [u16], at: u64, from: u64) -> Put {
+    let line = e.lines[at]
+    let gap = gap_of(line.frames)
+    let depth = line.frames.len()
+    let is_at_start = line.fields[0].to_shown((from - line.from).to_u32()) == 0
+    if depth > 0 && line.kind is .Empty {
+        if line.opens > 0 { return e.lift(text, at) }
+        if at > 0 { return e.leave(text, at) }
+    }
+    if depth > 0 && line.opens > 0 && line.kind is .Paragraph && line.frames[depth - 1] is .Item(marker) {
+        let start = line.from + marker.from.to_u64()
+        let next: Vec<u16> = []
+        if marker_at(text, start) is .Some(found) { push_next_marker(mut next, text, found) }
+        let outer = line.frames.view_of()[0..depth - 1]
+        let between = if marker.is_tight { "\n${prefix_of(outer)}" } else { gap_of(outer) }
+        if !is_at_start { return e.split(text, at, from, "$between${js.to_utf8(next)}") }
+        // At the start of the words the new item comes above them.
+        js.push_str(mut next, between)
+        return Put { from: start, to: start, text: next, caret: from + next.len() }
+    }
+    if line.kind is .Heading(_) {
+        if is_at_start && !line.fields[0].is_empty() {
+            let start = e.block_start(at)
+            return Put { from: start, to: start, text: js.units(gap), caret: from + js.units(gap).len() }
+        }
+        if from == line.end() { return e.paragraph_below(text, at) }
+    }
+    e.split(text, at, from, gap)
+}
+
+/// The empty paragraph `at`, the last one in its quote, item or details, goes out of it.
+priv fn Editor.leave(e: Editor, text: [u16], at: u64) -> Put {
+    let line = e.lines[at]
+    let depth = line.frames.len()
+    if line.frames[depth - 1] is .Details { return go(e.caret) }
+    let outer = line.frames.view_of()[0..depth - 1]
+    let from = e.end_of(at - 1)
+    let gap = gap_of(outer)
+    let has_more = at + 1 < e.lines.len() && line.end() < text.len() && !is_blank_line_from(text, line.end() + 1)
+    let rest = if has_more { "\n${std.text.trim_end(prefix_of(outer))}" } else { "" }
+    Put { from, to: line.end(), text: js.units("$gap$rest"), caret: from + js.units(gap).len() }
+}
+
+/// A new paragraph below the block of a line: the way out of code and tables, which take Return for themselves.
+pub fn Editor.paragraph_below(e: Editor, text: [u16], line: u64) -> Put {
+    let end = e.end_of(line)
+    let gap = gap_of(e.lines[line].frames)
+    let has_more = end + 1 < text.len() && !is_blank_line_from(text, end + 1)
+    let rest = if has_more { "\n${std.text.trim_end(prefix_of(e.lines[line].frames))}" } else { "" }
+    Put { from: end, to: end, text: js.units("$gap$rest"), caret: end + js.units(gap).len() }
+}

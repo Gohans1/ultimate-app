@@ -1,0 +1,79 @@
+/// Text from the clipboard. It is Markdown in both views, and in the Visual view it takes the shape of its place.
+namespace editor
+
+pub fn Editor.paste(e: Editor, text: [u16], pasted: [u16]) -> Put {
+    let words = js.to_lf(pasted)
+    let (from, to) = e.selection()
+    if words.is_empty() { return go(e.caret) }
+    if e.view == .Source { return e.put_words(text, from, to, words) }
+    let at = e.line_at(from)
+    let line = e.lines[at]
+    if line.kind is .Row { .. } { return e.put_words(text, from, to, cell_words(js.trim(words))) }
+    let has_break = js.index_of_unit(words, '\n').is_some()
+    if !has_break && !line.kind.is_thing() { return e.put_words(text, from, to, words) }
+    if from < to { return e.and_then(text, e.put_words(text, from, to, []), { next, middle => next.paste(middle, words) }) }
+    if line.kind is .Code { return e.put_words(text, from, to, with_prefix(words, prefix_of(line.frames), true)) }
+    let first: u64 = 0
+    while first < words.len() && is_blank_line_from(words, first) && line_end(words, first) < words.len() { first = line_end(words, first) + 1 }
+    let all = js.trim_end(words[first..words.len()])
+    if all.is_empty() { return go(from) }
+    if line.kind is .Heading(_) | .Summary { return e.put_words(text, from, to, js.replace_all(js.trim(all), ['\n'], [' '])) }
+    e.paste_blocks(text, at, from, all)
+}
+
+/// `words` with `prefix` at the start of each line but the first. Blank lines get no blanks at their end, but in code.
+priv fn with_prefix(words: [u16], prefix: str, is_code: bool) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for i in 0..words.len() {
+        out.push(words[i])
+        if words[i] != '\n' { continue }
+        let is_blank = !is_code && i + 1 < words.len() && words[i + 1] == '\n'
+        js.push_str(mut out, if is_blank { std.text.trim_end(prefix) } else { prefix })
+    }
+    out
+}
+
+/// Puts blocks into or between the prose of a line. The first and the last join the words around the caret if both
+/// are paragraphs; other blocks stay apart from them.
+priv fn Editor.paste_blocks(e: Editor, text: [u16], at: u64, from: u64, words: [u16]) -> Put {
+    let line = e.lines[at]
+    let doc = markdown.Document.new(words)
+    let count = doc.parts.len()
+    if count == 0 { return go(from) }
+    let is_first_plain = doc.parts[0].block.kind is .Paragraph
+    let is_last_plain = doc.parts[count - 1].block.kind is .Paragraph
+    // Lines copied from elsewhere, which Markdown would run together into one paragraph.
+    let lines = if count == 1 && is_first_plain { js.replace_all(words, ['\n'], ['\n', '\n']) } else { words.to_vec() }
+    let blocks = with_prefix(lines, prefix_of(line.frames), false)
+    let gap = gap_of(line.frames)
+    if line.kind.is_thing() {
+        let end = e.end_of(at)
+        let has_more = end + 1 < text.len() && !is_blank_line_from(text, end + 1)
+        let put = "$gap${js.to_utf8(blocks)}"
+        let caret = end + js.units(put).len()
+        return Put { from: end, to: end, text: js.units(if has_more { "$put\n" } else { put }), caret }
+    }
+    if line.kind is .Empty {
+        if e.paste_items(text, at, doc, words) is .Some(put) { return put }
+        return e.put_words(text, from, from, blocks)
+    }
+    let is_at_start = line.fields[0].to_shown((from - line.from).to_u32()) == 0
+    let out: Vec<u16> = []
+    if !is_at_start && !is_first_plain { js.push_str(mut out, gap) }
+    js.push(mut out, blocks)
+    if from < line.end() && !is_last_plain { js.push_str(mut out, gap) }
+    if is_at_start { return Put { from, to: from, text: out, caret: from + out.len() } }
+    e.split(text, at, from, js.to_utf8(out))
+}
+
+/// A list pasted into an empty item takes the place of that item instead of going inside it.
+priv fn Editor.paste_items(e: Editor, text: [u16], at: u64, doc: markdown.Document, words: [u16]) -> Option<Put> {
+    let line = e.lines[at]
+    let depth = line.frames.len()
+    if depth == 0 || line.opens == 0 || !(doc.parts[0].block.kind is .List(_)) { return .None }
+    let .Item(marker) = line.frames[depth - 1] else { return .None }
+    let start = line.from + marker.from.to_u64()
+    let out = with_prefix(words, prefix_of(line.frames.view_of()[0..depth - 1]), false)
+    let caret = start + out.len()
+    .Some(Put { from: start, to: line.end(), text: out, caret })
+}

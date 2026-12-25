@@ -1,0 +1,186 @@
+/// A note on the screen. The text is not here: its owner passes it in, and calls `follow` after each change to it.
+namespace editor
+
+pub struct Editor {
+    pub view: View
+    pub doc: markdown.Document
+    pub lines: Vec<Line>
+    /// How many lines each part of the note has. The first count is for blank lines above all parts.
+    priv counts: Vec<u64>
+    /// Nothing in the note can be shown, such as when it is only a comment, and one empty line stands in for it.
+    priv has_stand_in: bool
+    /// The selection goes from here to `caret`, in either direction.
+    pub anchor: u64
+    pub caret: u64
+    /// The place at the top of the screen. The drawing sets it when someone scrolls and scrolls back to it after all
+    /// else, such as another view, another width or a change that came from the PC.
+    pub top: Place
+}
+
+@derive(Copy, Eq, Show)
+pub struct Place {
+    pub at: u64 = 0
+    /// How much of the height of its line is above the edge, from 0 to 1.
+    pub part: f32 = 0.0
+}
+
+/// `removed` lines from `at` on were replaced by `added` new ones.
+@derive(Copy, Eq, Show)
+pub struct Changed { pub at: u64, pub removed: u64, pub added: u64 }
+
+/// What a key does to the text: `text` comes to stand at `from..to`, and the caret at `caret`.
+@derive(Eq)
+pub struct Put { pub from: u64, pub to: u64, pub text: Vec<u16>, pub caret: u64 }
+
+pub fn Editor.new(text: [u16], view: View) -> Editor {
+    let e = Editor { view, doc: markdown.Document.new(text), lines: [], counts: [], has_stand_in: false, anchor: 0, caret: 0, top: Place {} }
+    e.show_as(text, view)
+    e
+}
+
+/// Changes the view. The selection stays on its words.
+pub fn Editor.show_as(mut e: Editor, text: [u16], view: View) {
+    e.view = view
+    e.lines = []
+    e.counts = []
+    for i in 0..e.doc.parts.len() + 1 {
+        let made = e.lines_of(text, i)
+        e.counts.push(made.len())
+        e.lines.append_move(made)
+    }
+    e.stand_in(text)
+    e.anchor = e.settle(e.anchor)
+    e.caret = e.settle(e.caret)
+}
+
+priv fn Editor.stand_in(mut e: Editor, text: [u16]) {
+    e.has_stand_in = e.lines.is_empty()
+    if !e.has_stand_in { return }
+    let b = Building.new(text.len())
+    b.push_empty(text, text.len())
+    e.lines = b.lines
+}
+
+/// Takes in that `removed` units at `at` became `added` others, which made `text`. The selection keeps its words.
+pub fn Editor.follow(mut e: Editor, text: [u16], at: u64, removed: u64, added: u64) -> Changed {
+    let redrawn = e.doc.update(text, at, removed, added)
+    e.top.at = moved(e.top.at, at, removed, added)
+    if e.has_stand_in {
+        let count = e.lines.len()
+        e.anchor = moved(e.anchor, at, removed, added)
+        e.caret = moved(e.caret, at, removed, added)
+        let view = e.view
+        e.show_as(text, view)
+        return Changed { at: 0, removed: count, added: e.lines.len() }
+    }
+    // Blank lines belong to the part above them, so that one is new as well.
+    let from = redrawn.at
+    let old_to = redrawn.at + redrawn.removed + 1
+    let new_to = redrawn.at + redrawn.added + 1
+    for other in redrawn.others {
+        if other < redrawn.at { from = std.num.min(from, other + 1) } else if other + 2 > new_to {
+            old_to += other + 2 - new_to
+            new_to = other + 2
+        }
+    }
+    let first: u64 = 0
+    for i in 0..from { first += e.counts[i] }
+    let old: u64 = 0
+    for i in from..old_to { old += e.counts[i] }
+    for i in first + old..e.lines.len() { e.lines[i].from = e.lines[i].from + added - removed }
+    let made: Vec<Line> = []
+    let counts: Vec<u64> = []
+    for i in from..new_to {
+        let some = e.lines_of(text, i)
+        counts.push(some.len())
+        made.append_move(some)
+    }
+    let count = made.len()
+    replace(mut e.lines, first, first + old, made)
+    replace(mut e.counts, from, old_to, counts)
+    if e.lines.is_empty() {
+        e.stand_in(text)
+        count = 1
+    }
+    e.anchor = e.settle(moved(e.anchor, at, removed, added))
+    e.caret = e.settle(moved(e.caret, at, removed, added))
+    Changed { at: first, removed: old, added: count }
+}
+
+/// Puts the selection somewhere, as near as a caret can get.
+pub fn Editor.select(mut e: Editor, anchor: u64, caret: u64) {
+    e.anchor = e.settle(anchor)
+    e.caret = e.settle(caret)
+}
+
+pub fn Editor.selection(e: Editor) -> (u64, u64) { (std.num.min(e.anchor, e.caret), std.num.max(e.anchor, e.caret)) }
+
+/// The line for a place in the text.
+pub fn Editor.line_at(e: Editor, at: u64) -> u64 {
+    let low: u64 = 0
+    let high = e.lines.len() - 1
+    while low < high {
+        let middle = (low + high + 1) / 2
+        if e.lines[middle].start() <= at { low = middle } else { high = middle - 1 }
+    }
+    low
+}
+
+/// The nearest place in a field where a caret can stand: never inside a sign, such as the address of a link.
+priv fn Editor.settle(e: Editor, at: u64) -> u64 {
+    let line = e.lines[e.line_at(at)]
+    let field = line.fields[line.field_at(at)]
+    let place = std.num.clamp(at, line.from + field.from.to_u64(), line.from + field.to.to_u64())
+    for run in field.runs {
+        let start = line.from + run.from.to_u64()
+        if run.kind != .Text && start < place && place < line.from + run.to.to_u64() { return start }
+    }
+    place
+}
+
+/// The lines of the part `i - 1` and of the blank lines below it; for 0 those above all parts.
+priv fn Editor.lines_of(e: Editor, text: [u16], i: u64) -> Vec<Line> {
+    let base = if i == 0 { 0 } else { e.doc.parts[i - 1].from }
+    let is_last = i == e.doc.parts.len()
+    let end = if is_last { text.len() } else { e.doc.parts[i].from }
+    if e.view == .Source {
+        // A byte order mark is no line.
+        if i == 0 && !is_last && end == 1 && text[0] == 0xFEFF { return [] }
+        return source_lines(text, base, end, e.doc.parts.view_of()[i.saturating_sub(1)..i], is_last)
+    }
+    let b = Building.new(base)
+    if i == 0 {
+        b.push_gap(text, 0, end, if is_last { .All } else { .Before })
+    } else {
+        b.push_block(text, e.doc.parts[i - 1].block)
+        let to = base + e.doc.parts[i - 1].block.to.to_u64()
+        b.push_gap(text, std.num.min(to, end), end, if is_last { .Behind } else { .Between })
+    }
+    b.lines
+}
+
+fn moved(place: u64, at: u64, removed: u64, added: u64) -> u64 {
+    if place <= at { place } else if place >= at + removed { place - removed + added } else { at + added }
+}
+
+/// Puts `new` in the place of `from..to`.
+priv fn replace<T: std.Storable>(mut all: Vec<T>, from: u64, to: u64, move new: Vec<T>) {
+    if new.len() == to - from {
+        let at = from
+        for item in move new {
+            all[at] = move item
+            at += 1
+        }
+        return
+    }
+    let out = Vec.with_capacity<T>(all.len() + new.len())
+    let at: u64 = 0
+    let fresh = new
+    for item in move std.mem.take(mut all) {
+        if at == from { out.append_move(std.mem.take(mut fresh)) }
+        if at < from || at >= to { out.push(move item) }
+        at += 1
+    }
+    out.append_move(fresh)
+    all = out
+}
