@@ -1,0 +1,181 @@
+/// A child window with a picture in it. `pkg/ui` draws above its child windows and leaves a hole where a view
+/// has no background, so what is laid over the hole lies over the picture.
+namespace lumen.gl.windows
+
+/// The picture is drawn larger than it is shown, as a browser's canvas may be.
+pub struct Canvas {
+    priv window: u64,
+    priv dc: u64,
+    priv context: u64,
+    pub functions: Functions,
+    /// What stands for WebGL's own framebuffer.
+    pub framebuffer: u32,
+    /// Reads one of the smaller copies of the picture.
+    priv reader: u32,
+    priv texture: u32,
+    priv width: i32,
+    priv height: i32,
+    priv place: Place,
+}
+
+/// Dots inside the parent window.
+@derive(Copy, Eq, Show)
+pub struct Place { pub x: i32, pub y: i32, pub width: i32, pub height: i32 }
+
+priv const CHILD: u32 = 0x5c00_0000 // visible, disabled so that the parent gets the mouse, beside its siblings
+/// Without it nothing of the picture shows under a window that is composed by DirectComposition.
+priv const LAYERED: u32 = 0x0008_0000
+priv const OWNER_DRAWN: u32 = 0x0d // so that Windows' text field class paints nothing itself
+
+/// The window of this process that `pkg/ui` made; it gives no other way to find it.
+pub fn ui_window() -> u64 needs { Desk } {
+    let class = std.utf16.utf8_to_utf16("BloodUiWindowClass")
+    class.push(0)
+    let window: u64 = 0
+    while true {
+        window = Desk.find_window(0, window, class, 0)
+        if window == 0 { return 0 }
+        let process: u32 = 0
+        let _ = Desk.owner(window, mut process)
+        if process == Desk.this_process() { return window }
+    }
+    0
+}
+
+/// `PIXELFORMATDESCRIPTOR`: 32 bits, two buffers, OpenGL in a window.
+priv fn wanted_format() -> Vec<u8> {
+    let format = Vec.filled<u8>(40, 0)
+    format[0] = 40
+    format[2] = 1
+    format[4] = 0x25
+    format[9] = 32
+    format
+}
+
+priv fn open_context(dc: u64) -> u64 needs { Desk, Found } fails { Missing } {
+    let wanted = wanted_format()
+    let format = Desk.choose_format(dc, wanted)
+    if format == 0 || Desk.set_format(dc, format, wanted) == 0 { fail Missing { what: "OpenGL" } }
+    let first = Desk.create_context(dc)
+    if first == 0 { fail Missing { what: "OpenGL" } }
+    defer { let _ = Desk.delete_context(first) }
+    if Desk.make_current(dc, first) == 0 { fail Missing { what: "OpenGL" } }
+    // Version 4.5, without what is older than 3
+    let context = Found.attributes(find("wglCreateContextAttribsARB")?, dc, 0, [0x2091, 4, 0x2092, 5, 0x9126, 1, 0])
+    if context == 0 { fail Missing { what: "OpenGL 4.5" } }
+    context
+}
+
+pub fn Canvas.open(parent: u64) -> Canvas needs { Driver } fails { Missing } {
+    let class = std.utf16.utf8_to_utf16("STATIC")
+    class.push(0)
+    let window = Desk.create_window(LAYERED, class, 0, CHILD | OWNER_DRAWN, 0, 0, 1, 1, parent, 0, 0, 0)
+    if window == 0 { fail Missing { what: "a window" } }
+    let _ = Desk.set_opacity(window, 0, 255, 2)
+    let dc = Desk.get_dc(window)
+    try {
+        let context = open_context(dc)?
+        let _ = Desk.make_current(dc, context)
+        try {
+            let functions = Functions.find()?
+            // Waiting for the screen is what `pkg/ui` does
+            let _ = Found.swap_interval(find("wglSwapIntervalEXT")?, 0)
+            Canvas {
+                window, dc, context, functions
+                framebuffer: new(functions.gen_framebuffers)
+                reader: new(functions.gen_framebuffers)
+                texture: 0, width: 0, height: 0
+                place: Place { x: 0, y: 0, width: 1, height: 1 }
+            }
+        } catch {
+            Missing { what } => {
+                let _ = Desk.make_current(0, 0)
+                let _ = Desk.delete_context(context)
+                fail Missing { what }
+            }
+        }
+    } catch {
+        Missing { what } => {
+            let _ = Desk.release_dc(window, dc)
+            let _ = Desk.destroy_window(window)
+            fail Missing { what }
+        }
+    }
+}
+
+/// Moves the child window. The picture has to be shown again when its size changed.
+pub fn Canvas.move_to(mut c: Canvas, place: Place) needs { Desk } {
+    if place == c.place { return }
+    c.place = place
+    let _ = Desk.set_place(c.window, 0, place.x, place.y, place.width, place.height, 0x14) // above, without focus
+}
+
+/// Room for a picture of this many dots.
+pub fn Canvas.resize(mut c: Canvas, width: u32, height: u32) needs { Driver } {
+    if c.texture != 0 { Old.delete_textures(1, [c.texture]) }
+    c.width = width.to_i32()
+    c.height = height.to_i32()
+    Old.gen_textures(1, mut c.texture)
+    Old.bind_texture(lumen.gl.TEXTURE_2D, c.texture)
+    let levels: i32 = 1
+    while (std.num.max(width, height) >> levels.to_u32()) > 0 { levels += 1 }
+    Found.storage(c.functions.tex_storage_2d, lumen.gl.TEXTURE_2D, levels, lumen.gl.RGBA8, c.width, c.height)
+    Found.two(c.functions.bind_framebuffer, lumen.gl.FRAMEBUFFER, c.framebuffer)
+    Found.attach_level(
+        c.functions.framebuffer_texture_2d, lumen.gl.FRAMEBUFFER, lumen.gl.COLOR_ATTACHMENT0, lumen.gl.TEXTURE_2D,
+        c.texture, 0,
+    )
+}
+
+/// A side of the copy that was halved so many times.
+priv fn smaller(side: i32, times: i32) -> i32 { (side.to_u32() >> times.to_u32()).to_i32() }
+
+/// Brings the drawn picture to the window, made smaller first to at most twice the size of the window.
+pub fn Canvas.show(c: Canvas) needs { Driver } {
+    let f = c.functions
+    let level: i32 = 0
+    while smaller(c.width, level + 1) >= c.place.width && c.place.width > 0 { level += 1 }
+    let (width, height) = (smaller(c.width, level), smaller(c.height, level))
+    Old.bind_texture(lumen.gl.TEXTURE_2D, c.texture)
+    Found.one(f.generate_mipmap, lumen.gl.TEXTURE_2D)
+    Found.two(f.bind_framebuffer, lumen.gl.READ_FRAMEBUFFER, c.reader)
+    Found.attach_level(
+        f.framebuffer_texture_2d, lumen.gl.READ_FRAMEBUFFER, lumen.gl.COLOR_ATTACHMENT0, lumen.gl.TEXTURE_2D,
+        c.texture, level,
+    )
+    Found.two(f.bind_framebuffer, lumen.gl.DRAW_FRAMEBUFFER, 0)
+    Found.blit(
+        f.blit_framebuffer, 0, 0, width, height, 0, 0, c.place.width, c.place.height, lumen.gl.COLOR_BUFFER_BIT
+        lumen.gl.LINEAR
+    )
+    let _ = Desk.swap(c.dc)
+}
+
+/// The drawn picture at its full size, bottom row first.
+pub fn Canvas.read(c: Canvas) -> Vec<u8> needs { Driver } {
+    let out = Vec.filled<u8>(c.width.to_u64() * c.height.to_u64() * 4, 0)
+    Found.two(c.functions.bind_framebuffer, lumen.gl.READ_FRAMEBUFFER, c.framebuffer)
+    Old.read_pixels(0, 0, c.width, c.height, lumen.gl.RGBA, lumen.gl.UNSIGNED_BYTE, mut out)
+    out
+}
+
+/// The picture as the window has it, bottom row first, with its width and height.
+pub fn Canvas.read_shown(c: Canvas) -> (Vec<u8>, u64, u64) needs { Driver } {
+    let (width, height) = (c.place.width, c.place.height)
+    let out = Vec.filled<u8>(width.to_u64() * height.to_u64() * 4, 0)
+    Found.two(c.functions.bind_framebuffer, lumen.gl.READ_FRAMEBUFFER, 0)
+    Old.read_pixels(0, 0, width, height, lumen.gl.RGBA, lumen.gl.UNSIGNED_BYTE, mut out)
+    (out, width.to_u64(), height.to_u64())
+}
+
+/// Waits until the card has drawn everything.
+pub fn Canvas.finish(c: Canvas) needs { Old } { Old.finish() }
+
+/// Gives everything back: with the context goes all that was drawn or loaded in it.
+pub fn Canvas.close(move c: Canvas) needs { Desk } {
+    let Canvas { window, dc, context, .. } = move c
+    let _ = Desk.make_current(0, 0)
+    let _ = Desk.delete_context(context)
+    let _ = Desk.release_dc(window, dc)
+    let _ = Desk.destroy_window(window)
+}
