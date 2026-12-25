@@ -1,23 +1,66 @@
 namespace js
 
-/// How deep objects and arrays may nest. JavaScript reads any depth, but reading and writing recurse here, and a
-/// request with enough open brackets would overflow the stack and take the whole server down.
-priv const MAX_DEPTH: u64 = 1000
+/// An object or array whose end has not been read yet.
+priv struct Open {
+    is_object: bool
+    keys: Vec<Vec<u16>> = []
+    values: Vec<Json> = []
+}
 
 /// `JSON.parse(text)`. `at` in the failure is near the first unit that does not fit.
 pub fn Json.parse(text: [u16]) -> Json fails { std.Malformed } {
+    // Not recursive, so that no depth of nesting runs out of stack.
+    let open: Vec<Open> = []
     let at = skip_blank(text, 0)
-    let value = read_value(text, mut at, 0)?
-    if at < text.len() { fail std.Malformed { at } }
-    value
+    loop {
+        if at >= text.len() { fail std.Malformed { at } }
+        let value: Json = .Null
+        if text[at] == '{' || text[at] == '[' {
+            let is_object = text[at] == '{'
+            at = skip_blank(text, at + 1)
+            if at >= text.len() || text[at] != closing(is_object) {
+                let started = Open { is_object }
+                if is_object { started.keys.push(read_key(text, mut at)?) }
+                open.push(move started)
+                continue
+            }
+            at += 1
+            value = finish(Open { is_object })
+        } else {
+            value = read_plain(text, mut at)?
+        }
+        // The value ends here, and maybe so do some of the arrays and objects around it.
+        loop {
+            at = skip_blank(text, at)
+            if open.is_empty() {
+                if at < text.len() { fail std.Malformed { at } }
+                return value
+            }
+            if at >= text.len() { fail std.Malformed { at } }
+            let last = open.len() - 1
+            let is_object = open[last].is_object
+            open[last].values.push(move value)
+            if text[at] == ',' {
+                at = skip_blank(text, at + 1)
+                if is_object { open[last].keys.push(read_key(text, mut at)?) }
+                break
+            }
+            if text[at] != closing(is_object) { fail std.Malformed { at } }
+            at += 1
+            value = finish(open.pop() catch { NotFound => fail std.Malformed { at } })
+        }
+    }
 }
 
-/// Reads one value and the blanks after it.
-priv fn read_value(text: [u16], mut at: u64, depth: u64) -> Json fails { std.Malformed } {
-    if at >= text.len() || depth > MAX_DEPTH { fail std.Malformed { at } }
-    let value: Json = match text[at] {
-        '{' => .Object(read_object(text, mut at, depth)?)
-        '[' => .Array(read_array(text, mut at, depth)?)
+priv fn closing(is_object: bool) -> u16 { if is_object { '}' } else { ']' } }
+
+priv fn finish(move done: Open) -> Json {
+    if done.is_object { .Object(ordered_fields(move done.keys, move done.values)) } else { .Array(move done.values) }
+}
+
+/// Reads a value that holds no others.
+priv fn read_plain(text: [u16], mut at: u64) -> Json fails { std.Malformed } {
+    match text[at] {
         '"' => .String(read_string(text, mut at)?)
         't' => {
             read_word(text, mut at, "true")?
@@ -33,85 +76,6 @@ priv fn read_value(text: [u16], mut at: u64, depth: u64) -> Json fails { std.Mal
         }
         _ => .Number(read_number(text, mut at)?)
     }
-    at = skip_blank(text, at)
-    value
-}
-
-priv fn read_array(text: [u16], mut at: u64, depth: u64) -> Vec<Json> fails { std.Malformed } {
-    let items: Vec<Json> = []
-    at = skip_blank(text, at + 1)
-    if at < text.len() && text[at] == ']' {
-        at += 1
-        return items
-    }
-    loop {
-        items.push(read_value(text, mut at, depth + 1)?)
-        if ends_list(text, mut at, ']')? { return items }
-    }
-}
-
-priv fn read_object(text: [u16], mut at: u64, depth: u64) -> Json.Fields fails { std.Malformed } {
-    let keys: Vec<Vec<u16>> = []
-    let values: Vec<Json> = []
-    at = skip_blank(text, at + 1)
-    if at < text.len() && text[at] == '}' {
-        at += 1
-        return Json.Fields { keys, values }
-    }
-    loop {
-        keys.push(read_key(text, mut at)?)
-        values.push(read_value(text, mut at, depth + 1)?)
-        if ends_list(text, mut at, '}')? { return ordered_fields(move keys, move values) }
-    }
-}
-
-/// Reads the `closing` bracket, or a comma and the blanks after it.
-priv fn ends_list(text: [u16], mut at: u64, closing: u16) -> bool fails { std.Malformed } {
-    if at >= text.len() || (text[at] != closing && text[at] != ',') { fail std.Malformed { at } }
-    let ends = text[at] == closing
-    at = if ends { at + 1 } else { skip_blank(text, at + 1) }
-    ends
-}
-
-/// The fields as JavaScript keeps them: the last value of a repeated key wins, in the place of the first.
-priv fn ordered_fields(move keys: Vec<Vec<u16>>, move values: Vec<Json>) -> Json.Fields {
-    if is_plain_order(keys) { return Json.Fields { keys, values } }
-    let place_of: Map<Vec<u16>, u64> = []
-    let order: Vec<Place> = []
-    for i in 0..keys.len() {
-        if place_of.get_cloned(keys[i]) is .Some(place) {
-            order[place].value_at = i
-        } else {
-            place_of.insert(keys[i].clone(), order.len())
-            order.push(Place { index: array_index(keys[i]) ?? std.u64.MAX, key_at: i, value_at: i })
-        }
-    }
-    order.sort_by { a, b => a.index.cmp(b.index) }
-    let fields = Json.Fields.new()
-    for place in order {
-        fields.keys.push(std.mem.take(mut keys[place.key_at]))
-        fields.values.push(std.mem.replace(mut values[place.value_at], .Null))
-    }
-    fields
-}
-
-@derive(Copy)
-priv struct Place {
-    index: u64
-    key_at: u64
-    value_at: u64
-}
-
-/// Whether `keys` are few and have no repeats and no array indexes, as in nearly every object.
-priv fn is_plain_order(keys: Vec<Vec<u16>>) -> bool {
-    if keys.len() > 16 { return false }
-    for i in 0..keys.len() {
-        if array_index(keys[i]).is_some() { return false }
-        for before in 0..i {
-            if keys[before] == keys[i] { return false }
-        }
-    }
-    true
 }
 
 /// Reads `"key" :` and the blanks after it.
@@ -188,6 +152,13 @@ priv fn read_hex4(text: [u16], from: u64) -> u16 fails { std.Malformed } {
         unit = unit * 16 + digit
     }
     unit
+}
+
+priv fn hex_digit(unit: u16) -> Option<u16> {
+    if is_digit(unit) { return .Some(unit - '0') }
+    if unit >= 'a' && unit <= 'f' { return .Some(unit - 'a' + 10) }
+    if unit >= 'A' && unit <= 'F' { return .Some(unit - 'A' + 10) }
+    .None
 }
 
 /// Where the units that stand for themselves in a string, which is all but `"`, `\` and controls, end.
