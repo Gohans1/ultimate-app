@@ -9,11 +9,29 @@ priv struct Op {
     full: str,
     doc: str,
     kind: Kind,
+    who: str,
+    private: bool,
     input: Option<std.meta.Ty>,
     output: std.meta.Ty,
     /// The type of the parameter that takes the items.
     streams: bool,
+    returns_nothing: bool,
     fallible: bool,
+}
+
+/// Whether the operation carries the mark at `path`.
+priv fn has_mark(s: std.meta.Schema, op: std.meta.OpSig, path: str) -> bool {
+    for attr in op.attrs { if std.meta.def_info(s, attr.by).path == path { return true } }
+    false
+}
+
+priv fn who_of(s: std.meta.Schema, op: std.meta.OpSig) -> str fails { std.meta.Refused } {
+    match (has_mark(s, op, "action.person"), has_mark(s, op, "action.local")) {
+        (true, true) => fail refuse(op.sig.name, "`@action.local` says more than `@action.person`: write only that one"),
+        (true, false) => "Person",
+        (false, true) => "Local",
+        (false, false) => "Anyone",
+    }
 }
 
 priv fn kind_of(s: std.meta.Schema, op: std.meta.OpSig) -> Kind fails { std.meta.Refused } {
@@ -26,7 +44,7 @@ priv fn kind_of(s: std.meta.Schema, op: std.meta.OpSig) -> Kind fails { std.meta
             "action.background" => .Work,
             _ => continue,
         }
-        if marked { fail refuse(op.sig.name, "an action has one mark: `@action.read`, `@action.dangerous`, `@action.background` or none") }
+        if marked { fail refuse(op.sig.name, "an action has at most one of the marks `@action.read`, `@action.dangerous` and `@action.background`") }
         kind = found
         marked = true
     }
@@ -38,8 +56,8 @@ priv fn op_of(s: std.meta.Schema, mut b: std.meta.Builder, app: str, op: std.met
     let kind = kind_of(s, op)?
     let doc = std.text.join(op.doc.lines(), " ").trim().clone()
     let result = Op {
-        full: "$app.$name", doc, kind,
-        input: .None, output: op.sig.return_type, streams: false, fallible: op.sig.fails.len() > 0,
+        full: "$app.$name", doc, kind, who: who_of(s, op)?, private: has_mark(s, op, "action.private"),
+        input: .None, output: op.sig.return_type, streams: false, returns_nothing: is_unit(b, op.sig.return_type), fallible: op.sig.fails.len() > 0,
         name,
     }
     for def in op.sig.fails {
@@ -65,6 +83,9 @@ priv fn op_of(s: std.meta.Schema, mut b: std.meta.Builder, app: str, op: std.met
             }
             result.input = .Some(p.ty)
         }
+    }
+    if result.returns_nothing && !result.streams {
+        result.output = std.meta.named_ty(mut b, std.meta.declared_use(s, "action.Nothing")?)
     }
     result
 }
@@ -93,7 +114,7 @@ priv fn run_body(mut b: std.meta.Builder, s: std.meta.Schema, ops: Vec<Op>) -> s
     let no_input = std.meta.declared_use(s, "action.internal.no_input")?
     let output = std.meta.declared_use(s, "action.internal.output")?
     let stream = std.meta.declared_use(s, "action.internal.stream")?
-    let streamed = std.meta.declared_use(s, "action.internal.streamed")?
+    let ended = std.meta.declared_use(s, "action.internal.ended")?
     let unknown = std.meta.declared_use(s, "action.internal.unknown")?
     let nothing = std.meta.named_ty(mut b, std.meta.declared_use(s, "action.Nothing")?)
     let arms: Vec<std.meta.MatchArm> = []
@@ -111,7 +132,7 @@ priv fn run_body(mut b: std.meta.Builder, s: std.meta.Schema, ops: Vec<Op>) -> s
         }
         let call = member(mut b, s.target, op.name, args)
         let done = if op.fallible { quote { $call? } } else { call }
-        let answer = if op.streams { quote { $streamed($done) } } else { quote { $output::<$item>($done) } }
+        let answer = if op.returns_nothing { quote { $ended($done) } } else { quote { $output::<$item>($done) } }
         let body = if op.input is .Some(_) { answer } else { std.meta.block_tail(mut b, [read], answer) }
         let pat = std.meta.str_pat(mut b, op.full)
         arms.push(std.meta.arm(mut b, pat, body))
@@ -145,6 +166,7 @@ priv fn app_body(mut b: std.meta.Builder, s: std.meta.Schema, app: str, doc: str
     let add = std.meta.declared_use(s, "action.internal.add")?
     let add_work = std.meta.declared_use(s, "action.internal.add_work")?
     let danger_ty = std.meta.declared_use(s, "action.Danger")?
+    let who_ty = std.meta.declared_use(s, "action.Who")?
     let app_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "action.App")?)
     let nothing = std.meta.named_ty(mut b, std.meta.declared_use(s, "action.Nothing")?)
     let steps: Vec<std.meta.Step> = [.Let { name: "app", ty: app_ty, value: quote { $new($app, $doc) } }]
@@ -159,7 +181,9 @@ priv fn app_body(mut b: std.meta.Builder, s: std.meta.Schema, app: str, doc: str
                 let output = op.output
                 let text = op.doc.clone()
                 let streams = op.streams
-                steps.push(.Do { expr: quote { $add::<$input, $output>(mut $here, $full, $text, $level, $streams) } })
+                let who = std.meta.enum_unit(mut b, who_ty, op.who)
+                let private = op.private
+                steps.push(.Do { expr: quote { $add::<$input, $output>(mut $here, $full, $text, $level, $streams, $who, $private) } })
             }
         }
     }
