@@ -1,0 +1,143 @@
+/// From the thread of all connections to a thread for each WebSocket.
+namespace server
+
+/// Enough for every window, phone and agent of one person. More are answered 503.
+priv const MAX_SOCKETS: u64 = 64
+/// The longest message of a client: a note may be this long, as in an upload.
+priv const MAX_MESSAGE: u64 = 32 << 20
+
+/// A connection that has just become a WebSocket.
+priv struct Visit { priv detached: http.DetachedConn, priv request: http.Request }
+
+priv struct Door {
+    /// Requests whose answer, the head that opens the WebSocket, is on its way out.
+    priv expected: std.sync.Mutex<Vec<(u64, http.Request)>>,
+    priv visits: std.sync.Channel<Visit>,
+    /// Rings once for each visit.
+    priv bell: std.sync.Channel<bool>,
+    priv open: std.sync.Mutex<Vec<Guest>>,
+    /// Numbers of those who left, whose threads nobody has let go yet.
+    priv gone: std.sync.Mutex<Vec<u64>>,
+    priv is_closing: std.sync.Atomic<bool>,
+}
+
+/// Who is speaking with [[Site.talk]].
+priv struct Guest { priv number: u64, priv closer: socket.Closer }
+
+priv fn new_door() -> Door {
+    Door {
+        expected: std.sync.Mutex.new<Vec<(u64, http.Request)>>([])
+        visits: std.sync.Channel.unbounded<Visit>()
+        bell: std.sync.Channel.unbounded<bool>()
+        open: std.sync.Mutex.new(Vec.new_linear<Guest>())
+        gone: std.sync.Mutex.new<Vec<u64>>([])
+        is_closing: std.sync.Atomic.new(false)
+    }
+}
+
+priv fn drop_door(move door: Door) needs { std.sys.Net } {
+    let Door { expected, visits, bell, open, gone, is_closing } = move door
+    let _ = std.sync.Mutex.into_inner(move expected)
+    std.sync.Channel.close_drain(move visits) { move visit => turn_away(move visit) }
+    std.sync.Channel.release(move bell)
+    Vec.drain_with(std.sync.Mutex.into_inner(move open)) { move guest => release_guest(move guest) }
+    let _ = std.sync.Mutex.into_inner(move gone)
+    let _ = std.sync.Atomic.into_inner(move is_closing)
+}
+
+priv fn turn_away(move visit: Visit) needs { std.sys.Net } {
+    let Visit { detached, .. } = move visit
+    detached.close()
+}
+
+priv fn release_guest(move guest: Guest) {
+    let Guest { closer, .. } = move guest
+    closer.release()
+}
+
+/// Whether one more fits.
+priv fn has_room(door: Door) -> bool { door.open.with { mut open => open.len_linear() < MAX_SOCKETS } }
+
+/// Keeps the request until its connection comes through [[let_in]].
+priv fn expect(door: Door, number: u64, request: http.Request) {
+    door.expected.with { mut expected =>
+        // A client that is gone before the answer never comes.
+        if expected.len() >= MAX_SOCKETS { let _ = expected.try_remove(0) }
+        expected.push((number, request.clone()))
+    }
+}
+
+priv fn let_in(door: Door, number: u64, move detached: http.DetachedConn) needs { std.sys.Net } {
+    let found = door.expected.with { mut expected =>
+        let at = for i in 0..expected.len() { if expected[i].0 == number { break i } } else { expected.len() }
+        expected.try_remove(at)
+    }
+    match found {
+        .Some((_, request)) => {
+            match move door.visits.try_send(Visit { detached, request }) {
+                .Ok(_) => { let _ = door.bell.try_send(true) }
+                .Err(.Full { item } | .Closed { item }) => turn_away(move item)
+            }
+        }
+        .None => detached.close()
+    }
+}
+
+/// Gives each WebSocket a thread, until the door closes and the last one is gone.
+priv fn receive_guests(door: Door) needs { Site, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let talks = Vec.new_linear<Talk>()
+        defer Vec.drain_with(move talks) { move talk => end_talk(move talk) }
+        let last: u64 = 0
+        while (try door.bell.recv()) is .Ok(_) {
+            sweep_up(door, mut talks)
+            last += 1
+            let number = last
+            talks.push_linear(Talk { number, task: fork { host_guest(door, number) } })
+        }
+    }
+}
+
+priv linear struct Talk { priv number: u64, priv task: std.tasks.Task<(), std.tasks.NoError> }
+
+priv fn end_talk(move talk: Talk) needs { std.tasks.Tasks } {
+    let Talk { task, .. } = move talk
+    task.join_ok()
+}
+
+/// Lets go of the threads of those who left.
+priv fn sweep_up(door: Door, mut talks: Vec<Talk>) needs { std.tasks.Tasks } {
+    let gone = door.gone.with { mut gone => std.mem.take(mut gone) }
+    for number in gone {
+        let at = for i in 0..talks.len_linear() { if talks[i].number == number { break i } } else { continue }
+        match move talks.try_remove(at) { .Some(talk) => end_talk(move talk), .None => {} }
+    }
+}
+
+priv fn host_guest(door: Door, number: u64) needs { Site, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer door.gone.with { mut gone => gone.push(number) }
+    let .Ok(visit) = try door.visits.recv() else { return }
+    let Visit { detached, request } = move visit
+    let .Ok(end) = try socket.Socket.from_server(move detached, MAX_MESSAGE) else { return }
+    defer end.close()
+    door.open.with { mut open => open.push_linear(Guest { number, closer: end.closer() }) }
+    defer forget(door, number)
+    // Whoever closes the door ends all who are in the list by then.
+    if door.is_closing.load(.SeqCst) { end.end() }
+    Site.talk(end, request)
+}
+
+priv fn forget(door: Door, number: u64) {
+    door.open.with { mut open =>
+        let at = for i in 0..open.len_linear() { if open[i].number == number { break i } } else { return }
+        match move open.try_remove(at) { .Some(guest) => release_guest(move guest), .None => {} }
+    }
+}
+
+/// Ends every WebSocket and lets nobody in any more.
+priv fn close_door(door: Door) {
+    door.is_closing.store(true, .SeqCst)
+    door.bell.close()
+    door.visits.close()
+    door.open.with { mut open => for i in 0..open.len_linear() { open[i].closer.end() } }
+}
