@@ -1,7 +1,8 @@
 /// What the engine tells the rest of the program, and what it asks of it.
 namespace league.engine
 
-/// The moments other mini apps wait for.
+/// The moments other mini apps wait for. News is published under the lock of what changed, so that it goes
+/// out in the order of the changes.
 @derive(Copy, Eq, Show)
 pub enum Moment {
     /// Champion select or a game has begun, in any mode.
@@ -20,6 +21,8 @@ pub shareable service Outside {
     fn connection(is_connected: bool);
     /// `owned` is empty unless `roster` is known.
     fn roster(roster: league.Roster, owned: Vec<league.Champion>);
+    /// The player has put `champion` into `field`.
+    fn chosen(field: league.Field, champion: league.ChampionId);
     fn moment(moment: Moment);
     /// The engine does not work any more.
     fn closed();
@@ -51,15 +54,13 @@ pub layer Outside.Live: Outside needs { Switch, store.Store, action.Host, std.sy
 
     fn settings() -> league.Settings { SETTINGS.get() }
     fn status(status: Status) {
-        let is_new = shown.with { mut s =>
-            let is_new = !(s.status is .Some(last) && last.looks_like(status))
+        shown.with { mut s =>
+            if s.status is .Some(last) && last.looks_like(status) { return }
             s.status = .Some(status)
-            is_new
+            action.Host.show(shown_status(status))
+            if status.notice() is .Some(text) { publish_notice(text.clone(), status.mood()) }
+            league.STATE.publish(s.state())
         }
-        if !is_new { return }
-        action.Host.show(shown_status(status))
-        if status.notice() is .Some(text) { action.NOTICES.publish(action.Notice { app: "league", text, mood: status.mood() }) }
-        league.STATE.publish(state_of(shown))
     }
     fn event(event: Event) {
         let news = league.Activity { at: now_ms(), topic: event.topic(), text: event.words(), mood: event.mood() }
@@ -69,59 +70,72 @@ pub layer Outside.Live: Outside needs { Switch, store.Store, action.Host, std.sy
                 if activity.len() < league.ACTIVITY_KEPT { activity.push(old.clone()) }
             }
             s.activity = activity
+            league.STATE.publish(s.state())
         }
-        league.STATE.publish(state_of(shown))
     }
     fn connection(is_connected: bool) {
-        shown.with { mut s => s.is_connected = is_connected }
-        league.STATE.publish(state_of(shown))
+        shown.with { mut s =>
+            s.is_connected = is_connected
+            league.STATE.publish(s.state())
+        }
     }
     fn roster(roster: league.Roster, owned: Vec<league.Champion>) {
         shown.with { mut s =>
             s.roster = roster
             s.owned = owned.clone()
             s.owned.sort_by_key { champion => champion.name.lower() }
+            remember_names(owned)
+            league.CHAMPIONS.publish(s.champions())
         }
-        remember_names(owned)
-        league.CHAMPIONS.publish(champions_of(shown))
+    }
+    fn chosen(field: league.Field, champion: league.ChampionId) {
+        shown.with { mut s =>
+            remember_choice(field, champion)
+            league.CHAMPIONS.publish(s.champions())
+        }
     }
     fn moment(moment: Moment) {
-        let now = shown.with { mut s =>
+        shown.with { mut s =>
             match moment {
                 .GameBegan => { s.match_now.is_on = true },
                 .GameEnded => { s.match_now.is_on = false },
-                .MatchJoined => { s.match_now.joined += 1 },
+                .MatchJoined => {
+                    s.match_now.joined += 1
+                    publish_notice(action.Words { vi: "Đã vào màn hình chọn tướng.", en: "Champion select has begun." }, .Good)
+                },
             }
-            s.match_now
+            league.MATCH.publish(s.match_now)
         }
-        league.MATCH.publish(now)
     }
     fn closed() {
-        let was_on = shown.with { mut s =>
+        shown.with { mut s =>
             let was_on = s.match_now.is_on
             s.status = .None
             s.is_connected = false
             s.match_now.is_on = false
-            was_on
+            if was_on { league.MATCH.publish(s.match_now) }
+            action.Host.clear(STATUS)
+            league.STATE.publish(s.state())
         }
-        if was_on { league.MATCH.publish(shown.with({ mut s => s.match_now })) }
-        action.Host.clear(STATUS)
-        league.STATE.publish(state_of(shown))
     }
-    fn state() -> league.State { state_of(shown) }
-    fn champions() -> league.Champions { champions_of(shown) }
+    fn state() -> league.State { shown.with { mut s => s.state() } }
+    fn champions() -> league.Champions { shown.with { mut s => s.champions() } }
+}
+
+priv fn publish_notice(move text: action.Words, mood: action.Mood) needs { action.Host } {
+    action.NOTICES.publish(action.Notice { app: "league", text, mood })
 }
 
 priv fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
 
-priv fn state_of(shown: std.sync.Mutex<Shown>) -> league.State needs { Switch } {
+priv fn Shown.state(s: Shown) -> league.State needs { Switch } {
     let running: league.Running = match Switch.position() { .Off => .Off, .On { .. } => .On, .Stopping { .. } => .Stopping }
-    shown.with { mut s => league.State { running, is_connected: s.is_connected, activity: s.activity.clone() } }
+    let stage: league.Stage = match s.status { .Some(status) => status.stage(s.is_connected), .None => .NotStarted }
+    league.State { running, stage, is_connected: s.is_connected, activity: s.activity.clone() }
 }
 
-priv fn champions_of(shown: std.sync.Mutex<Shown>) -> league.Champions needs { store.Store } {
-    let memory = MEMORY.get()
-    shown.with { mut s => league.Champions { roster: s.roster, owned: s.owned.clone(), memory: memory.clone() } }
+priv fn Shown.champions(s: Shown) -> league.Champions needs { store.Store } {
+    league.Champions { roster: s.roster, owned: s.owned.clone(), memory: MEMORY.get() }
 }
 
 /// The engine repeats its status every second. Only a change is worth telling; a countdown runs by itself.

@@ -4,10 +4,13 @@ namespace league.engine
 pub bundle Accepting = { Connection, win.LocalHttp, Switch, Outside, std.sys.Clock, std.Log }
 
 /// What accepting remembers from round to round.
+@derive(Copy)
 priv struct Search {
     /// When the last match was accepted, until it is clear what became of it.
     accepted_at: Option<u64> = .None,
     in_champ_select: bool = false,
+    /// The client did not answer during champion select, and the status says so.
+    is_lost: bool = false,
     /// Until then the status shows that accepting failed.
     failed_until: u64 = 0,
 }
@@ -37,6 +40,7 @@ priv fn accept_round(mut s: Search, run: Run) -> bool needs { Accepting } {
     // Without an answer nothing is known about the champion select, so nothing is forgotten either.
     let phase = phase ?? {
         Outside.status(.NoClient)
+        s.is_lost = s.in_champ_select
         return true
     }
     if phase == "ChampSelect" {
@@ -46,12 +50,16 @@ priv fn accept_round(mut s: Search, run: Run) -> bool needs { Accepting } {
             s.in_champ_select = true
             Outside.status(.ChampSelect)
             Outside.moment(.MatchJoined)
+        } else if s.is_lost {
+            Outside.status(.ChampSelect)
         }
+        s.is_lost = false
         return true
     }
     if s.in_champ_select {
         std.Log.info("Champ Select ended → phase $phase; auto-accept remains active.")
         s.in_champ_select = false
+        s.is_lost = false
     }
     if phase == "InProgress" {
         s.accepted_at = .None
@@ -69,29 +77,30 @@ priv fn search_match(mut s: Search, run: Run, phase: str, check: Option<ReadyChe
     if std.sys.Clock.now() < s.failed_until { return }
     let is_searching = read_searching()
     if !Switch.is_on(run) { return }
+    let in_queue = phase == "Matchmaking" || phase == "ReadyCheck"
     Outside.status(match is_searching {
         .Some(true) => .Searching,
-        .Some(false) => if phase == "Lobby" { .Ready } else { .Queueing },
-        .None => .CheckingQueue,
+        .Some(false) => if phase == "Lobby" { .Ready } else { .Queueing { in_queue } },
+        .None => .CheckingQueue { in_queue },
     })
     if !Outside.settings().auto_accept { return }
 
-    let check = check ?? read_ready_check()
-    if !Switch.is_on(run) || !check.is_open { return }
+    let now = check ?? read_ready_check()
+    if !Switch.is_on(run) || !now.is_open { return }
     std.Log.info("MATCH FOUND! Accepting via LCU...")
     Outside.status(.MatchFound)
     if !Switch.may_send(run) { return }
     let is_accepted = accept_match()
     Switch.sent()
     if !Switch.is_on(run) { return }
-    let now = std.sys.Clock.now()
+    let answered_at = std.sys.Clock.now()
     if is_accepted {
-        s.accepted_at = .Some(now)
+        s.accepted_at = .Some(answered_at)
         Outside.status(.Accepted)
     } else {
         std.Log.error("Accept failed via LCU")
         Outside.status(.AcceptFailed)
-        s.failed_until = now + SHOW_FAILURE.ns.to_u64()
+        s.failed_until = answered_at + SHOW_FAILURE.ns.to_u64()
     }
 }
 
