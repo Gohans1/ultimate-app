@@ -1,0 +1,82 @@
+namespace win.screen
+
+priv const RANGE: Backlight = Backlight { min: 0, current: 80, max: 200 }
+
+priv fn monitor(handle: u64) -> PhysicalMonitor { PhysicalMonitor { handle, description: "Panel $handle" } }
+
+priv bundle Fakes = { Display.Test, std.sys.Clock.Test, std.Log.Null }
+
+test "the first monitor that answers is used and given back" {
+    provide { Fakes } {
+        Display.TestControl.plug(monitor(0), RANGE, true)
+        Display.TestControl.plug(monitor(5), RANGE, false)
+        Display.TestControl.plug(monitor(7), RANGE, true)
+        Display.TestControl.plug(monitor(9), RANGE, true)
+        let dimmer = Dimmer.open(.None)
+        std.test.assert_eq("original", dimmer.original(), .Backlight { monitor: "Panel 7", value: 80 })
+        assert dimmer.set(60) && dimmer.shows(60) && !dimmer.shows(70)
+        dimmer.close()
+        std.test.assert_eq("calls", Display.TestControl.calls(), ["release 5", "release 9", "backlight 7 = 120", "backlight 7 = 80", "release 7"])
+    }
+}
+
+test "without such a monitor the colour ramp is used, on top of the calibration" {
+    provide { Fakes } {
+        let calibrated = straight_ramp()
+        calibrated[767] = 60000
+        assert Display.set_ramp(calibrated)
+        let dimmer = Dimmer.open(.None)
+        assert dimmer.set(100) && Display.ramp() == .Some(calibrated)
+        assert dimmer.set(70) && dimmer.shows(70) && !dimmer.shows(71)
+        std.test.assert_eq("last entry", (Display.ramp() ?? [])[767], 42000)
+        assert dimmer.set(50)
+        std.test.assert_eq("never below half", (Display.ramp() ?? [])[767], 32640)
+        dimmer.close()
+        assert Display.ramp() == .Some(calibrated)
+    }
+}
+
+test "after three failures the ramp takes over" {
+    provide { Fakes } {
+        Display.TestControl.plug(monitor(7), RANGE, true)
+        let dimmer = Dimmer.open(.None)
+        Display.TestControl.set_stuck(true)
+        assert !dimmer.set(60) && !dimmer.set(60) && dimmer.set(60) && dimmer.shows(60)
+        assert dimmer.original() is .Ramp { .. }
+        assert Display.TestControl.calls().contains("release 7")
+        dimmer.close()
+        assert Display.ramp() == .Some(straight_ramp())
+    }
+}
+
+test "what a crashed run left is not taken for the original" {
+    provide { Fakes } {
+        Display.TestControl.plug(monitor(7), Backlight { current: 100, ..RANGE }, true)
+        let left = Original.Backlight { monitor: "Panel 7", value: 180 }
+        let dimmer = Dimmer.open(.Some(left))
+        std.test.assert_eq("kept", dimmer.original(), left)
+        dimmer.close()
+        assert Display.backlight(7) is .Some(now) && now.current == 180
+        give_back(.Backlight { monitor: "Panel 7", value: 20 })
+        give_back(.Backlight { monitor: "gone", value: 30 })
+        assert Display.backlight(7) is .Some(now) && now.current == 20
+    }
+}
+
+test "a screen that takes nothing is no trap" {
+    provide { Fakes } {
+        Display.TestControl.set_ramp_works(false)
+        let dimmer = Dimmer.open(.Some(.Ramp { entries: [1, 2] }))
+        assert !dimmer.set(70) && !dimmer.shows(70)
+        dimmer.close()
+        give_back(.Ramp { entries: [] })
+    }
+}
+
+test "the real screen can be read" {
+    provide { Display.Live } {
+        if Display.ramp() is .Some(ramp) { assert ramp.len() == 768 }
+        for monitor in Display.monitors() { if monitor.handle != 0 { Display.release(monitor.handle) } }
+        assert !Display.set_ramp([])
+    }
+}

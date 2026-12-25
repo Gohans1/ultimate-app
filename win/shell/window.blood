@@ -1,0 +1,209 @@
+/// The hidden window and its thread. All of it runs in callbacks on that one thread, and what it needs to
+/// remember lies in one block of memory. Other code talks to it with `SendMessageW` and hears from it through
+/// a completion port.
+namespace win.shell
+
+/// `WNDCLASSEXW`.
+@repr(C)
+priv struct WindowClass {
+    size: u32 = 80
+    style: u32 = 0
+    message: std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
+    class_extra: i32 = 0
+    window_extra: i32 = 0
+    module: u64
+    icon: u64 = 0
+    cursor: u64 = 0
+    background: u64 = 0
+    menu: u64 = 0
+    name: u64
+    small_icon: u64 = 0
+}
+
+priv shareable extern service WindowApi {
+    @c_symbol("win_shell_message")
+    fn message() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>;
+    fn module(name: u64) -> u64 = "GetModuleHandleW";
+    fn register(class: WindowClass) -> u16 = "RegisterClassExW";
+    fn create(extended: u32, class: u64, title: u64, style: u32, x: i32, y: i32, width: i32, height: i32, parent: u64, menu: u64, module: u64, data: u64) -> u64 = "CreateWindowExW";
+    fn destroy(window: u64) -> i32 = "DestroyWindow";
+    fn default(window: u64, message: u32, w: u64, l: u64) -> u64 = "DefWindowProcW";
+    fn set_data(window: u64, index: i32, value: u64) -> u64 = "SetWindowLongPtrW";
+    fn data(window: u64, index: i32) -> u64 = "GetWindowLongPtrW";
+    fn get(message: u64, window: u64, first: u32, last: u32) -> i32 = "GetMessageW";
+    fn dispatch(message: u64) -> u64 = "DispatchMessageW";
+    fn post(window: u64, message: u32, w: u64, l: u64) -> i32 = "PostMessageW";
+    fn quit(code: i32) = "PostQuitMessage";
+    fn dpi_awareness(context: u64) -> u64 = "SetThreadDpiAwarenessContext";
+    fn metric(index: i32) -> i32 = "GetSystemMetrics";
+    fn create_icon(data: u64, size: u32, is_icon: i32, version: u32, width: i32, height: i32, flags: u32) -> u64 = "CreateIconFromResourceEx";
+    fn destroy_icon(icon: u64) -> i32 = "DestroyIcon";
+    fn notify(what: u32, data: u64) -> i32 = "Shell_NotifyIconW";
+    fn destroy_menu(menu: u64) -> i32 = "DestroyMenu";
+    fn track(menu: u64, flags: u32, x: i32, y: i32, reserved: i32, window: u64, area: u64) -> i32 = "TrackPopupMenu";
+    fn end_menu() -> i32 = "EndMenu";
+    fn to_front(window: u64) -> i32 = "SetForegroundWindow";
+    fn register_hotkey(window: u64, id: i32, modifiers: u32, key: u32) -> i32 = "RegisterHotKey";
+    fn unregister_hotkey(window: u64, id: i32) -> i32 = "UnregisterHotKey";
+    fn tell(port: u64, kind: u32, value: u64, overlapped: u64) -> i32 = "PostQueuedCompletionStatus";
+    fn set_event(event: u64) -> i32 = "SetEvent";
+    fn wait(handle: u64, milliseconds: u32) -> u32 = "WaitForSingleObject";
+}
+
+priv bundle Inside = { WindowApi, win.sys.Kernel }
+
+// The block. The first seven are written before the thread starts or by it alone.
+priv const PORT: u64 = 0
+priv const READY: u64 = 8 // an event: the window is there, or failed
+priv const LET_GO: u64 = 16 // an event
+priv const TASKBAR: u64 = 24 // the number of the message `TaskbarCreated`
+priv const WINDOW: u64 = 32
+priv const ERROR: u64 = 40
+priv const MENU: u64 = 48
+priv const OPEN_MENU: u64 = 56
+priv const IS_ENDING: u64 = 64
+priv const HAS_LOOK: u64 = 72
+priv const CLASS_NAME: u64 = 80
+priv const MSG: u64 = 128 // room for `MSG`, 48 bytes
+priv const ICON: u64 = 176 // `NOTIFYICONDATAW`
+priv const ICON_SIZE: u64 = 976
+priv const STATE_SIZE: u64 = ICON + ICON_SIZE
+
+// What other threads send. The answer is 0 or an error of Windows.
+priv const SET_LOOK: u32 = 0x8001 // the address and the size of a tip of 256 bytes with the PNG after it
+priv const SET_MENU: u32 = 0x8002
+priv const SET_HOTKEY: u32 = 0x8003 // the id, and the modifiers above the key
+priv const END: u32 = 0x8004
+/// What Explorer sends about the icon.
+priv const ICON_MESSAGE: u32 = 0x8005
+
+// What goes to the port.
+priv const CLICKED: u32 = 1
+priv const CHOSEN: u32 = 2
+priv const PRESSED: u32 = 3
+priv const QUIT_ASKED: u32 = 4
+priv const SIGN_OUT: u32 = 5
+priv const CLOSED: u32 = 6
+
+/// Windows ends a program that does not answer within 5 seconds.
+priv const LET_GO_MILLISECONDS: u32 = 4000
+
+priv fn tell(state: u64, kind: u32, value: u64) needs { Inside } { let _ = WindowApi.tell(win.sys.load_u64(state + PORT), kind, value, 0) }
+
+@c_fn("win_shell_thread")
+priv fn shell_thread(state: u64) -> u32 needs { WindowApi, win.sys.Kernel } {
+    let _ = WindowApi.dpi_awareness(0xFFFFFFFFFFFFFFFC) // per monitor, version 2: a sharp menu
+    let module = WindowApi.module(0)
+    let _ = WindowApi.register(WindowClass { message: WindowApi.message(), module, name: state + CLASS_NAME })
+    // Not a message-only window: those hear neither of Explorer's restart nor of the sign-out. WS_EX_TOOLWINDOW
+    let window = WindowApi.create(0x80, state + CLASS_NAME, 0, 0, 0, 0, 0, 0, 0, 0, module, 0)
+    if window == 0 { win.sys.store_u64(state + ERROR, win.sys.Kernel.last_error().to_u64()) }
+    win.sys.store_u64(state + WINDOW, window)
+    if window != 0 { let _ = WindowApi.set_data(window, -21, state) } // GWLP_USERDATA
+    let _ = WindowApi.set_event(win.sys.load_u64(state + READY))
+    if window == 0 { return 1 }
+    while WindowApi.get(state + MSG, 0, 0, 0) > 0 { let _ = WindowApi.dispatch(state + MSG) }
+    0
+}
+
+@c_fn("win_shell_message")
+priv fn shell_message(window: u64, message: u32, w: u64, l: u64) -> u64 needs { WindowApi, win.sys.Kernel } {
+    let state = WindowApi.data(window, -21)
+    if state == 0 { return WindowApi.default(window, message, w, l) }
+    if message.to_u64() == win.sys.load_u64(state + TASKBAR) {
+        if win.sys.load_u64(state + HAS_LOOK) != 0 { let _ = add_icon(state) }
+        return 0
+    }
+    match message {
+        ICON_MESSAGE => icon_message(state, window, w, l),
+        0x312 => tell(state, PRESSED, w), // WM_HOTKEY
+        0x10 => tell(state, QUIT_ASKED, 0), // WM_CLOSE
+        0x11 => return 1, // WM_QUERYENDSESSION
+        0x16 => if w != 0 { // WM_ENDSESSION
+            tell(state, SIGN_OUT, 0)
+            let _ = WindowApi.wait(win.sys.load_u64(state + LET_GO), LET_GO_MILLISECONDS)
+        },
+        SET_LOOK => return set_look(state, w, l).to_u64(),
+        SET_MENU => {
+            let old = win.sys.load_u64(state + MENU)
+            win.sys.store_u64(state + MENU, w)
+            if old != 0 && old != win.sys.load_u64(state + OPEN_MENU) { let _ = WindowApi.destroy_menu(old) }
+        },
+        SET_HOTKEY => return set_hotkey(window, w, l).to_u64(),
+        END => {
+            win.sys.store_u64(state + IS_ENDING, 1)
+            if win.sys.load_u64(state + OPEN_MENU) != 0 { let _ = WindowApi.end_menu() } else { let _ = WindowApi.destroy(window) }
+        },
+        0x2 => { // WM_DESTROY, which takes the hotkeys away too
+            let _ = WindowApi.notify(2, state + ICON) // NIM_DELETE
+            let _ = WindowApi.destroy_icon(win.sys.load_u64(state + ICON + 32))
+            let _ = WindowApi.destroy_menu(win.sys.load_u64(state + MENU))
+            WindowApi.quit(0)
+        },
+        _ => return WindowApi.default(window, message, w, l),
+    }
+    0
+}
+
+priv fn icon_message(state: u64, window: u64, w: u64, l: u64) needs { Inside } {
+    match (l & 0xFFFF).to_u32() {
+        0x400 | 0x401 => tell(state, CLICKED, 0), // NIN_SELECT, NIN_KEYSELECT
+        0x7B => open_menu(state, window, signed(w), signed(w >> 16)), // WM_CONTEXTMENU
+        _ => {},
+    }
+}
+
+/// Screen positions left of or above the main monitor are negative.
+priv fn signed(word: u64) -> i32 {
+    let value = (word & 0xFFFF).to_i32()
+    if value >= 32768 { value - 65536 } else { value }
+}
+
+priv fn open_menu(state: u64, window: u64, x: i32, y: i32) needs { Inside } {
+    let menu = win.sys.load_u64(state + MENU)
+    if menu == 0 || win.sys.load_u64(state + OPEN_MENU) != 0 { return }
+    win.sys.store_u64(state + OPEN_MENU, menu)
+    // Without this the menu stays when the user clicks somewhere else.
+    let _ = WindowApi.to_front(window)
+    let chosen = WindowApi.track(menu, 0x182, x, y, 0, window, 0) // TPM_RETURNCMD, TPM_NONOTIFY, TPM_RIGHTBUTTON
+    let _ = WindowApi.post(window, 0, 0, 0)
+    win.sys.store_u64(state + OPEN_MENU, 0)
+    if win.sys.load_u64(state + MENU) != menu { let _ = WindowApi.destroy_menu(menu) }
+    if chosen > 0 { tell(state, CHOSEN, chosen.to_u64()) }
+    if win.sys.load_u64(state + IS_ENDING) != 0 { let _ = WindowApi.destroy(window) }
+}
+
+/// Explorer may not run yet. Then the message `TaskbarCreated` brings the icon later.
+priv fn add_icon(state: u64) -> bool needs { Inside } {
+    if WindowApi.notify(0, state + ICON) == 0 { return false } // NIM_ADD
+    WindowApi.notify(4, state + ICON) != 0 // NIM_SETVERSION
+}
+
+priv fn set_look(state: u64, look: u64, size: u64) -> u32 needs { Inside } {
+    let width = WindowApi.metric(49) // SM_CXSMICON
+    let icon = WindowApi.create_icon(look + 256, (size - 256).to_u32(), 1, 0x30000, width, width, 0)
+    if icon == 0 { return win.sys.Kernel.last_error() }
+    let data = state + ICON
+    let old = win.sys.load_u64(data + 32)
+    win.sys.store_u32(data, ICON_SIZE.to_u32())
+    win.sys.store_u64(data + 8, win.sys.load_u64(state + WINDOW))
+    win.sys.store_u32(data + 16, 1)
+    win.sys.store_u32(data + 20, 0x87) // NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_SHOWTIP
+    win.sys.store_u32(data + 24, ICON_MESSAGE)
+    win.sys.store_u64(data + 32, icon)
+    for i in 0u64..32 { win.sys.store_u64(data + 40 + i * 8, win.sys.load_u64(look + i * 8)) }
+    win.sys.store_u32(data + 816, 4) // NOTIFYICON_VERSION_4
+    win.sys.store_u64(state + HAS_LOOK, 1)
+    if WindowApi.notify(1, data) == 0 { let _ = add_icon(state) } // NIM_MODIFY
+    if old != 0 { let _ = WindowApi.destroy_icon(old) }
+    0
+}
+
+/// `keys` is 0 to end the hotkey.
+priv fn set_hotkey(window: u64, id: u64, keys: u64) -> u32 needs { Inside } {
+    let _ = WindowApi.unregister_hotkey(window, id.to_i32())
+    if keys == 0 { return 0 }
+    let modifiers = (keys >> 32).to_u32() | 0x4000 // MOD_NOREPEAT
+    if WindowApi.register_hotkey(window, id.to_i32(), modifiers, (keys & 0xFFFFFFFF).to_u32()) != 0 { return 0 }
+    win.sys.Kernel.last_error()
+}

@@ -1,0 +1,87 @@
+namespace win.screen
+
+/// Room for the outputs `EnumDisplayMonitors` reports; Windows has far fewer.
+priv const MAX_OUTPUTS: u64 = 256
+/// `sizeof(PHYSICAL_MONITOR)`: a handle and 128 UTF-16 units, packed.
+priv const MONITOR_SIZE: u64 = 264
+
+priv shareable extern service DisplayApi {
+    fn get_dc(window: u64) -> u64 = "GetDC";
+    fn release_dc(window: u64, dc: u64) -> i32 = "ReleaseDC";
+    fn get_ramp(dc: u64, @ptr mut ramp: [u16]) -> i32 = "GetDeviceGammaRamp";
+    fn set_ramp(dc: u64, @ptr ramp: [u16]) -> i32 = "SetDeviceGammaRamp";
+    @c_symbol("win_collect_output")
+    fn collect_output() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>;
+    fn enumerate(dc: u64, clip: u64, each: std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>, list: u64) -> i32 = "EnumDisplayMonitors";
+    fn count_monitors(output: u64, @ptr mut count: [u32]) -> i32 = "GetNumberOfPhysicalMonitorsFromHMONITOR";
+    fn get_monitors(output: u64, count: u32, @ptr mut monitors: [u8]) -> i32 = "GetPhysicalMonitorsFromHMONITOR";
+    fn destroy_monitor(handle: u64) -> i32 = "DestroyPhysicalMonitor";
+    fn get_brightness(handle: u64, @ptr mut min: [u32], @ptr mut current: [u32], @ptr mut max: [u32]) -> i32 = "GetMonitorBrightness";
+    fn set_brightness(handle: u64, value: u32) -> i32 = "SetMonitorBrightness";
+}
+
+/// Appends an output to `list`: a count, then the handles.
+@c_fn("win_collect_output")
+priv fn collect_output(output: u64, _dc: u64, _area: u64, list: u64) -> i32 needs { win.sys.Kernel } {
+    let count = win.sys.load_u64(list)
+    if count == MAX_OUTPUTS { return 0 }
+    win.sys.store_u64(list + 8 + count * 8, output)
+    win.sys.store_u64(list, count + 1)
+    1
+}
+
+priv fn list_outputs() -> Vec<u64> needs { DisplayApi, win.sys.Kernel } {
+    let list = win.sys.Block.new(8 + MAX_OUTPUTS * 8)
+    let _ = DisplayApi.enumerate(0, 0, DisplayApi.collect_output(), list.address)
+    let outputs = [win.sys.load_u64(list.address + 8 + i * 8) for i in 0..win.sys.load_u64(list.address)]
+    win.sys.Block.free(move list)
+    outputs
+}
+
+priv fn read_monitor(data: [u8]) -> PhysicalMonitor {
+    PhysicalMonitor { handle: std.bytes.load_u64_le(data, 0), description: win.sys.from_wide(win.sys.units_of(data[8..])) }
+}
+
+priv fn list_monitors(output: u64) -> Vec<PhysicalMonitor> needs { DisplayApi } {
+    let count = [0u32]
+    if DisplayApi.count_monitors(output, mut count) == 0 || count[0] == 0 { return [] }
+    let data: Vec<u8> = Vec.filled(count[0].to_u64() * MONITOR_SIZE, 0u8)
+    if DisplayApi.get_monitors(output, count[0], mut data) == 0 { return [] }
+    [read_monitor(data.view_of()[i * MONITOR_SIZE..(i + 1) * MONITOR_SIZE]) for i in 0..count[0].to_u64()]
+}
+
+/// The real screen.
+pub layer Display.Live: Display {
+    fn ramp() -> Option<Vec<u16>> {
+        provide { DisplayApi } {
+            let dc = DisplayApi.get_dc(0)
+            defer DisplayApi.release_dc(0, dc)
+            let ramp: Vec<u16> = Vec.filled(768, 0u16)
+            if DisplayApi.get_ramp(dc, mut ramp) == 0 { .None } else { .Some(ramp) }
+        }
+    }
+    fn set_ramp(ramp: [u16]) -> bool {
+        if ramp.len != 768 { return false }
+        provide { DisplayApi } {
+            let dc = DisplayApi.get_dc(0)
+            defer DisplayApi.release_dc(0, dc)
+            DisplayApi.set_ramp(dc, ramp) != 0
+        }
+    }
+    fn monitors() -> Vec<PhysicalMonitor> {
+        provide { DisplayApi, win.sys.Kernel } {
+            let all: Vec<PhysicalMonitor> = []
+            for output in list_outputs() { all.append_move(list_monitors(output)) }
+            all
+        }
+    }
+    fn release(handle: u64) { provide { DisplayApi } { let _ = DisplayApi.destroy_monitor(handle) } }
+    fn backlight(handle: u64) -> Option<Backlight> {
+        provide { DisplayApi } {
+            let (min, current, max) = ([0u32], [0u32], [0u32])
+            if DisplayApi.get_brightness(handle, mut min, mut current, mut max) == 0 { return .None }
+            .Some(Backlight { min: min[0], current: current[0], max: max[0] })
+        }
+    }
+    fn set_backlight(handle: u64, value: u32) { provide { DisplayApi } { let _ = DisplayApi.set_brightness(handle, value) } }
+}

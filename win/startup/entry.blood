@@ -1,0 +1,93 @@
+namespace win.startup
+
+/// The commands that Windows runs at sign-in.
+priv const RUN: str = r"Software\Microsoft\Windows\CurrentVersion\Run"
+/// What Task Manager and the Settings note beside them: 12 bytes, of which the first says on or off.
+priv const APPROVED: str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+
+priv fn read_state(name: str) -> StartupState needs { Registry } fails { win.sys.OsError } {
+    if Registry.read(RUN, name)? is .None { return .Off }
+    match Registry.read(APPROVED, name)? {
+        // Windows writes 2 or 6 for on and 3 or 7 for off.
+        .Some(note) => if note.data.len() > 0 && note.data[0] % 2 == 1 { .OffInWindows } else { .On },
+        .None => .On,
+    }
+}
+
+/// Changes both values, reads them back, and puts the old ones back when that fails.
+priv fn change(name: str, command: Option<Value>) needs { Registry } fails { win.sys.OsError } {
+    let old_command = Registry.read(RUN, name)?
+    let old_note = Registry.read(APPROVED, name)?
+    try {
+        // Without a note Windows takes the entry for switched on.
+        Registry.write(APPROVED, name, .None)?
+        Registry.write(RUN, name, command)?
+        if Registry.read(RUN, name)? != command || Registry.read(APPROVED, name)? is .Some(_) {
+            fail win.sys.OsError { code: 13, message: "Windows Startup did not take the change" } // ERROR_INVALID_DATA
+        }
+    } catch { problem => {
+        let _ = try Registry.write(RUN, name, old_command)
+        let _ = try Registry.write(APPROVED, name, old_note)
+        fail problem
+    } }
+}
+
+/// The real entries of the current user.
+pub layer Startup.Live: Startup {
+    fn state(name: str) -> StartupState fails { win.sys.OsError } {
+        provide { Registry.Live(CURRENT_USER) } { read_state(name)? }
+    }
+    fn turn_on(name: str, command: str) fails { win.sys.OsError } {
+        provide { Registry.Live(CURRENT_USER) } { change(name, .Some(Value.text(command)))? }
+    }
+    fn turn_off(name: str) fails { win.sys.OsError } {
+        provide { Registry.Live(CURRENT_USER) } { change(name, .None)? }
+    }
+}
+
+/// Steers a [[win.startup.Startup.Test]].
+pub shareable service Startup.TestControl {
+    /// Every call fails with this error from now on, or none does.
+    fn set_broken(error: Option<win.sys.OsError>);
+    /// As if the user switched the entry off in Task Manager.
+    fn switch_off(name: str);
+    /// The command of the entry.
+    fn command(name: str) -> Option<str>;
+}
+
+priv struct TestEntry { name: str, command: str, is_switched_off: bool = false }
+priv struct TestStartup { entries: Vec<TestEntry> = [], broken: Option<win.sys.OsError> = .None }
+
+/// Entries in memory, none at first.
+pub layer Startup.Test: Startup, Startup.TestControl {
+    let state: std.sync.Mutex<TestStartup> = std.sync.Mutex.new(TestStartup {})
+
+    fn state(name: str) -> StartupState fails { win.sys.OsError } {
+        state.with { mut s =>
+            if s.broken is .Some(error) { fail error.clone() }
+            for e in s.entries { if e.name == name { return if e.is_switched_off { .OffInWindows } else { .On } } }
+            .Off
+        }
+    }
+    fn turn_on(name: str, command: str) fails { win.sys.OsError } {
+        state.with { mut s =>
+            if s.broken is .Some(error) { fail error.clone() }
+            s.entries.retain { e => e.name != name }
+            s.entries.push(TestEntry { name: name.clone(), command: command.clone() })
+        }
+    }
+    fn turn_off(name: str) fails { win.sys.OsError } {
+        state.with { mut s =>
+            if s.broken is .Some(error) { fail error.clone() }
+            s.entries.retain { e => e.name != name }
+        }
+    }
+    fn set_broken(error: Option<win.sys.OsError>) { state.with { mut s => s.broken = error.clone() } }
+    fn switch_off(name: str) { state.with { mut s => for e in mut s.entries { if e.name == name { e.is_switched_off = true } } } }
+    fn command(name: str) -> Option<str> {
+        state.with { mut s =>
+            for e in s.entries { if e.name == name { return .Some(e.command.clone()) } }
+            .None
+        }
+    }
+}

@@ -1,0 +1,128 @@
+namespace win.http
+
+priv fn get(path: str) -> HttpRequest {
+    HttpRequest { method: "GET", secure: false, port: 0, path: path.clone(), authorization: "Basic cmlvdDpw" }
+}
+
+/// An answer to one connection, which then stays open for `hold` milliseconds.
+priv struct Reply { text: str, hold: i64 = 0 }
+
+priv fn ok(body: str) -> Reply { Reply { text: "HTTP/1.1 200 X\r\nContent-Length: ${body.len()}\r\n\r\n$body" } }
+
+/// Whether `data` holds a whole request.
+priv fn is_whole(data: std.bytes.Bytes) -> bool {
+    let text = std.text.from_utf8_lossy(data.view_of())
+    let parts = text.split("\r\n\r\n")
+    if parts.len() < 2 { return false }
+    for line in parts[0].split("\r\n") {
+        if line.starts_with("Content-Length: ") { return parts[1].len() >= (std.num.parse_u64(line[16..]) ?? 0) }
+    }
+    true
+}
+
+/// Answers one connection and returns the request.
+priv fn serve(listener: std.os.Fd, reply: Reply) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let connection = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move connection)
+    let data = std.bytes.Bytes.new()
+    while !is_whole(data) && std.sys.Net.recv(connection, mut data)? > 0 {}
+    std.sys.Net.send(connection, std.bytes.of_str(reply.text))?
+    std.sys.Clock.sleep(std.time.millis(reply.hold))
+    std.text.from_utf8_lossy(data.view_of())
+}
+
+priv fn words(answer: Result<Vec<u8>, HttpError>) -> str {
+    match answer {
+        .Ok(body) => std.text.from_utf8_lossy(body),
+        .Err(.Status { code }) => "status $code",
+        .Err(.Failed { text }) => "failed: $text",
+    }
+}
+
+/// Sends `request` to a server with this reply. Gives the answer as text, and what the server got.
+priv fn ask(move request: HttpRequest, reply: Reply) -> (str, str) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, LocalHttp } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    request.port = std.sys.Net.local_port(listener)?
+    scope {
+        let server = fork { serve(listener, reply)? }
+        let answer = words(try LocalHttp.send(request))
+        (answer, std.tasks.Task.join(move server)?)
+    }
+}
+
+priv bundle Real = { std.sys.Host, std.tasks.PoolTasks, LocalHttp.Live }
+
+@timeout(ms: 60000) test "a request carries its authorization and its JSON" {
+    provide { Real } {
+        let (answer, got) = ask(get("/a?b=c"), ok("{}"))?
+        std.test.assert_eq("answer", answer, "{}")
+        assert got.starts_with("GET /a?b=c HTTP/1.1\r\n") && got.contains("\r\nAuthorization: Basic cmlvdDpw\r\n") && !got.contains("Content-Type")
+        let (_, posted) = ask(HttpRequest { method: "POST", ..get("/a") }, ok(""))?
+        assert posted.starts_with("POST /a HTTP/1.1\r\n") && posted.contains("\r\nContent-Length: 0\r\n")
+        let (empty, patched) = ask(HttpRequest { method: "PATCH", json: .Some("{\"championId\": 5}"), ..get("/a") }, Reply { text: "HTTP/1.1 204 X\r\n\r\n" })?
+        std.test.assert_eq("no content", empty, "")
+        assert patched.contains("\r\nContent-Type: application/json\r\n") && patched.ends_with("\r\n\r\n{\"championId\": 5}")
+    }
+}
+
+priv const CUT: str = "HTTP/1.1 200 X\r\nContent-Length: 10\r\n\r\nabc"
+
+@timeout(ms: 60000) test "bodies of every framing arrive whole, and a cut one is an error" {
+    provide { Real } {
+        let large = "x".repeat(1_000_000)
+        assert ask(get("/"), ok(large))?.0 == large
+        for (text, expected) in [
+            ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n", "abcde"),
+            ("HTTP/1.1 200 OK\r\n\r\nuntil close", "until close"),
+            ("HTTP/1.0 200 OK\r\n\r\nten", "ten"),
+            (CUT, "failed: only 3 of 10 bytes came"),
+            ("", "failed: the server closed the connection"),
+        ] { std.test.assert_eq(text, ask(get("/"), Reply { text: text.clone() })?.0, expected) }
+    }
+}
+
+@timeout(ms: 60000) test "a status outside 200 to 299 is an answer, not a lost connection, and leads nowhere else" {
+    provide { Real } {
+        for status in [300u16, 304, 400, 401, 404, 500] {
+            let reply = Reply { text: "HTTP/1.1 $status X\r\nWWW-Authenticate: Basic realm=x\r\nContent-Length: 0\r\n\r\n" }
+            std.test.assert_eq("status", ask(get("/"), reply)?.0, "status $status")
+        }
+        let moved = Reply { text: "HTTP/1.1 302 X\r\nLocation: http://example.com/\r\nContent-Length: 0\r\n\r\n" }
+        std.test.assert_eq("redirect", ask(get("/"), moved)?.0, "status 302")
+    }
+}
+
+@timeout(ms: 60000) test "a server that says nothing holds a step up for 3 seconds" {
+    provide { Real } {
+        let start = std.sys.Clock.now()
+        for text in ["", CUT] {
+            std.test.assert_eq(text, ask(get("/"), Reply { text: text.clone(), hold: 4000 })?.0, "failed: no answer within 3 seconds")
+        }
+        assert std.sys.Clock.now() - start < 12_000_000_000
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        std.sys.Net.close_quiet(move listener)
+        std.test.assert_eq("nobody there", words(try LocalHttp.send(HttpRequest { port, ..get("/") })), "failed: no server listens")
+    }
+}
+
+test "a path or a header cannot smuggle in a second request" {
+    provide { LocalHttp.Live } {
+        assert words(try LocalHttp.send(get("/a\r\nX: y"))).starts_with("failed: the path")
+        assert words(try LocalHttp.send(HttpRequest { authorization: "secret\r\nX: y", ..get("/") })).starts_with("failed: the authorization")
+    }
+}
+
+test "the fake server answers, refuses and records" {
+    provide { LocalHttp.Test } {
+        LocalHttp.TestControl.answer("GET", "/a", 200, "[1]")
+        LocalHttp.TestControl.answer("GET", "/b", 404, "")
+        std.test.assert_eq("answer", words(try LocalHttp.send(get("/a"))), "[1]")
+        std.test.assert_eq("status", words(try LocalHttp.send(get("/b"))), "status 404")
+        LocalHttp.TestControl.break_off("GET", "/a", "gone")
+        std.test.assert_eq("broken", words(try LocalHttp.send(get("/a"))), "failed: gone")
+        std.test.assert_eq("unknown", words(try LocalHttp.send(HttpRequest { method: "PATCH", json: .Some("{}"), ..get("/c") })), "failed: no server listens")
+        std.test.assert_eq("record", LocalHttp.TestControl.requests(), ["GET /a", "GET /b", "GET /a", "PATCH /c {}"])
+    }
+}

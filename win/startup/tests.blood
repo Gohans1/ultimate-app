@@ -1,0 +1,97 @@
+namespace win.startup
+
+/// Opens a registry file of its own, which only this process sees.
+priv shareable extern service HiveApi {
+    fn load(@ptr file: [u16], @ptr mut key: [u64], access: u32, options: u32, reserved: u32) -> u32 = "RegLoadAppKeyW";
+}
+
+/// Runs `body` on a new, empty registry that is not the one of this computer.
+priv fn with_hive(body: () -> () needs { Registry }) needs { std.sys.Host } fails { std.sys.IoError } {
+    let folder = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close(move folder)?
+    let root = [0u64]
+    provide { HiveApi } { assert HiveApi.load(win.sys.wide(folder.join("hive")?), mut root, 0xF003F, 1, 0) == 0 }
+    provide { Registry.Live(root[0]) } { body() }
+    provide { RegistryApi } { let _ = RegistryApi.close(root[0]) }
+}
+
+priv const OFF_NOTE: Value = Value { kind: BYTES, data: [3, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8] }
+
+test "an entry comes, goes, and shows what the user switched off in Windows" {
+    provide { std.sys.Host } {
+        with_hive {
+            assert read_state("App") ?? .On == .Off
+            assert (try change("App", .None)).is_ok()
+            assert (try change("App", .Some(Value.text("\"C:\\Tướng\\a.exe\" --hidden")))).is_ok()
+            assert read_state("App") ?? .Off == .On
+            assert (try Registry.write(APPROVED, "App", .Some(OFF_NOTE))).is_ok()
+            assert read_state("App") ?? .Off == .OffInWindows
+            assert (try change("App", .Some(Value.text("b")))).is_ok()
+            assert read_state("App") ?? .Off == .On
+            assert (try change("App", .None)).is_ok()
+            assert read_state("App") ?? .On == .Off
+        }?
+    }
+}
+
+test "a value larger than the first buffer is read whole" {
+    provide { std.sys.Host } {
+        with_hive {
+            for size in [0u64, 256, 1000] {
+                let value = Value { kind: BYTES, data: Vec.filled(size, 9u8) }
+                assert (try Registry.write("a\\b", "x", .Some(value))).is_ok()
+                assert (try Registry.read("a\\b", "x")) == .Ok(.Some(value))
+            }
+        }?
+    }
+}
+
+/// Two values in memory. The write number `breaks_at` fails.
+priv layer Broken(values: std.sync.Mutex<Vec<(str, Value)>>, writes: std.sync.Atomic<u64>, breaks_at: u64): Registry {
+    fn read(path: str, name: str) -> Option<Value> fails { win.sys.OsError } {
+        let _ = name
+        values.with { mut all =>
+            for (at, value) in all { if at == path { return .Some(value.clone()) } }
+            .None
+        }
+    }
+    fn write(path: str, name: str, value: Option<Value>) fails { win.sys.OsError } {
+        let _ = name
+        if writes.fetch_add(1, .SeqCst) == breaks_at { fail win.sys.OsError { code: 5, message: "Access is denied" } }
+        values.with { mut all =>
+            all.retain { v => v.0 != path }
+            if value is .Some(v) { all.push((path.clone(), v.clone())) }
+        }
+    }
+}
+
+test "a change that fails half way leaves everything as it was" {
+    for breaks_at in 0u64..2 {
+        let old = [(RUN, Value.text("old")), (APPROVED, OFF_NOTE)]
+        let values = std.sync.Mutex.new<Vec<(str, Value)>>(old.to_vec())
+        let writes = std.sync.Atomic.new<u64>(0)
+        provide { Broken(values, writes, breaks_at) } {
+            assert (try change("App", .Some(Value.text("new")))) is .Err(_)
+            assert Registry.read(RUN, "App")? == .Some(Value.text("old"))
+            assert Registry.read(APPROVED, "App")? == .Some(OFF_NOTE)
+        }
+        let _ = std.sync.Mutex.into_inner(move values)
+    }
+}
+
+test "the real entries can be read" {
+    provide { Startup.Live } { assert Startup.state("no such entry of ours")? == .Off }
+}
+
+test "the fake behaves like Windows" {
+    provide { Startup.Test } {
+        Startup.turn_on("App", startup_command("C:\\a b\\x.exe", "--hidden"))?
+        std.test.assert_eq("command", Startup.TestControl.command("App"), .Some("\"C:\\a b\\x.exe\" --hidden"))
+        Startup.TestControl.switch_off("App")
+        assert Startup.state("App")? == .OffInWindows
+        Startup.turn_off("App")?
+        assert Startup.state("App")? == .Off
+        Startup.TestControl.set_broken(.Some(win.sys.OsError { code: 5, message: "Access is denied" }))
+        assert (try Startup.turn_on("App", "x")) is .Err(_)
+    }
+}
