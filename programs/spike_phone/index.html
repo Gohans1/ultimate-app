@@ -4,8 +4,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="color-scheme" content="dark light">
 <title>Thử trình soạn ghi chú</title>
-<!-- The phone's half of the spike: source (a textarea with colours painted under it), visual (contenteditable
-     blocks) and read, over one Markdown text. One file, no network. -->
+<!-- The phone's half of the spike: source (editable lines), visual (editable blocks) and read, over one Markdown
+     text. A textarea with colours painted under it was tried for source: with 200,000 characters each letter took
+     130 to 520 ms on a processor slowed four times. One file, no network. -->
 <style>
   :root {
     color-scheme: dark light;
@@ -21,17 +22,10 @@
   .view { padding: 1rem max(1.1rem, env(safe-area-inset-left)) 40vh; min-height: 100%; }
   [hidden] { display: none !important; }
 
-  #source { position: relative; }
-  #painted, #editor { font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; letter-spacing: 0; word-break: normal; }
-  #painted div { min-height: 1lh; }
-  #painted .title { color: var(--accent); }
-  #painted .task { color: light-dark(#9a5b00, #f0b86e); }
-  #painted .code { background: var(--quiet); }
-  #editor {
-    position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; border: 0; outline: 0; resize: none; overflow: hidden;
-    padding: inherit; background: none; color: transparent; caret-color: var(--ink); touch-action: pan-y pinch-zoom;
-  }
-  #editor::selection { background: rgb(59 130 246 / .35); }
+  #source { outline: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #source > div { min-height: 1lh; content-visibility: auto; contain-intrinsic-height: auto 3lh; }
+  #source > .title { color: var(--accent); }
+  #source > .task { color: light-dark(#9a5b00, #f0b86e); display: block; }
   ::highlight(found) { background: rgb(227 179 65 / .45); }
   ::highlight(added) { background: rgb(46 160 67 / .35); }
   ::highlight(removed) { background: rgb(248 81 73 / .35); text-decoration: line-through; }
@@ -50,6 +44,7 @@
 
   #bar { display: flex; gap: .2rem; align-items: center; padding: .3rem .5rem max(.3rem, env(safe-area-inset-bottom)); border-top: 1px solid var(--line); background: var(--quiet); }
   #bar button[aria-pressed=true] { background: var(--ground); font-weight: 600; }
+  #bar button { padding: 0 .55rem; white-space: nowrap; min-width: 2.75rem; }
   #bar .rest { flex: 1; }
   #state { font-size: .72rem; line-height: 1.3; color: var(--muted); padding: .15rem 1rem; background: var(--quiet); min-height: 1.3rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
@@ -66,7 +61,7 @@
 
 <div id="state" aria-live="off"></div>
 <main id="scroller">
-  <div id="source" class="view"><div id="painted" aria-hidden="true"></div><textarea id="editor" class="view" aria-label="Ghi chú, dạng nguồn" autocapitalize="sentences"></textarea></div>
+  <article id="source" class="view" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Ghi chú, dạng nguồn" autocapitalize="sentences"></article>
   <article id="visual" class="view page" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Ghi chú, dạng trực quan" hidden></article>
   <article id="read" class="view page" hidden></article>
 </main>
@@ -75,6 +70,7 @@
   <button data-view="visual" aria-pressed="false">Trực quan</button>
   <button data-view="read" aria-pressed="false">Đọc</button>
   <span class="rest"></span>
+  <button id="undo" aria-label="Hoàn tác">↶</button>
   <button id="find" aria-label="Tìm chữ việc">Tìm</button>
   <button id="open">Kiểm tra</button>
 </nav>
@@ -115,42 +111,105 @@ let view = 'source'
 const times = {}
 const timed = (name, work) => { const at = performance.now(); const r = work(); times[name] = +(performance.now() - at).toFixed(1); show(); return r }
 
-// ---- Source: the textarea has the typing, the painted lines have the colours.
-const editor = $('editor'), painted = $('painted')
+// ---- Source: one editable line for each line of the text. The letters typed carry their own colour.
+const source = $('source'), visual = $('visual')
 const kind = line => line.startsWith('#') ? 'title' : line.startsWith('- [') ? 'task' : ''
-let lines = []
 function line(textOf) {
   const div = document.createElement('div')
-  div.textContent = textOf || '\u200b'
-  const k = kind(textOf)
-  if (k) div.className = k
+  div.append(textOf || document.createElement('br'))
+  div.className = kind(textOf)
   return div
 }
-/** Only the lines between the equal start and the equal end are made again. */
-function paint() {
-  const next = editor.value.split('\n')
-  let from = 0, end = 0
-  while (from < lines.length && from < next.length && lines[from] === next[from]) from++
-  while (end < lines.length - from && end < next.length - from && lines[lines.length - 1 - end] === next[next.length - 1 - end]) end++
-  const after = painted.childNodes[lines.length - end] ?? null
-  for (let i = from; i < lines.length - end; i++) painted.childNodes[from].remove()
-  const fresh = document.createDocumentFragment()
-  for (let i = from; i < next.length - end; i++) fresh.append(line(next[i]))
-  painted.insertBefore(fresh, after)
-  lines = next
+function lines() {
+  const out = document.createDocumentFragment()
+  for (const l of text.split('\n')) out.append(line(l))
+  return out
 }
 const typing = []
-editor.addEventListener('input', () => {
-  const at = performance.now()
-  paint()
-  text = editor.value
-  typing.push(performance.now() - at)
-  show()
+source.addEventListener('click', e => {
+  const row = e.target.closest('.title')
+  if (row) say(`Chạm vào mục: ${row.textContent.replace(/^#+ /, '')}`)
 })
-editor.addEventListener('click', () => {
-  const at = editor.selectionStart
-  const row = text.slice(text.lastIndexOf('\n', at - 1) + 1, (text.indexOf('\n', at) + text.length + 1) % (text.length + 1))
-  if (kind(row) === 'title') say(`Chạm vào mục: ${row.replace(/^#+ /, '')}`)
+// The browser changes words inside a line, which composing needs. Lines are ours: with `content-visibility` Chrome's
+// own commands put a pasted line in the wrong place, and its undo knows nothing of what a page changes itself.
+/** The lines as last heard of, and what changed them: at line `at`, `old` became `now`. */
+let rows = [], past = [], future = []
+const rowsNow = () => Array.from(source.childNodes, el => el.textContent.replaceAll('\u00a0', ' '))
+/** Finds what changed since the last time, for undo. Letters typed one after the other are one change. */
+function remember() {
+  const now = rowsNow()
+  let at = 0, end = 0
+  while (at < rows.length && at < now.length && rows[at] === now[at]) at++
+  while (end < rows.length - at && end < now.length - at && rows[rows.length - 1 - end] === now[now.length - 1 - end]) end++
+  const change = { at, old: rows.slice(at, rows.length - end), now: now.slice(at, now.length - end), time: Date.now() }
+  if (!change.old.length && !change.now.length) return
+  const last = past.at(-1)
+  const goesOn = last && last.at === at && change.time - last.time < 1000 && [change.old, change.now, last.now].every(l => l.length === 1)
+  if (goesOn) { last.now = change.now; last.time = change.time } else past.push(change)
+  future = []
+  rows = now
+}
+/** Puts `now` in place of `count` lines from line `at`, and the caret at `offset` of line `caret`. */
+function putRows(at, count, now, caret, offset) {
+  const fresh = document.createDocumentFragment()
+  for (const r of now) fresh.append(line(r))
+  for (let i = 0; i < count; i++) source.childNodes[at].remove()
+  source.insertBefore(fresh, source.childNodes[at] ?? null)
+  const el = source.childNodes[caret]
+  const words = el.firstChild
+  getSelection().collapse(words?.nodeType === Node.TEXT_NODE ? words : el, words?.nodeType === Node.TEXT_NODE ? offset : 0)
+  el.scrollIntoView({ block: 'nearest' })
+}
+/** The line and the letter in it of one end of the selection. */
+function placeOf(node, offset) {
+  if (node === source) return offset < source.childNodes.length ? [offset, 0] : [offset - 1, source.lastChild.textContent.length]
+  let el = node
+  while (el.parentNode !== source) el = el.parentNode
+  const before = document.createRange()
+  before.setStart(el, 0)
+  before.setEnd(node, offset)
+  return [Array.prototype.indexOf.call(source.childNodes, el), before.toString().length]
+}
+/** Puts text with line breaks in place of the selection. */
+function putText(added) {
+  const range = getSelection().getRangeAt(0)
+  const [from, a] = placeOf(range.startContainer, range.startOffset), [to, b] = placeOf(range.endContainer, range.endOffset)
+  const now = rowsNow()
+  const fresh = added.split(/\r?\n/)
+  const offset = fresh.at(-1).length + (fresh.length === 1 ? a : 0)
+  fresh[0] = now[from].slice(0, a) + fresh[0]
+  fresh[fresh.length - 1] += now[to].slice(b)
+  putRows(from, to - from + 1, fresh, from + fresh.length - 1, offset)
+}
+function step(isBack) {
+  const change = (isBack ? past : future).pop()
+  if (!change) return
+  const { old, now } = isBack ? { old: change.now, now: change.old } : change
+  ;(isBack ? future : past).push(change)
+  const caret = Math.max(change.at + now.length - 1, 0)
+  putRows(change.at, old.length, now, caret, now.at(-1)?.length ?? 0)
+  rows = rowsNow()
+}
+source.addEventListener('beforeinput', e => {
+  const ours = {
+    insertParagraph: () => putText('\n'), insertLineBreak: () => putText('\n'),
+    insertFromPaste: () => putText(e.dataTransfer.getData('text/plain')), insertFromDrop: () => {},
+    historyUndo: () => step(true), historyRedo: () => step(false),
+  }[e.inputType]
+  if (!ours && !e.inputType.startsWith('format')) return
+  e.preventDefault()
+  ours?.()
+})
+// Chrome says `historyUndo` only while its own undo has something
+source.addEventListener('keydown', e => {
+  if (!(e.ctrlKey || e.metaKey) || !/^[zy]$/i.test(e.key)) return
+  e.preventDefault()
+  step(e.key.toLowerCase() === 'z' && !e.shiftKey)
+})
+// Visual takes the words of a paste only; several lines there would need the same care as above
+visual.addEventListener('paste', e => {
+  e.preventDefault()
+  document.execCommand('insertText', false, e.clipboardData.getData('text/plain').replace(/\s*\n\s*/g, ' '))
 })
 
 // ---- Visual and read: blocks made from the text, and back.
@@ -238,31 +297,43 @@ function sourceOf(el) {
   const level = /^H([12])$/.exec(el.nodeName)
   return (level ? '#'.repeat(+level[1]) + ' ' : '') + (el.nodeType === Node.TEXT_NODE ? el.data : inline(el))
 }
-const visual = $('visual')
 const kept = new WeakMap()
-const keep = el => { kept.set(el, sourceOf(el)); isVisualNewer = true; show() }
-let isVisualNewer = false
+const keep = el => { kept.set(el, sourceOf(el)); isTextOld = true; show() }
+/** Whether the page knows more than `text` does. */
+let isTextOld = false
 /** What typing left behind is read again block by block, never while the keyboard is composing. */
 const touched = new Set()
 let isComposing = false
-new MutationObserver(records => {
+const isRoot = el => el === visual || el === source
+const watcher = new MutationObserver(records => {
   for (const r of records) {
     let el = r.target
-    if (el === visual) { for (const n of r.addedNodes) touched.add(n); isVisualNewer = true; continue }
-    while (el && el.parentNode !== visual) el = el.parentNode
+    if (isRoot(el)) { for (const n of r.addedNodes) touched.add(n); isTextOld = true; continue }
+    while (el && !isRoot(el.parentNode)) el = el.parentNode
     if (el) touched.add(el)
   }
   if (!isComposing) settle()
-}).observe(visual, { childList: true, characterData: true, subtree: true })
+})
+for (const el of [source, visual]) watcher.observe(el, { childList: true, characterData: true, subtree: true })
 function settle() {
   const at = performance.now()
-  for (const el of touched) if (el.parentNode === visual) keep(el)
-  if (touched.size && isReady) typing.push(performance.now() - at)
+  if (!isReady || !touched.size) return
+  for (const el of touched) {
+    if (el.parentNode === visual) keep(el)
+    else if (el.parentNode === source) { isTextOld = true; if (el.nodeType === Node.ELEMENT_NODE) el.className = kind(el.textContent) }
+  }
   touched.clear()
+  if (view === 'source') remember()
+  // Ranges of marks do not move with the words
+  mark()
+  typing.push(performance.now() - at)
+  show()
 }
 let isReady = false
-visual.addEventListener('compositionstart', () => { isComposing = true })
-visual.addEventListener('compositionend', () => { isComposing = false; settle() })
+for (const el of [source, visual]) {
+  el.addEventListener('compositionstart', () => { isComposing = true })
+  el.addEventListener('compositionend', () => { isComposing = false; settle() })
+}
 const caretBlock = () => {
   let el = getSelection().anchorNode
   while (el && el.parentNode !== visual) el = el.parentNode
@@ -293,37 +364,43 @@ visual.addEventListener('beforeinput', e => {
 document.addEventListener('selectionchange', show)
 /** The whole text again, asked for only when another view or a save needs it. */
 function read() {
-  if (!isVisualNewer) return
-  text = [...visual.childNodes].map(el => kept.get(el) ?? sourceOf(el)).join('\n')
-  isVisualNewer = false
+  if (!isTextOld) return
+  text = view === 'source' ? rowsNow().join('\n')
+    : [...visual.childNodes].map(el => kept.get(el) ?? sourceOf(el)).join('\n')
+  isTextOld = false
 }
 
 // ---- Around it
 function go(to) {
-  if (view === 'visual') timed('đọc lại Markdown', read)
+  timed('đọc lại Markdown', read)
   const top = $('scroller').scrollTop / $('scroller').scrollHeight
   view = to
   for (const id of ['source', 'visual', 'read']) $(id).hidden = id !== to
   for (const b of document.querySelectorAll('[data-view]')) b.ariaPressed = String(b.dataset.view === to)
-  if (to === 'source') timed('mở nguồn', () => { editor.value = text; paint(); void painted.offsetHeight })
-  if (to === 'visual') timed('mở trực quan', () => {
-    isReady = false
-    visual.replaceChildren(blocks(true))
-    void visual.offsetHeight
-    queueMicrotask(() => { touched.clear(); isVisualNewer = false; isReady = true })
-  })
+  isReady = false
+  if (to === 'source') timed('mở nguồn', () => { source.replaceChildren(lines()); rows = rowsNow(); past = []; future = []; void source.offsetHeight })
+  if (to === 'visual') timed('mở trực quan', () => { visual.replaceChildren(blocks(true)); void visual.offsetHeight })
+  // After the observer has heard of the new blocks, which are no change
+  queueMicrotask(() => { touched.clear(); isTextOld = false; isReady = true })
   if (to === 'read') timed('mở đọc', () => { $('read').replaceChildren(blocks(false)); void $('read').offsetHeight })
   $('scroller').scrollTop = top * $('scroller').scrollHeight
   mark()
   typing.length = 0
 }
 for (const b of document.querySelectorAll('[data-view]')) b.onclick = () => go(b.dataset.view)
+// Keeps the caret and the keyboard where they are
+$('undo').onpointerdown = e => e.preventDefault()
+$('undo').onclick = () => view === 'source' ? step(true) : document.execCommand('undo')
 let isFinding = false
-$('find').onclick = () => { isFinding = !isFinding; timed('tìm', mark) }
+$('find').onclick = () => {
+  isFinding = !isFinding
+  timed('tìm', mark)
+  if (isFinding) say(`${CSS.highlights?.get('found')?.size ?? 0} chỗ có chữ "việc"`)
+}
 function mark() {
   if (!globalThis.Highlight) return
   const found = new Highlight(), added = new Highlight(), removed = new Highlight()
-  const root = view === 'source' ? painted : $(view)
+  const root = $(view)
   const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
   for (let n = walk.nextNode(), i = 0; n; n = walk.nextNode(), i++) {
     if (isFinding) for (let at = n.data.indexOf('việc'); at >= 0; at = n.data.indexOf('việc', at + 4)) found.add(new StaticRange({ startContainer: n, startOffset: at, endContainer: n, endOffset: at + 4 }))
@@ -335,7 +412,6 @@ function mark() {
   CSS.highlights.set('found', found)
   CSS.highlights.set('added', added)
   CSS.highlights.set('removed', removed)
-  if (isFinding) say(`${found.size} chỗ có chữ "việc"`)
 }
 let message = ''
 function say(what) { message = what; show() }
@@ -349,9 +425,9 @@ const checks = [
   'Nguồn: gõ một câu tiếng Việt có dấu bằng bàn phím bạn hay dùng. Chữ không nhảy, không mất, con trỏ đứng đúng chỗ.',
   'Nguồn: nhấn giữ một từ, kéo hai chấm chọn qua vài dòng, chép rồi dán chỗ khác.',
   'Nguồn: vuốt thật mạnh. Cuộn có đà, không giật, màu chữ không lệch khỏi chữ.',
-  'Nguồn: lắc máy hoặc dùng nút hoàn tác của bàn phím: chữ vừa gõ trở lại.',
+  'Nguồn: xoá vài dòng, dán vài dòng, rồi bấm nút ↶ vài lần: mọi thứ trở lại đúng như cũ, bàn phím vẫn mở.',
   'Trực quan: gõ tiếng Việt vào đoạn văn, vào việc cần làm và vào khung mã. Xuống dòng ở việc cần làm ra việc mới.',
-  'Trực quan: nhấn giữ rồi kéo chọn từ đoạn văn, qua việc cần làm, tới giữa khung mã. Chép, dán vào nơi khác.',
+  'Trực quan: nhấn giữ rồi kéo chọn từ đoạn văn, qua việc cần làm, tới giữa khung mã. Chép, rồi dán vào Nguồn.',
   'Trực quan: xoá vùng chọn đó, chuyển sang Nguồn: phần còn lại vẫn đúng.',
   'Đọc: chọn chữ, chạm vào "trang ví dụ", nhấn giữ nó để thấy bảng chọn của Chrome.',
   'Chụm hai ngón để phóng to, và đặt cỡ chữ lớn trong cài đặt Android: chữ vẫn nét và xuống dòng đúng.',

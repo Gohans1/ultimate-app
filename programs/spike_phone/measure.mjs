@@ -49,8 +49,8 @@ async function open(url, throttle) {
   await send('Emulation.setDeviceMetricsOverride', { width: 412, height: 915, deviceScaleFactor: 2.625, mobile: true })
   await send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 })
   await send('Emulation.setCPUThrottlingRate', { rate: throttle })
-  const run = async code => {
-    const r = await send('Runtime.evaluate', { expression: code, awaitPromise: true, returnByValue: true })
+  const run = async (code, userGesture = false) => {
+    const r = await send('Runtime.evaluate', { expression: code, awaitPromise: true, returnByValue: true, userGesture })
     if (r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description ?? code)
     return r.result.value
   }
@@ -94,12 +94,38 @@ for (const throttle of [1, 4]) {
   await part('source scroll', () => p.frames(() => swipe(p)))
   await part('find', async () => { await p.run(`document.getElementById('find').click()`); return p.run('spike.times') })
   await p.picture(`phone-source-${throttle}.png`)
+  const lineIs = start => `[...document.querySelectorAll('#source > div')].filter((e, i) => i > 900 && e.textContent.startsWith('${start}'))[0]`
   await part('source: composing "tiếng", ms to the next frame per step', async () => {
-    await p.run(`{ const e = document.getElementById('editor'); e.focus(); const at = e.value.indexOf('Hôm nay', 100000); e.setSelectionRange(at, at) }; 0`)
+    await p.run(`{ const e = ${lineIs('Hôm nay')}; e.scrollIntoView({ block: 'center' }); document.getElementById('source').focus(); getSelection().collapse(e.firstChild, 0) }; 0`)
+    await sleep(300)
     return compose(p, 'tiếng')
   })
-  await part('source: text right, colours in step', () => p.run(`{ const e = document.getElementById('editor'), a = document.getElementById('painted'); [e.value.includes('tiếngHôm nay'), a.children.length === e.value.split('\\n').length, a.offsetHeight === e.offsetHeight, e.scrollHeight - e.clientHeight] }`))
-  await part('source: undo', async () => { await p.run(`document.execCommand('undo')`); return p.run(`document.getElementById('editor').value.includes('tiếngHôm nay')`) })
+  await part('source: text right', () => p.run(`spike.text.includes('\\ntiếngHôm nay')`))
+  const undo = async () => { await p.run(`document.getElementById('undo').click()`); await sleep(60) }
+  await part('source: undone', async () => { await undo(); return p.run(`!spike.text.includes('tiếngHôm nay')`) })
+  await part('source: Return in a title, then a paste of two lines', async () => {
+    const before = await p.run(`globalThis.old = spike.text; old.split('\\n').length`)
+    await p.run(`{ const e = ${lineIs('# Chương')}; getSelection().collapse(e.firstChild, 9) }; 0`)
+    await p.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' })
+    await p.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
+    // The browser's own paste, from its clipboard
+    await p.send('Browser.grantPermissions', { permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'] }).catch(() => {})
+    const paste = async text => {
+      await p.run(`navigator.clipboard.writeText(${JSON.stringify(text)})`, true)
+      await p.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'v', code: 'KeyV', windowsVirtualKeyCode: 86, modifiers: 2, commands: ['paste'] })
+      await p.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'v', code: 'KeyV', windowsVirtualKeyCode: 86, modifiers: 2 })
+    }
+    await paste('# một\n- [ ] hai\n')
+    await sleep(100)
+    const small = await p.run(`{ const all = spike.text.split('\\n'); const at = all.indexOf('# một'); [all.length - ${before}, all.slice(at - 1, at + 3), [...document.getElementById('source').children].slice(at - 1, at + 3).map(e => e.className)] }`)
+    const from = await p.run(`performance.now()`)
+    await paste(Array.from({ length: 150 }, (_, i) => `- [ ] dòng ${i}`).join('\n') + '\n')
+    const ms = await p.run(`new Promise(ok => requestAnimationFrame(() => setTimeout(() => ok(Math.round(performance.now() - ${from})))))`)
+    const isWhole = await p.run(`spike.text.includes(Array.from({ length: 150 }, (_, i) => '- [ ] dòng ' + i).join('\\n') + '\\n62: ghi chép')`)
+    for (let i = 0; i < 3; i++) await undo()
+    return [...small, `150 lines more: ${isWhole ? 'right' : 'WRONG'}, ${ms} ms`, await p.run(`spike.text === old ? 'three undos bring all back' : 'UNDO IS WRONG'`)]
+  })
+  await part('source: 40 lines selected and deleted, then undone', () => p.run(`(async () => { const wait = () => new Promise(ok => setTimeout(ok, 50)); const s = document.getElementById('source'); const n = spike.text; getSelection().setBaseAndExtent(s.children[20], 0, s.children[60], 0); document.execCommand('delete'); await wait(); const short = spike.text; document.getElementById('undo').click(); await wait(); return [n.split('\\n').length - short.split('\\n').length, spike.text === n] })()`))
   await part('source memory', p.memory)
   await p.run(`spike.go('visual')`)
   await part('visual opened', () => p.run('spike.times'))
@@ -166,7 +192,8 @@ for (const throttle of [1, 4]) {
     const before = (await p.send('Page.captureScreenshot', { format: 'png' })).data
     const f = await p.frames(() => swipe(p, -1500))
     const after = (await p.send('Page.captureScreenshot', { format: 'png' })).data
-    return `${before === after ? 'NOTHING MOVED' : 'moved'}; ${f}`
+    await p.picture(`canvas-swiped-${throttle}.png`)
+    return `${before === after ? 'NOTHING CHANGED' : 'the picture changed'}; ${f}`
   })
   const wheel = n => async () => { for (let i = 0; i < n; i++) { p.run(`document.elementFromPoint(200, 500).dispatchEvent(new WheelEvent('wheel', { deltaY: 40, clientX: 200, clientY: 500, bubbles: true, cancelable: true })); 0`); await sleep(16) } }
   await part('note scrolled by a wheel', () => p.frames(wheel(90)))
