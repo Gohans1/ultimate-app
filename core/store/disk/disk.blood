@@ -1,0 +1,112 @@
+/// The store on disk: one readable file for each name, `<folder>/<name>.json`.
+namespace store.disk
+
+/// Mini apps wait for each other's disk only when they share one of these.
+priv const SHARDS: u64 = 16
+
+/// Every write goes to a new file that then takes the old one's place, so a power cut leaves the old
+/// text or the new one. A file that holds no JSON, which only a hand or a broken disk can bring about, is
+/// set aside as `<name>.json.damaged` and counts as not there.
+///
+/// Only one program may use a folder at a time: versions are counted in memory.
+pub layer Live(move folder: str): store.Store needs { std.sys.Fs, std.Log } {
+    let shards: Vec<std.sync.Mutex<Map<str, u64>>> = new_shards()
+    defer close_shards(move shards)
+
+    fn load(name: str) -> Option<store.Entry> fails { action.Error } {
+        check_name(name)?
+        shards[shard_of(name)].with { mut versions => load_file(mut versions, folder, name)? }
+    }
+    fn save(name: str, text: str, seen: u64) -> bool fails { action.Error } {
+        check_name(name)?
+        shards[shard_of(name)].with { mut versions =>
+            let now: u64 = match load_file(mut versions, folder, name)? { .Some(entry) => entry.version, .None => 0 }
+            if now != seen { return false }
+            write_file(folder, name, text)?
+            versions.insert(name.clone(), next_version(versions, name))
+            true
+        }
+    }
+    fn remove(name: str) fails { action.Error } {
+        check_name(name)?
+        shards[shard_of(name)].with { mut versions =>
+            try { std.sys.Fs.remove(path_of(folder, name))? } catch {
+                std.sys.IoError { kind, .. } => if !(kind is .NotFound) { fail failed("remove", name, kind) }
+            }
+            versions.insert(name.clone(), next_version(versions, name))
+        }
+    }
+    fn names(prefix: str) -> Vec<str> {
+        let entries = std.sys.Fs.list(folder) ?? []
+        let found: Vec<str> = [e.name[..e.name.len() - 5].clone() for e in entries if e.name.ends_with(".json") && e.name.starts_with(prefix)]
+        found.sort()
+        found
+    }
+}
+
+priv fn new_shards() -> Vec<std.sync.Mutex<Map<str, u64>>> { [std.sync.Mutex.new<Map<str, u64>>(Map.new()) for _ in 0..SHARDS] }
+
+priv fn close_shards(move shards: Vec<std.sync.Mutex<Map<str, u64>>>) {
+    std.Vec.drain_with(move shards) { move m => let _ = std.sync.Mutex.into_inner(move m) }
+}
+
+/// By mini app, so that one never waits for another that shares no shard.
+priv fn shard_of(name: str) -> u64 {
+    let sum: u64 = 0
+    let app = action.app_of(name)
+    for i in 0..app.len() { sum = (sum * 31 + app.byte(i).to_u64()) % 65521 }
+    sum % SHARDS
+}
+
+/// The number of this change. It also grows over a removal, so a save that saw the old text is refused.
+priv fn next_version(versions: Map<str, u64>, name: str) -> u64 { (versions.get(name) ?? 1) + 1 }
+
+priv fn path_of(folder: str, name: str) -> str { std.path.join(folder, "$name.json") }
+
+/// Names become file names, so only what is a plain one on Windows passes.
+priv fn check_name(name: str) fails { action.Error } {
+    let is_plain = name.len() > 0 && name.len() <= 120 && !name.starts_with(".") && !name.ends_with(".")
+        && name.contains(".") && for i in 0..name.len() { if !is_plain_byte(name.byte(i)) { break false } } else { true }
+    if !is_plain || is_device(action.app_of(name)) {
+        fail action.Error { reason: .Invalid, message: "`$name` cannot be the name of something stored", next: "use lower-case words with dots between them", code: "store.name" }
+    }
+}
+
+priv fn is_plain_byte(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_' }
+
+/// Windows opens a device for these, whatever comes after the dot.
+priv fn is_device(stem: str) -> bool {
+    match stem { "con" | "prn" | "aux" | "nul" => true, _ => stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) }
+}
+
+priv fn load_file(mut versions: Map<str, u64>, folder: str, name: str) -> Option<store.Entry> needs { std.sys.Fs, std.Log } fails { action.Error } {
+    let path = path_of(folder, name)
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        std.Malformed { .. } => "no text"
+        std.sys.IoError { kind, .. } => fail failed("read", name, kind)
+    }
+    let value: Option<std.json.Value> = try std.json.decode<std.json.Value>(text)
+    if value is .None {
+        try { std.sys.Fs.rename(path, "$path.damaged")? } catch { std.sys.IoError { kind, .. } => fail failed("set aside", name, kind) }
+        std.Log.log(.Error, "store", "a file held no JSON and was set aside", [.Str("name", name)])
+        return .None
+    }
+    .Some(store.Entry { text, version: versions.get(name) ?? 1 })
+}
+
+priv fn write_file(folder: str, name: str, text: str) needs { std.sys.Fs } fails { action.Error } {
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write(path_of(folder, name), std.bytes.of_str(text))?
+    } catch { std.sys.IoError { kind, .. } => fail failed("save", name, kind) }
+}
+
+priv fn failed(what: str, name: str, kind: std.sys.IoKind) -> action.Error {
+    action.Error {
+        reason: .Unavailable,
+        message: "could not $what `$name`: $kind",
+        next: "see whether the disk is full or another program holds the file, then try again",
+        code: "store.disk",
+    }
+}
