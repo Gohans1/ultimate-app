@@ -7,17 +7,12 @@ pub layer Live: system.Actions needs { action.Host, store.Store, MonitorPage, wi
 
     fn parts() -> system.Parts { all_parts() }
     fn summary() -> system.Overview fails { action.Error } { one_overview(state)? }
-    fn overview(out: action.Stream<system.Overview>) { out.follow(system.OVERVIEW) { first(state, system.Overview {}) } }
-    fn processor(out: action.Stream<system.ProcessorLoad>) { out.follow(system.PROCESSOR) { first(state, system.ProcessorLoad {}) } }
-    fn memory(out: action.Stream<system.MemoryLoad>) { out.follow(system.MEMORY) { first(state, system.MemoryLoad {}) } }
-    fn graphics(out: action.Stream<Vec<system.CardLoad>>) { 
-        out.follow(system.GRAPHICS) {
-            wake(state, .Cards)
-            first<Vec<system.CardLoad>>(state, [])
-        }
-    }
-    fn disks(out: action.Stream<Vec<system.DiskLoad>>) { out.follow(system.DISKS) { first<Vec<system.DiskLoad>>(state, []) } }
-    fn network(out: action.Stream<Vec<system.WireLoad>>) { out.follow(system.NETWORK) { first<Vec<system.WireLoad>>(state, []) } }
+    fn overview(out: action.Stream<system.Overview>) { follow_readings(state, .Overview, system.OVERVIEW, out) }
+    fn processor(out: action.Stream<system.ProcessorLoad>) { follow_readings(state, .Processor, system.PROCESSOR, out) }
+    fn memory(out: action.Stream<system.MemoryLoad>) { follow_readings(state, .Memory, system.MEMORY, out) }
+    fn graphics(out: action.Stream<Vec<system.CardLoad>>) { follow_readings(state, .Graphics, system.GRAPHICS, out) }
+    fn disks(out: action.Stream<Vec<system.DiskLoad>>) { follow_readings(state, .Disks, system.DISKS, out) }
+    fn network(out: action.Stream<Vec<system.WireLoad>>) { follow_readings(state, .Network, system.NETWORK, out) }
     fn programs(input: system.Listing, out: action.Stream<system.Programs>) {
         follow_list(state, .Programs, out) { seen => new_programs(state, seen, input) }
     }
@@ -39,17 +34,20 @@ pub layer Live: system.Actions needs { action.Host, store.Store, MonitorPage, wi
     fn serials() -> Vec<system.Serial> { all_serials() }
     fn battery(out: action.Stream<system.Battery>) fails { action.Error } {
         let now = read_battery() ?? fail action.Error { reason: .NotFound, message: "this computer has no battery", code: "system.no_battery" }
-        out.follow(system.BATTERY) { first(state, now.clone()) }
+        out.follow(system.BATTERY) {
+            wake(state, .Sampler)
+            now.clone()
+        }
     }
     fn disk_health(out: action.Stream<Vec<system.DiskHealth>>) { follow_health(state, out) }
 
     fn heat(out: action.Stream<system.Heat>) {
         out.follow(system.HEAT) {
             wake(state, .Heat)
-            system.Heat { state: if SETTINGS.get().reads_libre_hardware_monitor { .Silent } else { .Off } }
+            read_heat(SETTINGS.get())
         }
     }
-    fn settings(out: action.Stream<system.Settings>) { SETTINGS.watch(out) }
+    fn settings(out: action.Stream<system.Settings>) fails { action.Error } { SETTINGS.watch(out)? }
     fn set(input: action.Patch<system.Settings>) -> system.Settings fails { action.Error } { SETTINGS.change(input)? }
 
     fn close_program(input: system.Targets) -> system.Closed fails { action.Error } { close_all(input)? }
@@ -71,7 +69,10 @@ pub layer Live: system.Actions needs { action.Host, store.Store, MonitorPage, wi
 
     fn sampler(stop: action.Stop) { sample(state, stop) }
     fn disk_watch(stop: action.Stop) { watch_disks(state, stop) }
+    fn load_watch(stop: action.Stop) { watch_load(state, stop) }
     fn card_watch(stop: action.Stop) {
+        // Work in the background also begins with the program, when nobody watches.
+        if !is_card_wanted(state) { return }
         if !has_nvidia() { return stopped(state, .Cards) }
         let command = std.sys.command(own_path())
         std.sys.arg(mut command, NVIDIA)
@@ -80,25 +81,18 @@ pub layer Live: system.Actions needs { action.Host, store.Store, MonitorPage, wi
     fn heat_watch(stop: action.Stop) { watch_heat(state, stop) }
 }
 
-/// Whoever follows now makes the sampler run. The first piece is empty, because measuring takes a moment.
-priv fn first<T>(state: std.sync.Mutex<State>, move empty: T) -> T needs { action.Host } {
-    wake(state, .Sampler)
-    empty
-}
-
 priv fn one_overview(state: std.sync.Mutex<State>) -> system.Overview needs { action.Host, std.tasks.Tasks } fails { action.Error } {
+    let i = place_of(.Overview)
     let before = state.with { mut s =>
-        s.askers += 1
-        s.overviews
+        s.readers[i] += 1
+        s.looks[i]
     }
-    defer leave_overview(state)
+    defer leave(state, i)
     wake(state, .Sampler)
     for _ in 0..50 {
         try { std.tasks.sleep(std.time.millis(100))? } catch { _ => fail action.Error { reason: .Cancelled, message: "the call was stopped" } }
-        let news: Option<system.Overview> = state.with { mut s => if s.overviews == before { .None } else { .Some(s.overview.clone()) } }
+        let news: Option<system.Overview> = state.with { mut s => if s.looks[i] == before { .None } else { .Some(s.overview.clone()) } }
         if news is .Some(o) { return o }
     }
     fail action.Error { reason: .Unavailable, message: "Windows did not answer in 5 seconds", next: "try again in a moment", code: "system.silent" }
 }
-
-priv fn leave_overview(state: std.sync.Mutex<State>) { state.with { mut s => s.askers -= 1 } }

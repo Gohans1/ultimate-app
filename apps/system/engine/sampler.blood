@@ -9,16 +9,9 @@ priv struct Wanted {
 
 priv fn wanted(s: State) -> Wanted needs { action.Host } {
     Wanted {
-        overview: s.askers > 0 || action.Host.is_followed(system.OVERVIEW.name)
-        processor: action.Host.is_followed(system.PROCESSOR.name)
-        memory: action.Host.is_followed(system.MEMORY.name)
-        graphics: action.Host.is_followed(system.GRAPHICS.name)
-        disks: action.Host.is_followed(system.DISKS.name)
-        network: action.Host.is_followed(system.NETWORK.name)
-        battery: action.Host.is_followed(system.BATTERY.name)
-        programs: s.readers[place_of(.Programs)] > 0
-        services: s.readers[place_of(.Services)] > 0
-        connections: s.readers[place_of(.Connections)] > 0
+        overview: is_watched(s, .Overview), processor: is_watched(s, .Processor), memory: is_watched(s, .Memory), graphics: is_watched(s, .Graphics)
+        disks: is_watched(s, .Disks), network: is_watched(s, .Network), battery: action.Host.is_followed(system.BATTERY.name)
+        programs: is_watched(s, .Programs), services: is_watched(s, .Services), connections: is_watched(s, .Connections)
     }
 }
 
@@ -44,7 +37,8 @@ priv const TURN: i64 = 250
 
 priv fn sample(state: std.sync.Mutex<State>, stop: action.Stop) needs { action.Host, win.sensors.Raw, win.control.Power, std.sys.Clock, std.tasks.Tasks } {
     let m = Meters.new()
-    let book = Book.new()
+    let kept = state.with { mut s => std.mem.take(mut s.book) }
+    let book = kept ?? Book.new()
     let now = Now {}
     while still_wanted(state) is .Some(w) {
         let timer = std.time.Timer.start()
@@ -55,6 +49,7 @@ priv fn sample(state: std.sync.Mutex<State>, stop: action.Stop) needs { action.H
         }
     }
     m.close()
+    state.with { mut s => s.book = .Some(book) }
 }
 
 /// Reads what is wanted and due, and tells whoever watches.
@@ -88,9 +83,10 @@ priv fn tick(mut m: Meters, mut book: Book, mut now: Now, state: std.sync.Mutex<
     if (w.programs || w.overview) && m.is_due(.Programs, 2.0) { look_at_programs(mut m, mut book, state, now.work) }
     if w.overview && m.is_older(.Overview, 0.95) && is_whole(m) {
         m.mark(.Overview)
+        let moment = since_1601()
         system.OVERVIEW.publish(state.with { mut s =>
-            s.overview = overview(now, s.programs)
-            s.overviews += 1
+            s.overview = overview(now, s.programs, s.full_since, win.control.unix_ms(moment))
+            s.looks[place_of(.Overview)] += 1
             s.overview.clone()
         })
     }
@@ -107,7 +103,7 @@ priv fn tick(mut m: Meters, mut book: Book, mut now: Now, state: std.sync.Mutex<
     }
     if w.connections && m.is_older(.Connections, 2.9) {
         m.mark(.Connections)
-        let list = read_connections()
+        let list = read_connections(mut m.process_rows)
         state.with { mut s =>
             s.connections = list
             s.looks[place_of(.Connections)] += 1
@@ -123,7 +119,7 @@ priv fn look_at_programs(mut m: Meters, mut b: Book, state: std.sync.Mutex<State
     if b.own_path == "" { b.own_path = own_path() }
     b.shell = win.control.Power.shell()
     let seconds = m.seconds(.Programs)
-    let programs = b.update(win.sensors.processes() ?? [], seconds, std.num.max(m.threads.len(), 1), work)
+    let programs = b.update(win.sensors.processes_into(mut m.process_rows) ?? [], seconds, std.num.max(m.threads.len(), 1), work)
     b.learn_names()
     if seconds is .Some(_) {
         state.with { mut s =>

@@ -1,0 +1,46 @@
+/// Since when the processor is full. That has to be known when somebody comes to look, so this one thing is
+/// measured without a watcher: Windows counts the idle time by itself, and we read its count once a minute.
+namespace system.engine
+
+priv const MINUTE: i64 = 60_000
+/// Shorter peaks are normal, and nobody has to hear about them.
+priv const LONG_ENOUGH: i64 = 10 * MINUTE
+
+/// Until the program ends. It only sleeps between two readings.
+priv fn watch_load(state: std.sync.Mutex<State>, stop: action.Stop) needs { win.sensors.Raw, std.sys.Clock, std.tasks.Tasks } {
+    let before = win.sensors.thread_times() ?? []
+    let began = win.control.unix_ms(since_1601())
+    while stop.wait(std.time.millis(MINUTE)) {
+        let now = win.sensors.thread_times() ?? []
+        let ended = win.control.unix_ms(since_1601())
+        let used: Option<f64> = match win.sensors.load_between(before, now) { .Some(l) => .Some(l.total), .None => .None }
+        state.with { mut s => s.full_since = still_full(s.full_since, used, began, ended) }
+        before = now
+        began = ended
+    }
+    state.with { mut s => s.full_since = .None }
+}
+
+/// Since when it is full, after one more minute from `began` to `ended`. A much longer one means that the
+/// computer slept or its clock was changed: then it starts anew.
+priv fn still_full(since: Option<i64>, used: Option<f64>, began: i64, ended: i64) -> Option<i64> {
+    if (used ?? 0.0) <= FULL || ended < began || ended - began > 2 * MINUTE { return .None }
+    .Some(since ?? began)
+}
+
+/// None as long as no program is known to do anything.
+priv fn slowed_by(programs: [Ranked], since: i64) -> Option<system.Slow> {
+    let all = 0.0
+    let most = 0.0
+    let slow: Option<system.Slow> = .None
+    for p in programs {
+        all += p.steady.processor
+        if p.steady.processor > most {
+            most = p.steady.processor
+            slow = .Some(system.Slow { since, program: p.program.program, name: p.program.name.clone(), share: 0 })
+        }
+    }
+    let found = slow ?? return .None
+    found.share = (most / all * 100.0).round().to_u32()
+    .Some(found)
+}
