@@ -1,7 +1,7 @@
 namespace win.http
 
 priv fn get(path: str) -> HttpRequest {
-    HttpRequest { method: "GET", secure: false, port: 0, path: path.clone(), authorization: "Basic cmlvdDpw" }
+    HttpRequest { method: "GET", secure: false, port: 9, path: path.clone(), authorization: "Basic cmlvdDpw" }
 }
 
 /// An answer to one connection, which then stays open for `hold` milliseconds.
@@ -51,7 +51,7 @@ priv fn ask(move request: HttpRequest, reply: Reply) -> (str, str) needs { std.s
     }
 }
 
-priv bundle Real = { std.sys.Host, std.tasks.PoolTasks, Live }
+priv bundle Real = { std.sys.Host, std.tasks.PoolTasks, win.sys.Kernel, Live }
 
 @timeout(ms: 60000) test "a request carries its authorization and its JSON" {
     provide { Real } {
@@ -107,9 +107,75 @@ priv const CUT: str = "HTTP/1.1 200 X\r\nContent-Length: 10\r\n\r\nabc"
     }
 }
 
+/// Sends a byte again and again for `seconds`, and never the end.
+priv fn drip(listener: std.os.Fd, seconds: u64) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let connection = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move connection)
+    std.sys.Net.send(connection, std.bytes.of_str("HTTP/1.1 200 X\r\nContent-Length: 1000\r\n\r\n"))?
+    for _ in 0..seconds {
+        std.sys.Clock.sleep(std.time.seconds(1))
+        std.sys.Net.send(connection, [120u8]) catch { std.sys.IoError { .. } => return }
+    }
+}
+
+@timeout(ms: 60000) test "a server that never comes to the end is left after 10 seconds" {
+    provide { Real } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let request = HttpRequest { port: std.sys.Net.local_port(listener)?, ..get("/") }
+        let start = std.sys.Clock.now()
+        scope {
+            let served = fork { drip(listener, 14)? }
+            std.test.assert_eq("answer", words(try LocalHttp.send(request)), "failed: no whole answer within 10 seconds")
+            assert std.sys.Clock.now() - start < 12_000_000_000
+            let _ = std.tasks.Task.join(move served)
+        }
+    }
+}
+
+@timeout(ms: 60000) test "an answer without measure is refused" {
+    provide { Real } {
+        let expected = "failed: the answer is larger than 16 MB"
+        std.test.assert_eq("announced", ask(get("/"), Reply { text: "HTTP/1.1 200 X\r\nContent-Length: 16777217\r\n\r\n" })?.0, expected)
+    }
+}
+
+@timeout(ms: 60000) test "without an authorization there is no header for it" {
+    provide { Real } {
+        let (_, got) = ask(HttpRequest { authorization: "", ..get("/a") }, ok(""))?
+        assert got.starts_with("GET /a") && !got.contains("Authorization") && !got.contains("Content-Type")
+        std.test.assert_eq("port 0", words(try LocalHttp.send(HttpRequest { port: 0, ..get("/") })), "failed: 0 is no port")
+    }
+}
+
+priv shareable extern service CountApi {
+    fn this() -> u64 = "GetCurrentProcess";
+    fn handles(process: u64, @ptr mut count: [u32]) -> i32 = "GetProcessHandleCount";
+}
+
+priv fn handles() -> u32 needs { CountApi } {
+    let count = [0u32]
+    let _ = CountApi.handles(CountApi.this(), mut count)
+    count[0]
+}
+
+@timeout(ms: 60000) test "many requests leave no handles behind" {
+    provide { Real, CountApi } {
+        let _ = ask(get("/"), ok("{}"))?
+        let before = handles()
+        for _ in 0..100 { std.test.assert_eq("answer", ask(get("/"), ok("{}"))?.0, "{}") }
+        // 100 without a shared session.
+        assert handles() < before + 30
+    }
+}
+
 test "a path or a header cannot smuggle in a second request" {
-    provide { Live } {
+    provide { win.sys.Kernel, Live } {
         assert words(try LocalHttp.send(get("/a\r\nX: y"))).starts_with("failed: the path")
+        assert words(try LocalHttp.send(get("/a b"))).starts_with("failed: the path")
+        for method in ["", "GET /b HTTP/1.1\r\nX:", "GET /b"] {
+            std.test.assert_eq("method", words(try LocalHttp.send(HttpRequest { method: method.clone(), ..get("/a") })), "failed: this is no method")
+        }
         assert words(try LocalHttp.send(HttpRequest { authorization: "secret\r\nX: y", ..get("/") })).starts_with("failed: the authorization")
     }
 }
