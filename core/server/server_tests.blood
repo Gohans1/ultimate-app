@@ -2,15 +2,14 @@ namespace server
 
 /// A site of two areas. The first waits as long as [[Gate]] is shut.
 priv layer Demo(folder: str): Site needs { Gate, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    fn areas() -> u32 { 2 }
-
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        add_route(mut b, Route { area: 0, number: 1 }, .Get, "/stuck")?
-        add_route(mut b, Route { area: 1, number: 1 }, .Get, "/quick")?
-        add_route(mut b, Route { area: 1, number: 2 }, .Put, "/echo", 1000)?
-        add_route(mut b, Route { area: 1, number: 3 }, .Get, "/long")?
-        add_route(mut b, Route { area: 1, number: 4 }, .Get, "/files/*path")?
-        add_socket(mut b, "/socket")?
+    fn routes(mut b: Routes) {
+        add_route(mut b, Route { area: 77, number: 1 }, .Get, "/stuck")
+        add_route(mut b, Route { area: 1, number: 1 }, .Get, "/quick")
+        add_route(mut b, Route { area: 1, number: 2 }, .Put, "/echo", 1000)
+        add_route(mut b, Route { area: 1, number: 3 }, .Get, "/long")
+        add_route(mut b, Route { area: 1, number: 4 }, .Get, "/files/*path")
+        add_route(mut b, Route { area: 1, number: 5 }, .Get, "/huge")
+        add_socket(mut b, "/socket")
     }
 
     fn public_names() -> Vec<str> { ["my-pc.example.ts.net:8450"] }
@@ -19,20 +18,27 @@ priv layer Demo(folder: str): Site needs { Gate, std.sys.Fs, std.sys.Net, std.sy
         if request.header("X-Stranger").is_some() { .Some(plain(401, "Who are you?")) } else { .None }
     }
 
-    /// Says the caller's name first, then answers in upper case. `leave` ends it from this side.
+    /// Says the caller's name first, then answers in upper case. `leave` ends it from this side, and `much` gets much.
     fn talk(end: socket.Socket, request: http.Request) {
         let _ = end.send(0, request.header("X-Name") ?? "nobody")
         while end.receive() is .Some(text) {
             if text == "leave" { return }
+            if text == "much" {
+                // Text that does not pack to nothing.
+                let random = std.rand.seeded(1)
+                let long = std.text.from_utf8_lossy([(random.below(90) + 33).to_u8() for _ in 0u64..1_000_000])
+                for _ in 0..20 { if !end.send(1, long) { return } }
+            }
             let _ = end.send(1, text.upper())
         }
     }
 
     fn answer(route: Route, request: http.Request, body: [u8]) -> http.Response {
         match (route.area, route.number) {
-            (0, _) => { Gate.wait(); plain(200, "at last") }
+            (77, _) => { Gate.wait(); plain(200, "at last") }
             (_, 1) => plain(200, "quick")
             (_, 2) => plain(200, std.text.from_utf8_lossy(body))
+            (_, 5) => plain(200, std.text.repeat("x", MAX_BODY + 1))
             (_, 4) => file(folder, request.param(0) ?? "", request)
             _ => tagged(plain(200, std.text.repeat("long ", 1000)))
         }
@@ -102,11 +108,14 @@ test "packs long text for a client that takes gzip, and says 304 for what it has
             let plain = ask(port, "GET /long")
             assert plain.ends_with("long long ")
             assert plain.contains("Vary: Accept-Encoding")
+            // Else a browser keeps nothing, and never asks with the tag.
+            assert plain.contains("Cache-Control: no-cache") && !plain.contains("no-store")
             assert !plain.contains("Content-Encoding")
             let packed = ask(port, "GET /long", "Accept-Encoding: br, gzip;q=0.5\r\n")
             assert packed.contains("Content-Encoding: gzip")
             assert packed.len() < 1000
             assert !ask(port, "GET /long", "Accept-Encoding: gzip;q=0\r\n").contains("Content-Encoding")
+            assert ask(port, "GET /huge").contains("too long")
             assert !(ask(port, "GET /quick", "Accept-Encoding: gzip\r\n")).contains("Content-Encoding")
             let tag = std.text.split(std.text.split(plain, "ETag: ")[1], "\r\n")[0]
             assert packed.contains("ETag: $tag\r\n")
@@ -122,6 +131,12 @@ test "unpacks a packed upload, and refuses a broken or too big one" {
         while_serving { port =>
             assert send_packed(port, std.compress.gzip.compress(b"from the phone")).ends_with("\r\n\r\nfrom the phone")
             assert code_of(send_packed(port, b"not gzip")) == "400"
+            assert code_of(send_packed(port, std.compress.gzip.compress(std.text.repeat("x", 1000)))) == "200"
+            assert code_of(send_packed(port, std.compress.gzip.compress(std.text.repeat("x", 1001)))) == "413"
+            for packing in ["br", "x-gzip", "gzip, gzip"] {
+                assert code_of(ask_with(port, "PUT /echo", "Content-Encoding: $packing\r\n", b"packed")) == "415"
+            }
+            assert code_of(ask_with(port, "PUT /echo", "Content-Encoding: identity\r\n", b"plain")) == "200"
             assert code_of(ask_with(port, "PUT /echo", "", std.text.repeat("x", 1001))) == "413"
             assert code_of(ask_with(port, "PUT /echo", "", std.text.repeat("x", 1000))) == "200"
             assert code_of(ask_with(port, "GET /quick", "", b"x")) == "413"
@@ -164,10 +179,10 @@ test "keeps a connection for several requests, and closes it on nonsense" {
     provide { std.sys.Host, std.tasks.PoolTasks, GateLive, Demo("") } {
         while_serving { port =>
             let request = "GET /quick HTTP/1.1\r\nHost: localhost\r\n"
-            let answers = talk(port, "$request\r\n$request\r\n${request}Connection: close\r\n\r\n") ?? ""
+            let answers = exchange(port, "$request\r\n$request\r\n${request}Connection: close\r\n\r\n") ?? ""
             assert std.text.split(answers, "HTTP/1.1 200").len() == 4
             for sent in JUNK {
-                assert code_of(talk(port, sent) ?? "") == "400"
+                assert code_of(exchange(port, sent) ?? "") == "400"
             }
             let long = ask(port, "GET /quick?${std.text.repeat("x", 9000)}")
             assert code_of(long) == "414"
@@ -191,10 +206,18 @@ test "serves the files of a folder, and nothing beside it" {
                 let tag = std.text.split(std.text.split(page, "ETag: ")[1], "\r\n")[0]
                 assert code_of(ask(port, "GET /files/page.html", "If-None-Match: $tag\r\n")) == "304"
                 assert page.contains("Cache-Control: no-cache")
+                // A new build, of the same length and with the same time, as an archive may give it; and what an old one left.
+                assert (try std.sys.write_text("$top/site/page.html", std.text.repeat("<p>next</p>", 200))).is_ok()
+                assert (try std.sys.write_text("$top/site/page.html.gz", "an old page")).is_ok()
+                let time = std.text.split(std.text.split(page, "Last-Modified: ")[1], "\r\n")[0]
+                let next = ask(port, "GET /files/page.html", "If-None-Match: $tag\r\nIf-Modified-Since: $time\r\n")
+                assert code_of(next) == "200" && next.ends_with("<p>next</p>")
+                assert ask(port, "GET /files/page.html", "Accept-Encoding: gzip\r\n").contains("Content-Encoding: gzip")
+                assert !ask(port, "GET /files/page.html", "Accept-Encoding: gzip\r\n").contains("an old page")
                 let style = ask(port, "GET /files/app.0123456789abcdef.css")
                 assert style.ends_with("\r\n\r\nplain") && style.contains("immutable") && !style.contains("Content-Encoding")
                 let packed = ask(port, "GET /files/app.0123456789abcdef.css", "Accept-Encoding: gzip\r\n")
-                for header in ["Content-Encoding: gzip", "Content-Type: text/css", "immutable", "Vary: Accept-Encoding"] { assert packed.contains(header) }
+                for header in ["Content-Encoding: gzip", "Content-Type: text/css; charset=utf-8", "immutable", "Vary: Accept-Encoding"] { assert packed.contains(header) }
                 let its_tag = std.text.split(std.text.split(packed, "ETag: ")[1], "\r\n")[0]
                 assert code_of(ask(port, "GET /files/app.0123456789abcdef.css", "Accept-Encoding: gzip\r\nIf-None-Match: $its_tag\r\n")) == "304"
                 for path in ["../secret.txt", "..%2Fsecret.txt", "..%5Csecret.txt", "%2E%2E/secret.txt", "none.html", "page.html:stream", "C:/Windows/win.ini"] {
@@ -206,12 +229,10 @@ test "serves the files of a folder, and nothing beside it" {
     }
 }
 
-priv const MAX: u64 = 32 << 20
-
 test "a WebSocket opens, speaks both ways, and closes from either side" {
     provide { std.sys.Host, std.tasks.PoolTasks, GateLive, Demo("") } {
         while_serving { port =>
-            let end = socket.connect(port, "/socket", [("X-Name", "window")], MAX) catch { why => { assert why.why == ""; return } }
+            let end = socket.connect(port, "/socket", [("X-Name", "window")], MAX_BODY) catch { why => { assert why.why == ""; return } }
             assert end.receive() == .Some("window")
             let long = std.text.repeat("lang ", 1_000_000)
             assert end.send(1, long)
@@ -225,7 +246,7 @@ test "a WebSocket opens, speaks both ways, and closes from either side" {
 }
 
 priv fn status_of(port: u16, path: str, headers: [(str, str)]) -> u16 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let end = socket.connect(port, path, headers, MAX) catch { why => return why.status }
+    let end = socket.connect(port, path, headers, MAX_BODY) catch { why => return why.status }
     end.close()
     101
 }
@@ -253,7 +274,7 @@ test "WebSockets come and go, no more than fit, and the server's end ends them" 
             for _ in 0..MAX_SOCKETS + 20 { assert status_of(port, "/socket", []) == 101 }
             while left.len_linear() < MAX_SOCKETS {
                 // The last ones may still be on their way out.
-                match move try socket.connect(port, "/socket", [], MAX) {
+                match move try socket.connect(port, "/socket", [], MAX_BODY) {
                     .Ok(end) => { assert end.receive() == .Some("nobody"); left.push_linear(move end) }
                     .Err(why) => assert why.status == 503
                 }
@@ -261,5 +282,26 @@ test "WebSockets come and go, no more than fit, and the server's end ends them" 
             assert status_of(port, "/socket", []) == 503
         }?
         for i in 0..left.len_linear() { assert left[i].receive() == .None }
+    }
+}
+
+test "clients that ask for much and take nothing leave when they go, and keep nobody from ending the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, GateLive, Demo("") } {
+        let stays = Vec.new_linear<socket.Socket>()
+        defer Vec.drain_with(move stays) { move end => end.close() }
+        while_serving { port =>
+            for i in 0..2 * MAX_SOCKETS {
+                match move try socket.connect(port, "/socket", [], MAX_BODY) {
+                    .Ok(end) => {
+                        assert end.receive() == .Some("nobody")
+                        assert end.send(1, "much")
+                        // Some go, and the last ones stay and are silent.
+                        if i < 2 * MAX_SOCKETS - 3 { end.close() } else { stays.push_linear(move end) }
+                    }
+                    .Err(why) => { assert why.status == 503; std.time.sleep(std.time.millis(20)) }
+                }
+            }
+            assert stays.len_linear() > 0
+        }?
     }
 }

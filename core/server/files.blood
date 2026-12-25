@@ -1,14 +1,20 @@
 /// The files of the web program, from the folder where its build put them.
 namespace server
 
-/// `path` under `folder`, for a GET. When `<path>.gz` lies beside it, a client that takes gzip gets that, so nothing is packed
-/// while somebody waits. The build names a file by its content, as `app.0123456789abcdef.wasm`: such a name never means
-/// anything else later, and clients keep it for good. They ask about any other name each time, and mostly get 304.
+/// `path` under `folder`, for a GET. The build names a file by its content, as `app.0123456789abcdef.wasm`: such a name never
+/// means anything else later, and clients keep it for good. When `<path>.gz` lies beside it, a client that takes gzip gets
+/// that, so nothing is packed while somebody waits.
+///
+/// Any other file is asked about each time and known by its bytes. Its time says nothing: files from an archive can all have
+/// the same one.
 pub fn file(folder: str, path: str, request: http.Request) -> http.Response needs { std.sys.Fs } {
-    let options = http.FileOptions {
-        cache_control: .Some(if has_hash(path) { "public, max-age=31536000, immutable" } else { "no-cache" })
-    }
     let root = std.path.OsPath.from_str(folder)
+    if !has_hash(path) {
+        let options = http.FileOptions { cache_control: .Some("no-cache"), max_buffered_bytes: MAX_BODY }
+        let found = http.serve_file(root, path, unconditional(request), options)
+        return if found.status == 200 { tagged(found) } else { found }
+    }
+    let options = http.FileOptions { cache_control: .Some("public, max-age=31536000, immutable"), max_buffered_bytes: MAX_BODY }
     if takes_gzip(request) {
         let packed = http.serve_file(root, "$path.gz", request, options)
         if packed.status != 404 { return as_packed(packed, path) }
@@ -16,10 +22,18 @@ pub fn file(folder: str, path: str, request: http.Request) -> http.Response need
     http.serve_file(root, path, request, options).with_added_header("Vary", "Accept-Encoding")
 }
 
+/// The request without what makes `http` answer 304 or a part by the file's time.
+priv fn unconditional(request: http.Request) -> http.Request {
+    let whole = request.clone()
+    whole.head.header_mask = http.HDR_ACCEPT_ENCODING
+    whole
+}
+
 priv fn as_packed(move packed: http.Response, path: str) -> http.Response {
     let varied = packed.with_added_header("Vary", "Accept-Encoding")
     if varied.status != 200 && varied.status != 206 { return varied }
-    varied.with_header("Content-Encoding", "gzip").with_content_type(std.mime.from_path(path) ?? "application/octet-stream")
+    let kind = std.mime.from_path(path) ?? "application/octet-stream"
+    varied.with_header("Content-Encoding", "gzip").with_content_type(if kind.starts_with("text/") { "$kind; charset=utf-8" } else { kind })
 }
 
 priv fn has_hash(path: str) -> bool {
