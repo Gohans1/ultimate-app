@@ -1,0 +1,181 @@
+/// What the spike's window holds and what happens to it.
+namespace spike
+
+@derive(Copy, Eq)
+pub enum Area { Notes, List }
+
+pub enum Msg {
+    Show(Area)
+    Scroll(f32)
+    Press { x: f32, y: f32, clicks: u32, is_shift: bool }
+    Drag { x: f32, y: f32 }
+    Release
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    Type(str)
+    Compose(str)
+    Find(str)
+    Menu { x: f32, y: f32 }
+    Pick(u64)
+}
+
+pub const ROWS: u64 = 10000
+pub const LIST_ROW_H: f32 = 40.0
+pub const SIDE_W: f32 = 220.0
+pub const BAR_H: f32 = 52.0
+pub const MARGIN: f32 = 28.0
+
+pub struct App {
+    pub area: Area = .Notes
+    pub note: Note
+    pub list: ui.VList
+    pub advances: Advances
+    pub width: f32
+    pub height: f32
+    pub find: str = ""
+    pub picked: u64 = 0
+    pub is_dragging: bool = false
+    /// Where the right button was pressed, while its menu is open.
+    pub menu: Option<(f32, f32)> = .None
+    /// What the host is to put on the clipboard, and whether it is to paste.
+    pub copy: Option<str> = .None
+    pub wants_paste: bool = false
+}
+
+pub fn App.new(width: f32, height: f32, move advances: Advances, text: str) -> App {
+    let note = Note.new(text, text_width(width), height - BAR_H, advances)
+    let row = ui.engine.height_units(LIST_ROW_H)
+    let list = ui.VList.from(ROWS, 0, Vec.filled(ROWS, row), Vec.filled(ROWS, false), height - BAR_H, 80.0)
+    App { note, list, advances, width, height }
+}
+
+/// A narrow window has no side.
+pub fn side_width(width: f32) -> f32 { if width < 700.0 { 0.0 } else { SIDE_W } }
+
+priv fn text_width(width: f32) -> f32 { width - side_width(width) - MARGIN * 2.0 }
+
+pub fn App.resize(mut s: App, width: f32, height: f32) {
+    if width != s.width { s.note.wrap(text_width(width), s.advances) }
+    s.width = width
+    s.height = height
+    s.note.rows.view = ui.engine.height_units(height - BAR_H)
+    s.list.view = ui.engine.height_units(height - BAR_H)
+}
+
+pub fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Show(area) => { s.area = area }
+        .Scroll(dy) => { let _ = if s.area == .Notes { s.note.rows.scroll_by(dy) } else { s.list.scroll_by(dy) } }
+        .Press { x, y, clicks, is_shift } => press(mut s, x, y, clicks, is_shift),
+        .Drag { x, y } => if s.is_dragging {
+            s.note.caret = s.note.place_at(x, y, s.advances)
+            s.note.show_caret(s.advances)
+        },
+        .Release => { s.is_dragging = false }
+        .Key { key, mods } => press_key(mut s, key, mods),
+        .Type(text) => {
+            s.note.composing = ""
+            typed(mut s, text)
+        }
+        .Compose(text) => { s.note.composing = text }
+        .Find(word) => {
+            s.note.find(word)
+            s.find = word
+        }
+        .Menu { x, y } => { s.menu = .Some((x, y)) }
+        .Pick(row) => { s.picked = row }
+    }
+    cmds
+}
+
+priv fn press(mut s: App, x: f32, y: f32, clicks: u32, is_shift: bool) {
+    if s.menu is .Some(_) {
+        s.menu = .None
+        return
+    }
+    let p = s.note.place_at(x, y, s.advances)
+    s.is_dragging = clicks == 1
+    if clicks >= 3 {
+        s.note.anchor = Place { line: p.line, byte: 0 }
+        s.note.caret = Place { line: p.line, byte: s.note.lines[p.line].text.len() }
+    } else if clicks == 2 {
+        s.note.anchor = word_edge(s.note.lines[p.line].text, p, false)
+        s.note.caret = word_edge(s.note.lines[p.line].text, p, true)
+    } else {
+        s.note.caret = p
+        if !is_shift { s.note.anchor = p }
+    }
+}
+
+/// Where the word around `p` starts or ends.
+priv fn word_edge(text: str, p: Place, is_end: bool) -> Place {
+    let at = p.byte
+    if is_end {
+        while at < text.len() && text.byte(at) != ' ' { at += 1 }
+    } else {
+        while at > 0 && text.byte(at - 1) != ' ' { at -= 1 }
+    }
+    Place { line: p.line, byte: at }
+}
+
+priv fn go(mut s: App, p: Place, is_shift: bool) {
+    s.note.caret = p
+    if !is_shift { s.note.anchor = p }
+    s.note.show_caret(s.advances)
+}
+
+priv fn press_key(mut s: App, key: ui.KeyIn, mods: ui.Mods) {
+    let at = s.note.caret
+    let page = s.height - BAR_H - ROW_H
+    match key {
+        .Left => { let p = s.note.before(at); go(mut s, p, mods.shift) }
+        .Right => { let p = s.note.after(at); go(mut s, p, mods.shift) }
+        .Up => { let p = s.note.beside(at, false, s.advances); go(mut s, p, mods.shift) }
+        .Down => { let p = s.note.beside(at, true, s.advances); go(mut s, p, mods.shift) }
+        .Home => go(mut s, Place { line: if mods.cmd { 0 } else { at.line }, byte: 0 }, mods.shift),
+        .End => {
+            let line = if mods.cmd { s.note.lines.len() - 1 } else { at.line }
+            let byte = s.note.lines[line].text.len()
+            go(mut s, Place { line, byte }, mods.shift)
+        }
+        .PageDown => { let _ = s.note.rows.scroll_by(page) }
+        .PageUp => { let _ = s.note.rows.scroll_by(-page) }
+        .Backspace => { let p = s.note.before(at); delete(mut s, p) }
+        .Delete => { let p = s.note.after(at); delete(mut s, p) }
+        .Enter => typed(mut s, "\n"),
+        .Tab => typed(mut s, "    "),
+        .Space => typed(mut s, " "),
+        .Char { ch } => if mods.cmd { shortcut(mut s, ch, mods.shift) },
+        _ => (),
+    }
+}
+
+priv fn typed(mut s: App, text: str) {
+    s.note.type_text(text, s.advances)
+    s.note.show_caret(s.advances)
+}
+
+/// Deletes the selection, or up to `to` when there is none.
+priv fn delete(mut s: App, to: Place) {
+    if s.note.caret == s.note.anchor { s.note.anchor = to }
+    typed(mut s, "")
+}
+
+priv fn shortcut(mut s: App, ch: u32, is_shift: bool) {
+    let (from, to) = s.note.selection()
+    match ch {
+        'a' => {
+            let last = s.note.lines.len() - 1
+            s.note.anchor = Place { line: 0, byte: 0 }
+            s.note.caret = Place { line: last, byte: s.note.lines[last].text.len() }
+        }
+        'c' => { s.copy = .Some(s.note.text_of(from, to)) }
+        'x' => {
+            s.copy = .Some(s.note.text_of(from, to))
+            typed(mut s, "")
+        }
+        'v' => { s.wants_paste = true }
+        'z' => if is_shift { s.note.step_forward(s.advances) } else { s.note.step_back(s.advances) },
+        'y' => s.note.step_forward(s.advances),
+        _ => (),
+    }
+}

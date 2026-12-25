@@ -1,0 +1,102 @@
+/// Times of the work for a frame, without a window: what the processor does, then the graphics card too.
+namespace spike_native
+
+priv const FRAMES: u64 = 300
+
+priv struct Rig {
+    sh: ui.Window
+    w: ui.Scene<spike.Msg>
+    app: spike.App
+    clock_ns: u64 = 1000000000
+}
+
+pub fn bench() -> u8 needs { Around } {
+    let at = std.perf.now_ns()
+    let sh = ui.Window.open(WIDTH, HEIGHT, "Spike", .Dark, .Headless {})
+    if !sh.is_open() { return 2 }
+    at = lap("open", at)
+    let table = advances(sh)
+    at = lap("advances of characters", at)
+    let text = spike.sample_note(NOTE_CHARS)
+    at = lap("make the note", at)
+    let app = spike.App.new(WIDTH, HEIGHT, move table, text)
+    at = lap("wrap the note, ${text.len()} bytes in ${app.note.lines.len()} lines", at)
+    say_widths(sh, app)
+    let w = ui.Scene.open<spike.Msg>(1024, WIDTH, HEIGHT)
+    let r = Rig { sh, w, app }
+    at = std.perf.now_ns()
+    frame(mut r)
+    let _ = lap("first frame", at)
+
+    run(mut r, "scroll the note") { mut r, _ => send(mut r, .Scroll(47.0)) }
+    run(mut r, "type a letter at the start") { mut r, i =>
+        if i == 0 {
+            let top = r.app.note.rows.offset()
+            send(mut r, .Scroll(-ui.engine.points(top)))
+        }
+        send(mut r, .Type("ệ"))
+    }
+    run(mut r, "break a line") { mut r, _ => send(mut r, .Type("\n")) }
+    run(mut r, "undo") { mut r, _ => send(mut r, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } }) }
+    run(mut r, "find in the whole note") { mut r, i => send(mut r, .Find(if i % 2 == 0 { "việc" } else { "chữ" })) }
+    run(mut r, "scroll the list") { mut r, i => send(mut r, if i == 0 { .Show(.List) } else { .Scroll(97.0) }) }
+    run(mut r, "switch areas") { mut r, i => send(mut r, .Show(if i % 2 == 0 { .Notes } else { .List })) }
+    run(mut r, "wrap again at another width") { mut r, i => {
+        r.app.resize(WIDTH - (i % 40).to_f32(), HEIGHT)
+        r.w.invalidate()
+    } }
+    r.sh.close()
+    0
+}
+
+priv fn send(mut r: Rig, move msg: spike.Msg) { ui.dispatch_with(mut r.w, mut r.app, move msg, spike.draw, spike.on) }
+
+priv fn lap(name: str, from: u64) -> u64 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$name: ${ms(std.perf.now_ns() - from)} ms")
+    std.perf.now_ns()
+}
+
+pub fn ms(ns: u64) -> str { "${ns / 1000000}.${ns / 10000 % 100 / 10}${ns / 10000 % 10}" }
+
+priv fn frame(mut r: Rig) needs { ui.WindowHost } {
+    r.clock_ns += 16000000
+    r.w.input_with(mut r.app, .Tick { now_ns: r.clock_ns }, spike.draw, spike.on)
+    let kind = r.w.step_host_with(r.app, mut r.sh, spike.draw)
+    if !(kind is .Idle) { let _ = r.sh.present_offscreen(mut r.w, kind, false) }
+}
+
+/// Does `act` and draws, `FRAMES` times; prints the middle, the 99th percentile and the worst.
+priv fn run(mut r: Rig, name: str, act: |mut Rig, u64| -> ()) needs { ui.WindowHost, std.sys.Stdio } {
+    let acts: Vec<u64> = []
+    let whole: Vec<u64> = []
+    for i in 0..FRAMES {
+        let from = std.perf.now_ns()
+        act(mut r, i)
+        acts.push(std.perf.now_ns() - from)
+        frame(mut r)
+        whole.push(std.perf.now_ns() - from)
+    }
+    acts.sort()
+    whole.sort()
+    std.sys.Stdio.eprintln("$name: change ${ms(acts[FRAMES / 2])}, with drawing ${ms(whole[FRAMES / 2])}, 99% ${ms(whole[FRAMES * 99 / 100])}, worst ${ms(whole[FRAMES - 1])} ms")
+}
+
+/// How far the sum of the characters' widths is from what the host measures for the whole row.
+priv fn say_widths(sh: ui.Window, app: spike.App) needs { ui.WindowHost, std.sys.Stdio } {
+    let worst: f32 = 0.0
+    let sum: f32 = 0.0
+    let count: u64 = 0
+    for i in 0..200 {
+        for row in 0..app.note.lines[i].rows() {
+            let (from, to) = app.note.lines[i].row_bytes(row)
+            let (pt, _, is_bold) = spike.look_of(app.note.lines[i].text)
+            let ours = app.advances.width(app.note.lines[i].text, from, to, is_bold) * pt
+            let theirs = sh.measure_text(app.note.lines[i].text[from..to], pt, if is_bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, "")
+            let off = std.f32.abs(ours - theirs)
+            sum += off
+            count += 1
+            worst = std.num.max(worst, off)
+        }
+    }
+    std.sys.Stdio.eprintln("rows measured by characters are off by ${sum / count.to_f32()} pt on average, $worst pt at worst")
+}
