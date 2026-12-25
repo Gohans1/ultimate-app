@@ -1,36 +1,166 @@
-/// What the engine needs from the program around it, and what it tells it. This is the only place where
-/// the two meet.
+/// What the engine tells the rest of the program, and what it asks of it.
 namespace league.engine
 
-/// Moments other mini apps wait for.
-@derive(Copy, Eq, Show, std.Json)
-@std.Json(rename_all: "snake_case")
+/// The moments other mini apps wait for.
+@derive(Copy, Eq, Show)
 pub enum Moment {
     /// Champion select or a game has begun, in any mode.
     GameBegan,
     /// Neither is there any more, or the client is gone.
     GameEnded,
-    /// The automation accepted a match and champion select has come.
+    /// Champion select has come while the automation runs.
     MatchJoined,
-}
-
-/// The champions the player owns, as far as the client has said.
-@derive(Eq, Show, std.Json)
-@std.Json(rename_all: "snake_case")
-pub enum Roster {
-    /// The client has not run yet.
-    Unknown,
-    Loading,
-    Failed,
-    Known { champions: Vec<Champion> },
 }
 
 pub shareable service Outside {
     /// The settings as they are now. Asked again for every step, so changes count at once.
-    fn settings() -> Settings;
+    fn settings() -> league.Settings;
     fn status(status: Status);
     fn event(event: Event);
     fn connection(is_connected: bool);
-    fn roster(roster: Roster);
+    /// `owned` is empty unless `roster` is known.
+    fn roster(roster: league.Roster, owned: Vec<league.Champion>);
     fn moment(moment: Moment);
+    /// The engine does not work any more.
+    fn closed();
+    fn state() -> league.State;
+    fn champions() -> league.Champions;
+}
+
+pub const SETTINGS: store.Kept<league.Settings> = store.Kept { name: "league.settings" }
+priv const MEMORY: store.Kept<league.Memory> = store.Kept { name: "league.memory" }
+
+priv const STATUS: str = "league.automation"
+
+/// What nobody else keeps, gone when the program ends.
+priv struct Shown {
+    status: Option<Status> = .None,
+    is_connected: bool = false,
+    activity: Vec<league.Activity> = [],
+    roster: league.Roster = .Unknown,
+    owned: Vec<league.Champion> = [],
+    match_now: league.Match = league.Match {},
+}
+
+priv fn new_shown() -> std.sync.Mutex<Shown> { std.sync.Mutex.new(Shown {}) }
+priv fn forget_shown(move shown: std.sync.Mutex<Shown>) { let _ = std.sync.Mutex.into_inner(move shown) }
+
+pub layer Outside.Live: Outside needs { Switch, store.Store, action.Host, std.sys.Clock, std.Log } {
+    let shown: std.sync.Mutex<Shown> = new_shown()
+    defer forget_shown(move shown)
+
+    fn settings() -> league.Settings { SETTINGS.get() }
+    fn status(status: Status) {
+        let is_new = shown.with { mut s =>
+            let is_new = !(s.status is .Some(last) && last.looks_like(status))
+            s.status = .Some(status)
+            is_new
+        }
+        if !is_new { return }
+        action.Host.show(shown_status(status))
+        if status.notice() is .Some(text) { action.NOTICES.publish(action.Notice { app: "league", text, mood: status.mood() }) }
+        league.STATE.publish(state_of(shown))
+    }
+    fn event(event: Event) {
+        let news = league.Activity { at: now_ms(), topic: event.topic(), text: event.words(), mood: event.mood() }
+        shown.with { mut s =>
+            let activity: Vec<league.Activity> = [news.clone()]
+            for old in s.activity {
+                if activity.len() < league.ACTIVITY_KEPT { activity.push(old.clone()) }
+            }
+            s.activity = activity
+        }
+        league.STATE.publish(state_of(shown))
+    }
+    fn connection(is_connected: bool) {
+        shown.with { mut s => s.is_connected = is_connected }
+        league.STATE.publish(state_of(shown))
+    }
+    fn roster(roster: league.Roster, owned: Vec<league.Champion>) {
+        shown.with { mut s =>
+            s.roster = roster
+            s.owned = owned.clone()
+            s.owned.sort_by_key { champion => champion.name.lower() }
+        }
+        remember_names(owned)
+        league.CHAMPIONS.publish(champions_of(shown))
+    }
+    fn moment(moment: Moment) {
+        let now = shown.with { mut s =>
+            match moment {
+                .GameBegan => { s.match_now.is_on = true },
+                .GameEnded => { s.match_now.is_on = false },
+                .MatchJoined => { s.match_now.joined += 1 },
+            }
+            s.match_now
+        }
+        league.MATCH.publish(now)
+    }
+    fn closed() {
+        let was_on = shown.with { mut s =>
+            let was_on = s.match_now.is_on
+            s.status = .None
+            s.is_connected = false
+            s.match_now.is_on = false
+            was_on
+        }
+        if was_on { league.MATCH.publish(shown.with({ mut s => s.match_now })) }
+        action.Host.clear(STATUS)
+        league.STATE.publish(state_of(shown))
+    }
+    fn state() -> league.State { state_of(shown) }
+    fn champions() -> league.Champions { champions_of(shown) }
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
+
+priv fn state_of(shown: std.sync.Mutex<Shown>) -> league.State needs { Switch } {
+    let running: league.Running = match Switch.position() { .Off => .Off, .On { .. } => .On, .Stopping { .. } => .Stopping }
+    shown.with { mut s => league.State { running, is_connected: s.is_connected, activity: s.activity.clone() } }
+}
+
+priv fn champions_of(shown: std.sync.Mutex<Shown>) -> league.Champions needs { store.Store } {
+    let memory = MEMORY.get()
+    shown.with { mut s => league.Champions { roster: s.roster, owned: s.owned.clone(), memory: memory.clone() } }
+}
+
+/// The engine repeats its status every second. Only a change is worth telling; a countdown runs by itself.
+priv fn Status.looks_like(a: Status, b: Status) -> bool { a == b || (a is .Joining { .. } && b is .Joining { .. }) }
+
+priv fn shown_status(status: Status) -> action.Status needs { std.sys.Clock } {
+    let now = now_ms()
+    let offers: Vec<action.Offer> = match status {
+        .Stopping => [],
+        .Stopped | .GaveUp => [league.Actions.Api.start().offer(action.Words { en: "Start", vi: "Bắt đầu" })],
+        _ => [league.Actions.Api.stop().offer(action.Words { en: "Stop", vi: "Dừng" })],
+    }
+    action.Status {
+        name: STATUS,
+        text: status.words(),
+        mood: status.mood(),
+        since: now,
+        until: match status { .Joining { seconds } => .Some(now + seconds.to_i64() * 1000), _ => .None },
+        offers,
+        alarm: status is .Alarm { .. },
+    }
+}
+
+/// Each field of the memory is changed alone, so that a choice made at the same time is not lost.
+priv fn remember_names(owned: Vec<league.Champion>) needs { store.Store, action.Host, std.Log } {
+    let memory = MEMORY.get()
+    if memory.learn(owned) { change_memory("names", std.json.encode(memory.names)) }
+}
+
+/// Puts a champion first among those chosen lately in `field`.
+priv fn remember_choice(field: league.Field, champion: league.ChampionId) needs { store.Store, action.Host, std.Log } {
+    let memory = MEMORY.get()
+    memory.use(field, champion)
+    change_memory("recent", std.json.encode(memory.recent))
+}
+
+priv fn change_memory(field: str, value: str) needs { store.Store, action.Host, std.Log } {
+    let _ = MEMORY.change(action.Patch { fields: "{\"$field\":$value}" }) catch { e => {
+        std.Log.log(.Warn, "league", "the champions were not remembered: ${e.message}")
+        MEMORY.get()
+    } }
 }
