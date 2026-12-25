@@ -40,7 +40,7 @@ priv fn share_server(state: std.sync.Mutex<State>, input: local.Share) -> local.
     let server = find(now, input.which)?
     check_ready(now.tailscale)?
     if server.obstacle is .Some(why) { fail blocked(why) }
-    let made = Made.of(server, input.at)
+    let made = made_for(server, input.at)
     let link = make(made)?
     let after = renew(state, true)
     if link is .Some(url) { return .AllowFirst { url } }
@@ -49,7 +49,7 @@ priv fn share_server(state: std.sync.Mutex<State>, input: local.Share) -> local.
 }
 
 /// Makes an address, and remembers it as ours. Answers a link when a person has to allow HTTPS first.
-priv fn make(made: Made) -> Option<str> needs { win.tailscale.Tailscale, store.Store, action.Host } fails { action.Error } {
+priv fn make(made: local.Made) -> Option<str> needs { win.tailscale.Tailscale, store.Store, action.Host } fails { action.Error } {
     let there = try { win.tailscale.Tailscale.mappings()? } catch { win.tailscale.TailError { message } => fail failed(message) }
     for m in there { if m.port == made.at { fail taken(m) } }
     let (at, to) = (port(made.at)?, port(made.to)?)
@@ -113,26 +113,29 @@ priv fn changed(at: u32) -> action.Error {
     action.Error { reason: .Conflict, message: "the address at port $at was changed outside this program, so it was left alone", next: "look at `local.servers` again", code: "local.changed" }
 }
 
-/// What was running when the mini app was switched off, to start it again.
-@derive(Eq, Show, std.Json)
-priv struct Left { pub made: Vec<Made> = [] }
-
-/// Switches off: nothing is read any more, and every address that this program made is taken back, for nobody
-/// could stop it from here. One that Tailscale will not take back now stays remembered as ours.
-priv fn stop_all(state: std.sync.Mutex<State>) -> Left needs { win.tailscale.Tailscale, store.Store, action.Host } {
-    state.with { mut s =>
-        s.is_off = true
-        action.Host.stop(local.Actions.Api.sampler())
+/// Takes back every address that is still ours. When one of them stays, the others are made again, for then
+/// the mini app stays on.
+priv fn take_back_all() -> local.Left needs { win.tailscale.Tailscale, store.Store, action.Host } fails { action.Error } {
+    let left = local.Left {}
+    if SHARES.get().made.is_empty() || win.tailscale.Tailscale.status().state is .Missing { return left }
+    for made in SHARES.get().made {
+        try {
+            unmake(made.at)?
+            left.made.push(made.clone())
+        } catch {
+            // Somebody else removed or changed it.
+            e => if e.code == "local.no_address" || e.code == "local.changed" { () } else {
+                let _ = try make_again(left)
+                fail e
+            }
+        }
     }
-    let left = Left {}
-    for made in SHARES.get().made { if (try unmake(made.at)) is .Ok(_) { left.made.push(made.clone()) } }
     left
 }
 
-/// Switches on again and makes the addresses that [[stop_all]] took back. One whose port is taken by now is
-/// left out, and the first such error is the answer after all others were tried.
-priv fn start_again(state: std.sync.Mutex<State>, left: Left) needs { win.tailscale.Tailscale, store.Store, action.Host } fails { action.Error } {
-    state.with { mut s => s.is_off = false }
+/// Makes the addresses that [[take_back_all]] took back. One whose port is taken by now is left out, and the
+/// first such error is the answer after all others were tried.
+priv fn make_again(left: local.Left) needs { win.tailscale.Tailscale, store.Store, action.Host } fails { action.Error } {
     let first: Option<action.Error> = .None
     for made in left.made {
         let problem: Option<action.Error> = match try make(made) {
