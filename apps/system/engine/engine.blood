@@ -1,0 +1,104 @@
+/// The one place that knows the program around this mini app.
+namespace system.engine
+
+pub layer Live: system.Actions needs { action.Host, store.Store, MonitorPage, win.sensors.Raw, win.control.Power, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let state: std.sync.Mutex<State> = std.sync.Mutex.new<State>(State {})
+    defer drop_state(move state)
+
+    fn parts() -> system.Parts { all_parts() }
+    fn summary() -> system.Overview fails { action.Error } { one_overview(state)? }
+    fn overview(out: action.Stream<system.Overview>) { out.follow(system.OVERVIEW) { first(state, system.Overview {}) } }
+    fn processor(out: action.Stream<system.ProcessorLoad>) { out.follow(system.PROCESSOR) { first(state, system.ProcessorLoad {}) } }
+    fn memory(out: action.Stream<system.MemoryLoad>) { out.follow(system.MEMORY) { first(state, system.MemoryLoad {}) } }
+    fn graphics(out: action.Stream<Vec<system.CardLoad>>) { 
+        out.follow(system.GRAPHICS) {
+            wake(state, .Cards)
+            first<Vec<system.CardLoad>>(state, [])
+        }
+    }
+    fn disks(out: action.Stream<Vec<system.DiskLoad>>) { out.follow(system.DISKS) { first<Vec<system.DiskLoad>>(state, []) } }
+    fn network(out: action.Stream<Vec<system.WireLoad>>) { out.follow(system.NETWORK) { first<Vec<system.WireLoad>>(state, []) } }
+    fn programs(input: system.Listing, out: action.Stream<system.Programs>) {
+        follow_list(state, .Programs, out) { seen => new_programs(state, seen, input) }
+    }
+
+    fn process(input: system.Target) -> system.ProcessFacts fails { action.Error } { process_facts(input)? }
+    fn command_line(input: system.Target) -> system.CommandLine fails { action.Error } { read_command_line(input)? }
+    fn connections(input: system.ConnectionListing, out: action.Stream<system.Connections>) {
+        follow_list(state, .Connections, out) { seen => new_connections(state, seen, input) }
+    }
+    fn addresses() -> Vec<system.Addresses> {
+        [system.Addresses { wire: a.index, own: a.own.clone(), routers: a.routers.clone(), name_servers: a.name_servers.clone() } for a in win.sensors.addresses()]
+    }
+    fn services(input: system.ServiceListing, out: action.Stream<system.Services>) {
+        follow_list(state, .Services, out) { seen => new_services(state, seen, input) }
+    }
+    fn service(input: system.ServiceName) -> system.ServiceFacts fails { action.Error } { service_facts(input.name)? }
+    fn startup() -> Vec<system.StartupEntry> { startup_list() }
+    fn computer() -> system.Computer { whole_computer() }
+    fn serials() -> Vec<system.Serial> { all_serials() }
+    fn battery(out: action.Stream<system.Battery>) fails { action.Error } {
+        let now = read_battery() ?? fail action.Error { reason: .NotFound, message: "this computer has no battery", code: "system.no_battery" }
+        out.follow(system.BATTERY) { first(state, now.clone()) }
+    }
+    fn disk_health(out: action.Stream<Vec<system.DiskHealth>>) { follow_health(state, out) }
+
+    fn heat(out: action.Stream<system.Heat>) {
+        out.follow(system.HEAT) {
+            wake(state, .Heat)
+            system.Heat { state: if SETTINGS.get().reads_libre_hardware_monitor { .Silent } else { .Off } }
+        }
+    }
+    fn settings(out: action.Stream<system.Settings>) { SETTINGS.watch(out) }
+    fn set(input: action.Patch<system.Settings>) -> system.Settings fails { action.Error } { SETTINGS.change(input)? }
+
+    fn close_program(input: system.Targets) -> system.Closed fails { action.Error } { close_all(input)? }
+    fn end(input: system.Targets) -> system.Ended fails { action.Error } { end_all(input)? }
+    fn end_as_administrator(input: system.Targets) fails { action.Error } { ask_administrator(.End { processes: input.processes.clone() })? }
+    fn restart_explorer() fails { action.Error } { try { win.control.restart_shell()? } catch { p => fail told(p) } }
+    fn set_priority(input: system.NewPriority) -> system.OldPriority fails { action.Error } {
+        if input.priority == .High {
+            fail action.Error { reason: .Denied, message: "high priority slows down everything else", next: "a person can agree to `system.raise_priority`", code: "system.high_priority" }
+        }
+        change_priority(input.target, input.priority)?
+    }
+    fn raise_priority(input: system.Target) -> system.OldPriority fails { action.Error } { change_priority(input, .High)? }
+    fn set_startup(input: system.StartupSwitch) fails { action.Error } { switch_startup(input)? }
+    fn set_startup_for_everyone(input: system.StartupSwitch) fails { action.Error } { ask_administrator(.Startup { entry: input.entry.clone(), on: input.on })? }
+    fn start_service(input: system.ServiceName) fails { action.Error } { ask_administrator(.StartService { name: input.name.clone() })? }
+    fn stop_service(input: system.ServiceName) fails { action.Error } { ask_administrator(.StopService { name: input.name.clone() })? }
+    fn restart_service(input: system.ServiceName) fails { action.Error } { ask_administrator(.RestartService { name: input.name.clone() })? }
+
+    fn sampler(stop: action.Stop) { sample(state, stop) }
+    fn disk_watch(stop: action.Stop) { watch_disks(state, stop) }
+    fn card_watch(stop: action.Stop) {
+        if !has_nvidia() { return stopped(state, .Cards) }
+        let command = std.sys.command(own_path())
+        std.sys.arg(mut command, NVIDIA)
+        watch_cards(state, stop, command)
+    }
+    fn heat_watch(stop: action.Stop) { watch_heat(state, stop) }
+}
+
+/// Whoever follows now makes the sampler run. The first piece is empty, because measuring takes a moment.
+priv fn first<T>(state: std.sync.Mutex<State>, move empty: T) -> T needs { action.Host } {
+    wake(state, .Sampler)
+    empty
+}
+
+priv fn one_overview(state: std.sync.Mutex<State>) -> system.Overview needs { action.Host, std.tasks.Tasks } fails { action.Error } {
+    let before = state.with { mut s =>
+        s.askers += 1
+        s.overviews
+    }
+    defer leave_overview(state)
+    wake(state, .Sampler)
+    for _ in 0..50 {
+        try { std.tasks.sleep(std.time.millis(100))? } catch { _ => fail action.Error { reason: .Cancelled, message: "the call was stopped" } }
+        let news: Option<system.Overview> = state.with { mut s => if s.overviews == before { .None } else { .Some(s.overview.clone()) } }
+        if news is .Some(o) { return o }
+    }
+    fail action.Error { reason: .Unavailable, message: "Windows did not answer in 5 seconds", next: "try again in a moment", code: "system.silent" }
+}
+
+priv fn leave_overview(state: std.sync.Mutex<State>) { state.with { mut s => s.askers -= 1 } }

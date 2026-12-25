@@ -1,0 +1,153 @@
+namespace system.engine
+
+priv fn process(id: u32, name: str, time: u64, memory: u64) -> win.sensors.Process {
+    win.sensors.Process {
+        id, started: 133_000_000_000_000_000 + id.to_u64() * 10_000_000, parent: 4, name: name.clone(), session: 1, threads: 1, handles: 5, time, memory
+        working_set: memory, committed: memory, read: time, written: 0
+    }
+}
+
+priv const QUIET: CardWork = CardWork {}
+
+priv fn names(list: system.Programs) -> Vec<str> { [p.name.clone() for p in list.programs] }
+
+test "processes of one file are one program, and a rate needs two looks" {
+    provide { win.sensors.Raw.Test } {
+        win.sensors.Recorded.put_text("path 10", r"C:\Apps\Fox.exe")
+        win.sensors.Recorded.put_text("path 11", r"c:\apps\fox.exe")
+        win.sensors.Recorded.put_text("path 12", r"C:\Other\fox.exe")
+        let book = Book.new()
+        let first = [process(10, "fox.exe", 0, 100), process(11, "fox.exe", 0, 50), process(12, "fox.exe", 0, 1)]
+        let list = book.update(first, .None, 4, QUIET)
+        assert list.len() == 2 && list[0].program.count == 2 && list[0].program.load.memory == 150 && list[0].program.load.processor is .None
+
+        // 0.8 s of processor time in 1 s on 4 processors is 20 %.
+        let second = [process(10, "fox.exe", 6_000_000, 100), process(11, "fox.exe", 2_000_000, 50), process(13, "new.exe", 9_000_000, 1)]
+        let now = book.update(second, .Some(1.0), 4, QUIET)
+        assert now[0].program.load.processor == .Some(20.0) && now[0].program.load.moving == .Some(8_000_000)
+        assert now[1].program.file == "new.exe" && now[1].program.load.processor is .None
+        assert now[0].program.program == list[0].program.program
+    }
+}
+
+test "a number that Windows gave to somebody else starts from nothing" {
+    provide { win.sensors.Raw.Test } {
+        let book = Book.new()
+        let _ = book.update([process(10, "old.exe", 50_000_000, 1)], .None, 1, QUIET)
+        let other = process(10, "new.exe", 60_000_000, 1)
+        other.started += 1
+        let list = book.update([other], .Some(1.0), 1, QUIET)
+        assert list.len() == 1 && list[0].program.file == "new.exe" && list[0].program.load.processor is .None
+    }
+}
+
+test "a program is as busy on a card as its busiest engine" {
+    provide { win.sensors.Raw.Test } {
+        let work: Vec<Work> = [
+            Work { process: 10, card: 1, engine: 0, kind: "3D", used: 20.0 }
+            Work { process: 11, card: 1, engine: 0, kind: "3D", used: 15.0 }
+            Work { process: 11, card: 1, engine: 3, kind: "Copy", used: 30.0 }
+        ]
+        let cards = CardWork { is_known: true, work, memory: [win.sensors.ProgramMemory { process: 10, own: 7, shared: 1 }] }
+        let book = Book.new()
+        let list = book.update([process(10, "a.exe", 0, 1), process(11, "a.exe", 0, 1), process(12, "b.exe", 0, 1)], .None, 1, cards)
+        assert list[0].program.load.graphics == .Some(35.0) && list[0].program.load.graphics_memory == .Some(7)
+        assert list[1].program.load.graphics == .Some(0.0) && list[1].program.load.graphics_memory is .None
+    }
+}
+
+test "names come from the files, a few at a time, and never from another computer" {
+    provide { win.sensors.Raw.Test } {
+        win.sensors.Recorded.put_number("kind C:\\", 3)
+        win.sensors.Recorded.put_number("kind Z:\\", 4)
+        win.sensors.Recorded.put_text("path 1", r"C:\one.exe")
+        win.sensors.Recorded.put_text("path 2", r"Z:\two.exe")
+        win.sensors.Recorded.put_text(r"description C:\one.exe", "The One")
+        win.sensors.Recorded.put_text(r"description Z:\two.exe", "Far away")
+        let book = Book.new()
+        let list = [process(1, "one.exe", 0, 1), process(2, "two.exe", 0, 1), process(3, "hidden.exe", 0, 1)]
+        let _ = book.update(list, .None, 1, QUIET)
+        book.learn_names()
+        std.test.assert_eq("names", [r.program.name.clone() for r in book.update(list, .None, 1, QUIET)], ["The One", "two.exe", "hidden.exe"])
+    }
+}
+
+priv fn ranked(name: str, processor: f64, memory: u64) -> Ranked {
+    let program = system.Program { program: memory.to_u32(), name: name.clone(), file: "$name.exe", count: 1, load: system.Share { processor: .Some(processor), memory }, ending: .Allowed }
+    Ranked { program, steady: Steady { processor } }
+}
+
+test "each caller gets the part that was asked for" {
+    let all = [ranked("beta", 1.0, 30), ranked("Alpha", 3.0, 10), ranked("gamma", 2.0, 20)]
+    std.test.assert_eq("busiest", names(listed(all, .None, system.Listing {})), ["Alpha", "gamma", "beta"])
+    std.test.assert_eq("largest", names(listed(all, .None, system.Listing { by: .Memory, count: 2 })), ["beta", "gamma"])
+    std.test.assert_eq("from A", names(listed(all, .None, system.Listing { by: .Name, skip: 1 })), ["beta", "gamma"])
+    let found = listed(all, .None, system.Listing { find: "ALPHA.E" })
+    assert found.total == 3 && found.found == 1 && found.programs[0].name == "Alpha"
+    assert listed(all, .None, system.Listing { skip: std.u32.MAX }).programs.is_empty()
+    assert listed([], .None, system.Listing {}) == system.Programs {}
+}
+
+test "one busy moment does not turn the list upside down" {
+    provide { win.sensors.Raw.Test } {
+        let book = Book.new()
+        let _ = book.ranked([ranked("calm", 9.0, 1).program])
+        let after = book.ranked([ranked("calm", 0.0, 1).program])
+        assert after[0].steady.processor > 5.0 && after[0].program.load.processor == .Some(0.0)
+    }
+}
+
+priv fn drive(letter: str, free: u64) -> system.Drive { system.Drive { letter: letter.clone(), free, total: 100 } }
+
+test "the overview adds up what belongs together and leaves out what is missing" {
+    let now = Now {
+        memory: system.MemoryLoad { total: 100, available: 40, promised: 95, promised_limit: 100 }
+        cards: [system.CardLoad { card: 1, name: "small", used: .Some(80.0), memory_total: .Some(1) }, system.CardLoad { card: 2, name: "big", used: .Some(3.0), memory_total: .Some(9), celsius: .Some(50.0) }]
+        disks: [
+            system.DiskLoad { disk: 0, name: "", busy: .Some(5.0), read: .Some(1), drives: [drive("C", 5)] }
+            system.DiskLoad { disk: 1, name: "", busy: .Some(7.0), read: .Some(2), drives: [drive("D", 50)] }
+        ]
+        wires: [
+            system.WireLoad { wire: 1, name: "", device: "", kind: .Cable, is_virtual: false, is_up: true, received: .Some(8), received_total: 0, sent_total: 0, errors: 0, dropped: 0 }
+            system.WireLoad { wire: 2, name: "", device: "", kind: .Other, is_virtual: true, is_up: true, received: .Some(8), received_total: 0, sent_total: 0, errors: 0, dropped: 0 }
+        ]
+    }
+    let o = overview(now, [])
+    assert o.memory_used == .Some(60) && o.graphics == .Some(80.0) && o.graphics_celsius == .Some(50.0)
+    assert o.disk == .Some(7.0) && o.disk_read == .Some(3) && o.disk_written is .None && o.received == .Some(8) && o.sent is .None
+    assert o.fullest is .Some(d) && d.letter == "C"
+    std.test.assert_eq("warnings", o.warnings, [system.Warning { kind: .MemoryPromised, value: 95 }, system.Warning { kind: .DriveFull, what: "C", value: 95 }])
+}
+
+test "a program is as protected as the strictest of its processes" {
+    provide { win.sensors.Raw.Test } {
+        for id in [10u32, 11, 12] {
+            win.sensors.Recorded.put_text("path $id", r"C:\Apps\a.exe")
+            win.sensors.Recorded.put_number("critical $id", 0)
+            win.sensors.Recorded.put_number("protected $id", 0)
+            win.sensors.Recorded.put_number("elevated $id", if id == 11 { 1 } else { 0 })
+        }
+        let book = Book.new()
+        let some = [process(10, "a.exe", 0, 1), process(11, "a.exe", 0, 1), process(4, "System", 0, 1)]
+        let list = book.update(some, .None, 1, QUIET)
+        assert list[0].program.ending == .Administrator && [p.ending for p in list[0].program.processes] == [system.Ending.Allowed, .Administrator]
+        assert list[1].program.ending == .Never
+        book.shell = .Some(12)
+        let more = book.update([process(10, "a.exe", 0, 1), process(12, "a.exe", 0, 1)], .None, 1, QUIET)
+        assert more[0].program.ending == .Never && book.desktop() == .Some(more[0].program.program)
+    }
+}
+
+test "services and connections are cut to what was asked for" {
+    let one = system.Service { name: "Dhcp", title: "Addresses", state: .Running, process: .Some(7), stopping: .Administrator }
+    let two = system.Service { name: "Spooler", title: "Printing", state: .Stopped, stopping: .Administrator }
+    let services = [one.clone(), two.clone()]
+    let found = listed_services(services, system.ServiceListing { find: "SPOOL" })
+    assert found.total == 2 && found.found == 1 && found.services[0].name == "Spooler"
+    assert listed_services(services, system.ServiceListing { only_running: true }).services == [one]
+    assert listed_services(services, system.ServiceListing { skip: 1, count: 1 }).services == [two]
+
+    let open = [system.Connection { process: p, file: "a", is_tcp: true, address: "::1", port: 1, state: .Open } for p in [7u32, 8, 7]]
+    let own = listed_connections(open, system.ConnectionListing { processes: [7], count: 1 })
+    assert own.found == 2 && own.connections.len() == 1
+}

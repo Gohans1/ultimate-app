@@ -1,0 +1,60 @@
+/// One process or service in full. Read when somebody asks, not while they watch.
+namespace system.engine
+
+/// The process that a caller means, unless it has ended.
+priv fn find_process(list: [win.sensors.Process], target: system.Target) -> u64 fails { action.Error } {
+    for i in 0..list.len { if list[i].id == target.id && win.control.unix_ms(list[i].started) == target.started { return i } }
+    fail told(.Gone)
+}
+
+priv fn process_facts(target: system.Target) -> system.ProcessFacts needs { win.sensors.Raw, win.control.Power } fails { action.Error } {
+    let list = win.sensors.processes() ?? []
+    let p = list[find_process(list, target)?].clone()
+    let path = win.sensors.Raw.process_path(p.id) ?? ""
+    let (name, company) = words_of(path)
+    let facts = system.ProcessFacts {
+        target, name: if name == "" { p.name.clone() } else { name }, file: p.name.clone(), company, folder: folder_of(path)
+        is_administrator: win.sensors.Raw.process_elevated(p.id)
+        ending: if win.control.Power.shell() == .Some(p.id) { .Never } else { ending_of(win.control.ending(p.id, p.name, own_path())) }
+        services: [s.title.clone() for s in win.sensors.services() ?? [] if s.process == .Some(p.id)]
+    }
+    if win.sensors.Raw.process_priority(p.id) is .Some(class) && win.control.Priority.of_class(class) is .Some(x) { facts.priority = .Some(priority_of(x)) }
+    // A parent is older than its child; a younger one took over the number.
+    for q in list { if q.id == p.parent && q.started <= p.started { facts.started_by = q.name.clone() } }
+    for t in win.control.family(list, win.control.Target { id: target.id, started: target.started }) {
+        if t.id == target.id { continue }
+        let file = for q in list { if q.id == t.id { break q.name.clone() } } else { "" }
+        facts.family.push(system.Relative { target: system.Target { id: t.id, started: t.started }, file })
+    }
+    facts
+}
+
+/// The folder of a file. Folders of a person hold their name, so `C:\Users\<name>` becomes `~`.
+priv fn folder_of(path: str) -> str {
+    let parts = path.split("\\")
+    if parts.len() < 2 { return "" }
+    let is_personal = parts.len() > 3 && std.text.lower(parts[1]) == "users"
+    let from: u64 = if is_personal { 2 } else { 0 }
+    if is_personal { parts[2] = "~" }
+    std.text.join(parts.slice(from, parts.len() - 1), "\\")
+}
+
+priv fn priority_of(p: win.control.Priority) -> system.Priority {
+    match p { .Low => .Low, .BelowNormal => .BelowNormal, .Normal => .Normal, .AboveNormal => .AboveNormal, .High => .High }
+}
+
+priv fn read_command_line(target: system.Target) -> system.CommandLine needs { win.sensors.Raw } fails { action.Error } {
+    let _ = find_process(win.sensors.processes() ?? [], target)?
+    let text = win.sensors.command_line(target.id) ?? fail action.Error { reason: .Denied, message: "Windows does not tell what this process was started with", code: "system.hidden" }
+    system.CommandLine { text }
+}
+
+priv fn service_facts(name: str) -> system.ServiceFacts needs { win.sensors.Raw, win.control.Power } fails { action.Error } {
+    let nobody = action.Error { reason: .NotFound, message: "there is no service with this name", next: "take the short name from `system.services`", code: "system.no_service" }
+    let row = for s in win.sensors.services() ?? [] { if std.text.lower(s.name) == std.text.lower(name) { break s.clone() } } else { fail nobody }
+    let facts = win.sensors.service_facts(row.name) ?? fail nobody
+    let needed_by = try { win.control.dependents(row.name)? } catch { p => fail told(p) }
+    let is_guarded = win.sensors.service_guarded(row.name) || for other in needed_by { if win.sensors.service_guarded(other) { break true } } else { false }
+    let start: system.ServiceStart = match facts.start { .Automatic => .Automatic, .AutomaticLater => .AutomaticLater, .ByHand => .ByHand, .Never => .Never }
+    system.ServiceFacts { service: service_row(row, is_guarded), start, description: facts.description.clone(), needs: facts.needs.clone(), needed_by }
+}
