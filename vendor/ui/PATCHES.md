@@ -1,0 +1,17 @@
+# `ui`, taken over from Blood
+
+From [anomalyco/blood](https://github.com/anomalyco/blood) 0.0.23, commit `f3fc22cb0beab5bef698feaf274a7d472deb61af`, folder `pkg/ui`. MIT License, see `LICENSE`.
+
+We keep a copy because the window needs a few lines of the Windows host to be different, and a package from `.Blood` cannot be patched. Everything not listed here is as it was.
+
+## Left out
+
+- The hosts for macOS, Linux, Android, iOS and the browser: `mac`, `linux`, `android`, `ios`, `web`. Three files stay because the Windows host includes them: `linux/ui_linux.h`, `linux/wayland_stubs.c`, `mac/ui_types.h`.
+- `terminal`, `desktop`, `inbox`, `examples`: nothing here uses them.
+- Tests, smoke programs, build scripts and `AGENTS.md`.
+
+## Changed
+
+One commit each, so that a later version of Blood can be copied over and the changes put on top again. A change that Blood has itself by then is dropped.
+
+1. **`package.blood` of every package**: no `batches`, no tests, no `Link` for other systems; `abi` comes from `.Blood`.
