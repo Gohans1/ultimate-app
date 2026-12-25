@@ -2712,6 +2712,8 @@ uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_
 }
 
 // 10. blood_ui_poll
+static DWORD wait_dword(uint64_t wait_ms) { return wait_ms >= INFINITE ? INFINITE : (DWORD)wait_ms; }
+
 static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap) {
     BORROW_SHELL(s, host);
     if (!s || !ev_buf || ev_cap == 0uLL) return 0uLL;
@@ -2727,7 +2729,7 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
         if (!custom) return headless_next_event(s, ev_buf);
         if (ui_shell_core_is_closing(&s->core)) return 0uLL;
         if (empty && !explicit_wake && wait_ms > 0uLL && s->wake_event) {
-            DWORD timeout = wait_ms > 2000uLL ? 2000u : (DWORD)wait_ms;
+            DWORD timeout = wait_dword(wait_ms);
             (void)WaitForSingleObject(s->wake_event, timeout);
         }
         return drain_inbox(s, ev_buf, ev_cap);
@@ -2751,7 +2753,7 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
     }
     bool frame_ready_woke = false;
     if (empty && !explicit_wake && !ui_shell_core_is_closing(&s->core)) {
-        DWORD timeout = wait_ms > 2000uLL ? 2000u : (DWORD)wait_ms;
+        DWORD timeout = wait_dword(wait_ms);
         HANDLE frame_ev = NULL;
         if (drive_ticks) {
             if (!s->hidden && (!s->hwnd || !IsIconic(s->hwnd))) {
@@ -3881,7 +3883,7 @@ uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *fea
 // 48. blood_ui_wait
 void blood_ui_wait(uint64_t wait_ms) {
     if (wait_ms == 0uLL || tl_win_in_live_cb) return;
-    DWORD timeout = wait_ms > 2000uLL ? 2000u : (DWORD)wait_ms;
+    DWORD timeout = wait_dword(wait_ms);
     (void)MsgWaitForMultipleObjectsEx(0u, NULL, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     pump_win_messages();
 }
