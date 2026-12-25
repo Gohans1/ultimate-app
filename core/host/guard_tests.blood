@@ -1,0 +1,111 @@
+namespace host
+
+priv fn about(name: str, danger: action.Danger, who: action.Who = .Anyone, private: bool = false) -> action.About {
+    action.About { name: name.clone(), description: "Does it.", danger, streams: false, who, private, input: "{}", output: "{}" }
+}
+
+priv fn admitted(about: action.About, client: Client, input: str = "{}", confirm: str = "") -> action.Error needs { Guard } {
+    try { Guard.admit(about, input, confirm, client)?; action.Error { reason: .Broken, message: "ran" } } catch { e => e }
+}
+
+priv fn window() -> Client { Client { kind: .Window } }
+priv fn phone(id: str) -> Client { Client { kind: .Phone, id: id.clone() } }
+priv fn agent() -> Client { Client { kind: .Mcp } }
+
+/// Moves on, so two codes differ.
+priv layer Counting: std.sys.Random {
+    let count: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+    defer drop_count(move count)
+    fn bytes(n: u64) -> Vec<u8> { count.with { mut c => c += 1; std.rand.stream_bytes(c, n) } }
+}
+
+priv fn drop_count(move count: std.sync.Mutex<u64>) { let _ = std.sync.Mutex.into_inner(move count) }
+
+test "a person confirms once, for exactly one call from one device" {
+    provide { Counting, std.sys.Clock.Test, store.Store.Memory, action.Host.Live } {
+        provide { Guard.Live } {
+            let off = about("power.off", .Dangerous)
+            std.test.assert_eq("harmless", admitted(about("power.plan", .Read), phone("a")).message, "ran")
+            let first = admitted(off, phone("a"))
+            assert first.reason is .Unconfirmed && first.confirm != ""
+            for (client, input, confirm) in [(phone("b"), "{}", first.confirm.clone()), (phone("a"), "{ }", first.confirm.clone()), (phone("a"), "{}", "guess"), (window(), "{}", first.confirm.clone())] {
+                assert admitted(off, client, input, confirm).reason is .Unconfirmed
+            }
+            assert admitted(about("power.sleep", .Dangerous), phone("a"), "{}", first.confirm).reason is .Unconfirmed
+            std.test.assert_eq("agreed", admitted(off, phone("a"), "{}", first.confirm).message, "ran")
+            assert admitted(off, phone("a"), "{}", first.confirm).reason is .Unconfirmed
+            let old = admitted(off, phone("a"))
+            std.sys.Clock.Test.advance(std.time.seconds(5 * 60))
+            assert admitted(off, phone("a"), "{}", old.confirm).reason is .Unconfirmed
+            std.test.assert_eq("nothing is asked elsewhere", action.Host.statuses().len(), 0)
+        }
+    }
+}
+
+test "an agent gets no code, and runs only what a person allowed" {
+    provide { Counting, std.sys.Clock.Test, store.Store.Memory, action.Host.Live } {
+        provide { Guard.Live } {
+            let off = about("power.off", .Dangerous)
+            let first = admitted(off, agent())
+            assert first.reason is .Unconfirmed && first.confirm == "" && first.code == "app.asked"
+            assert admitted(off, agent()).reason is .Unconfirmed
+            let statuses = action.Host.statuses()
+            std.test.assert_eq("asked once", statuses.len(), 1)
+            std.test.assert_eq("button", statuses[0].offers[0].input, r#"{"ask":1,"verdict":"once"}"#)
+            Guard.answer(app.Answer { ask: 1, verdict: .Once })?
+            std.test.assert_eq("gone", action.Host.statuses().len(), 0)
+            assert admitted(off, agent(), r#"{"now":true}"#).code == "app.asked"
+            assert admitted(off, Client { kind: .CommandLine }).code == "app.asked"
+            std.test.assert_eq("allowed", admitted(off, agent()).message, "ran")
+            assert admitted(off, agent()).code == "app.asked"
+            Guard.answer(app.Answer { ask: 4, verdict: .No })?
+            assert admitted(off, agent()).code == "app.said_no"
+            assert (try Guard.answer(app.Answer { ask: 4, verdict: .Once })) is .Err(_)
+        }
+    }
+}
+
+test "a standing permission holds for one action and one kind of caller, until it is taken back" {
+    provide { Counting, std.sys.Clock.Test, store.Store.Memory, action.Host.Live } {
+        provide { Guard.Live } {
+            let list = about("system.lines", .Read, .Anyone, true)
+            std.test.assert_eq("the window sees private things", admitted(list, window()).message, "ran")
+            assert admitted(list, phone("a")).code == "app.confirm"
+            assert admitted(list, agent()).code == "app.asked"
+            Guard.answer(app.Answer { ask: 1, verdict: .Always })?
+            for _ in 0..3 { std.test.assert_eq("allowed", admitted(list, agent(), "{\"any\":1}").message, "ran") }
+            assert admitted(list, Client { kind: .CommandLine }).code == "app.asked"
+            std.test.assert_eq("seen", PERMISSIONS.get().granted, [app.Permission { action: "system.lines", caller: .Mcp }])
+            Guard.revoke(app.Permission { action: "system.lines", caller: .Mcp })?
+            assert admitted(list, agent()).code == "app.asked"
+        }
+    }
+}
+
+test "what is for people or for the window stays theirs, whatever was allowed" {
+    provide { Counting, std.sys.Clock.Test, store.Store.Memory, action.Host.Live } {
+        provide { Guard.Live } {
+            PERMISSIONS.set(app.Permissions { granted: [app.Permission { action: "app.answer", caller: .Mcp }] })?
+            assert admitted(about("app.answer", .Change, .Person), agent()).reason is .Denied
+            std.test.assert_eq("phone", admitted(about("app.answer", .Change, .Person), phone("a")).message, "ran")
+            assert admitted(about("app.pair", .Change, .Local), phone("a")).reason is .Denied
+            std.test.assert_eq("window", admitted(about("app.pair", .Change, .Local), window()).message, "ran")
+        }
+    }
+}
+
+test "questions are few, and end by themselves" {
+    provide { Counting, std.sys.Clock.Test, store.Store.Memory, action.Host.Live } {
+        provide { Guard.Live } {
+            let off = about("power.off", .Dangerous)
+            for n: u64 in 0..5 { assert admitted(off, agent(), "{\"n\":$n}").code == "app.asked" }
+            assert admitted(off, agent(), "{\"n\":5}").code == "app.too_many"
+            std.sys.Clock.Test.advance(std.time.seconds(9 * 60))
+            std.test.assert_eq("one minute left", Guard.expire(), .Some(std.time.seconds(1 * 60)))
+            std.sys.Clock.Test.advance(std.time.seconds(1 * 60))
+            std.test.assert_eq("none left", Guard.expire(), .None)
+            std.test.assert_eq("cleared", action.Host.statuses().len(), 0)
+            assert admitted(off, agent(), "{\"n\":5}").code == "app.asked"
+        }
+    }
+}
