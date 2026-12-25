@@ -1,0 +1,314 @@
+/// Clients that read nothing, files that cannot be read, and more calls than there is room for.
+namespace host
+
+/// The egg timer with a private `watch` and a stream that never rests, and a second mini app.
+layer EggAndPan: Apps, MiniApps needs { egg.Actions } {
+    fn check(name: str, input: str) fails { action.Error } { if name != "egg.flood" { egg.Actions.ByName.check(name, input)? } }
+    fn run(name: str, input: str, line: action.Line) -> str fails { action.Error } {
+        if name == "egg.flood" {
+            let out = action.Stream.of<u32>(line)
+            while out.send(7) {}
+            return "{}"
+        }
+        egg.Actions.ByName.run(name, input, line)?
+    }
+    fn work(name: str, stop: action.Stop) { egg.Actions.ByName.work(name, stop) }
+    fn off(app: str) -> str fails { action.Error } { if app == "pan" { "{}" } else { egg.Actions.ByName.off()? } }
+    fn restore(app: str, left: str) fails { action.Error } { if app != "pan" { egg.Actions.ByName.restore(left)? } }
+}
+
+priv fn egg_and_pan() -> Vec<action.App> {
+    let whole = egg.Actions.ByName.app()
+    for i in 0..whole.actions.len() { if whole.actions[i].name == "egg.watch" { whole.actions[i].private = true } }
+    whole.actions.push(action.About { name: "egg.flood", description: "", danger: .Read, streams: true, who: .Anyone, private: false, input: "{}", output: "{}" })
+    let pan = whole.clone()
+    pan.name = "pan"
+    pan.actions = []
+    pan.works = []
+    [whole, pan]
+}
+
+priv fn pause(ms: i64) needs { std.sys.Clock } { std.time.sleep(std.time.millis(ms)) }
+
+priv fn send_out(id: str) needs { Guests } { Guests.dismiss(id, action.Error { reason: .Denied, message: "out" }) }
+
+/// A connection of the phone `p` that takes nothing after the hello until `gate` closes.
+priv fn talk_stuck(said: std.sync.Channel<str>, gate: std.sync.Channel<str>) needs { Crew, Apps, Guard, Guests, std.tasks.Tasks } {
+    converse("1", || .Ok(PHONE.clone()), || next_said(said), { id, _ =>
+        if id != 0 { let _ = try gate.recv() }
+        true
+    }, || said.close())
+}
+
+priv fn command_while_stuck(said: std.sync.Channel<str>, gate: std.sync.Channel<str>) needs { Crew, Guests, std.sys.Clock } {
+    let w = Wire { said, heard: gate }
+    w.say(call(1, "egg.now", "{}"))
+    pause(200)
+    send_out("p")
+    pause(100)
+    w.say(call(2, "egg.boil", r#"{"minutes":5}"#))
+    pause(300)
+    let after = answer_of("egg.now", "")
+    gate.close()
+    said.close()
+    assert after == .Done { call: 1, output: r#"{"ready":null}"# }
+}
+
+priv fn locked_out_while_stuck() needs { Crew, Apps, Guard, Guests, std.sys.Clock, std.tasks.Tasks } {
+    defer Crew.close()
+    let said = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move said)
+    let gate = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move gate)
+    let _ = all { talk_stuck(said, gate), command_while_stuck(said, gate) }
+}
+
+test "a phone that is locked out while it reads nothing commands nothing" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, EggAndPan, Crew.Live(egg_and_pan()), Switches.Live(egg_and_pan()), Counting, Guard.Live, Guests.Live } {
+        let _ = all { run_crew(), locked_out_while_stuck() }
+    }
+}
+
+priv fn switch_off_while_stuck(said: std.sync.Channel<str>, gate: std.sync.Channel<str>) needs { Switches, std.sys.Clock } {
+    let w = Wire { said, heard: gate }
+    w.say(call(1, "egg.flood", "{}"))
+    pause(300)
+    let off = try Switches.off("egg")
+    gate.close()
+    said.close()
+    assert off is .Ok(_)
+}
+
+priv fn off_while_stuck() needs { Crew, Apps, Guard, Guests, Switches, std.sys.Clock, std.tasks.Tasks } {
+    defer Crew.close()
+    let said = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move said)
+    let gate = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move gate)
+    let _ = all { talk_stuck(said, gate), switch_off_while_stuck(said, gate) }
+}
+
+test "a mini app is switched off although a client reads nothing" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, EggAndPan, Crew.Live(egg_and_pan()), Switches.Live(egg_and_pan()), Counting, Guard.Live, Guests.Live } {
+        let _ = all { run_crew(), off_while_stuck() }
+    }
+}
+
+priv fn talk_locked_out_in_between(asked: std.sync.Atomic<u32>, said: std.sync.Channel<str>, heard: std.sync.Channel<str>) needs { Crew, Apps, Guard, Guests, std.tasks.Tasks } {
+    converse("1", {
+        // The second look, once it is on the list: `forget_device` came between the two.
+        if asked.fetch_add(1, .SeqCst) == 0 { .Ok(PHONE.clone()) } else { .Err(action.Error { reason: .Denied, message: "not paired" }) }
+    }, || next_said(said), { _, text => heard.try_send(text.clone()).is_ok() }, || said.close())
+    heard.close()
+}
+
+priv fn talk_locked_out_at_hello(said: std.sync.Channel<str>, heard: std.sync.Channel<str>) needs { Crew, Apps, Guard, Guests, std.tasks.Tasks } {
+    converse("1", || .Ok(PHONE.clone()), || next_said(said), { id, text =>
+        if id == 0 { send_out("p") }
+        heard.try_send(text.clone()).is_ok()
+    }, || said.close())
+    heard.close()
+}
+
+priv fn boil_and_hear_no(said: std.sync.Channel<str>, heard: std.sync.Channel<str>) {
+    let w = Wire { said, heard }
+    w.say(call(1, "egg.boil", "{}"))
+    while (try heard.recv()) is .Ok(text) { assert !text.contains("done") }
+}
+
+priv fn locked_out_while_connecting() needs { Crew, Apps, Guard, Guests, std.tasks.Tasks } {
+    let asked = std.sync.Atomic.new<u32>(0)
+    defer Crew.close()
+    let said = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move said)
+    let heard = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move heard)
+    let _ = all { talk_locked_out_in_between(asked, said, heard), boil_and_hear_no(said, heard) }
+    let later = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move later)
+    let told = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move told)
+    let _ = all { talk_locked_out_at_hello(later, told), boil_and_hear_no(later, told) }
+    assert answer_of("egg.now", "") == .Done { call: 1, output: r#"{"ready":null}"# }
+}
+
+test "a phone that is locked out while it connects does not slip through" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, EggAndPan, Crew.Live(egg_and_pan()), Switches.Live(egg_and_pan()), Counting, Guard.Live, Guests.Live } {
+        let _ = all { run_crew(), locked_out_while_connecting() }
+    }
+}
+
+priv fn look_until_revoked(w: Wire) needs { Guard, egg.Actions } {
+    let _ = w.hear()
+    w.say(call(1, "egg.watch", "{}"))
+    let _ = w.hear()
+    Guard.answer(app.Answer { ask: Guard.asks()[0].ask, verdict: .Always }) ?? ()
+    w.say(call(2, "egg.watch", "{}"))
+    assert w.hear() is .Item { id: 2, .. }
+    Guard.revoke(app.Permission { action: "egg.watch", caller: .Mcp }) ?? ()
+    let _ = egg.Actions.boil(egg.Boil { minutes: 9 })
+    // One item may have been on its way.
+    let next = w.hear()
+    assert next is .Done { id: 2, .. } || (next is .Item { .. } && w.hear() is .Done { id: 2, .. })
+}
+
+priv fn agent_looks(said: std.sync.Channel<str>, heard: std.sync.Channel<str>) needs { Guard, egg.Actions } {
+    look_until_revoked(Wire { said, heard })
+    said.close()
+}
+
+priv fn permission_taken_back() needs { Crew, Apps, Guard, Guests, egg.Actions, std.tasks.Tasks } {
+    defer Crew.close()
+    let said = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move said)
+    let heard = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move heard)
+    let _ = all { talk(agent(), said, heard), agent_looks(said, heard) }
+}
+
+test "a permission that is taken back ends what it let in" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, EggAndPan, Crew.Live(egg_and_pan()), Switches.Live(egg_and_pan()), Counting, Guard.Live, Guests.Live } {
+        let _ = all { run_crew(), permission_taken_back() }
+    }
+}
+
+priv fn fill_and_cook() needs { Crew, action.Host, egg.Actions, std.sys.Clock } {
+    defer Crew.close()
+    let out = std.sync.Channel.unbounded<action.Message>()
+    defer std.sync.Channel.release(move out)
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    for i in 1..=(MAX_CALLS - FOR_WINDOW) { Crew.call("egg.watch", "{}", .Phone, action.Line.new(i, out.sink(), stop.share())) }
+    for _ in 1..=(MAX_CALLS - FOR_WINDOW) { assert out.recv_timeout(10_000_000_000) is .Ok(.Item { .. }) }
+    Crew.call("egg.now", "{}", .Phone, action.Line.new(999, out.sink(), stop.share()))
+    assert out.recv_timeout(10_000_000_000) is .Ok(.Failed { call: 999, error }) && error.code == "app.busy"
+    // The window still gets through, and so does background work.
+    assert answer_of("egg.now", "") is .Done { .. }
+    let _ = egg.Actions.boil(egg.Boil { minutes: 9 })
+    pause(300)
+    assert [s.name.clone() for s in action.Host.statuses()] == ["egg.timer"]
+    stop.cancel()
+}
+
+test "background work and the window have room when everything is taken" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, EggAndPan, Crew.Live(egg_and_pan()), Switches.Live(egg_and_pan()), Counting, Guard.Live, Guests.Live } {
+        let _ = all { run_crew(), fill_and_cook() }
+    }
+}
+
+priv fn undo_first_of_two() needs { Crew, Switches } {
+    defer Crew.close()
+    let boiled = answer_of("egg.boil", r#"{"minutes":5}"#)
+    assert (try Switches.off("egg")) is .Ok(_)
+    assert (try Switches.off("pan")) is .Ok(_)
+    assert (try Switches.on("pan", false)) is .Ok(.None)
+    assert (try Switches.on("egg", true)) is .Ok(.None)
+    assert answer_of("egg.now", "") == boiled
+    // Nothing is left for a second time.
+    assert (try Switches.on("egg", true)) is .Ok(.Some(e)) && e.code == "app.nothing_left"
+}
+
+test "Undo brings back each of two mini apps, and says so when nothing is left" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, EggAndPan, Crew.Live(egg_and_pan()), Switches.Live(egg_and_pan()), Counting, Guard.Live, Guests.Live } {
+        let _ = all { run_crew(), undo_first_of_two() }
+    }
+}
+
+/// The list of what is off cannot be read the first few times.
+priv layer HeldAtFirst: store.Store needs { store.Store } {
+    let calls: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+    defer drop_count(move calls)
+    fn load(name: str) -> Option<store.Entry> fails { action.Error } {
+        if name == "app.off" && calls.with({ mut c => c += 1; c }) <= 3 { fail action.Error { reason: .Unavailable, message: "held" } }
+        store.Store.load(name)?
+    }
+    fn save_then(name: str, text: str, seen: u64, then: || -> ()) -> bool fails { action.Error } { store.Store.save_then(name, text, seen, then)? }
+    fn remove(name: str) fails { action.Error } { store.Store.remove(name)? }
+    fn names(prefix: str) -> Vec<str> fails { action.Error } { store.Store.names(prefix)? }
+}
+
+priv fn look_at_start() needs { Crew, Switches, std.sys.Clock } {
+    defer Crew.close()
+    assert code_of(answer_of("egg.now", "")) == "app.starting"
+    assert (try Switches.off("pan")) is .Err(e) && e.code == "app.starting"
+    pause(1000)
+    let listed = Switches.list()
+    assert !listed[0].is_on && listed[1].is_on
+    assert code_of(answer_of("egg.now", "")) == "app.is_off"
+}
+
+test "what is off stays off when the list of it cannot be read at the start" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live } {
+        assert store.Store.save("app.off", r#"{"names":["egg"]}"#, 0)?
+        provide { HeldAtFirst } {
+            provide { EggAndPan, Crew.Live(egg_and_pan()), Switches.Live(egg_and_pan()) } {
+                let _ = all { run_crew(), look_at_start() }
+            }
+        }
+    }
+}
+
+/// Refuses every write of what is off while `is_full`.
+priv layer FullAtTimes(is_full: std.sync.Atomic<bool>): store.Store needs { store.Store } {
+    fn load(name: str) -> Option<store.Entry> fails { action.Error } { store.Store.load(name)? }
+    fn save_then(name: str, text: str, seen: u64, then: || -> ()) -> bool fails { action.Error } {
+        if name == "app.off" && is_full.load(.SeqCst) { fail action.Error { reason: .Unavailable, message: "the disk is full", code: "store.save" } }
+        store.Store.save_then(name, text, seen, then)?
+    }
+    fn remove(name: str) fails { action.Error } { store.Store.remove(name)? }
+    fn names(prefix: str) -> Vec<str> fails { action.Error } { store.Store.names(prefix)? }
+}
+
+priv fn undo_twice(is_full: std.sync.Atomic<bool>) needs { Crew, Switches } {
+    defer Crew.close()
+    let boiled = answer_of("egg.boil", r#"{"minutes":5}"#)
+    assert (try Switches.off("egg")) is .Ok(_)
+    is_full.store(true, .SeqCst)
+    assert (try Switches.on("egg", true)) is .Err(e) && e.code == "store.save"
+    assert code_of(answer_of("egg.now", "")) == "app.is_off"
+    is_full.store(false, .SeqCst)
+    assert (try Switches.on("egg", true)) is .Ok(.None)
+    assert answer_of("egg.now", "") == boiled
+}
+
+test "an Undo that could not be saved can be tried again" {
+    let is_full = std.sync.Atomic.new<bool>(false)
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live } {
+        provide { FullAtTimes(is_full) } {
+            provide { EggAndPan, Crew.Live(egg_and_pan()), Switches.Live(egg_and_pan()) } {
+                let _ = all { run_crew(), undo_twice(is_full) }
+            }
+        }
+    }
+}
+
+/// Two minutes later once `is_later`.
+priv layer LaterClock(is_later: std.sync.Atomic<bool>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp {
+        let t = std.sys.Clock.wall()
+        if is_later.load(.SeqCst) { std.time.add(t, std.time.seconds(120)) ?? t } else { t }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+priv fn undo_too_late(is_later: std.sync.Atomic<bool>) needs { Crew, Switches } {
+    defer Crew.close()
+    let _ = answer_of("egg.boil", r#"{"minutes":5}"#)
+    assert (try Switches.off("egg")) is .Ok(_)
+    is_later.store(true, .SeqCst)
+    assert (try Switches.on("egg", true)) is .Ok(.Some(e)) && e.code == "app.nothing_left"
+    assert answer_of("egg.now", "") == .Done { call: 1, output: r#"{"ready":null}"# }
+}
+
+test "an Undo after more than a minute says that nothing is left" {
+    let is_later = std.sync.Atomic.new<bool>(false)
+    provide { std.sys.Clock.Live } {
+        provide { LaterClock(is_later) } {
+            provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.Log.Null, egg.engine.Live, EggAndPan, Crew.Live(egg_and_pan()), Switches.Live(egg_and_pan()) } {
+                let _ = all { run_crew(), undo_too_late(is_later) }
+            }
+        }
+    }
+}

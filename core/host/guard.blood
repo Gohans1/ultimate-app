@@ -10,10 +10,15 @@ pub struct Client {
 }
 
 pub shareable service Guard {
-    /// Passes when the call may run now. Otherwise the error says what has to happen first.
-    fn admit(about: action.About, input: str, confirm: str, client: Client) fails { action.Error }
+    /// Passes when the call may run now: true when only a permission for good lets it, which can be taken
+    /// back. Otherwise the error says what has to happen first.
+    fn admit(about: action.About, input: str, confirm: str, client: Client) -> bool fails { action.Error }
+    fn is_granted(permission: app.Permission) -> bool
+    /// The questions that wait for the person, with what an agent must not see of another one's call.
+    fn asks() -> Vec<app.Ask>
     /// The person's answer to a question of [[admit]].
     fn answer(answer: app.Answer) fails { action.Error }
+    /// Also ends the calls that this permission let in.
     fn revoke(permission: app.Permission) fails { action.Error }
     /// Takes back every question that is too old, and says when to look again. None: no question is left.
     fn expire() -> Option<std.time.Duration>
@@ -25,7 +30,8 @@ pub const PERMISSIONS: store.Kept<app.Permissions> = store.Kept { name: "app.per
 priv const CODE_MS: i64 = 5 * 60_000
 /// An agent asks again on its own, so the person gets more time.
 priv const ASK_MS: i64 = 10 * 60_000
-priv const MAX_CODES: u64 = 32
+/// For one client. Its oldest makes room.
+priv const MAX_CODES: u64 = 8
 /// More open questions than a person can take in are noise that hides the one that matters.
 priv const MAX_ASKS: u64 = 5
 /// How much of an input the question shows.
@@ -34,7 +40,7 @@ priv const SHOWN: u64 = 300
 /// The one action whose input decides who may run it: a phone answers questions, but not all of them.
 priv const ANSWER: str = "app.answer"
 
-/// What exactly was agreed to.
+/// What exactly was agreed to. Of the input only the SHA-256: it may be large.
 @derive(Eq)
 priv struct Deed { priv action: str, priv input: str, priv client: Client }
 
@@ -44,65 +50,68 @@ priv struct Code { priv code: str, priv deed: Deed, priv until: i64, priv is_use
 @derive(Copy, Eq)
 priv enum Mark { Open, Allowed, Refused }
 
-/// `at_computer`: only the window may answer.
-priv struct Question { priv number: u64, priv deed: Deed, priv until: i64, priv mark: Mark, priv at_computer: bool }
+priv struct Question { priv deed: Deed, priv mark: Mark, priv ask: app.Ask }
 
-priv struct Book { priv codes: Vec<Code> = [], priv questions: Vec<Question> = [], priv last: u64 = 0 }
+/// `last`: the number of the newest question. It begins at the time of the start, so that an old button
+/// answers no new question.
+priv struct Book { priv codes: Vec<Code> = [], priv questions: Vec<Question> = [], priv last: u64 }
 
-pub layer Guard.Live: Guard needs { action.Host, store.Store, std.sys.Clock, std.sys.Random } {
-    let book: std.sync.Mutex<Book> = std.sync.Mutex.new(Book {})
+pub layer Guard.Live: Guard needs { Crew, action.Host, store.Store, std.sys.Clock, std.sys.Random } {
+    let book: std.sync.Mutex<Book> = new_book()
     defer close_book(move book)
 
-    fn admit(about: action.About, input: str, confirm: str, client: Client) fails { action.Error } {
-        let deed = Deed { action: about.name.clone(), input: input.clone(), client: client.clone() }
+    fn admit(about: action.About, input: str, confirm: str, client: Client) -> bool fails { action.Error } {
+        let deed = Deed { action: about.name.clone(), input: std.enc.hex_32(std.crypto.sha256(input)), client: client.clone() }
         if about.name == ANSWER && !(client.kind is .Window) {
             let given = action.read_json<app.Answer>(input, "the answer")?
             if book.with({ mut b => is_for_computer(b, given) }) { fail at_computer(given) }
         }
         match about.access(client.kind) {
-            .Free => {}
+            .Free => false
             .Refused => fail refused(about)
             .Confirm => {
                 let now = now_ms()
-                if confirm != "" && book.with({ mut b => use_code(mut b, deed, about.danger, confirm, now) }) { return }
+                if confirm != "" && book.with({ mut b => use_code(mut b, deed, about.danger, confirm, now) }) { return false }
                 let code = random_hex(16)?
                 book.with { mut b => add_code(mut b, Code { code: code.clone(), deed: deed.clone(), until: now + CODE_MS }) }
                 fail unconfirmed(about, code)
             }
             .Ask => {
-                if is_granted(about.name, client.kind) { return }
+                if granted(app.Permission { action: about.name.clone(), caller: client.kind }) { return true }
                 let now = now_ms()
-                let (found, is_new): (Result<(), action.Error>, bool) = book.with { mut b => ask(mut b, about, deed, now) }
+                let (found, is_new): (Result<(), action.Error>, bool) = book.with { mut b => ask(mut b, about, deed, input, now) }
                 if is_new {
                     // Ended first, so that it looks again even when it was just about to return.
                     action.Host.stop(app.Actions.Api.questions())
                     action.Host.start(app.Actions.Api.questions())
                 }
                 found?
+                false
             }
         }
     }
+    fn is_granted(permission: app.Permission) -> bool { granted(permission) }
+    fn asks() -> Vec<app.Ask> { book.with { mut b => open_asks(b) } }
     fn answer(answer: app.Answer) fails { action.Error } {
-        let deed = book.with({ mut b => settle(mut b, answer) }) ?? fail no_question()
-        action.Host.clear(status_name(answer.ask))
-        if answer.verdict is .Always {
-            let permission = app.Permission { action: deed.action.clone(), caller: deed.client.kind }
-            let _ = PERMISSIONS.edit({ mut p => if !holds(p, permission) { p.granted.push(permission.clone()) } })?
-        }
+        // The lock is held while the permission is written: until then the question stands and can be answered again.
+        book.with { mut b => settle(mut b, answer, now_ms())? }
     }
     fn revoke(permission: app.Permission) fails { action.Error } {
-        if !holds(PERMISSIONS.get(), permission) {
-            fail action.Error { reason: .NotFound, message: "there is no such permission", next: "look at `app.permissions`" }
-        }
-        let _ = PERMISSIONS.edit({ mut p => p.granted.retain { g => g != permission } })?
+        let _ = PERMISSIONS.edit({ mut p =>
+            if !holds(p, permission) {
+                fail action.Error { reason: .NotFound, message: "there is no such permission", next: "look at `app.permissions`" }
+            }
+            p.granted.retain { g => g != permission }
+        })?
+        Crew.end_calls(permission.action, permission.caller)
     }
     fn expire() -> Option<std.time.Duration> {
         let now = now_ms()
-        let (gone, next): (Vec<u64>, Option<i64>) = book.with { mut b => drop_old(mut b, now) }
-        for number in gone { action.Host.clear(status_name(number)) }
-        match next { .Some(until) => .Some(std.time.millis(until - now)), .None => .None }
+        match book.with({ mut b => drop_old(mut b, now) }) { .Some(until) => .Some(std.time.millis(until - now)), .None => .None }
     }
 }
+
+priv fn new_book() -> std.sync.Mutex<Book> needs { std.sys.Clock } { std.sync.Mutex.new(Book { last: std.num.max(now_ms(), 0).to_u64() }) }
 
 priv fn close_book(move book: std.sync.Mutex<Book>) { let _ = std.sync.Mutex.into_inner(move book) }
 
@@ -121,9 +130,8 @@ priv fn holds(permissions: app.Permissions, permission: app.Permission) -> bool 
     false
 }
 
-priv fn is_granted(name: str, caller: action.Caller) -> bool needs { store.Store } {
-    holds(PERMISSIONS.get(), app.Permission { action: name.clone(), caller })
-}
+/// When it cannot be read, nothing counts as granted, and the person is asked.
+priv fn granted(permission: app.Permission) -> bool needs { store.Store } { holds(PERMISSIONS.get(), permission) }
 
 /// A code is good for one call, and for looking as long as the page that has it lives.
 priv fn use_code(mut book: Book, deed: Deed, danger: action.Danger, code: str, now: i64) -> bool {
@@ -137,14 +145,19 @@ priv fn use_code(mut book: Book, deed: Deed, danger: action.Danger, code: str, n
 }
 
 priv fn add_code(mut book: Book, move code: Code) {
-    if book.codes.len() >= MAX_CODES { let _ = book.codes.try_remove(0) }
+    let own: u64 = 0
+    for c in book.codes { if c.deed.client == code.deed.client { own += 1 } }
+    if own >= MAX_CODES {
+        let oldest = for i in 0..book.codes.len() { if book.codes[i].deed.client == code.deed.client { break i } } else { 0 }
+        let _ = book.codes.try_remove(oldest)
+    }
     book.codes.push(code)
 }
 
 /// Whether the person has answered this very question. When it was never asked, it is asked now.
-priv fn ask(mut book: Book, about: action.About, deed: Deed, now: i64) -> (Result<(), action.Error>, bool) needs { action.Host } {
+priv fn ask(mut book: Book, about: action.About, deed: Deed, input: str, now: i64) -> (Result<(), action.Error>, bool) needs { action.Host } {
     for i in 0..book.questions.len() {
-        if book.questions[i].deed != deed || book.questions[i].until <= now { continue }
+        if book.questions[i].deed != deed || book.questions[i].ask.until <= now { continue }
         match book.questions[i].mark {
             .Open => return (.Err(asked(about, "still waits for")), false),
             .Refused => return (.Err(said_no(about)), false),
@@ -155,59 +168,75 @@ priv fn ask(mut book: Book, about: action.About, deed: Deed, now: i64) -> (Resul
         }
     }
     let open: u64 = 0
-    for q in book.questions { if q.mark is .Open && q.until > now { open += 1 } }
+    for q in book.questions { if q.mark is .Open && q.ask.until > now { open += 1 } }
     if open >= MAX_ASKS { return (.Err(too_many()), false) }
     book.last += 1
-    let question = Question { number: book.last, deed: deed.clone(), until: now + ASK_MS, mark: .Open, at_computer: about.who is .AtComputer }
-    action.Host.show(status_of(question, about, now))
-    book.questions.push(question)
+    let question = app.Ask {
+        ask: book.last, caller: deed.client.kind, action: about.name.clone(),
+        question: about.question ?? action.Words { en: "Run ${about.name}?", vi: "Chạy ${about.name}?" },
+        input: shorten(input), until: now + ASK_MS, at_computer: about.who is .AtComputer,
+    }
+    action.Host.show(status_of(question, now))
+    book.questions.push(Question { deed: deed.clone(), mark: .Open, ask: question })
+    app.ASKS.publish(open_asks(book))
     (.Err(asked(about, "needs")), true)
 }
+
+priv fn open_asks(book: Book) -> Vec<app.Ask> { [q.ask.clone() for q in book.questions if q.mark is .Open] }
 
 /// A permission for good is always given at the computer, whatever the question is.
 priv fn is_for_computer(book: Book, given: app.Answer) -> bool {
     if given.verdict is .Always { return true }
-    for q in book.questions { if q.number == given.ask { return q.at_computer } }
+    for q in book.questions { if q.ask.ask == given.ask { return q.ask.at_computer } }
     false
 }
 
-/// Writes the answer down, and gives what it was about.
-priv fn settle(mut book: Book, answer: app.Answer) -> Option<Deed> {
-    for i in 0..book.questions.len() {
-        if book.questions[i].number != answer.ask || !(book.questions[i].mark is .Open) { continue }
-        let deed = book.questions[i].deed.clone()
-        match answer.verdict {
-            .Once => { book.questions[i].mark = .Allowed }
-            .No => { book.questions[i].mark = .Refused }
-            .Always => { let _ = book.questions.try_remove(i) }
+/// Writes the answer down.
+priv fn settle(mut book: Book, answer: app.Answer, now: i64) needs { action.Host, store.Store } fails { action.Error } {
+    let i = for i in 0..book.questions.len() { if book.questions[i].ask.ask == answer.ask { break i } } else { fail no_question() }
+    if !(book.questions[i].mark is .Open) || book.questions[i].ask.until <= now { fail no_question() }
+    match answer.verdict {
+        .Once => {
+            book.questions[i].mark = .Allowed
+            // The agent asks again when it likes, so it gets the whole time from here.
+            book.questions[i].ask.until = now + ASK_MS
         }
-        return .Some(deed)
+        .No => { book.questions[i].mark = .Refused }
+        .Always => {
+            let permission = app.Permission { action: book.questions[i].ask.action.clone(), caller: book.questions[i].ask.caller }
+            let _ = PERMISSIONS.edit({ mut p => if !holds(p, permission) { p.granted.push(permission.clone()) } })?
+            let _ = book.questions.try_remove(i)
+        }
     }
-    .None
+    action.Host.clear(status_name(answer.ask))
+    app.ASKS.publish(open_asks(book))
 }
 
-priv fn drop_old(mut book: Book, now: i64) -> (Vec<u64>, Option<i64>) {
-    let gone: Vec<u64> = [q.number for q in book.questions if q.until <= now]
-    book.questions.retain { q => q.until > now }
-    // Oldest first, and all live equally long.
-    (gone, if book.questions.len() > 0 { .Some(book.questions[0].until) } else { .None })
+/// Gives the time at which the next one is too old.
+priv fn drop_old(mut book: Book, now: i64) -> Option<i64> needs { action.Host } {
+    let before = book.questions.len()
+    for q in book.questions { if q.ask.until <= now { action.Host.clear(status_name(q.ask.ask)) } }
+    book.questions.retain { q => q.ask.until > now }
+    if book.questions.len() != before { app.ASKS.publish(open_asks(book)) }
+    let next: Option<i64> = .None
+    for q in book.questions { next = .Some(std.num.min(next ?? q.ask.until, q.ask.until)) }
+    next
 }
 
 priv fn status_name(number: u64) -> str { "app.ask.$number" }
 
-priv fn status_of(question: Question, about: action.About, now: i64) -> action.Status {
-    let (who_en, who_vi): (str, str) = match question.deed.client.kind {
+/// Every agent can read this, so it does not say what the call holds: that is in [[Guard.asks]].
+priv fn status_of(question: app.Ask, now: i64) -> action.Status {
+    let (who_en, who_vi): (str, str) = match question.caller {
         .Mcp => ("An AI agent", "Một AI")
         .Phone => ("A paired phone", "Một điện thoại đã ghép")
         _ => ("The command line", "Dòng lệnh")
     }
-    let asked = about.question ?? action.Words { en: "Run ${about.name}?", vi: "Chạy ${about.name}?" }
-    let shown = shorten(question.deed.input)
     action.Status {
-        name: status_name(question.number),
+        name: status_name(question.ask),
         text: action.Words {
-            en: "$who_en asks: ${asked.en}$shown",
-            vi: "$who_vi hỏi: ${asked.vi}$shown",
+            en: "$who_en asks: ${question.question.en}",
+            vi: "$who_vi hỏi: ${question.question.vi}",
         },
         mood: .Alert,
         since: now,
@@ -220,17 +249,33 @@ priv fn status_of(question: Question, about: action.About, now: i64) -> action.S
     }
 }
 
-priv fn button(question: Question, verdict: app.Verdict, en: str, vi: str) -> action.Offer {
-    let offer = app.Actions.Api.answer(app.Answer { ask: question.number, verdict }).offer(action.Words { en: en.clone(), vi: vi.clone() })
+priv fn button(question: app.Ask, verdict: app.Verdict, en: str, vi: str) -> action.Offer {
+    let offer = app.Actions.Api.answer(app.Answer { ask: question.ask, verdict }).offer(action.Words { en: en.clone(), vi: vi.clone() })
     offer.at_computer = question.at_computer || verdict is .Always
     offer
 }
 
-/// Says so when it leaves something out: the person agrees to all of it.
+/// Without spaces and without characters that nobody sees, so that nothing hides behind them. Says so when it
+/// leaves something out: the person agrees to all of it.
 priv fn shorten(input: str) -> str {
-    if input.trim() == "" || input == "{}" { return "" }
-    if input.len() <= SHOWN { return " $input" }
-    " ${input[..input.floor_char_boundary(SHOWN)]}… (${input.len()} bytes in all)"
+    let value: Option<std.json.Value> = try std.json.decode<std.json.Value>(input)
+    let text = escape_hidden(match value { .Some(v) => std.json.encode(v), .None => input.trim().clone() })
+    if text.len() <= SHOWN { return text }
+    "${text[..text.floor_char_boundary(SHOWN)]}… (${text.len()} bytes in all)"
+}
+
+/// Characters that turn the direction of a text around, or take no room.
+priv const HIDDEN: [(str, str); 20] = [
+    ("\u{061C}", "\\u061c"), ("\u{200B}", "\\u200b"), ("\u{200C}", "\\u200c"), ("\u{200D}", "\\u200d"), ("\u{200E}", "\\u200e"),
+    ("\u{200F}", "\\u200f"), ("\u{2028}", "\\u2028"), ("\u{2029}", "\\u2029"), ("\u{202A}", "\\u202a"), ("\u{202B}", "\\u202b"),
+    ("\u{202C}", "\\u202c"), ("\u{202D}", "\\u202d"), ("\u{202E}", "\\u202e"), ("\u{2060}", "\\u2060"), ("\u{2066}", "\\u2066"),
+    ("\u{2067}", "\\u2067"), ("\u{2068}", "\\u2068"), ("\u{2069}", "\\u2069"), ("\u{FEFF}", "\\ufeff"), ("\u{00AD}", "\\u00ad"),
+]
+
+priv fn escape_hidden(text: str) -> str {
+    let out = text.clone()
+    for (hidden, shown) in HIDDEN { if out.contains(hidden) { out = out.replace(hidden, shown) } }
+    out
 }
 
 priv fn refused(about: action.About) -> action.Error {
