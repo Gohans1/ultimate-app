@@ -1,0 +1,48 @@
+namespace local.engine
+
+pub layer Live: local.Actions needs { Machine, win.tailscale.Tailscale, win.desktop.Desktop, store.Store, action.Host, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let state: std.sync.Mutex<State> = std.sync.Mutex.new<State>(State {})
+    defer drop_state(move state)
+
+    fn servers() -> local.Overview { renew(state, true) }
+    fn watch(out: action.Stream<local.Overview>) {
+        out.follow(local.CHANGES) {
+            wake(state)
+            renew(state, true)
+        }
+    }
+    fn server(input: local.Which) -> local.Server fails { action.Error } { find(renew(state, true), input)? }
+    fn tailscale() -> local.Tailscale { renew(state, true).tailscale }
+    fn check(input: local.Which) -> local.Answer fails { action.Error } { check_server(state, input)? }
+    fn open_server(input: local.Which) fails { action.Error } { open_page(find(renew(state, false), input)?.url)? }
+    fn open_address(input: local.OpenAddress) fails { action.Error } {
+        for a in all_addresses(renew(state, true)) { if a.port == input.port && a.url != "" { return open_page(a.url)? } }
+        fail action.Error { reason: .NotFound, message: "Tailscale has no address at port ${input.port}", next: "look at `local.servers` again", code: "local.no_address" }
+    }
+    fn share(input: local.Share) -> local.Shared fails { action.Error } { share_server(state, input)? }
+    fn stop_sharing(input: local.Stop) fails { action.Error } { stop_sharing(state, input.port)? }
+    fn turn_on() fails { action.Error } { turn_on(state)? }
+    fn sampler(stop: action.Stop) { sample(state, stop) }
+}
+
+priv fn check_server(state: std.sync.Mutex<State>, which: local.Which) -> local.Answer needs { Machine, win.tailscale.Tailscale, store.Store, action.Host, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { action.Error } {
+    // The question goes to 127.0.0.1: it must not reach this program, nor another one on the same port.
+    match find(renew(state, false), which)?.obstacle {
+        .Some(why) if why is .ThisProgram | .Ipv6Only | .OneAddressOnly => fail blocked(why)
+        _ => {}
+    }
+    let answer = ask(which.port)
+    state.with { mut s =>
+        s.checks.retain { c => c.which != which }
+        s.checks.push(Check { which, answer: answer.clone() })
+    }
+    // Another program may have taken the port meanwhile, and then the answer is that of the other.
+    let _ = find(renew(state, false), which)?
+    answer
+}
+
+priv fn open_page(url: str) needs { win.desktop.Desktop } fails { action.Error } {
+    try { win.desktop.Desktop.open_page(url)? } catch {
+        e => fail action.Error { reason: .Unavailable, message: "the browser did not open: ${e.message}", next: "copy the address and open it yourself", code: "local.browser" },
+    }
+}

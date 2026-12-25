@@ -1,0 +1,196 @@
+/// Joins ports, programs, tunnels and Tailscale addresses into the list that people see. Pure: everything it
+/// needs is in one [[Look]].
+namespace local.engine
+
+/// All that was read for one list.
+priv struct Look {
+    /// None when Windows did not say.
+    pub listeners: Option<Vec<Listener>>
+    pub known: Vec<Known>
+    pub own_process: u32
+    pub tail: Tail
+    pub made: Vec<Made>
+    pub checks: Vec<Check>
+}
+
+/// A process with what its command line told.
+priv struct Known {
+    pub process: Process
+    pub facts: Facts
+}
+
+/// What Tailscale said last.
+priv struct Tail {
+    pub status: win.tailscale.Status
+    /// None when it did not say.
+    pub mappings: Option<Vec<win.tailscale.Mapping>>
+}
+
+priv struct Check {
+    pub which: local.Which
+    pub answer: local.Answer
+}
+
+/// One program on one port, with all addresses it listens at.
+priv struct Row {
+    pub which: local.Which
+    pub own: Vec<str>
+    pub facts: Facts
+    pub program: Option<str>
+}
+
+priv fn Tail.is_on(t: Tail) -> bool { t.status.state is .On }
+
+priv fn Look.overview(look: Look) -> local.Overview {
+    let rows = look.rows()
+    let addresses: Vec<(local.Address, Option<local.Which>)> = [look.address(m, rows) for m in look.tail.mappings ?? []]
+    let used = [m.port for m in look.tail.mappings ?? []]
+    local.Overview {
+        servers: [look.server(row, rows, addresses, used) for row in rows]
+        tailscale: look.tailscale()
+        loose: [a.clone() for (a, leads) in addresses if leads is .None]
+        unread: look.listeners is .None
+    }
+}
+
+priv fn Look.tailscale(look: Look) -> local.Tailscale {
+    let state: local.TailscaleState = match look.tail.status.state {
+        .Missing => .NotInstalled, .Silent => .Silent, .SignedOut => .SignedOut, .Unapproved => .Unapproved
+        .OtherUser => .OtherUser, .Off => .Off, .Starting => .Starting, .On => .On
+    }
+    let (name, https) = match look.tail.status.me { .Some(me) => (Option.Some(me.name.clone()), me.https), .None => (.None, false) }
+    local.Tailscale { state, name, https, unread: look.tail.mappings is .None }
+}
+
+/// By port, then by process.
+priv fn Look.rows(look: Look) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for l in look.listeners ?? [] {
+        let port: Option<local.Port> = if 1 <= l.port && l.port <= 65535 { .Some(l.port) } else { .None }
+        let there = port ?? continue
+        let same = rows.find_index { row => row.which.port == l.port && row.which.process == l.process }
+        if same is .Some(i) {
+            if !rows[i].own.contains(l.own) { rows[i].own.push(l.own.clone()) }
+            continue
+        }
+        let known = look.known.find_index { k => k.process.id == l.process }
+        rows.push(match known {
+            .Some(i) => Row {
+                which: local.Which { port: there, process: l.process, started: look.known[i].process.started }
+                own: [l.own.clone()], facts: look.known[i].facts.clone(), program: .Some(look.known[i].process.name.clone())
+            }
+            // It ended meanwhile, and a program that it started still holds the port.
+            .None => Row { which: local.Which { port: there, process: l.process, started: 0 }, own: [l.own.clone()], facts: Facts { name: "" }, program: .None }
+        })
+    }
+    rows.sort_by { a, b => if a.which.port == b.which.port { std.cmp.compare(a.which.process, b.which.process) } else { std.cmp.compare(a.which.port, b.which.port) } }
+    rows
+}
+
+priv fn is_loopback(own: str) -> bool { own.starts_with("127.") || own == "::1" }
+
+/// The row that answers at an own address, `127.0.0.1` or `::1`. Windows prefers who asked for exactly that one.
+priv fn answering(rows: Vec<Row>, own: str, port: u32) -> Option<u64> {
+    let all = if own == "::1" { "::" } else { "0.0.0.0" }
+    for wanted in [own.clone(), all.to_str()] {
+        if rows.find_index({ row => row.which.port == port && row.own.contains(wanted) }) is .Some(i) { return .Some(i) }
+    }
+    .None
+}
+
+/// A mapping as people see it, and the server it leads to.
+priv fn Look.address(look: Look, m: win.tailscale.Mapping, rows: Vec<Row>) -> (local.Address, Option<local.Which>) {
+    let made = made_as(look.made, m)
+    let address = local.Address { port: m.port, url: m.url.clone(), state: .NoServer, ours: made is .Some(_), public: m.public }
+    let .Proxy { url } = m.target else { return (address, .None) }
+    let (own, port) = local_target(url) ?? return (address, .None)
+    if 1 <= port && port <= 65535 { address.leads_to = .Some(port) }
+    let i = answering(rows, own, port) ?? {
+        // Without the list of ports nobody knows whether something listens.
+        address.state = if look.listeners is .Some(_) { .NothingThere } else if look.tail.is_on() { .Works } else { .TailscaleOff }
+        return (address, .None)
+    }
+    let is_other = match made { .Some(old) => !old.is_same(rows[i]), .None => false }
+    address.state = if is_other { .OtherProgram } else if look.tail.is_on() { .Works } else { .TailscaleOff }
+    (address, .Some(rows[i].which))
+}
+
+priv fn Look.server(look: Look, row: Row, rows: Vec<Row>, addresses: Vec<(local.Address, Option<local.Which>)>, used: Vec<u32>) -> local.Server {
+    let checked: Option<local.Answer> = match look.checks.find_index { c => c.which == row.which } { .Some(i) => .Some(look.checks[i].answer.clone()), .None => .None }
+    let kind: local.Kind = match checked {
+        .Some(.WebPage { .. } | .NeedsHttps) => .Web
+        .Some(.NoWebServer) => if row.facts.kind is .Web { .Other } else { row.facts.kind }
+        _ => row.facts.kind
+    }
+    let shares = [a.clone() for (a, leads) in addresses if leads == .Some(row.which)]
+    let obstacle = look.obstacle(row, rows, kind, checked)
+    let is_shared = shares.any { a => a.ours }
+    local.Server {
+        which: row.which
+        name: row.facts.name.clone()
+        program: row.program.clone()
+        folder: row.facts.folder.clone()
+        kind
+        url: url_of(row, rows, checked)
+        yours: row.facts.yours && row.which.process != look.own_process
+        reach: look.reach(row, rows, shares)
+        shares
+        obstacle
+        offer: if obstacle is .None && !is_shared { look.offer(row.which.port, used) } else { .None }
+        checked
+    }
+}
+
+priv fn Look.reach(look: Look, row: Row, rows: Vec<Row>, shares: Vec<local.Address>) -> Vec<local.Reach> {
+    let mine = match look.tail.status.me { .Some(me) => me.addresses.clone(), .None => [] }
+    let is_open = row.own.any { own => own == "0.0.0.0" || own == "::" }
+    let is_near = is_open || row.own.any { own => !is_loopback(own) && !mine.contains(own) }
+    let on = look.tail.is_on()
+    let is_tailscale = on && (is_open || row.own.any { own => mine.contains(own) } || shares.any { a => a.url != "" })
+    let is_public = on && shares.any { a => a.public }
+    let is_tunnelled = look.known.any { k => k.facts.opens != 0 && k.facts.opens == row.which.port && is_answering(rows, row) }
+    let reach: Vec<local.Reach> = []
+    if is_near { reach.push(.HomeNetwork) }
+    if is_tailscale { reach.push(.Tailscale) }
+    if is_public || is_tunnelled { reach.push(.Internet) }
+    if reach.is_empty() { reach.push(.ThisPc) }
+    reach
+}
+
+/// Whether a request to 127.0.0.1 gets to this row, not to another program on the same port.
+priv fn is_answering(rows: Vec<Row>, row: Row) -> bool {
+    match answering(rows, "127.0.0.1", row.which.port) { .Some(i) => rows[i].which == row.which, .None => false }
+}
+
+/// The address at which this computer opens it. Servers for development often answer to the name `localhost`
+/// only, but the name can lead to another program on the same port.
+priv fn url_of(row: Row, rows: Vec<Row>, checked: Option<local.Answer>) -> str {
+    let scheme = if checked is .Some(.NeedsHttps) { "https" } else { "http" }
+    let is_alone = rows.count { r => r.which.port == row.which.port } == 1
+    let is_four = is_answering(rows, row)
+    let is_six = match answering(rows, "::1", row.which.port) { .Some(i) => rows[i].which == row.which, .None => false }
+    let own = row.own[0]
+    let host: str = if (is_four || is_six) && is_alone { "localhost" } else if is_four { "127.0.0.1" } else if is_six { "[::1]" } else if own.contains(":") { "[$own]" } else { own }
+    "$scheme://$host:${row.which.port}/"
+}
+
+priv fn Look.obstacle(look: Look, row: Row, rows: Vec<Row>, kind: local.Kind, checked: Option<local.Answer>) -> Option<local.Obstacle> {
+    if row.which.process == look.own_process { return .Some(.ThisProgram) }
+    if !is_answering(rows, row) { return .Some(if row.own.all { own => own.contains(":") } { .Ipv6Only } else { .OneAddressOnly }) }
+    match checked {
+        .Some(.WebPage { .. }) => .None
+        .Some(.NeedsHttps) => .Some(.WantsHttps)
+        .Some(.NoWebServer) => .Some(.NoWebServer)
+        _ => if kind is .Web { .None } else { .Some(.Unchecked) }
+    }
+}
+
+/// Where a server would get its address: at its own port, else at the next free one above 10000.
+priv fn Look.offer(look: Look, port: local.Port, used: Vec<u32>) -> Option<local.Place> {
+    let .Some(me) = look.tail.status.me else { return .None }
+    if !look.tail.is_on() || !me.https || look.tail.mappings is .None { return .None }
+    let is_free = { p => !used.contains(p) && !win.tailscale.PUBLIC_PORTS.contains(p) }
+    let own: Option<local.Port> = if is_free(port) { .Some(port) } else { .None }
+    let at = own ?? for p in 10001u32..65536 { if is_free(p) { break p } } else { return .None }
+    .Some(local.Place { port: at, url: "https://${me.name}:$at/" })
+}

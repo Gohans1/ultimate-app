@@ -1,0 +1,106 @@
+/// What the calls and the work in the background share.
+namespace local.engine
+
+priv struct State {
+    /// The sampler runs, or was told to and has not begun.
+    pub runs: bool = false
+    /// The mini app is switched off: nothing is read.
+    pub is_off: bool = false
+    /// Numbers for looks, in the order they began. Only a newer one than `shown` is news.
+    pub begun: u64 = 0
+    pub shown: u64 = 0
+    pub known: Vec<Known> = []
+    pub checks: Vec<Check> = []
+    pub tail: Option<Tail> = .None
+    /// The look that `tail` is from.
+    pub tail_from: u64 = 0
+    pub last: Option<local.Overview> = .None
+}
+
+priv fn drop_state(move state: std.sync.Mutex<State>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+/// Reads everything, tells whoever follows when something changed, and answers it. Tailscale is asked only
+/// when `with_tailscale`, for that starts two programs; otherwise its last answer counts.
+priv fn renew(state: std.sync.Mutex<State>, with_tailscale: bool) -> local.Overview needs { Machine, win.tailscale.Tailscale, store.Store, action.Host } {
+    let (number, old) = state.with { mut s =>
+        s.begun += 1
+        (s.begun, s.tail.clone())
+    }
+    let tail = if with_tailscale || old is .None { read_tail() } else { old ?? read_tail() }
+    let look = Look { listeners: Machine.listeners(), known: read_known(state), own_process: Machine.own_process(), tail, made: SHARES.get().made, checks: [] }
+    state.with { mut s =>
+        if (with_tailscale || old is .None) && number > s.tail_from {
+            s.tail = .Some(look.tail.clone())
+            s.tail_from = number
+        }
+        s.checks.retain { c => look.known.any { k => k.process.id == c.which.process && k.process.started == c.which.started } }
+        look.checks = s.checks.clone()
+        let overview = look.overview()
+        if number > s.shown {
+            s.shown = number
+            if s.last != .Some(overview) {
+                local.CHANGES.publish(overview)
+                s.last = .Some(overview.clone())
+            }
+        }
+        overview
+    }
+}
+
+priv fn read_tail() -> Tail needs { win.tailscale.Tailscale } {
+    let status = win.tailscale.Tailscale.status()
+    if status.state is .Missing | .Silent { return Tail { status, mappings: if status.state is .Missing { .Some([]) } else { .None } } }
+    Tail { status, mappings: (try win.tailscale.Tailscale.mappings()).ok() }
+}
+
+/// Every process with its facts. A command line never changes, so each is read once.
+priv fn read_known(state: std.sync.Mutex<State>) -> Vec<Known> needs { Machine } {
+    let before = state.with { mut s => s.known.clone() }
+    let known: Vec<Known> = []
+    for p in Machine.processes() {
+        let facts = match before.find_index { k => k.process == p } {
+            .Some(i) => before[i].facts.clone()
+            .None => recognise(p.name, Machine.command_line(p.id))
+        }
+        known.push(Known { process: p.clone(), facts })
+    }
+    state.with { mut s => s.known = known.clone() }
+    known
+}
+
+/// Makes sure that the sampler runs. Whoever calls this counts as watching already. One that has just decided
+/// to end is told to stop as well, for the program then starts it again.
+priv fn wake(state: std.sync.Mutex<State>) needs { action.Host } {
+    state.with { mut s =>
+        if s.runs || s.is_off { return }
+        s.runs = true
+        action.Host.stop(local.Actions.Api.sampler())
+        action.Host.start(local.Actions.Api.sampler())
+    }
+}
+
+priv fn is_wanted(state: std.sync.Mutex<State>) -> bool needs { action.Host } {
+    state.with { mut s =>
+        s.runs = !s.is_off && action.Host.is_followed(local.CHANGES.name)
+        if !s.runs { s.last = .None }
+        s.runs
+    }
+}
+
+priv const LOOK_EVERY: std.time.Duration = std.time.seconds(2)
+/// Every third look: a question to Tailscale starts two programs.
+priv const LOOKS_FOR_TAILSCALE: u64 = 3
+
+/// Looks for as long as somebody follows.
+priv fn sample(state: std.sync.Mutex<State>, stop: action.Stop) needs { Machine, win.tailscale.Tailscale, store.Store, action.Host, std.tasks.Tasks } {
+    let looks: u64 = 0
+    while is_wanted(state) {
+        // Whoever follows has read everything a moment ago.
+        if !stop.wait(LOOK_EVERY) {
+            state.with { mut s => s.runs = false }
+            return
+        }
+        looks += 1
+        if is_wanted(state) { let _ = renew(state, looks % LOOKS_FOR_TAILSCALE == 0) }
+    }
+}
