@@ -1,0 +1,85 @@
+namespace host
+
+/// The egg timer as the only mini app, next to the program itself.
+layer EggOnly: Apps, MiniApps needs { egg.Actions } {
+    fn list() -> Vec<action.App> { [egg.Actions.ByName.app()] }
+    fn check(name: str, input: str) fails { action.Error } { egg.Actions.ByName.check(name, input)? }
+    fn run(name: str, input: str, line: action.Line) -> str fails { action.Error } { egg.Actions.ByName.run(name, input, line)? }
+    fn work(name: str, stop: action.Stop) { egg.Actions.ByName.work(name, stop) }
+    fn off(_app: str) -> str fails { action.Error } { egg.Actions.ByName.off()? }
+    fn restore(_app: str, left: str) fails { action.Error } { egg.Actions.ByName.restore(left)? }
+}
+
+/// What an action answers, or its first item when it streams.
+priv fn answer_of(name: str, input: str) -> action.Message needs { Crew } {
+    let out = std.sync.Channel.new<action.Message>(8)
+    defer std.sync.Channel.release(move out)
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    Crew.call(name, input, action.Line.new(1, out.sink(), stop.share()))
+    let first = out.recv() ?? .Failed { call: 0, error: closing() }
+    stop.cancel()
+    first
+}
+
+priv fn code_of(message: action.Message) -> str { match message { .Failed { error, .. } => error.code.clone(), _ => "" } }
+
+priv fn call_often() needs { Crew } {
+    defer Crew.close()
+    for _ in 0..100 { assert answer_of("egg.now", "") == .Done { call: 1, output: r#"{"ready":null}"# } }
+    assert answer_of("egg.watch", "") == .Item { call: 1, item: r#"{"ready":null}"# }
+}
+
+test "actions run on tasks that are used again" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, EggOnly, Crew.Live([egg.Actions.ByName.app()]), Switches.Live([egg.Actions.ByName.app()]) } {
+        let _ = all { run_crew(), call_often() }
+    }
+}
+
+priv fn switch_off_and_on() needs { Crew, Switches, action.Host } {
+    defer Crew.close()
+    assert Switches.list()[0].is_on
+    let boiled = answer_of("egg.boil", r#"{"minutes":5}"#)
+    assert (try Switches.off("egg")) is .Ok(_)
+    assert !Switches.list()[0].is_on
+    assert code_of(answer_of("egg.now", "")) == "app.is_off"
+    assert action.Host.statuses().len() == 0
+    assert (try Switches.off("egg")) is .Err(_)
+    assert (try Switches.on("egg", true)) is .Ok(.None)
+    assert answer_of("egg.now", "") == boiled
+
+    assert (try Switches.off("egg")) is .Ok(_)
+    assert (try Switches.on("egg", false)) is .Ok(.None)
+    assert answer_of("egg.now", "") == .Done { call: 1, output: r#"{"ready":null}"# }
+}
+
+test "a mini app that is off does nothing, and Undo brings back what ran" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, EggOnly, Crew.Live([egg.Actions.ByName.app()]), Switches.Live([egg.Actions.ByName.app()]) } {
+        let _ = all { run_crew(), switch_off_and_on() }
+    }
+}
+
+priv fn switch_off_with_alarm() needs { Crew, Switches, action.Host } {
+    defer Crew.close()
+    action.Host.show(action.Status { name: "egg.timer", text: action.Words { en: "Ready", vi: "Chín" }, mood: .Alert, since: 0, alarm: true })
+    action.Host.show(action.Status { name: "eggs.other", text: action.Words { en: "Other", vi: "Khác" }, mood: .Working, since: 0 })
+    assert (try Switches.off("egg")) is .Ok(_)
+    assert [s.name.clone() for s in action.Host.statuses()] == ["eggs.other"]
+}
+
+test "the alarm of a mini app goes when it is switched off" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, EggOnly, Crew.Live([egg.Actions.ByName.app()]), Switches.Live([egg.Actions.ByName.app()]) } {
+        let _ = all { run_crew(), switch_off_with_alarm() }
+    }
+}
+
+priv fn switch_off_wrong() needs { Crew, Switches } {
+    defer Crew.close()
+    for name in ["app", "", "nothing"] { assert (try Switches.off(name)) is .Err(_) }
+}
+
+test "the program itself cannot be switched off" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, EggOnly, Crew.Live([egg.Actions.ByName.app()]), Switches.Live([egg.Actions.ByName.app()]) } {
+        let _ = all { run_crew(), switch_off_wrong() }
+    }
+}
