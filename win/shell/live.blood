@@ -15,6 +15,8 @@ priv shareable extern service ShellApi {
     fn create_menu() -> u64 = "CreatePopupMenu";
     fn append(menu: u64, flags: u32, id: u64, @ptr text: [u16]) -> i32 = "AppendMenuW";
     fn destroy_menu(menu: u64) -> i32 = "DestroyMenu";
+    fn close_handle(handle: u64) -> i32 = "CloseHandle";
+    fn free(address: u64) -> u64 = "LocalFree";
     fn allow_front(process: u32) -> i32 = "AllowSetForegroundWindow";
 }
 
@@ -24,6 +26,7 @@ priv bundle Outside = { ShellApi, win.sys.Kernel }
 @derive(Copy)
 priv struct Hold { state: u64, window: u64, port: u64, ready: u64, let_go: u64, thread: u64 }
 
+@derive(Copy)
 priv enum Phase { Unmade, Made { hold: Hold }, Closed { hold: Option<Hold> } }
 
 /// Makes the window at the first call.
@@ -48,7 +51,7 @@ priv fn make() -> Hold needs { Outside } fails { win.sys.OsError } {
     errdefer win.sys.Kernel.close_handle(ready)
     let let_go = win.sys.check_handle(ShellApi.create_event(0, 1, 0, 0))?
     errdefer win.sys.Kernel.close_handle(let_go)
-    let win.sys.Block { address: state, size: _ } = win.sys.Block.new(STATE_SIZE)
+    let state = win.sys.check_handle(win.sys.Kernel.alloc(0x40, STATE_SIZE))?
     errdefer win.sys.Kernel.free(state)
     win.sys.store_u64(state + PORT, port)
     win.sys.store_u64(state + READY, ready)
@@ -67,7 +70,7 @@ priv fn make() -> Hold needs { Outside } fails { win.sys.OsError } {
 }
 
 /// Ends the thread. Port and memory stay for whoever still waits in `next`, until `drop_phase`.
-priv fn close_window(phase: std.sync.Mutex<Phase>) needs { Outside } {
+priv fn close_window(phase: std.sync.Mutex<Phase>) needs { ShellApi } {
     phase.with { mut p =>
         match p {
             .Closed { .. } => {},
@@ -83,13 +86,11 @@ priv fn close_window(phase: std.sync.Mutex<Phase>) needs { Outside } {
     }
 }
 
-priv fn drop_phase(move phase: std.sync.Mutex<Phase>) {
-    provide { Outside } {
-        close_window(phase)
-        if std.sync.Mutex.into_inner(move phase) is .Closed { hold: .Some(h) } {
-            for handle in [h.port, h.ready, h.let_go, h.thread] { let _ = win.sys.Kernel.close_handle(handle) }
-            let _ = win.sys.Kernel.free(h.state)
-        }
+priv fn drop_phase(move phase: std.sync.Mutex<Phase>) needs { ShellApi } {
+    close_window(phase)
+    if std.sync.Mutex.into_inner(move phase) is .Closed { hold: .Some(h) } {
+        for handle in [h.port, h.ready, h.let_go, h.thread] { let _ = ShellApi.close_handle(handle) }
+        let _ = ShellApi.free(h.state)
     }
 }
 
@@ -135,42 +136,41 @@ priv fn event_of(kind: u32, value: u64) -> Option<ShellEvent> {
 }
 
 priv fn hear(phase: std.sync.Mutex<Phase>) -> Option<ShellEvent> needs { Outside } {
-    let window = hold(phase) catch { _ => return .None }
+    let window = hold(phase) catch { win.sys.OsError { .. } => return .None }
     let (kind, value, overlapped) = ([0u32], [0u64], [0u64])
-    let token = std.rt.enter_blocking(.Syscall)
     let heard = ShellApi.hear(window.port, mut kind, mut value, mut overlapped, 0xFFFFFFFF)
-    std.rt.exit_blocking(token)
     if heard == 0 { .None } else { event_of(kind[0], value[0]) }
 }
 
-pub layer Shell.Live: Shell {
+pub layer Shell.Live: Shell needs { Outside } {
     let phase: std.sync.Mutex<Phase> = std.sync.Mutex.new<Phase>(.Unmade)
     defer drop_phase(move phase)
 
     fn show(look: Look) fails { win.sys.OsError } {
-        provide { Outside } {
-            let window = hold(phase)?
-            let data: Vec<u8> = Vec.filled(256, 0u8)
-            let tip = std.utf16.utf8_to_utf16(look.tip)
-            for i in 0..std.num.min(tip.len(), 127) { std.bytes.store_u16_le(mut data, i * 2, tip[i]) }
-            data.append_copy(look.png)
-            let block = win.sys.Block.of_bytes(data)
-            defer win.sys.Block.free(move block)
-            send(window, SET_LOOK, block.address, block.size)?
-        }
+        let window = hold(phase)?
+        let data: Vec<u8> = Vec.filled(256, 0u8)
+        let tip = std.utf16.utf8_to_utf16(look.tip)
+        for i in 0..std.num.min(tip.len(), 127) { std.bytes.store_u16_le_slice(mut data, i * 2, tip[i]) }
+        data.append_copy(look.png)
+        let block = win.sys.Block.of_bytes(data)
+        defer win.sys.Block.free(move block)
+        send(window, SET_LOOK, block.address, block.size)?
     }
     fn set_menu(items: [MenuItem]) fails { win.sys.OsError } {
-        provide { Outside } { send(hold(phase)?, SET_MENU, build_menu(items)?, 0)? }
+        send(hold(phase)?, SET_MENU, build_menu(items)?, 0)?
     }
     fn set_hotkey(id: u8, hotkey: Option<Hotkey>) fails { win.sys.OsError } {
         let keys = match hotkey { .Some(h) => h.modifiers.to_u64() << 32 | h.key.to_u64(), .None => 0 }
-        provide { Outside } { send(hold(phase)?, SET_HOTKEY, id.to_u64(), keys)? }
+        send(hold(phase)?, SET_HOTKEY, id.to_u64(), keys)?
     }
-    fn next() -> Option<ShellEvent> { provide { Outside } { hear(phase) } }
-    fn let_go() { provide { Outside } { if (try hold(phase)) is .Ok(h) { let _ = ShellApi.set_event(h.let_go) } } }
-    fn close() { provide { Outside } { close_window(phase) } }
+    fn next() -> Option<ShellEvent> { hear(phase) }
+    fn let_go() { if (try hold(phase)) is .Ok(h) { let _ = ShellApi.set_event(h.let_go) } }
+    fn close() { close_window(phase) }
 }
 
-pub layer Front.Live: Front {
-    fn hand_to(id: u32) { provide { ShellApi } { let _ = ShellApi.allow_front(id) } }
+pub layer Front.Live: Front needs { ShellApi } {
+    fn hand_to(id: u32) { let _ = ShellApi.allow_front(id) }
 }
+
+/// All that a program provides to get this package on the real Windows.
+pub bundle Live = { win.sys.Kernel, ShellApi, Shell.Live, Front.Live }
