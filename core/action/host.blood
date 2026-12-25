@@ -57,7 +57,12 @@ pub struct Status {
 }
 
 /// News of one kind under a name such as `notes.changes`. Each piece is a `T`.
-pub struct Topic<T> { pub name: str }
+pub struct Topic<T> {
+    pub name: str,
+    /// The newest piece stays, and whoever follows later gets it first. For what is true now, such as
+    /// whether a match is on, and for other mini apps to follow.
+    pub keeps: bool = false,
+}
 
 /// Every status there is, sent whole whenever one changes.
 pub const STATUSES: Topic<Vec<Status>> = Topic { name: "app.statuses" }
@@ -78,12 +83,13 @@ pub const NOTICES: Topic<Notice> = Topic { name: "app.notices" }
 pub shareable service Host {
     /// Sends `item`, which is JSON, to everybody who follows `topic`. Never waits: whoever cannot keep up
     /// is cut off, and asks again.
-    fn publish(topic: str, item: str)
+    /// With `keep`, whoever follows later gets it first.
+    fn publish(topic: str, item: str, keep: bool)
     /// Whether anybody follows. Saves the work for news that nobody reads.
     fn is_followed(topic: str) -> bool
-    /// Keeps what is published from now on for `line`, until [[begin]]. The number is for the other two.
+    /// Holds what is published from now on for `line`, until [[begin]]. The number is for the other two.
     fn follow(topic: str, line: Line) -> u64
-    /// Sends what was kept, and from now on everything at once.
+    /// Sends what was held, and from now on everything at once.
     fn begin(follower: u64)
     fn unfollow(follower: u64)
     fn show(status: Status)
@@ -97,7 +103,7 @@ pub shareable service Host {
 }
 
 pub fn Topic.publish<T: std.Json>(topic: Topic<T>, item: T) needs { Host } {
-    if Host.is_followed(topic.name) { Host.publish(topic.name, std.json.encode(item)) }
+    if topic.keeps || Host.is_followed(topic.name) { Host.publish(topic.name, std.json.encode(item), topic.keeps) }
 }
 
 /// The whole body of an action that sends `topic` to its caller until the caller has enough. `first` gives
@@ -109,5 +115,45 @@ pub fn Stream.follow<T: std.Json>(out: Stream<T>, topic: Topic<T>, first: || -> 
     if out.send(first()?) {
         Host.begin(follower)
         out.line.stop.token().wait()
+    }
+}
+
+/// Runs `body` for every piece of news until `stop`: how the engine of one mini app listens to another.
+/// It only needs the other's `api` package. A topic that keeps gives its newest piece first.
+///
+///     @action.background
+///     fn dim(stop: action.Stop)      // in the service
+///     fn dim(stop: action.Stop) {    // in the engine
+///         if SETTINGS.get().follows_matches { league.MATCH.each(stop) { m => .. } }
+///     }
+pub fn Topic.each<T: std.Json>(topic: Topic<T>, stop: Stop, body: |T| -> ()) needs { Host, std.tasks.Tasks } {
+    let items = std.sync.Channel.new<Message>(MAX_HELD)
+    defer std.sync.Channel.release(move items)
+    // A channel closes with its last sink, and lines come and go below.
+    let open = items.sink()
+    defer std.sync.Sink.release(move open)
+    let _ = all { close_at(stop, items), topic.listen(stop, items, body) }
+}
+
+priv fn close_at(stop: Stop, items: std.sync.Channel<Message>) needs { std.tasks.Tasks } {
+    stop.source.token().wait()
+    items.close()
+}
+
+priv fn Topic.listen<T: std.Json>(topic: Topic<T>, stop: Stop, items: std.sync.Channel<Message>, body: |T| -> ()) needs { Host } {
+    while !stop.source.is_cancelled() {
+        let line = Line.new(0, items.sink(), std.tasks.CancelSource.new())
+        defer Line.close(move line)
+        let follower = Host.follow(topic.name, line)
+        defer Host.unfollow(follower)
+        Host.begin(follower)
+        // A line that fell behind is stopped with its last items still in the channel.
+        while !(line.is_stopped() && items.len() == 0) {
+            let message = items.recv() ?? return
+            if message is .Item { item, .. } {
+                let piece: Option<T> = try std.json.decode<T>(item)
+                if piece is .Some(p) { body(p) }
+            }
+        }
     }
 }
