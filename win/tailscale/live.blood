@@ -1,0 +1,105 @@
+namespace win.tailscale
+
+priv const TO_READ: std.time.Duration = std.time.seconds(5)
+/// Sharing for the first time fetches a certificate, and turning on connects.
+priv const TO_CHANGE: std.time.Duration = std.time.seconds(20)
+
+pub layer Tailscale.Live: Tailscale needs { Program } {
+    /// One change at a time: each reads, writes and reads again.
+    let changing: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+    defer close(move changing)
+
+    fn status() -> Status { read_status() }
+    fn mappings() -> Vec<Mapping> fails { TailError } {
+        let config = match read_config()? { .Some(found) => found, .None => return [] }
+        config.mappings()
+    }
+    fn share(port: Port, local: Port) -> Done fails { Taken, NeedsConsent, TailError } { changing.with { mut _ => share_now(port, local)? } }
+    fn unshare(mapping: Mapping) -> Done fails { Changed, TailError } { changing.with { mut _ => unshare_now(mapping)? } }
+    fn turn_on() fails { TailError } { changing.with { mut _ => turn_on_now()? } }
+}
+
+/// All that a program provides to get [[Tailscale]] of this computer.
+pub bundle Live = { Program.Live, Tailscale.Live }
+
+priv fn close(move m: std.sync.Mutex<()>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+priv fn read_status() -> Status needs { Program } {
+    let silent = Status { state: .Silent, me: .None }
+    let printed = match try Program.run(["status", "--json"], TO_READ) {
+        .Ok(.Some(p)) => p,
+        .Ok(.None) => return Status { state: .Missing, me: .None },
+        .Err(_) => return silent,
+    }
+    if printed.cut || printed.code is .None { return silent }
+    (try parse_status(printed.out)) ?? silent
+}
+
+/// None when Tailscale is not installed.
+priv fn read_config() -> Option<Config> needs { Program } fails { TailError } {
+    let printed = ask(["serve", "status", "--json"], TO_READ)? ?? return .None
+    if printed.cut || printed.code != .Some(0) { fail TailError { message: sentence(printed) } }
+    .Some(Config.parse(printed.out)?)
+}
+
+priv fn ask(args: [str], limit: std.time.Duration) -> Option<Printed> needs { Program } fails { TailError } {
+    match try Program.run(args, limit) {
+        .Ok(printed) => printed,
+        .Err(_) => fail TailError { message: "Windows could not start Tailscale" },
+    }
+}
+
+/// What to tell the person about a run that did not work.
+priv fn sentence(p: Printed) -> str {
+    if p.cut { return "Tailscale answered far too much" }
+    for text in [p.errors, p.out] {
+        for line in text.lines() {
+            let words = line.trim()
+            if words != "" { return words.clone()[0..words.floor_char_boundary(std.num.min(words.len, 300))].to_str() }
+        }
+    }
+    if p.code is .None { "Tailscale did not answer in time" } else { "Tailscale refused and gave no reason" }
+}
+
+priv fn missing() -> TailError { TailError { message: "Tailscale is not installed" } }
+
+priv fn share_now(port: Port, local: Port) -> Done needs { Program } fails { Taken, NeedsConsent, TailError } {
+    if PUBLIC_PORTS.contains(port) { fail TailError { message: "Port $port can be opened to the internet, so nothing is shared on it" } }
+    let before = read_config()? ?? fail missing()
+    for m in before.mappings() { if m.port == port { fail Taken { by: m } } }
+    let wanted: Target = .Proxy { url: "http://127.0.0.1:$local" }
+    let printed = ask(["serve", "--bg", "--https=$port", "http://127.0.0.1:$local"], TO_CHANGE)? ?? fail missing()
+    // Its exit code proves nothing: it also ends with 0 after asking a person to allow HTTPS.
+    let after = read_config()? ?? fail missing()
+    let found = [m for m in after.mappings() if m.port == port]
+    if found.len() == 1 && found[0].target == wanted && found[0].path == "/" && !found[0].public && after.serves_https(port) {
+        return Done { mapping: found[0].clone(), disturbed: after.others(port) != before.others(port) }
+    }
+    if !found.is_empty() { fail Taken { by: found[0].clone() } }
+    match consent_link(printed) { .Some(url) => fail NeedsConsent { url }, .None => fail TailError { message: sentence(printed) } }
+}
+
+/// The address at which a person can allow HTTPS, as `tailscale serve` prints it.
+priv fn consent_link(p: Printed) -> Option<str> {
+    for text in [p.out, p.errors] {
+        for word in text.split_whitespace() { if word.starts_with("https://login.tailscale.com/") { return .Some(word) } }
+    }
+    .None
+}
+
+priv fn unshare_now(mapping: Mapping) -> Done needs { Program } fails { Changed, TailError } {
+    let before = read_config()? ?? fail missing()
+    let found = [m for m in before.mappings() if m.port == mapping.port && m.path == mapping.path]
+    if mapping.port == 0 || mapping.path != "/" || found != [mapping] || !(mapping.target is .Proxy { .. }) || mapping.public { fail Changed {} }
+    // Without a path it would remove every address of the port, and ask nobody.
+    let printed = ask(["serve", "--https=${mapping.port}", "--set-path=/", "off"], TO_CHANGE)? ?? fail missing()
+    let after = read_config()? ?? fail missing()
+    for m in after.mappings() { if m.port == mapping.port && m.path == "/" && m.url != "" { fail TailError { message: sentence(printed) } } }
+    Done { mapping, disturbed: after.others(mapping.port) != before.others(mapping.port) }
+}
+
+priv fn turn_on_now() needs { Program } fails { TailError } {
+    let printed = ask(["up"], TO_CHANGE)? ?? fail missing()
+    if read_status().state is .On | .Starting { return }
+    fail TailError { message: sentence(printed) }
+}

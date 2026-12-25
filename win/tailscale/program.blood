@@ -1,0 +1,64 @@
+namespace win.tailscale
+
+/// What one run of `tailscale.exe` printed.
+@derive(Eq, Show)
+pub struct Printed {
+    pub out: str,
+    pub errors: str,
+    /// None when its time was up; it has been ended then.
+    pub code: Option<u32>,
+    /// It printed more than is kept.
+    pub cut: bool,
+}
+
+/// `tailscale.exe`, and nothing else.
+pub shareable service Program {
+    /// Runs it without a window. None when it is not installed.
+    fn run(args: [str], limit: std.time.Duration) -> Option<Printed> fails { std.sys.IoError }
+}
+
+/// The installed program and never one found on `PATH`, which other programs can change.
+priv const PATH: str = r"C:\Program Files\Tailscale\tailscale.exe"
+
+/// Far more than the answer for a network of a thousand computers.
+priv const MOST: u64 = 8_000_000
+
+pub layer Program.Live: Program needs { std.sys.Process, std.sys.Clock } {
+    fn run(args: [str], limit: std.time.Duration) -> Option<Printed> fails { std.sys.IoError } { run_program(PATH, args, limit)? }
+}
+
+/// Unlike `std.sys.run_bytes` it keeps what a program printed that had to be ended, for `tailscale serve`
+/// prints where a person can allow HTTPS and then waits.
+priv fn run_program(path: str, args: [str], limit: std.time.Duration) -> Option<Printed> needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let all = [path.clone()]
+    for arg in args { all.push(arg.clone()) }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: false }
+    let child = match try std.sys.spawn_io(std.sys.argv_command(all), options) {
+        .Ok(started) => started,
+        .Err(e) => if e.kind is .NotFound { return .None } else { fail e },
+    }
+    let deadline = std.sys.Clock.now() + std.num.max(limit.ns, 0).to_u64()
+    let out = std.bytes.Bytes.new()
+    let errors = std.bytes.Bytes.new()
+    let is_open = true
+    while is_open && out.len() <= MOST {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        is_open = match try child.read_stdout_within(mut out, deadline - now) { .Ok(n) => n > 0, .Err(_) => false }
+    }
+    let code: Option<u32> = .None
+    if out.len() <= MOST {
+        let now = std.sys.Clock.now()
+        let left = if now < deadline { deadline - now } else { 0 }
+        if (try child.wait_within(left)) is .Ok(.Some(end)) { code = .Some(exit_code(end)) }
+    }
+    is_open = true
+    while is_open && errors.len() <= MOST {
+        is_open = match try child.read_stderr_within(mut errors, 0) { .Ok(n) => n > 0, .Err(_) => false }
+    }
+    child.abort()
+    let cut = out.len() > MOST || errors.len() > MOST
+    .Some(Printed { out: std.text.from_utf8_lossy(out.view_of()), errors: std.text.from_utf8_lossy(errors.view_of()), code, cut })
+}
+
+priv fn exit_code(end: std.sys.Exit) -> u32 { match end { .Code { code } => code.to_u32(), _ => 1 } }
