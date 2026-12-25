@@ -1,0 +1,103 @@
+namespace win.shell
+
+test "hotkeys are read and written as people write them" {
+    for (text, expected) in [
+        ("Ctrl+Alt+D", "Ctrl+Alt+D"), ("alt + CTRL + d", "Ctrl+Alt+D"), ("win+shift+7", "Shift+Win+7"), ("f9", "F9"), ("Shift+F24", "Shift+F24"),
+        ("D", "none"), ("Shift+D", "none"), ("Ctrl+", "none"), ("", "none"), ("Ctrl+F25", "none"), ("Ctrl+F0", "none"), ("Strg+D", "none"), ("Ctrl+Đ", "none"), ("Ctrl+Alt", "none"),
+    ] {
+        let shown = match Hotkey.parse(text) { .Some(h) => "$h", .None => "none" }
+        std.test.assert_eq(text, shown, expected)
+    }
+}
+
+test "the fake shell passes everything on" {
+    provide { Shell.Test } {
+        let hotkey = Hotkey.parse("Ctrl+Alt+D") ?? return ()
+        Shell.show(Look { png: [], tip: "hello" })?
+        Shell.set_menu([MenuItem.action(1, "Open"), .Line])?
+        Shell.set_hotkey(3, .Some(hotkey))?
+        std.test.assert_eq("tip", Shell.TestControl.tip(), .Some("hello"))
+        std.test.assert_eq("menu", Shell.TestControl.menu().len(), 2)
+        std.test.assert_eq("hotkeys", Shell.TestControl.hotkeys(), [(3u8, hotkey)])
+        Shell.TestControl.take(hotkey)
+        assert (try Shell.set_hotkey(4, .Some(hotkey))) is .Err(_)
+        Shell.TestControl.happen(.Chosen { id: 1 })
+        assert Shell.next() == .Some(.Chosen { id: 1 })
+        Shell.close()
+        assert Shell.next() is .None
+    }
+}
+
+priv shareable extern service TestApi {
+    fn post(window: u64, message: u32, w: u64, l: u64) -> i32 = "PostMessageW";
+    fn send(window: u64, message: u32, w: u64, l: u64) -> u64 = "SendMessageW";
+}
+
+// The live tests make the window, which nobody can see, and no icon. What Windows and Explorer would send is
+// sent to that window.
+
+@timeout(ms: 30000) test "what Windows says to the hidden window arrives as events" {
+    provide { Outside, TestApi } {
+        let phase = std.sync.Mutex.new<Phase>(.Unmade)
+        defer drop_phase(move phase)
+        let window = hold(phase)?.window
+        for (message, w, l, event) in [
+            (ICON_MESSAGE, 0u64, 0x400u64, ShellEvent.Clicked),
+            (0x312u32, 9u64, 0u64, .Pressed { hotkey: 9 }),
+            (0x10u32, 0u64, 0u64, .QuitAsked),
+        ] {
+            assert TestApi.post(window, message, w, l) != 0
+            assert hear(phase) == .Some(event)
+        }
+        std.test.assert_eq("may Windows sign out", TestApi.send(window, 0x11, 0, 0), 1)
+        close_window(phase)
+        assert hear(phase) is .None
+        assert (try hold(phase)) is .Err(_)
+    }
+}
+
+@timeout(ms: 30000) test "sign-out waits until all is saved" {
+    provide { Outside, TestApi, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let phase = std.sync.Mutex.new<Phase>(.Unmade)
+        defer drop_phase(move phase)
+        let made = hold(phase)?
+        scope {
+            let windows = fork {
+                let start = std.sys.Clock.now()
+                let _ = TestApi.send(made.window, 0x16, 1, 0)
+                std.sys.Clock.now() - start
+            }
+            assert hear(phase) == .Some(.SignOut)
+            assert ShellApi.wait(made.let_go, 300) != 0
+            let _ = ShellApi.set_event(made.let_go)
+            let waited = std.tasks.Task.join_ok(move windows)
+            assert waited >= 250_000_000 && waited < 3_000_000_000
+        }
+    }
+}
+
+@timeout(ms: 30000) test "a hotkey can be taken once, changed and given back" {
+    provide { Live } {
+        let rare = Hotkey.parse("Ctrl+Alt+Shift+Win+F23")
+        let other = Hotkey.parse("Ctrl+Alt+Shift+Win+F22")
+        Shell.set_hotkey(1, rare)?
+        assert (try Shell.set_hotkey(2, rare)) is .Err(e) && e.code == 1409
+        Shell.set_hotkey(1, other)?
+        Shell.set_hotkey(2, rare)?
+        Shell.set_hotkey(2, .None)?
+    }
+    provide { Live } { Shell.set_hotkey(1, Hotkey.parse("Ctrl+Alt+Shift+Win+F22"))? }
+}
+
+@timeout(ms: 30000) test "menus are replaced and a picture that is none is an error" {
+    provide { Live } {
+        for _ in 0..50 {
+            Shell.set_menu([
+                MenuItem.action(1, "Mở & đóng"),
+                .Line,
+                .Group { text: "More", items: [.Action { id: 65535, text: "x", is_checked: true, is_enabled: false }] },
+            ])?
+        }
+        assert (try Shell.show(Look { png: [1, 2, 3], tip: "" })) is .Err(_)
+    }
+}
