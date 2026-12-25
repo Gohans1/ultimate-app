@@ -1,0 +1,129 @@
+/// The state behind [[Host]]: who follows what, and every status.
+namespace action
+
+/// What the program has to do for its engines.
+@derive(Eq, Show)
+pub enum Order { Start { work: str }, Stop { work: str } }
+
+/// The other side of [[Host]], for the program and for tests.
+pub shareable service Orders {
+    /// The next thing an engine asked for. None when nothing came for `time`.
+    fn next(time: std.time.Duration) -> Option<Order>
+}
+
+/// More than this waits for a follower only when it is stuck.
+priv const MAX_KEPT: u64 = 256
+
+priv linear struct Follower {
+    priv number: u64,
+    priv topic: str,
+    priv line: Line,
+    priv started: bool,
+    priv kept: Vec<str>,
+}
+
+priv linear struct Board {
+    priv last: u64,
+    priv followers: Vec<Follower>,
+    priv statuses: Vec<Status>,
+}
+
+priv fn board_new() -> std.sync.Mutex<Board> { std.sync.Mutex.new(Board { last: 0, followers: [], statuses: [] }) }
+
+priv fn board_close(move board: std.sync.Mutex<Board>) {
+    let Board { followers, .. } = move std.sync.Mutex.into_inner(move board)
+    std.Vec.drain_with(move followers) { move f => follower_close(move f) }
+}
+
+priv fn follower_close(move f: Follower) {
+    let Follower { line, .. } = move f
+    line.close()
+}
+
+/// A follower that cannot take more is stopped: it asks again and starts from the present.
+priv fn deliver(mut f: Follower, item: str) {
+    if f.started {
+        if !f.line.offer(item) { f.line.stop() }
+    } else if f.kept.len() < MAX_KEPT {
+        f.kept.push(item.clone())
+    } else {
+        f.line.stop()
+    }
+}
+
+priv fn spread(mut board: Board, topic: str, item: str) {
+    for i in 0..board.followers.len() {
+        if board.followers[i].topic == topic { deliver(mut board.followers[i], item) }
+    }
+}
+
+priv fn begin_one(mut f: Follower) {
+    f.started = true
+    let kept = std.mem.take(mut f.kept)
+    for item in kept { deliver(mut f, item) }
+}
+
+priv fn drop_one(mut board: Board, number: u64) {
+    let i = at(board, number) ?? return
+    match move board.followers.try_remove(i) { .Some(f) => follower_close(move f), .None => {} }
+}
+
+priv fn at(board: Board, number: u64) -> Option<u64> {
+    for i in 0..board.followers.len() { if board.followers[i].number == number { return .Some(i) } }
+    .None
+}
+
+priv fn spread_statuses(mut board: Board) {
+    let item = std.json.encode(board.statuses)
+    spread(mut board, STATUSES.name, item)
+}
+
+pub layer Host.Live: Host, Orders {
+    let board: std.sync.Mutex<Board> = board_new()
+    defer board_close(move board)
+    let orders: std.sync.Channel<Order> = std.sync.Channel.unbounded<Order>()
+    defer orders_close(move orders)
+
+    fn publish(topic: str, item: str) { board.with { mut b => spread(mut b, topic, item) } }
+    fn is_followed(topic: str) -> bool {
+        board.with { mut b => for i in 0..b.followers.len() { if b.followers[i].topic == topic { break true } } else { false } }
+    }
+    fn follow(topic: str, line: Line) -> u64 {
+        board.with { mut b =>
+            b.last += 1
+            b.followers.push(Follower { number: b.last, topic: topic.clone(), line: line.share(), started: false, kept: [] })
+            b.last
+        }
+    }
+    fn begin(follower: u64) {
+        board.with { mut b => if at(b, follower) is .Some(i) { begin_one(mut b.followers[i]) } }
+    }
+    fn unfollow(follower: u64) {
+        board.with { mut b => drop_one(mut b, follower) }
+    }
+    fn show(status: Status) {
+        board.with { mut b =>
+            let place = for i in 0..b.statuses.len() { if b.statuses[i].name == status.name { break i } } else { b.statuses.len() }
+            if place < b.statuses.len() {
+                if b.statuses[place] == status { return }
+                b.statuses[place] = status.clone()
+            } else {
+                b.statuses.push(status.clone())
+            }
+            spread_statuses(mut b)
+        }
+    }
+    fn clear(name: str) {
+        board.with { mut b =>
+            let before = b.statuses.len()
+            b.statuses.retain { s => s.name != name }
+            if b.statuses.len() != before { spread_statuses(mut b) }
+        }
+    }
+    fn statuses() -> Vec<Status> { board.with { mut b => b.statuses.clone() } }
+    fn start(work: str) { let _ = orders.send(.Start { work: work.clone() }) }
+    fn stop(work: str) { let _ = orders.send(.Stop { work: work.clone() }) }
+    fn next(time: std.time.Duration) -> Option<Order> { orders.recv_timeout(if time.ns > 0 { time.ns.to_u64() } else { 0 }).ok() }
+}
+
+priv fn orders_close(move orders: std.sync.Channel<Order>) { std.sync.Channel.release(move orders) }

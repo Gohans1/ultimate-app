@@ -1,0 +1,73 @@
+namespace store
+
+type Percent = u32 where self <= 100
+
+@derive(Eq, Show, Default, std.Json, action.Schema)
+@std.Json(deny_unknown_fields)
+priv struct Taste { volume: Percent = 40, name: str = "none", loud: bool = false }
+
+priv const TASTE: Kept<Taste> = Kept { name: "test.taste" }
+
+test "what was never set reads as the defaults, and a change leaves the rest alone" {
+    provide { Store.Memory, action.Host.Live } {
+        std.test.assert_eq("defaults", TASTE.get(), Taste { volume: 40, name: "none", loud: false })
+        let after = TASTE.change(action.Patch { fields: r#"{"volume":70}"# })?
+        std.test.assert_eq("answer", after, Taste { volume: 70, name: "none", loud: false })
+        TASTE.set(Taste { name: "salt", ..TASTE.get() })?
+        std.test.assert_eq("kept", TASTE.get(), Taste { volume: 70, name: "salt", loud: false })
+    }
+}
+
+test "a change outside the limits changes nothing and says the limits" {
+    provide { Store.Memory, action.Host.Live } {
+        for bad in [r#"{"loud":true,"volume":101}"#, r#"{"volum":1}"#, "[]", "x"] {
+            try { let _ = TASTE.change(action.Patch { fields: bad.clone() })?; assert false } catch {
+                e => assert e.reason is .Invalid
+            }
+        }
+        std.test.assert_eq("untouched", TASTE.get(), Taste {})
+    }
+}
+
+test "a field that no longer fits takes its default, and one of a newer version is kept" {
+    provide { Store.Memory, action.Host.Live } {
+        assert Store.save("test.taste", r#"{"volume":900,"name":"old","colour":"red"}"#, 0)?
+        std.test.assert_eq("read", TASTE.get(), Taste { volume: 40, name: "old", loud: false })
+        let _ = TASTE.change(action.Patch { fields: r#"{"loud":true}"# })?
+        let text = r#"{"volume":900,"name":"old","colour":"red","loud":true}"#
+        std.test.assert_eq("stored", Store.load("test.taste"), .Some(Entry { text, version: 2 }))
+    }
+}
+
+test "damage reads as the defaults" {
+    provide { Store.Memory, action.Host.Live } {
+        assert Store.save("test.taste", "{\"volume\":5", 0)?
+        std.test.assert_eq("read", TASTE.get(), Taste {})
+    }
+}
+
+test "whoever saves over a change that they have not seen is told" {
+    provide { Store.Memory } {
+        assert Store.save("a.b", "1", 0)?
+        assert !Store.save("a.b", "2", 0)?
+        assert Store.save("a.b", "2", 1)?
+        assert Store.save("a.c", "3", 0)?
+        std.test.assert_eq("names", Store.names("a."), ["a.b", "a.c"])
+        Store.remove("a.b")?
+        assert Store.load("a.b") is .None
+    }
+}
+
+test "a change is news" {
+    let items = std.sync.Channel.new<action.Message>(4)
+    defer std.sync.Channel.release(move items)
+    let line = action.Line.new(1, items.sink(), std.tasks.CancelSource.new())
+    defer action.Line.close(move line)
+    provide { Store.Memory, action.Host.Live } {
+        let follower = action.Host.follow("test.taste", line)
+        action.Host.begin(follower)
+        let _ = TASTE.change(action.Patch { fields: r#"{"volume":1}"# })?
+        std.test.assert_eq("news", items.recv()?, action.Message.Item { call: 1, item: r#"{"volume":1,"name":"none","loud":false}"# })
+        action.Host.unfollow(follower)
+    }
+}

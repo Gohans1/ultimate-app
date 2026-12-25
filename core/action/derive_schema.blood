@@ -1,0 +1,205 @@
+namespace action
+
+/// One field or variant as its JSON shows it, with everything known when it is derived already as text.
+priv fn refuse(field: str, move reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason }
+}
+
+priv const KNOWN_KEYS: [str; 6] = ["rename", "rename_all", "tag", "raw", "omit_empty", "deny_unknown_fields"]
+
+priv fn check_keys(owner: str, attrs: Vec<std.meta.AttrArg>) fails { std.meta.Refused } {
+    for a in attrs {
+        let known = for key in KNOWN_KEYS { if a.key == key { break true } } else { false }
+        if !known { fail refuse(owner, "a schema cannot say `@std.Json(${a.key})`") }
+    }
+}
+
+priv fn json_text(text: str) -> str { std.json.encode(text) }
+
+/// `,"description":"..."`, or nothing.
+priv fn description(doc: str) -> str {
+    let line = std.text.join(doc.lines(), " ").trim()
+    if line == "" { "" } else { ",\"description\":${json_text(line)}" }
+}
+
+priv fn default_text(value: std.meta.Default) -> str {
+    let .Literal { value: literal } = value else { return "" }
+    let text = match literal {
+        .Bool { value: v } => "$v",
+        .U8 { value: v } => "$v", .U16 { value: v } => "$v", .U32 { value: v } => "$v", .U64 { value: v } => "$v",
+        .I8 { value: v } => "$v", .I16 { value: v } => "$v", .I32 { value: v } => "$v", .I64 { value: v } => "$v",
+        .Int { high: 0, low } => "$low",
+        .Str { value: v } => json_text(v),
+        _ => return "",
+    }
+    ",\"default\":$text"
+}
+
+/// The bounds that a rule such as `1 <= self && self <= 60` sets on a number. What is not a bound is
+/// left out: the type refuses it all the same, and says why.
+priv fn limits(rule: str) -> str {
+    let out: str = ""
+    for part in rule.split("&&") {
+        let words: Vec<str> = [w.clone() for w in part.split(" ") if w != ""]
+        if words.len() != 3 { continue }
+        let (sign, bound): (str, str) = if words[0] == "self" { (words[1].clone(), words[2].clone()) } else { (turned(words[1]), words[0].clone()) }
+        let number: Option<i64> = try bound.parse_i64()
+        if number is .None { continue }
+        out.push(match sign {
+            ">=" => ",\"minimum\":$bound",
+            "<=" => ",\"maximum\":$bound",
+            ">" => ",\"exclusiveMinimum\":$bound",
+            "<" => ",\"exclusiveMaximum\":$bound",
+            _ => "",
+        })
+    }
+    out
+}
+
+priv fn turned(sign: str) -> str {
+    match sign { "<=" => ">=", ">=" => "<=", "<" => ">", ">" => "<", _ => sign.clone() }
+}
+
+/// Pieces of text with the schemas of types between them.
+priv struct Draft {
+    text: str = "",
+    calls: Vec<std.meta.Expr> = [],
+    out: std.meta.Expr,
+    push: std.meta.Def,
+}
+
+priv fn flush(mut b: std.meta.Builder, mut d: Draft) {
+    if d.text == "" { return }
+    let text = std.mem.replace(mut d.text, "")
+    let out = d.out
+    d.calls.push(quote { $(d.push)(mut $out, $text) })
+}
+
+/// The schema of `ty`, with `more` inside its object.
+priv fn put_type(mut b: std.meta.Builder, s: std.meta.Schema, mut d: Draft, ty: std.meta.Ty, more: str) {
+    flush(mut b, mut d)
+    let out = d.out
+    let trait_def = s.trait_def
+    d.calls.push(quote { $trait_def.schema::<$ty>($more, mut $out) })
+}
+
+/// `"properties":{..},"required":[..]` of the fields. `tag` is a first property with one possible value.
+priv fn put_fields(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    mut d: Draft,
+    fields: Vec<std.meta.Field>,
+    tag: str,
+    variant: str,
+) fails { std.meta.Refused } {
+    let required: Vec<str> = []
+    d.text.push("\"properties\":{")
+    let is_first = true
+    if tag != "" {
+        d.text.push("${json_text(tag)}:{\"const\":${json_text(variant)}}")
+        required.push(json_text(tag))
+        is_first = false
+    }
+    for f in fields {
+        check_keys(f.name, f.attrs)?
+        let rename = std.meta.attr_str(f.attrs, "rename", "")?
+        let name = if rename == "" { f.name.clone() } else { rename }
+        if !is_first { d.text.push(",") }
+        is_first = false
+        d.text.push("${json_text(name)}:")
+        let optional = std.meta.is_instance(s, f.ty, "std.Option", 1) || std.meta.attr_bool(f.attrs, "omit_empty")?
+        if !optional && f.default is .Required { required.push(json_text(name)) }
+        let more = match f.refined {
+            .Some(r) => "${description(f.doc)}${default_text(f.default)}${limits(r.rule)}",
+            .None => "${description(f.doc)}${default_text(f.default)}",
+        }
+        if std.meta.attr_bool(f.attrs, "raw")? {
+            let rest: str = if more == "" { "" } else { more[1..].clone() }
+            d.text.push("{$rest}")
+        } else {
+            let ty = match f.refined { .Some(r) => r.base, .None => f.ty }
+            put_type(mut b, s, mut d, ty, more)
+        }
+    }
+    d.text.push("}")
+    if required.len() > 0 { d.text.push(",\"required\":[${std.text.join(required, ",")}]") }
+}
+
+/// The name `std.Json` gives a variant.
+priv fn variant_name(v: std.meta.Variant, snake: bool) -> str fails { std.meta.Refused } {
+    let rename = std.meta.attr_str(v.attrs, "rename", "")?
+    if rename != "" { rename } else if snake { std.text.camel_case(v.name, '_') } else { v.name.clone() }
+}
+
+priv fn is_snake(owner: str, attrs: Vec<std.meta.AttrArg>) -> bool fails { std.meta.Refused } {
+    match std.meta.attr_str(attrs, "rename_all", "")? {
+        "" => false,
+        "snake_case" => true,
+        _ => fail refuse(owner, "a schema knows only `rename_all: \"snake_case\"`"),
+    }
+}
+
+/// `{"const":..}` for every variant without fields and an object for every other one.
+priv fn put_variants(mut b: std.meta.Builder, s: std.meta.Schema, mut d: Draft, variants: Vec<std.meta.Variant>) fails { std.meta.Refused } {
+    let header = std.meta.def_attrs(s, s.target)
+    let snake = is_snake("", header)?
+    let tag = std.meta.attr_str(header, "tag", "")?
+    d.text.push("{\"oneOf\":[")
+    for i in 0..variants.len() {
+        let v = variants[i]
+        check_keys(v.name, v.attrs)?
+        let name = variant_name(v, snake)?
+        if i > 0 { d.text.push(",") }
+        if tag != "" {
+            d.text.push("{\"type\":\"object\",")
+            put_fields(mut b, s, mut d, v.fields, tag, name)?
+            d.text.push("${description(v.doc)}}")
+        } else if v.fields.len() == 0 {
+            d.text.push("{\"const\":${json_text(name)}${description(v.doc)}}")
+        } else {
+            d.text.push("{\"type\":\"object\",\"properties\":{${json_text(name)}:{\"type\":\"object\",")
+            put_fields(mut b, s, mut d, v.fields, "", "")?
+            d.text.push("}},\"required\":[${json_text(name)}]${description(v.doc)}}")
+        }
+    }
+    d.text.push("]")
+}
+
+priv fn schema_body(mut b: std.meta.Builder, s: std.meta.Schema) -> std.meta.Expr fails { std.meta.Refused } {
+    let header = std.meta.def_attrs(s, s.target)
+    check_keys("", header)?
+    let d = Draft { out: std.meta.param(mut b, 1), push: std.meta.declared_use(s, "action.push_text")? }
+    let info = std.meta.def_info(s, s.target)
+    if std.meta.recursive(s) { fail refuse("", "a schema cannot hold a type that holds itself") }
+    match info.shape {
+        .Struct { linear: false, fields } => {
+            if is_snake("", header)? { fail refuse("", "fields are snake_case already: leave `rename_all` out") }
+            d.text.push("{\"type\":\"object\",")
+            put_fields(mut b, s, mut d, fields, "", "")?
+            if std.meta.attr_bool(header, "deny_unknown_fields")? { d.text.push(",\"additionalProperties\":false") }
+        }
+        .Enum { linear: false, variants } => put_variants(mut b, s, mut d, variants)?,
+        _ => fail refuse("", "a schema is written for a struct or an enum"),
+    }
+    flush(mut b, mut d)
+    let more = std.meta.param(mut b, 0)
+    let own = description(info.doc)
+    let out = d.out
+    let push = d.push
+    d.calls.push(quote { if $more == "" { $push(mut $out, $own) } else { $push(mut $out, $more) } })
+    d.text.push("}")
+    flush(mut b, mut d)
+    d.calls.push(std.meta.unit(mut b))
+    std.meta.block_stmts(mut b, d.calls)
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_schema(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let b = std.meta.builder(s)
+        let body = schema_body(mut b, s)?
+        std.meta.emit_one(b, "schema", .Default, body)
+    } catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}
