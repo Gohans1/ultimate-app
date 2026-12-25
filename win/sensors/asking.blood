@@ -1,0 +1,248 @@
+/// The longer questions of [[Raw.Live]].
+namespace win.sensors
+
+/// `PROCESS_QUERY_LIMITED_INFORMATION`: what a normal user may see of most processes.
+priv const LOOK: u32 = 0x1000
+
+priv fn interface_rows() -> Option<Vec<u8>> needs { Calls } {
+    let table: u64 = 0
+    if Calls.interfaces(mut table) != 0 || table == 0 { return .None }
+    let head = Vec.filled<u8>(8, 0)
+    Calls.copy(mut head, table, 8)
+    let bytes = u32_at(head, 0).to_u64() * 1352
+    let rows = Vec.filled<u8>(bytes, 0)
+    Calls.copy(mut rows, table + 8, bytes)
+    Calls.free_table(table)
+    .Some(rows)
+}
+
+priv fn address_answer() -> Option<Answer> needs { Calls } {
+    let size: u32 = 16384
+    for _ in 0..6 {
+        let data = Vec.filled<u8>(size.to_u64(), 0)
+        let status = Calls.adapters(0, 0x86, 0, mut data, mut size) // no anycast, no multicast, with gateways
+        if status == 0 {
+            let base = address_of(mut data)
+            return .Some(Answer { base, data })
+        }
+        if status != 111 || size > MOST { return .None } // ERROR_BUFFER_OVERFLOW
+    }
+    .None
+}
+
+priv fn connection_table(protocol: Protocol) -> Option<Vec<u8>> needs { Calls } {
+    let size: u32 = 32768
+    for _ in 0..6 {
+        let data = Vec.filled<u8>(size.to_u64(), 0)
+        let status = match protocol { // 5 and 1: all, with the number of the process
+            .Tcp4 => Calls.tcp(mut data, mut size, 0, 2, 5, 0)
+            .Tcp6 => Calls.tcp(mut data, mut size, 0, 23, 5, 0)
+            .Udp4 => Calls.udp(mut data, mut size, 0, 2, 1, 0)
+            .Udp6 => Calls.udp(mut data, mut size, 0, 23, 1, 0)
+        }
+        if status == 0 { return .Some(data) }
+        if status != 122 || size > MOST { return .None } // ERROR_INSUFFICIENT_BUFFER
+        size += 4096
+    }
+    .None
+}
+
+priv fn device_path_list(class: [u8]) -> Vec<str> needs { Calls } {
+    let units: u32 = 0
+    if Calls.device_paths_size(mut units, class, 0, 0) != 0 || units > MOST { return [] }
+    let list = Vec.filled<u16>(units.to_u64(), 0)
+    if Calls.device_paths(class, 0, mut list, units, 0) != 0 { return [] }
+    narrow_list(list)
+}
+
+priv fn device_list() -> Vec<Device> needs { Calls } {
+    let units: u32 = 0
+    if Calls.device_ids_size(mut units, 0, 0x100) != 0 || units > MOST { return [] } // present ones only
+    let ids = Vec.filled<u16>(units.to_u64(), 0)
+    if Calls.device_ids(0, mut ids, units, 0x100) != 0 { return [] }
+    let list: Vec<Device> = []
+    for id in narrow_list(ids) {
+        let node: u32 = 0
+        if Calls.device_locate(mut node, wide(id), 0) != 0 { continue }
+        let status: u32 = 0
+        let problem: u32 = 0
+        let known = Calls.device_status(mut status, mut problem, node, 0) == 0
+        let friendly = device_property(node, 0xD)
+        list.push(Device {
+            name: if friendly == "" { device_property(node, 1) } else { friendly }
+            class: device_property(node, 8)
+            problem: if known && status & 0x400 != 0 { problem } else { 0 } // DN_HAS_PROBLEM
+        })
+    }
+    list
+}
+
+priv fn files_in(folder: str) -> Vec<str> needs { Calls } {
+    let list: Vec<str> = []
+    let found = Vec.filled<u8>(592, 0)
+    let search = Calls.files_first(wide("$folder\\*"), mut found)
+    if search == std.u64.MAX { return list }
+    loop {
+        if u32_at(found, 0) & 16 == 0 { list.push(text_at(found, 44, 260)) } // FILE_ATTRIBUTE_DIRECTORY
+        if Calls.files_next(search, mut found) == 0 { break }
+    }
+    let _ = Calls.files_close(search)
+    list
+}
+
+priv fn device_property(node: u32, property: u32) -> str needs { Calls } {
+    let data = Vec.filled<u8>(1024, 0)
+    let bytes: u32 = 1024
+    if Calls.device_property(node, property, 0, mut data, mut bytes, 0) != 0 { return "" }
+    text_at(data, 0, 512)
+}
+
+priv fn open_key(place: Place, path: str) -> Option<u64> needs { Calls } {
+    let (root, access): (u64, u32) = match place { // KEY_READ, and which view of the registry
+        .Person => (0xFFFFFFFF80000001, 0x20019)
+        .Computer => (0xFFFFFFFF80000002, 0x20119)
+        .Computer32 => (0xFFFFFFFF80000002, 0x20219)
+    }
+    let key: u64 = 0
+    if Calls.key_open(root, wide(path), 0, access, mut key) != 0 { .None } else { .Some(key) }
+}
+
+/// The most entries read of one key. No key read here comes near.
+priv const ENTRIES: u32 = 4096
+
+priv fn registry_values(place: Place, path: str) -> Vec<Value> needs { Calls } {
+    let key = open_key(place, path) ?? return []
+    let list: Vec<Value> = []
+    let name = Vec.filled<u16>(16384, 0)
+    let data = Vec.filled<u8>(65536, 0)
+    for i in 0..ENTRIES {
+        let name_units: u32 = 16384
+        let kind: u32 = 0
+        let bytes: u32 = 65536
+        let status = Calls.key_value(key, i, mut name, mut name_units, 0, mut kind, mut data, mut bytes)
+        if status == 234 { continue } // longer than anything read here
+        if status != 0 { break }
+        list.push(Value { name: narrow(name), kind, data: data[..std.num.min(bytes, 65536).to_u64()].to_vec() })
+    }
+    let _ = Calls.key_close(key)
+    list
+}
+
+priv fn registry_children(place: Place, path: str) -> Vec<str> needs { Calls } {
+    let key = open_key(place, path) ?? return []
+    let list: Vec<str> = []
+    let name = Vec.filled<u16>(256, 0)
+    for i in 0..ENTRIES {
+        let name_units: u32 = 256
+        if Calls.key_child(key, i, mut name, mut name_units, 0, 0, 0, 0) != 0 { break }
+        list.push(narrow(name))
+    }
+    let _ = Calls.key_close(key)
+    list
+}
+
+priv fn service_list() -> Option<(u32, Answer)> needs { Calls } {
+    let manager = Calls.manager_open(0, 0, 4) // enumerate only
+    if manager == 0 { return .None }
+    let answer: Option<(u32, Answer)> = .None
+    let size: u32 = 262144
+    for _ in 0..6 {
+        let data = Vec.filled<u8>(size.to_u64(), 0)
+        let needed: u32 = 0
+        let count: u32 = 0
+        let resume: u32 = 0
+        if Calls.services(manager, 0, 0x30, 3, mut data, size, mut needed, mut count, mut resume, 0) != 0 {
+            let base = address_of(mut data)
+            answer = .Some((count, Answer { base, data }))
+            break
+        }
+        if needed == 0 || needed > MOST { break }
+        size += needed + 4096
+    }
+    let _ = Calls.service_close(manager)
+    answer
+}
+
+priv fn service_answer(name: str, level: Option<u32>) -> Option<Answer> needs { Calls } {
+    let manager = Calls.manager_open(0, 0, 1)
+    if manager == 0 { return .None }
+    let service = Calls.service_open(manager, wide(name), 1) // ask for its settings only
+    let _ = Calls.service_close(manager)
+    if service == 0 { return .None }
+    let data = Vec.filled<u8>(8192, 0) // the most Windows ever gives
+    let needed: u32 = 0
+    let done = match level {
+        .Some(l) => Calls.service_more(service, l, mut data, 8192, mut needed)
+        .None => Calls.service_config(service, mut data, 8192, mut needed)
+    }
+    let _ = Calls.service_close(service)
+    let base = address_of(mut data)
+    if done == 0 { .None } else { .Some(Answer { base, data }) }
+}
+
+priv fn path_of(id: u32) -> Option<str> needs { Calls } {
+    let process = Calls.process_open(LOOK, 0, id)
+    if process == 0 { return .None }
+    let path = Vec.filled<u16>(32768, 0)
+    let units: u32 = 32768
+    let found = Calls.process_path(process, 0, mut path, mut units) != 0
+    let _ = Calls.close(process)
+    if found { .Some(narrow(path)) } else { .None }
+}
+
+priv fn command_line_of(id: u32) -> Option<Answer> needs { Calls } {
+    let process = Calls.process_open(LOOK, 0, id)
+    if process == 0 { return .None }
+    let data = Vec.filled<u8>(65552, 0) // the longest command line and its head
+    let needed: u32 = 0
+    let status = Calls.process_information(process, 60, mut data, 65552, mut needed)
+    let _ = Calls.close(process)
+    let base = address_of(mut data)
+    if status != 0 { .None } else { .Some(Answer { base, data }) }
+}
+
+priv fn is_elevated(id: u32) -> Option<bool> needs { Calls } {
+    let process = Calls.process_open(LOOK, 0, id)
+    if process == 0 { return .None }
+    let token: u64 = 0
+    let opened = Calls.process_token(process, 8, mut token) != 0
+    let _ = Calls.close(process)
+    if !opened { return .None }
+    let data = Vec.filled<u8>(4, 0)
+    let needed: u32 = 0
+    let known = Calls.token_information(token, 20, mut data, 4, mut needed) != 0 // TokenElevation
+    let _ = Calls.close(token)
+    if known { .Some(u32_at(data, 0) != 0) } else { .None }
+}
+
+priv fn file_words_of(path: str) -> Option<FileWords> needs { Calls } {
+    let name = wide(path)
+    let unused: u32 = 0
+    let size = Calls.file_version_size(name, mut unused)
+    if size == 0 || size > MOST { return .None }
+    let data = Vec.filled<u8>(size.to_u64(), 0)
+    if Calls.file_version(name, 0, size, mut data) == 0 { return .None }
+    let base = address_of(mut data)
+    let block = Answer { base, data }
+    let (at, bytes) = version_part(block, r"\VarFileInfo\Translation") ?? return .None
+    if bytes < 4 { return .None }
+    let table = "\\StringFileInfo\\${hex4(u16_at(block.data, at))}${hex4(u16_at(block.data, at + 2))}"
+    .Some(FileWords { description: version_text(block, "$table\\FileDescription"), company: version_text(block, "$table\\CompanyName") })
+}
+
+priv fn hex4(x: u16) -> str {
+    let digits = std.bytes.Bytes.new()
+    digits.push_hex(x.to_u64(), 4, .Lower)
+    std.text.from_utf8_lossy(digits.view_of())
+}
+
+priv fn version_part(block: Answer, name: str) -> Option<(u64, u64)> needs { Calls } {
+    let at: u64 = 0
+    let length: u32 = 0
+    if Calls.file_version_part(block.data, wide(name), mut at, mut length) == 0 { return .None }
+    .Some((block.place(at) ?? return .None, length.to_u64()))
+}
+
+priv fn version_text(block: Answer, name: str) -> str needs { Calls } {
+    match version_part(block, name) { .Some((at, units)) => text_at(block.data, at, units).trim(), .None => "" }
+}

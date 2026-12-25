@@ -1,0 +1,143 @@
+/// Windows' performance counters, straight from the kernel's providers (PerfLib V2) and not through
+/// `pdh.dll`: that takes 200 ms to open and can load other makers' code into this program.
+namespace win.sensors
+
+/// A family of counters, by its GUID as it lies in memory.
+@derive(Copy, Eq, Show)
+pub struct Family { priv guid: [u8; 16] }
+
+/// `{b4fc721a-0378-476f-89ba-a5a79f810b36}`, "Processor Information".
+pub const PROCESSOR: Family = Family { guid: [0x1a, 0x72, 0xfc, 0xb4, 0x78, 0x03, 0x6f, 0x47, 0x89, 0xba, 0xa5, 0xa7, 0x9f, 0x81, 0x0b, 0x36] }
+/// `{06ebf20d-17fb-4338-a08d-7a99f17ca678}`, "Energy Meter".
+pub const ENERGY: Family = Family { guid: [0x0d, 0xf2, 0xeb, 0x06, 0xfb, 0x17, 0x38, 0x43, 0xa0, 0x8d, 0x7a, 0x99, 0xf1, 0x7c, 0xa6, 0x78] }
+
+@derive(Copy, Eq, Show)
+pub struct Counter { pub family: Family, pub number: u32 }
+
+/// One counter of one instance, such as a processor or a program.
+@derive(Eq, Show)
+pub struct Reading {
+    pub counter: Counter
+    /// Empty when the question named one instance and not `*`.
+    pub instance: str
+    pub value: u64
+    /// Has 64 bits. One with 32 starts again at 0 now and then.
+    pub wide: bool
+}
+
+/// `PERF_COUNTER_IDENTIFIER` with the instance's name behind it, for each question.
+priv fn request_of(questions: [(Counter, str)]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for (counter, instance) in questions {
+        let start = out.len()
+        out.push_bytes(counter.family.guid)
+        let name = std.utf16.utf8_to_utf16(instance)
+        let size = (40 + name.len() * 2 + 2 + 7) / 8 * 8
+        out.push_u32_le(0)
+        out.push_u32_le(size.to_u32())
+        out.push_u32_le(counter.number)
+        out.push_u32_le(0xFFFFFFFF)
+        out.push_u32_le(0)
+        out.push_u32_le(0)
+        for unit in name { out.push_u16_le(unit) }
+        out.resize_u8(start + size, 0)
+    }
+    out
+}
+
+/// The counter at each place of an answer: Windows answers in an order of its own.
+pub fn parse_order(d: [u8]) -> Vec<Option<Counter>> {
+    let places: Vec<Option<Counter>> = []
+    let at: u64 = 0
+    while holds(d, at, 40) {
+        let place = u32_at(d, at + 32).to_u64()
+        let guid: [u8; 16] = [0; 16]
+        for i in 0..16u64 { guid[i] = d[at + i] }
+        if place < 4096 {
+            if place >= places.len() { places.append_copy(Vec.filled<Option<Counter>>(place + 1 - places.len(), .None)) }
+            places[place] = .Some(Counter { family: Family { guid }, number: u32_at(d, at + 24) })
+        }
+        at += std.num.max(u32_at(d, at + 20).to_u64(), 40)
+    }
+    places
+}
+
+/// `PERF_DATA_HEADER` and what follows. Stops at the first piece that does not fit.
+pub fn parse_counters(d: [u8], order: Vec<Option<Counter>>) -> Vec<Reading> {
+    let out: Vec<Reading> = []
+    let at: u64 = 48
+    for place in 0..std.num.min(u32_at(d, 4).to_u64(), order.len()) {
+        if !holds(d, at, 16) { break }
+        if order[place] is .Some(counter) {
+            match u32_at(d, at + 4) {
+                1 => push_reading(mut out, d, at + 16, counter, "")
+                4 => push_instances(mut out, d, at + 16, counter)
+                _ => {}
+            }
+        }
+        let size = u32_at(d, at + 8).to_u64()
+        if size < 16 { break }
+        at += size
+    }
+    out
+}
+
+/// `PERF_COUNTER_DATA`: the size of the value, the size of all, the value.
+priv fn push_reading(mut out: Vec<Reading>, d: [u8], at: u64, counter: Counter, move instance: str) {
+    if u32_at(d, at) == 8 && holds(d, at + 8, 8) {
+        out.push(Reading { counter, instance, value: u64_at(d, at + 8), wide: true })
+    } else if u32_at(d, at) == 4 && holds(d, at + 8, 4) {
+        out.push(Reading { counter, instance, value: u32_at(d, at + 8).to_u64(), wide: false })
+    }
+}
+
+/// `PERF_MULTI_INSTANCES`: a count, then each instance's name and value.
+priv fn push_instances(mut out: Vec<Reading>, d: [u8], block: u64, counter: Counter) {
+    let at = block + 8
+    for _ in 0..u32_at(d, block + 4) {
+        let name = u32_at(d, at).to_u64()
+        if name < 8 || !holds(d, at + name, 16) { return }
+        push_reading(mut out, d, at + name, counter, text_at(d, at + 8, (name - 8) / 2))
+        let value = u32_at(d, at + name + 4).to_u64()
+        if value < 8 { return }
+        at += name + value
+    }
+}
+
+/// An open question for counters. It costs nothing between two readings.
+pub linear struct Counters { priv query: u64, priv order: Vec<Option<Counter>> }
+
+/// Asks for each counter of the instance beside it; `*` is all of them.
+pub fn Counters.open(questions: [(Counter, str)]) -> Option<Counters> needs { Raw } {
+    let query = Raw.counters_open(request_of(questions)) ?? return .None
+    .Some(Counters { query, order: parse_order(Raw.counters_order(query) ?? []) })
+}
+
+pub fn Counters.read(c: Counters) -> Vec<Reading> needs { Raw } {
+    match Raw.counters_read(c.query) { .Some(d) => parse_counters(d, c.order), .None => [] }
+}
+
+pub fn Counters.close(move c: Counters) needs { Raw } {
+    let Counters { query, .. } = move c
+    Raw.counters_close(query)
+}
+
+/// How far a counter came between two answers.
+priv fn reading_growth(before: [Reading], now: [Reading], counter: Counter, instance: str) -> Option<u64> {
+    let a = find_reading(before, counter, instance) ?? return .None
+    let b = find_reading(now, counter, instance) ?? return .None
+    if now[b].wide { return growth(now[b].value, before[a].value) }
+    .Some(now[b].value.wrapping_sub(before[a].value) & 0xFFFFFFFF)
+}
+
+priv fn find_reading(readings: [Reading], counter: Counter, instance: str) -> Option<u64> {
+    for i in 0..readings.len { if readings[i].counter == counter && readings[i].instance == instance { return .Some(i) } }
+    .None
+}
+
+/// A counter's average between two answers: the growth of `number` divided by that of the next number.
+pub fn average(before: [Reading], now: [Reading], family: Family, number: u32, instance: str) -> Option<f64> {
+    let value = reading_growth(before, now, Counter { family, number }, instance) ?? return .None
+    let base = reading_growth(before, now, Counter { family, number: number + 1 }, instance) ?? return .None
+    if base == 0 { .None } else { .Some(value.to_f64() / base.to_f64()) }
+}
