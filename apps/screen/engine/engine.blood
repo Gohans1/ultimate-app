@@ -15,26 +15,53 @@ priv fn poke(pokes: std.sync.Channel<()>) { let _ = pokes.try_send(()) }
 
 priv bundle Around = { action.Host, store.Store, win.screen.Display, Guard, std.sys.Clock, std.tasks.Tasks, std.Log }
 
+/// A dragged level stays this long after the last word of it: whoever dragged may be gone.
+priv const PREVIEW_NS: u64 = 2_000_000_000
+
+/// What the screen is to show. In memory, since a file that cannot be read for a moment would read as full
+/// brightness, and since a person who drags changes it many times a second.
+@derive(Copy)
+priv struct Wanted {
+    settings: screen.Settings = screen.Settings {},
+    preview: Option<screen.Level> = .None,
+    /// When the preview is over.
+    until: u64 = 0,
+}
+
 pub layer Live: screen.Actions needs { Around } {
     // One is enough, since whoever hears it looks at everything.
     let pokes: std.sync.Channel<()> = std.sync.Channel.new<()>(1)
     defer release_pokes(move pokes)
-    let order: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+    let wanted: std.sync.Mutex<Wanted> = std.sync.Mutex.new(Wanted {})
 
-    fn settings(out: action.Stream<screen.Settings>) { SETTINGS.watch(out) }
+    fn settings(out: action.Stream<screen.Settings>) fails { action.Error } { SETTINGS.watch(out)? }
     fn set(input: action.Patch<screen.Settings>) -> screen.Settings fails { action.Error } {
-        order.with { mut _held =>
-            let now = SETTINGS.change(input)?
+        wanted.with { mut w =>
+            w = Wanted { settings: SETTINGS.change(input)? }
             let work = screen.Actions.Api.dim()
-            if now.is_on { action.Host.start(work) } else { action.Host.stop(work) }
+            if w.settings.is_on { action.Host.start(work) } else { action.Host.stop(work) }
             poke(pokes)
-            now
+            w.settings
         }
     }
+    fn preview(input: screen.Preview) fails { action.Error } {
+        wanted.with { mut w =>
+            if !w.settings.is_on {
+                fail action.Error { reason: .Conflict, message: "the dimmer is off", next: "switch it on with `screen.set` and `is_on`", code: "screen.off" }
+            }
+            w.preview = .Some(input.level)
+            w.until = std.sys.Clock.now() + PREVIEW_NS
+        }
+        poke(pokes)
+    }
     fn dim(stop: action.Stop) {
-        if SETTINGS.get().is_on {
+        let is_on = wanted.with { mut w =>
+            w = Wanted { settings: SETTINGS.get() }
+            w.settings.is_on
+        }
+        if is_on {
             let seen = std.sync.Mutex.new(league.Match {})
-            let _ = all { wake_at(stop, pokes), follow(stop, seen, pokes), keep_dark(stop, seen, pokes) }
+            let _ = all { wake_at(stop, pokes), follow(stop, seen, pokes), keep_dark(stop, wanted, seen, pokes) }
             let _ = std.sync.Mutex.into_inner(move seen)
         } else if HELD.get().original is .Some(original) {
             win.screen.give_back(original)

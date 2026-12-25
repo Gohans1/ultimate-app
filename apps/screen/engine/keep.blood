@@ -20,22 +20,27 @@ priv const REFUSED: action.Status = action.Status {
 @derive(Copy)
 priv struct Followed { is_on: bool = false, joined: Option<u64> = .None }
 
-priv fn keep_dark(stop: action.Stop, seen: std.sync.Mutex<league.Match>, pokes: std.sync.Channel<()>) needs { Around } {
+priv fn keep_dark(stop: action.Stop, wanted: std.sync.Mutex<Wanted>, seen: std.sync.Mutex<league.Match>, pokes: std.sync.Channel<()>) needs { Around } {
     let held = HELD.get().original
     let dimmer = win.screen.Dimmer.open(held)
     defer give_back(move dimmer)
     keep_original(.Some(dimmer.original()))
     Guard.hold(dimmer.original())
-    for step in STEPS { if step > SETTINGS.get().level() { let _ = dimmer.set(step) } }
+    for step in STEPS {
+        let level: u32 = wanted.with { mut w => w.settings.level() }
+        if step > level { let _ = dimmer.set(step) }
+    }
 
     let (followed, shown, misses): (Followed, Option<u32>, u32) = (Followed {}, .None, 0)
     let is_refused = false
     while stop.wait(std.time.seconds(0)) {
-        let settings = SETTINGS.get()
-        if settings.follows_matches {
-            settings = follow_match(settings, seen.with { mut s => s }, mut followed, mut dimmer)
+        let now = wanted.with { mut w => w }
+        if now.settings.follows_matches {
+            follow_match(wanted, seen.with { mut s => s }, mut followed, mut dimmer)
+            now = wanted.with { mut w => w }
         } else { followed = Followed {} }
-        let level: u32 = settings.level()
+        let preview_left = if now.preview is .Some(_) { std.u64.saturating_sub(now.until, std.sys.Clock.now()) } else { 0 }
+        let level: u32 = if preview_left > 0 && now.preview is .Some(preview) { preview } else { now.settings.level() }
         if shown != .Some(level) || misses > MISSES_ALLOWED {
             let before = dimmer.original()
             let is_taken = dimmer.set(level)
@@ -47,28 +52,28 @@ priv fn keep_dark(stop: action.Stop, seen: std.sync.Mutex<league.Match>, pokes: 
                 Guard.hold(dimmer.original())
             }
         }
-        let is_checked = settings.follows_matches || shown is .None
-        let is_quiet = pokes.recv_timeout(if is_checked { CHECK_EVERY_NS } else { IDLE_NS }) is .Err(_)
+        let is_checked = now.settings.follows_matches || shown is .None
+        let pause = if preview_left > 0 { preview_left } else if is_checked { CHECK_EVERY_NS } else { IDLE_NS }
+        let is_quiet = pokes.recv_timeout(pause) is .Err(_)
         if is_quiet && is_checked { misses = if dimmer.shows(level) { 0 } else { misses + 1 } }
     }
 }
 
 /// Changes the mode when a match begins or ends, and only then: in between the person may change it too.
-priv fn follow_match(settings: screen.Settings, news: league.Match, mut followed: Followed, mut dimmer: win.screen.Dimmer) -> screen.Settings needs { Around } {
+priv fn follow_match(wanted: std.sync.Mutex<Wanted>, news: league.Match, mut followed: Followed, mut dimmer: win.screen.Dimmer) needs { Around } {
     if followed.joined is .Some(before) && news.joined > before {
         // Shows at a glance that champion select has come, as the helper always did.
         let _ = dimmer.set(100)
-        let _ = dimmer.set(settings.gaming)
+        let _ = dimmer.set(wanted.with { mut w => w.settings.gaming })
     }
     followed.joined = .Some(news.joined)
-    if news.is_on == followed.is_on { return settings }
+    if news.is_on == followed.is_on { return }
     let mode: screen.Mode = if news.is_on { .Gaming } else { .Browsing }
-    let changed = SETTINGS.edit { mut s => s.mode = mode } catch { e => {
+    try { wanted.with { mut w => w = Wanted { settings: SETTINGS.edit { mut s => s.mode = mode }? } } } catch { e => {
         std.Log.log(.Warn, "screen", "cannot change the mode", [.Str("error", e.message)])
-        return settings
+        return
     } }
     followed.is_on = news.is_on
-    changed
 }
 
 /// Says once that the screen refuses, and takes it back when it no longer does.
