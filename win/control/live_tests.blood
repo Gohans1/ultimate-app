@@ -7,23 +7,35 @@ priv fn sleeper() -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.I
     std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false })?
 }
 
+priv fn priority_of(id: u32) -> Option<Priority> needs { Power } fails { Refused } {
+    let process = Power.open(id, LOOK)?
+    defer Power.close(process)
+    Priority.of_class(Power.priority(process))
+}
+
 @target(os: "windows") @timeout(ms: 60000)
 test "Windows itself: a child of this test gets another priority and is ended, and nobody with its number later" {
     provide { std.sys.SystemProcess, Live, win.sensors.Live } {
         let child = sleeper()?
+        defer child.abort()
         let id = child.pid()
-        let row: Option<win.sensors.Process> = for p in win.sensors.processes() ?? [] { if p.id == id { break .Some(p) } } else { .None }
-        let me = Target { id, started: unix_ms((row ?? fail Problem.Gone).started) }
+        let starts = [unix_ms(p.started) for p in win.sensors.processes() ?? [] if p.id == id]
+        std.test.assert_eq("rows of the child", starts.len(), 1)
+        let me = Target { id, started: starts[0] }
         std.test.assert_eq("ending", ending(id, "PING.EXE", ""), .Allowed)
         std.test.assert_eq("its own program", ending(id, "PING.EXE", r"c:\windows\system32\ping.exe"), .Never)
 
-        assert set_priority(me, .BelowNormal)? == .Some(.Normal) && set_priority(me, .Normal)? == .Some(.BelowNormal)
+        // A program that started this test may hold it and its children to one priority. Then it says so.
+        let before = priority_of(id)?
+        match try set_priority(me, .BelowNormal) {
+            .Ok(old) => assert old == before && priority_of(id)? == .Some(.BelowNormal)
+            .Err(e) => assert e == .Held && priority_of(id)? == before
+        }
 
         let earlier = Target { id, started: me.started - 1 }
         assert (try end_all([earlier], "")) == .Err(.Gone) && (try end_all([me], r"C:\Windows\System32\ping.exe")) == .Err(.Guarded)
-        assert (try child.try_wait()?) == .Ok(.None)
+        assert child.try_wait()? is .None
         assert end_all([me], "")? == 1
         assert (try end_all([me], "")) == .Err(.Gone)
-        child.abort()
     }
 }
