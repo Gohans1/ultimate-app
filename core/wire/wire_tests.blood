@@ -78,3 +78,55 @@ test "tries to connect come less and less often" {
     }
     std.test.assert_eq("at most", last, std.time.seconds(10).ns)
 }
+
+priv fn change_stream() -> action.Request<u32> { action.Request { action: "egg.fry", input: "{}", danger: .Change, streams: true } }
+
+test "a change is never sent twice, whatever happens" {
+    let behind = action.Error { reason: .Unavailable, message: "", code: action.BEHIND }
+    let link = opened()
+    let (id, _) = link.call(change_stream())?
+    let (events, asks) = link.receive(std.json.encode(Tell.Failed { id, error: behind }))
+    std.test.assert_eq("behind", asks, [])
+    assert events[0] is .Failed { error, .. } && error.code == "wire.lost"
+    let _ = link.call(boil())?
+    let (again, repeated) = link.receive(HELLO)
+    std.test.assert_eq("a second hello", repeated, [])
+    std.test.assert_eq("told", again.len(), 2)
+}
+
+test "a call that is too long is refused before it is sent" {
+    let link = opened()
+    let long = action.Request<u32> { action: "notes.save", input: "\"${"x".repeat(MAX_FROM_CLIENT)}\"", danger: .Change, streams: false }
+    try { let _ = link.call(long)?; assert false } catch { e => std.test.assert_eq("code", e.code, "wire.too_long") }
+    let fits = action.Request<u32> { action: "notes.save", input: "\"${"x".repeat(MAX_FROM_CLIENT - 100)}\"", danger: .Change, streams: false }
+    let (_, asks) = link.call(fits)?
+    assert asks[0].len() <= MAX_FROM_CLIENT
+}
+
+test "what the program could not read is not sent again" {
+    let link = opened()
+    let _ = link.call(watch())?
+    let _ = link.call(boil())?
+    let (events, asks) = link.receive(r#"{"type":"refused","error":{"reason":"invalid","message":"m"}}"#)
+    std.test.assert_eq("asks", asks, [])
+    std.test.assert_eq("events", events.len(), 3)
+    assert events[0] is .Failed { error, .. } && error.code == "wire.refused"
+    assert events[2] is .Refused { error } && error.message == "m"
+    let _ = link.closed()
+    std.test.assert_eq("nothing left", link.receive(HELLO).1, [])
+}
+
+test "a look that a person agreed to goes on after a break" {
+    let link = opened()
+    let (id, _) = link.call(watch(), "code")?
+    let _ = link.closed()
+    std.test.assert_eq("asked", link.receive(HELLO).1, [std.json.encode(Ask.Call { id, action: "egg.watch", input: "{}", confirm: "code" })])
+}
+
+test "deep and huge things in messages are refused" {
+    let link = opened()
+    for text in ["${"[".repeat(300000)}", "{\"type\":\"done\",\"id\":1,\"output\":${"[".repeat(300000)}", r#"{"type":"done","id":1e400,"output":1}"#, r#"{"type":"done","id":-1,"output":1}"#, r#"{"type":"done","id":18446744073709551616,"output":1}"#] {
+        assert link.receive(text).0.len() == 0
+        assert (try std.json.decode<Ask>(text)) is .Err(_)
+    }
+}
