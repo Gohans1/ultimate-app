@@ -1,0 +1,213 @@
+namespace js
+
+/// How deep objects and arrays may nest. JavaScript reads any depth, but reading and writing recurse here, and a
+/// request with enough open brackets would overflow the stack and take the whole server down.
+priv const MAX_DEPTH: u64 = 1000
+
+/// `JSON.parse(text)`. `at` in the failure is near the first unit that does not fit.
+pub fn Json.parse(text: [u16]) -> Json fails { std.Malformed } {
+    let at = skip_blank(text, 0)
+    let value = read_value(text, mut at, 0)?
+    if at < text.len() { fail std.Malformed { at } }
+    value
+}
+
+/// Reads one value and the blanks after it.
+priv fn read_value(text: [u16], mut at: u64, depth: u64) -> Json fails { std.Malformed } {
+    if at >= text.len() || depth > MAX_DEPTH { fail std.Malformed { at } }
+    let value: Json = match text[at] {
+        '{' => .Object(read_object(text, mut at, depth)?)
+        '[' => .Array(read_array(text, mut at, depth)?)
+        '"' => .String(read_string(text, mut at)?)
+        't' => {
+            read_word(text, mut at, "true")?
+            .Bool(true)
+        }
+        'f' => {
+            read_word(text, mut at, "false")?
+            .Bool(false)
+        }
+        'n' => {
+            read_word(text, mut at, "null")?
+            .Null
+        }
+        _ => .Number(read_number(text, mut at)?)
+    }
+    at = skip_blank(text, at)
+    value
+}
+
+priv fn read_array(text: [u16], mut at: u64, depth: u64) -> Vec<Json> fails { std.Malformed } {
+    let items: Vec<Json> = []
+    at = skip_blank(text, at + 1)
+    if at < text.len() && text[at] == ']' {
+        at += 1
+        return items
+    }
+    loop {
+        items.push(read_value(text, mut at, depth + 1)?)
+        if ends_list(text, mut at, ']')? { return items }
+    }
+}
+
+priv fn read_object(text: [u16], mut at: u64, depth: u64) -> Json.Fields fails { std.Malformed } {
+    let keys: Vec<Vec<u16>> = []
+    let values: Vec<Json> = []
+    at = skip_blank(text, at + 1)
+    if at < text.len() && text[at] == '}' {
+        at += 1
+        return Json.Fields { keys, values }
+    }
+    loop {
+        keys.push(read_key(text, mut at)?)
+        values.push(read_value(text, mut at, depth + 1)?)
+        if ends_list(text, mut at, '}')? { return ordered_fields(move keys, move values) }
+    }
+}
+
+/// Reads the `closing` bracket, or a comma and the blanks after it.
+priv fn ends_list(text: [u16], mut at: u64, closing: u16) -> bool fails { std.Malformed } {
+    if at >= text.len() || (text[at] != closing && text[at] != ',') { fail std.Malformed { at } }
+    let ends = text[at] == closing
+    at = if ends { at + 1 } else { skip_blank(text, at + 1) }
+    ends
+}
+
+/// The fields as JavaScript keeps them: the last value of a repeated key wins, in the place of the first.
+priv fn ordered_fields(move keys: Vec<Vec<u16>>, move values: Vec<Json>) -> Json.Fields {
+    if is_plain_order(keys) { return Json.Fields { keys, values } }
+    let place_of: Map<Vec<u16>, u64> = []
+    let order: Vec<Place> = []
+    for i in 0..keys.len() {
+        if place_of.get_cloned(keys[i]) is .Some(place) {
+            order[place].value_at = i
+        } else {
+            place_of.insert(keys[i].clone(), order.len())
+            order.push(Place { index: array_index(keys[i]) ?? std.u64.MAX, key_at: i, value_at: i })
+        }
+    }
+    order.sort_by { a, b => a.index.cmp(b.index) }
+    let fields = Json.Fields.new()
+    for place in order {
+        fields.keys.push(std.mem.take(mut keys[place.key_at]))
+        fields.values.push(std.mem.replace(mut values[place.value_at], .Null))
+    }
+    fields
+}
+
+@derive(Copy)
+priv struct Place {
+    index: u64
+    key_at: u64
+    value_at: u64
+}
+
+/// Whether `keys` are few and have no repeats and no array indexes, as in nearly every object.
+priv fn is_plain_order(keys: Vec<Vec<u16>>) -> bool {
+    if keys.len() > 16 { return false }
+    for i in 0..keys.len() {
+        if array_index(keys[i]).is_some() { return false }
+        for before in 0..i {
+            if keys[before] == keys[i] { return false }
+        }
+    }
+    true
+}
+
+/// Reads `"key" :` and the blanks after it.
+priv fn read_key(text: [u16], mut at: u64) -> Vec<u16> fails { std.Malformed } {
+    if at >= text.len() || text[at] != '"' { fail std.Malformed { at } }
+    let key = read_string(text, mut at)?
+    at = skip_blank(text, at)
+    if at >= text.len() || text[at] != ':' { fail std.Malformed { at } }
+    at = skip_blank(text, at + 1)
+    key
+}
+
+priv fn read_word(text: [u16], mut at: u64, word: str) fails { std.Malformed } {
+    let end = at + word.len()
+    if end > text.len() || !is(text[at..end], word) { fail std.Malformed { at } }
+    at = end
+}
+
+/// JSON has no `+1`, `01`, `.5` or `5.`.
+priv fn read_number(text: [u16], mut at: u64) -> f64 fails { std.Malformed } {
+    let from = at
+    let digits = if text[at] == '-' { at + 1 } else { at }
+    let end = skip_digits(text, digits)
+    if end == digits || (text[digits] == '0' && end > digits + 1) { fail std.Malformed { at } }
+    if end < text.len() && text[end] == '.' {
+        let fraction = end + 1
+        end = skip_digits(text, fraction)
+        if end == fraction { fail std.Malformed { at: end } }
+    }
+    if end < text.len() && (text[end] == 'e' || text[end] == 'E') {
+        let after = exponent_end(text, end)
+        if after == 0 { fail std.Malformed { at: end } }
+        end = after
+    }
+    at = end
+    decimal_value(text[from..end])
+}
+
+/// Reads from the opening quote to past the closing one.
+priv fn read_string(text: [u16], mut at: u64) -> Vec<u16> fails { std.Malformed } {
+    let from = at + 1
+    let end = plain_end(text, from)
+    // Most strings have nothing to unescape and are copied whole.
+    let out = text[from..end].to_vec()
+    while end < text.len() && text[end] == '\\' {
+        if end + 1 >= text.len() { fail std.Malformed { at: end } }
+        from = end + 2
+        match text[end + 1] {
+            '"' | '\\' | '/' => out.push(text[end + 1])
+            'b' => out.push(8)
+            'f' => out.push(12)
+            'n' => out.push('\n')
+            'r' => out.push('\r')
+            't' => out.push('\t')
+            'u' => {
+                out.push(read_hex4(text, from)?)
+                from += 4
+            }
+            _ => fail std.Malformed { at: end }
+        }
+        end = plain_end(text, from)
+        push(mut out, text[from..end])
+    }
+    if end >= text.len() || text[end] != '"' { fail std.Malformed { at: end } }
+    at = end + 1
+    out
+}
+
+priv fn read_hex4(text: [u16], from: u64) -> u16 fails { std.Malformed } {
+    if from + 4 > text.len() { fail std.Malformed { at: from } }
+    let unit: u16 = 0
+    for i in from..from + 4 {
+        let .Some(digit) = hex_digit(text[i]) else { fail std.Malformed { at: i } }
+        unit = unit * 16 + digit
+    }
+    unit
+}
+
+/// Where the units that stand for themselves in a string, which is all but `"`, `\` and controls, end.
+priv fn plain_end(text: [u16], from: u64) -> u64 {
+    let at = from
+    let quote = std.simd.u16x16.splat('"')
+    let backslash = std.simd.u16x16.splat('\\')
+    let blank = std.simd.u16x16.splat(' ')
+    while at + 16 <= text.len() {
+        let block = std.simd.u16x16.load_slice(text, at)
+        let hits = ((block == quote) | (block == backslash) | (block < blank)).bitmask()
+        if hits != 0 { return at + hits.trailing_zeros().to_u64() }
+        at += 16
+    }
+    while at < text.len() && text[at] != '"' && text[at] != '\\' && text[at] >= ' ' { at += 1 }
+    at
+}
+
+priv fn skip_blank(text: [u16], from: u64) -> u64 {
+    let at = from
+    while at < text.len() && (text[at] == ' ' || text[at] == '\n' || text[at] == '\r' || text[at] == '\t') { at += 1 }
+    at
+}
