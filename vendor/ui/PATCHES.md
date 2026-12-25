@@ -15,3 +15,4 @@ We keep a copy because the window needs a few lines of the Windows host to be di
 One commit each, so that a later version of Blood can be copied over and the changes put on top again. A change that Blood has itself by then is dropped.
 
 1. **`package.blood` of every package**: no `batches`, no tests, no `Link` for other systems; `abi` comes from `.Blood`.
+2. **`win/shell_win.c`: right and middle button.** The Windows host only told of the left one, although `EV_DOWN` and `EV_UP` have room for the button and the Blood side reads it. Menus need the right button.
