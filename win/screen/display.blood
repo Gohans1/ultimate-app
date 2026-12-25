@@ -1,0 +1,82 @@
+namespace win.screen
+
+/// One monitor behind a display output, as DDC/CI names it. A `handle` of 0 means that the driver only
+/// simulates the monitor.
+@derive(Eq, Show)
+pub struct PhysicalMonitor { pub handle: u64, pub description: str }
+
+/// What a monitor reports about its backlight.
+@derive(Copy, Eq, Show)
+pub struct Backlight { pub min: u32, pub current: u32, pub max: u32 }
+
+/// The display calls below [[win.screen.Dimmer]].
+pub shareable service Display {
+    /// The 768 entries of the colour ramp in use (red, green, blue), or `.None` if Windows refuses.
+    fn ramp() -> Option<Vec<u16>>;
+    /// Takes 768 entries. False when Windows refuses the ramp.
+    fn set_ramp(ramp: [u16]) -> bool;
+    /// The monitors of all outputs, in the order Windows lists them. Each handle must go to `release`.
+    fn monitors() -> Vec<PhysicalMonitor>;
+    fn release(handle: u64);
+    /// `.None` when the monitor does not answer over DDC/CI. Takes about 40 milliseconds.
+    fn backlight(handle: u64) -> Option<Backlight>;
+    fn set_backlight(handle: u64, value: u32);
+}
+
+/// Steers a [[win.screen.Display.Test]].
+pub shareable service Display.TestControl {
+    /// Whether Windows takes ramps from now on.
+    fn set_ramp_works(works: bool);
+    /// Plugs in one monitor. `answers` says whether it speaks DDC/CI.
+    fn plug(monitor: PhysicalMonitor, range: Backlight, answers: bool);
+    /// While true, monitors keep their old value whatever they are told.
+    fn set_stuck(stuck: bool);
+    /// Every change so far, in order: `backlight 7 = 40`, `release 7`, `ramp 32768` (the last entry).
+    fn calls() -> Vec<str>;
+}
+
+priv struct TestMonitor { monitor: PhysicalMonitor, range: Backlight, answers: bool }
+
+priv struct TestDisplay {
+    ramp: Vec<u16>,
+    ramp_works: bool = true,
+    monitors: Vec<TestMonitor> = [],
+    stuck: bool = false,
+    calls: Vec<str> = [],
+}
+
+/// A display in memory: a plain ramp and, until `plug`, no monitor.
+pub layer Display.Test: Display, Display.TestControl {
+    let state: std.sync.Mutex<TestDisplay> = std.sync.Mutex.new(TestDisplay { ramp: straight_ramp() })
+
+    fn ramp() -> Option<Vec<u16>> { state.with { mut s => if s.ramp_works { .Some(s.ramp.clone()) } else { .None } } }
+    fn set_ramp(ramp: [u16]) -> bool {
+        state.with { mut s =>
+            if !s.ramp_works { return false }
+            s.ramp = ramp.to_vec()
+            s.calls.push("ramp ${ramp[767]}")
+            true
+        }
+    }
+    fn monitors() -> Vec<PhysicalMonitor> { state.with { mut s => [m.monitor.clone() for m in s.monitors] } }
+    fn release(handle: u64) { state.with { mut s => s.calls.push("release $handle") } }
+    fn backlight(handle: u64) -> Option<Backlight> {
+        state.with { mut s =>
+            for m in s.monitors { if m.monitor.handle == handle && m.answers { return .Some(m.range) } }
+            .None
+        }
+    }
+    fn set_backlight(handle: u64, value: u32) {
+        state.with { mut s =>
+            s.calls.push("backlight $handle = $value")
+            if s.stuck { return }
+            for m in mut s.monitors { if m.monitor.handle == handle { m.range.current = value } }
+        }
+    }
+    fn set_ramp_works(works: bool) { state.with { mut s => s.ramp_works = works } }
+    fn plug(monitor: PhysicalMonitor, range: Backlight, answers: bool) {
+        state.with { mut s => s.monitors.push(TestMonitor { monitor: monitor.clone(), range, answers }) }
+    }
+    fn set_stuck(stuck: bool) { state.with { mut s => s.stuck = stuck } }
+    fn calls() -> Vec<str> { state.with { mut s => s.calls.clone() } }
+}

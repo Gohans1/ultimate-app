@@ -1,0 +1,98 @@
+namespace win.shell
+
+/// The icon beside the clock.
+@derive(Eq)
+pub struct Look {
+    /// A PNG image, square, best 32 pixels wide.
+    pub png: Vec<u8>,
+    /// Shows while the mouse rests on the icon. Windows cuts it after 127 characters.
+    pub tip: str,
+}
+
+/// One entry of the menu that opens on the icon.
+@derive(Eq, Show)
+pub enum MenuItem {
+    /// Choosing it gives [[win.shell.ShellEvent.Chosen]] with its `id`.
+    Action { id: u16, text: str, is_checked: bool, is_enabled: bool },
+    Line,
+    Group { text: str, items: Vec<MenuItem> },
+}
+
+/// An entry that can be chosen and has no tick.
+pub fn MenuItem.action(id: u16, text: str) -> MenuItem { .Action { id, text: text.clone(), is_checked: false, is_enabled: true } }
+
+@derive(Copy, Eq, Show)
+pub enum ShellEvent {
+    /// The icon was clicked, or chosen with the keyboard.
+    Clicked,
+    Chosen { id: u16 },
+    Pressed { hotkey: u8 },
+    /// Another program, such as Task Manager, asks this one to end.
+    QuitAsked,
+    /// The user signs out or the computer goes off. Windows waits up to 4 seconds for
+    /// [[win.shell.Shell.let_go]] and then ends the program.
+    SignOut,
+}
+
+/// Nothing is made before the first call that needs it.
+pub shareable service Shell {
+    /// Shows the icon, or changes it. It comes back by itself when Explorer starts again.
+    fn show(look: Look) fails { win.sys.OsError };
+    fn set_menu(items: [MenuItem]) fails { win.sys.OsError };
+    /// Makes `hotkey` work in every program, instead of the one that had this `id`; `.None` only ends that one.
+    /// Fails when another program has the hotkey already.
+    fn set_hotkey(id: u8, hotkey: Option<Hotkey>) fails { win.sys.OsError };
+    /// Waits for what happens next. It uses no processor, but keeps one thread of the task pool. `.None` after `close`, or when Windows gave no window.
+    fn next() -> Option<ShellEvent>;
+    /// After [[win.shell.ShellEvent.SignOut]]: everything is saved, Windows may go on.
+    fn let_go();
+    /// Takes icon and hotkeys away.
+    fn close();
+}
+
+/// The right to come to the front, which Windows gives only to the program that the user is working with.
+pub shareable service Front {
+    /// Hands this program's right on to the process `id`.
+    fn hand_to(id: u32);
+}
+
+/// Steers a [[win.shell.Shell.Test]].
+pub shareable service Shell.TestControl {
+    /// What [[win.shell.Shell.next]] answers, in this order.
+    fn happen(event: ShellEvent);
+    fn tip() -> Option<str>;
+    fn menu() -> Vec<MenuItem>;
+    fn hotkeys() -> Vec<(u8, Hotkey)>;
+    /// As if another program had `hotkey`.
+    fn take(hotkey: Hotkey);
+}
+
+priv struct TestShell { tip: Option<str> = .None, menu: Vec<MenuItem> = [], hotkeys: Vec<(u8, Hotkey)> = [], taken: Vec<Hotkey> = [] }
+
+priv fn release_events(move events: std.sync.Channel<ShellEvent>) { std.sync.Channel.release(move events) }
+
+/// Shows nothing.
+pub layer Shell.Test: Shell, Shell.TestControl {
+    let state: std.sync.Mutex<TestShell> = std.sync.Mutex.new(TestShell {})
+    let events: std.sync.Channel<ShellEvent> = std.sync.Channel.new<ShellEvent>(64)
+    defer release_events(move events)
+
+    fn show(look: Look) fails { win.sys.OsError } { state.with { mut s => s.tip = .Some(look.tip.clone()) } }
+    fn set_menu(items: [MenuItem]) fails { win.sys.OsError } { state.with { mut s => s.menu = items.to_vec() } }
+    fn set_hotkey(id: u8, hotkey: Option<Hotkey>) fails { win.sys.OsError } {
+        state.with { mut s =>
+            s.hotkeys.retain { h => h.0 != id }
+            let wanted = hotkey ?? return ()
+            if s.taken.contains(wanted) { fail win.sys.OsError { code: 1409, message: "Hot key is already registered" } }
+            s.hotkeys.push((id, wanted))
+        }
+    }
+    fn next() -> Option<ShellEvent> { (try events.recv()).ok() }
+    fn let_go() {}
+    fn close() { events.close() }
+    fn happen(event: ShellEvent) { let _ = events.try_send(event) }
+    fn tip() -> Option<str> { state.with { mut s => s.tip.clone() } }
+    fn menu() -> Vec<MenuItem> { state.with { mut s => s.menu.clone() } }
+    fn hotkeys() -> Vec<(u8, Hotkey)> { state.with { mut s => s.hotkeys.clone() } }
+    fn take(hotkey: Hotkey) { state.with { mut s => s.taken.push(hotkey) } }
+}
