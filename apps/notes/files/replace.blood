@@ -1,0 +1,63 @@
+/// Writing a file so that nobody ever reads half of it.
+namespace notes.files
+
+/// What has to be true of a file right before it is replaced.
+priv enum Guard {
+    Always
+    /// A note that is still in the version somebody saw.
+    Note { version: str }
+    /// Saved state in the version somebody saw, or not there yet for `.None`.
+    State { version: Option<str> }
+}
+
+priv const TRIES: u64 = 5
+
+/// Puts `bytes` in place of the file, or answers `false` when `guard` no longer holds. It is asked right before each
+/// attempt, because writing the temporary file and waiting for a busy file take time.
+priv fn replace_file(path: [u16], bytes: [u8], guard: Guard) -> bool
+    needs { Windows, std.sys.Random, std.sys.Clock } fails { DiskError }
+{
+    let id = std.Uuid.v4() catch { _ => fail .Other { code: 0 } }
+    let temp = path.to_vec()
+    js.push_str(mut temp, ".${id.text()}.tmp")
+    let moved = try { move_into_place(temp, path, bytes, guard)? } catch { error => { remove_file(temp) ?? (); fail error } }
+    if !moved { remove_file(temp) ?? () }
+    moved
+}
+
+priv fn move_into_place(temp: [u16], path: [u16], bytes: [u8], guard: Guard) -> bool
+    needs { Windows, std.sys.Clock } fails { DiskError }
+{
+    write_file(temp, bytes) catch {
+        // As `Bun.write` does.
+        DiskError.Missing => { make_folders(path_folder(temp))?; write_file(temp, bytes)? }
+        error => fail error
+    }
+    for attempt in 1..=TRIES {
+        if !holds(guard, path)? { return false }
+        match try rename(temp, path) {
+            .Ok(()) => return true
+            .Err(.Busy { .. }) => if attempt < TRIES { std.time.sleep(std.time.millis(100)) }
+            .Err(error) => fail error
+        }
+    }
+    // Another program holding the file open on Windows blocks rename-over for as long as it runs,
+    // so this writes in place: not atomic, but the phone keeps its draft until the save succeeds.
+    write_file(path, bytes)?
+    remove_file(temp) ?? ()
+    true
+}
+
+priv fn holds(guard: Guard, path: [u16]) -> bool needs { Windows } fails { DiskError } {
+    match guard {
+        .Always => true
+        .Note { version } => version_of(read_file(path)?) == version
+        .State { version } => state_version(path)? == version
+    }
+}
+
+/// The version of saved state, `.None` while there is none.
+priv fn state_version(path: [u16]) -> Option<str> needs { Windows } fails { DiskError } {
+    if file_stat(path).is_none() { return .None }
+    .Some(version_of(read_file(path)?))
+}
