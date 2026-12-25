@@ -50,6 +50,7 @@ priv fn Note.dress(mut n: Note, a: Advances) {
         n.lines[i].dress(is_code, n.view, n.width, a)
         if n.lines[i].is_fence() { is_code = !is_code }
     }
+    n.dress_tables(0, n.lines.len(), a)
     n.build_rows()
 }
 
@@ -84,13 +85,33 @@ pub fn Note.text_of(n: Note, from: Place, to: Place) -> str {
     out.into_str_lossy()
 }
 
-/// Puts `text` for the selection.
+/// Puts `text` for the selection. The bars of a table stay, whatever is selected.
 pub fn Note.type_text(mut n: Note, text: str, a: Advances) {
     let (from, to) = n.selection()
+    let fitting = if n.is_in_table(from.line) { cell_text(text) } else { text.clone() }
+    let bars = n.bars_between(from, to)
+    n.put(from, to, "$fitting$bars", a)
+    let end = place_after(from, fitting)
+    n.caret = end
+    n.anchor = end
+}
+
+/// Puts `text`, as it is, in place of `from..to`: one change to undo.
+pub fn Note.put(mut n: Note, from: Place, to: Place, text: str, a: Advances) {
     let old = n.text_of(from, to)
+    if old == text { return }
     let end = n.replace(from, to, text, a)
     n.redo.clear()
     n.undo.push(Change { from, end, old })
+}
+
+/// Where a text ends that starts at `from`.
+priv fn place_after(from: Place, text: str) -> Place {
+    let p = from
+    for i in 0..text.len() {
+        p = if text.byte(i) == '\n' { Place { line: p.line + 1, byte: 0 } } else { Place { line: p.line, byte: p.byte + 1 } }
+    }
+    p
 }
 
 pub fn Note.step_back(mut n: Note, a: Advances) {
@@ -142,7 +163,7 @@ priv fn Note.replace(mut n: Note, from: Place, to: Place, text: str, a: Advances
         n.put_lines(from.line, to.line + 1, move fresh)
         if !has_fence { n.build_rows() }
     }
-    if has_fence { n.dress(a) }
+    if has_fence { n.dress(a) } else { n.dress_near(from.line, end.line, a) }
     n.caret = end
     n.anchor = end
     end
@@ -199,21 +220,22 @@ pub fn Note.find(mut n: Note, word: str) {
 pub fn Note.place_at(n: Note, x: f32, y: f32, a: Advances) -> Place {
     let units = n.rows.offset() + ui.engine.units(if y > 0.0 { y } else { 0.0 })
     let hit = n.rows.rows.seek(units)
-    let inside = ui.engine.points(units - hit.top) / n.lines[hit.row].look.row_h
-    let row = std.num.min(inside.to_u64(), n.lines[hit.row].rows() - 1)
+    let inside = std.num.max(0.0, ui.engine.points(units - hit.top) - n.lines[hit.row].look.pad) / n.lines[hit.row].look.row_h
+    let row = std.num.min(inside.to_u64(), n.lines[hit.row].rows - 1)
     Place { line: hit.row, byte: n.lines[hit.row].byte_at(row, x, a) }
 }
 
 /// The row of its line a place is on, and how far from the left.
 pub fn Note.spot(n: Note, p: Place, a: Advances) -> (u64, f32) {
-    let row: u64 = 0
-    while row < n.lines[p.line].breaks.len() && p.byte >= n.lines[p.line].breaks[row] { row += 1 }
-    let (from, _) = n.lines[p.line].row_bytes(row)
-    (row, n.lines[p.line].look.left + n.lines[p.line].width(from, p.byte, a))
+    let piece = n.lines[p.line].pieces[n.lines[p.line].piece_at(p.byte)]
+    (piece.row, piece.x + n.lines[p.line].width(piece.from, p.byte, a))
 }
 
-/// Whether the caret can stand in a line. In the visual view a fence is only the edge of its card.
-priv fn Note.takes_caret(n: Note, line: u64) -> bool { n.view == View.Source || !n.lines[line].is_fence() }
+/// Whether the caret can stand in a line. In the visual view a fence is only the edge of its card, and the line
+/// under a table's head only a rule.
+priv fn Note.takes_caret(n: Note, line: u64) -> bool {
+    n.view == View.Source || !(n.lines[line].is_fence() || n.lines[line].kind == Kind.Rule)
+}
 
 /// The next line up or down the caret can stand in.
 priv fn Note.line_beside(n: Note, line: u64, is_down: bool) -> Option<u64> {
@@ -227,18 +249,27 @@ priv fn Note.line_beside(n: Note, line: u64, is_down: bool) -> Option<u64> {
 
 pub fn Note.before(n: Note, p: Place) -> Place {
     let at = p.byte
-    while at > n.lines[p.line].shown_byte(0) {
+    let line_first = n.lines[p.line].shown_byte(0)
+    let (first, _) = n.lines[p.line].bounds(at)
+    if at <= first && at > line_first {
+        let end = line_first
+        for c in n.lines[p.line].cells { if c.to < at { end = c.to } }
+        return Place { line: p.line, byte: end }
+    }
+    while at > line_first {
         at -= 1
         while at > 0 && n.lines[p.line].text.byte(at) & 0xC0 == 0x80 { at -= 1 }
         let is_hidden = if n.lines[p.line].run_at(at) is .Some(run) { run.is_hidden } else { false }
         if !is_hidden { return Place { line: p.line, byte: at } }
     }
-    if n.line_beside(p.line, false) is .Some(line) { Place { line, byte: n.lines[line].text.len() } } else { p }
+    if n.line_beside(p.line, false) is .Some(line) { Place { line, byte: n.lines[line].last_stop() } } else { p }
 }
 
 pub fn Note.after(n: Note, p: Place) -> Place {
     let at = p.byte
-    while at < n.lines[p.line].text.len() {
+    let (_, last) = n.lines[p.line].bounds(at)
+    if at >= last { for c in n.lines[p.line].cells { if c.from > at { return Place { line: p.line, byte: c.from } } } }
+    while at < last {
         let is_hidden = if n.lines[p.line].run_at(at) is .Some(run) { run.is_hidden } else { false }
         let (_, len) = char_at(n.lines[p.line].text, at)
         at += len
@@ -250,17 +281,18 @@ pub fn Note.after(n: Note, p: Place) -> Place {
 /// The place a row above or below, as near to the same distance from the left as it goes.
 pub fn Note.beside(n: Note, p: Place, is_down: bool, a: Advances) -> Place {
     let (row, x) = n.spot(p, a)
-    if is_down && row + 1 < n.lines[p.line].rows() { return Place { line: p.line, byte: n.lines[p.line].byte_at(row + 1, x, a) } }
-    if !is_down && row > 0 { return Place { line: p.line, byte: n.lines[p.line].byte_at(row - 1, x, a) } }
+    let piece = n.lines[p.line].piece_at(p.byte)
+    if is_down && n.lines[p.line].goes_on(piece) { return Place { line: p.line, byte: n.lines[p.line].byte_at(row + 1, x, a) } }
+    if !is_down && piece > 0 && n.lines[p.line].goes_on(piece - 1) { return Place { line: p.line, byte: n.lines[p.line].byte_at(row - 1, x, a) } }
     let .Some(line) = n.line_beside(p.line, is_down) else { return p }
-    Place { line, byte: n.lines[line].byte_at(if is_down { 0 } else { n.lines[line].rows() - 1 }, x, a) }
+    Place { line, byte: n.lines[line].byte_at(if is_down { 0 } else { n.lines[line].rows - 1 }, x, a) }
 }
 
 /// Scrolls as little as needed to show the caret.
 pub fn Note.show_caret(mut n: Note, a: Advances) {
     let (row, _) = n.spot(n.caret, a)
     let row_h = n.lines[n.caret.line].look.row_h
-    let top = n.rows.rows.top(n.caret.line) + ui.engine.units(row_h * row.to_f32())
+    let top = n.rows.rows.top(n.caret.line) + ui.engine.units(row_h * row.to_f32() + n.lines[n.caret.line].look.pad)
     let bottom = top + ui.engine.units(row_h)
     if top < n.rows.offset() {
         let _ = n.rows.scroll_to(top)

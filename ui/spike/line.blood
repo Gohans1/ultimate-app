@@ -7,7 +7,7 @@ namespace spike
 pub enum View { Source, Visual }
 
 @derive(Copy, Eq)
-pub enum Kind { Plain, Title { level: u8 }, Task { is_done: bool }, Fence { is_end: bool }, Code }
+pub enum Kind { Plain, Title { level: u8 }, Task { is_done: bool }, Fence { is_end: bool }, Code, Cells { is_head: bool }, Rule }
 
 @derive(Copy, Eq)
 pub enum Mark { Added, Removed, Found }
@@ -24,15 +24,28 @@ pub struct Run { pub from: u64, pub to: u64, pub is_hidden: bool }
 pub enum Face { Regular, Semibold, Mono }
 
 @derive(Copy)
-pub struct Look { pub pt: f32, pub row_h: f32, pub left: f32, pub face: Face }
+pub struct Look { pub pt: f32, pub row_h: f32, pub left: f32, pub face: Face, pub pad: f32 = 0.0 }
+
+/// Bytes set side by side at one place: a row of a paragraph, or a row inside one cell of a table.
+/// Whatever asks where a byte is asks the pieces, so a table is no special case for caret, click and selection.
+@derive(Copy)
+pub struct Piece { pub from: u64, pub to: u64, pub x: f32, pub row: u64 }
+
+/// The bytes of a table's cell, without the bars and spaces around them.
+@derive(Copy)
+pub struct Cell { pub from: u64, pub to: u64 }
 
 pub struct Line {
     pub text: str
     pub kind: Kind = .Plain
     pub look: Look = Look { pt: 15.0, row_h: 24.0, left: 0.0, face: .Regular }
     pub runs: Vec<Run> = []
-    /// The bytes where the second and later rows start.
-    pub breaks: Vec<u64> = []
+    /// In the order of their bytes, never empty once the line is dressed.
+    pub pieces: Vec<Piece> = []
+    pub rows: u64 = 1
+    /// Only a table's line has cells and columns, and columns are widths.
+    pub cells: Vec<Cell> = []
+    pub columns: Vec<f32> = []
     pub spans: Vec<Span> = []
 }
 
@@ -58,6 +71,8 @@ fn look_of(kind: Kind, view: View) -> Look {
         .Fence { is_end } => if is_visual { Look { pt: 12.0, row_h: if is_end { 14.0 } else { 34.0 }, left: 16.0, face: .Regular } } else { Look { pt: 13.0, row_h: 24.0, left: 0.0, face: .Mono } },
         .Code => Look { pt: 13.0, row_h: if is_visual { 21.0 } else { 24.0 }, left: if is_visual { 16.0 } else { 0.0 }, face: .Mono },
         .Plain => Look { pt: 15.0, row_h: 24.0, left: 0.0, face: .Regular },
+        .Cells { is_head } => Look { pt: 14.0, row_h: 22.0, left: CELL_PAD, face: if is_head { .Semibold } else { .Regular }, pad: 7.0 },
+        .Rule => Look { pt: 14.0, row_h: 1.0, left: 0.0, face: .Regular },
     }
 }
 
@@ -77,14 +92,20 @@ priv fn runs_of(l: Line) -> Vec<Run> {
     let at = l.syntax_len()
     if at > 0 { runs.push(Run { from: 0, to: at, is_hidden: true }) }
     if l.kind == Kind.Code { return runs }
-    while std.text.find_sub_in(l.text, at, l.text.len(), "**") is .Some(open) {
-        let .Some(end) = std.text.find_sub_in(l.text, open + 2, l.text.len(), "**") else { break }
+    push_bold(mut runs, l.text, at, l.text.len())
+    runs
+}
+
+/// Adds the runs for what stands between two pairs of stars in `from..to`.
+fn push_bold(mut runs: Vec<Run>, text: str, from: u64, to: u64) {
+    let at = from
+    while std.text.find_sub_in(text, at, to, "**") is .Some(open) {
+        let .Some(end) = std.text.find_sub_in(text, open + 2, to, "**") else { break }
         runs.push(Run { from: open, to: open + 2, is_hidden: true })
         runs.push(Run { from: open + 2, to: end, is_hidden: false })
         runs.push(Run { from: end, to: end + 2, is_hidden: true })
         at = end + 2
     }
-    runs
 }
 
 /// Works out everything but the text.
@@ -92,7 +113,10 @@ pub fn Line.dress(mut l: Line, is_code: bool, view: View, width: f32, a: Advance
     l.kind = kind_of(l.text, is_code)
     l.look = look_of(l.kind, view)
     l.runs = if view == View.Visual { runs_of(l) } else { [] }
-    l.wrap(width, a)
+    l.cells = []
+    l.columns = []
+    l.pieces = l.pieces_of(0, l.text.len(), l.look.left, width - l.look.left, a)
+    l.rows = l.pieces.len()
 }
 
 pub fn Line.is_fence(l: Line) -> bool { l.kind is .Fence { .. } }
@@ -124,34 +148,47 @@ pub fn Line.width(l: Line, from: u64, to: u64, a: Advances) -> f32 {
     sum
 }
 
-pub fn Line.rows(l: Line) -> u64 { l.breaks.len() + 1 }
+pub fn Line.height(l: Line) -> f32 { l.look.row_h * l.rows.to_f32() + l.look.pad * 2.0 }
 
-pub fn Line.height(l: Line) -> f32 { l.look.row_h * l.rows().to_f32() }
+/// Whether piece `i` goes on in the next one because the text was wrapped there.
+pub fn Line.goes_on(l: Line, i: u64) -> bool { i + 1 < l.pieces.len() && l.pieces[i + 1].from == l.pieces[i].to }
 
-/// The bytes of row `row`.
-pub fn Line.row_bytes(l: Line, row: u64) -> (u64, u64) {
-    (if row == 0 { 0 } else { l.breaks[row - 1] }, if row < l.breaks.len() { l.breaks[row] } else { l.text.len() })
+/// The piece the caret is on when it stands before byte `at`.
+pub fn Line.piece_at(l: Line, at: u64) -> u64 {
+    let i: u64 = 0
+    while i + 1 < l.pieces.len() && l.pieces[i + 1].from <= at { i += 1 }
+    i
 }
 
+/// The bytes the caret can reach without leaving the line, or in a table the cell.
+pub fn Line.bounds(l: Line, at: u64) -> (u64, u64) {
+    if l.cells.is_empty() { return (l.shown_byte(0), l.text.len()) }
+    let cell = l.cells[0]
+    for c in l.cells { if c.from <= at { cell = c } }
+    (cell.from, cell.to)
+}
+
+/// The last byte the caret can stand before.
+pub fn Line.last_stop(l: Line) -> u64 { if l.cells.is_empty() { l.text.len() } else { l.cells[l.cells.len() - 1].to } }
+
 /// Breaks after the last space that fits, or inside a word wider than a row.
-pub fn Line.wrap(mut l: Line, width: f32, a: Advances) {
-    let room = width - l.look.left
-    let breaks: Vec<u64> = []
-    let start: u64 = 0
-    let word: u64 = 0
+pub fn Line.pieces_of(l: Line, from: u64, to: u64, x: f32, room: f32, a: Advances) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let start = from
+    let word = from
     let used: f32 = 0.0
     let since_word: f32 = 0.0
-    let at: u64 = 0
-    while at < l.text.len() {
+    let at = from
+    while at < to {
         let is_space = l.text.byte(at) == ' '
         let (w, len) = l.advance(at, a)
         if used + w > room && !is_space && at > start {
             if word > start {
-                breaks.push(word)
+                out.push(Piece { from: start, to: word, x, row: out.len() })
                 start = word
                 used = since_word
             } else {
-                breaks.push(at)
+                out.push(Piece { from: start, to: at, x, row: out.len() })
                 start = at
                 used = 0.0
                 word = at
@@ -165,17 +202,22 @@ pub fn Line.wrap(mut l: Line, width: f32, a: Advances) {
             since_word = 0.0
         }
     }
-    l.breaks = breaks
+    out.push(Piece { from: start, to, x, row: out.len() })
+    out
 }
 
-/// The byte of row `row` nearest to `x`.
+/// The byte nearest to `x` on row `row`; a cell with fewer rows gives its last.
 pub fn Line.byte_at(l: Line, row: u64, x: f32, a: Advances) -> u64 {
-    let (from, to) = l.row_bytes(row)
-    let left = l.look.left
-    let at = l.shown_byte(from)
+    let best: u64 = 0
+    for i in 0..l.pieces.len() {
+        if l.pieces[i].row <= row && (l.pieces[i].x == l.pieces[0].x || l.pieces[i].x - CELL_PAD <= x) { best = i }
+    }
+    let to = l.pieces[best].to
+    let left = l.pieces[best].x
+    let at = l.shown_byte(l.pieces[best].from)
     while at < to {
         let (w, len) = l.advance(at, a)
-        if left + w / 2.0 > x || (at + len == to && row + 1 < l.rows()) { return l.shown_byte(at) }
+        if left + w / 2.0 > x || (at + len == to && l.goes_on(best)) { return l.shown_byte(at) }
         left += w
         at += len
     }
