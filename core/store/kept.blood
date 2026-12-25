@@ -1,0 +1,51 @@
+/// A struct of a mini app that the program keeps: its settings, or anything small.
+namespace store
+
+/// A `T` under a name, such as `priv const SETTINGS: store.Kept<power.Settings> = store.Kept { name: "power.settings" }`.
+///
+/// Every field of `T` has a default, and its limits are in its type (`type Percent = u32 where self <= 100`).
+/// So there always is a value: what was never set, or no longer fits a newer version of the program, reads
+/// as its default, and the other fields keep theirs. Changes are news under the same name.
+pub struct Kept<T> { pub name: str }
+
+pub fn Kept.topic<T>(kept: Kept<T>) -> action.Topic<T> { action.Topic { name: kept.name.clone() } }
+
+/// What cannot be read now (a file held by another program) reads as the defaults too, and is not lost.
+pub fn Kept.get<T: std.Json + std.Default>(kept: Kept<T>) -> T needs { Store } {
+    match Store.load(kept.name) ?? .None { .Some(entry) => read<T>(entry.text), .None => std.Default.default<T>() }
+}
+
+/// Puts `value` in the place of the whole.
+pub fn Kept.set<T: std.Json + std.Default>(kept: Kept<T>, value: T) needs { Store, action.Host } fails { action.Error } {
+    let _ = kept.merge(fields_of(std.json.encode(value)))?
+}
+
+/// Changes the fields that `patch` names and answers the whole. Nothing changes when one of them is
+/// unknown or outside its limits, or when saving fails: the old value stays in force, and there is no news.
+pub fn Kept.change<T: std.Json + std.Default>(kept: Kept<T>, patch: action.Patch<T>) -> T needs { Store, action.Host } fails { action.Error } {
+    let _ = action.read_json<T>(patch.fields, "the change")?
+    kept.merge(fields_of(patch.fields))?
+}
+
+/// The whole body of an action that sends the value to its caller, now and whenever it changes.
+pub fn Kept.watch<T: std.Json + std.Default>(kept: Kept<T>, out: action.Stream<T>) needs { Store, action.Host, std.tasks.Tasks } {
+    out.follow(kept.topic()) { kept.get() }
+}
+
+/// Lays `changes` over what is stored. Fields that this version does not know stay in the store, for
+/// the version that wrote them.
+pub fn Kept.merge<T: std.Json + std.Default>(kept: Kept<T>, changes: Vec<Field>) -> T needs { Store, action.Host } fails { action.Error } {
+    loop {
+        let (fields, seen): (Vec<Field>, u64) = match Store.load(kept.name)? {
+            .Some(entry) => (fields_of(entry.text), entry.version),
+            .None => ([], 0),
+        }
+        for change in changes { put(mut fields, change) }
+        let text = text_of(fields)
+        if Store.save(kept.name, text, seen)? {
+            let value = read<T>(text)
+            kept.topic().publish(value)
+            return value
+        }
+    }
+}

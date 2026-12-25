@@ -1,0 +1,80 @@
+/// What a running action can tell whoever asked for it.
+namespace action
+
+/// What goes back for one call. `call` is the number the caller gave it.
+@derive(Eq, Show)
+pub enum Message {
+    /// One of many, from an action that streams. `item` is JSON.
+    Item { call: u64, item: str },
+    /// The end, with the output as JSON.
+    Done { call: u64, output: str },
+    Failed { call: u64, error: Error },
+}
+
+/// The way back to the caller of one call. Whoever runs the action makes it and closes it.
+pub linear struct Line {
+    priv call: u64,
+    priv out: std.sync.Sink<Message>,
+    priv stop: std.tasks.CancelSource,
+}
+
+/// Cancelling `stop` ends the call as soon as the action looks.
+pub fn Line.new(call: u64, move out: std.sync.Sink<Message>, move stop: std.tasks.CancelSource) -> Line {
+    Line { call, out, stop }
+}
+
+pub fn Line.close(move line: Line) {
+    let Line { out, stop, .. } = move line
+    std.sync.Sink.release(move out)
+    std.tasks.CancelSource.close(move stop)
+}
+
+pub fn Line.call(line: Line) -> u64 { line.call }
+
+/// Another handle to the same way back, for who keeps it longer than the call borrows it.
+pub fn Line.share(line: Line) -> Line {
+    Line { call: line.call, out: line.out.share(), stop: line.stop.share() }
+}
+
+/// Sends one item, which is JSON, only when there is room.
+pub fn Line.offer(line: Line, item: str) -> bool {
+    line.out.try_send(.Item { call: line.call, item: item.clone() }).is_ok()
+}
+
+/// Ends the call as soon as the action looks.
+pub fn Line.stop(line: Line) { line.stop.cancel() }
+
+pub fn Line.is_stopped(line: Line) -> bool { line.stop.is_cancelled() }
+
+/// The items of an action that streams.
+@derive(Copy)
+pub struct Stream<T> { priv line: view Line }
+
+pub fn Stream.of<T>(line: view Line) -> Stream<T> { Stream { line } }
+
+/// Sends one item, and waits while the caller cannot keep up. False once nobody wants more: return then.
+pub fn Stream.send<T: std.Json>(out: Stream<T>, item: T) -> bool {
+    if out.line.stop.is_cancelled() { return false }
+    out.line.out.send(.Item { call: out.line.call, item: std.json.encode(item) }).is_ok()
+}
+
+/// Rests for `time`. False as soon as nobody wants more, so a sampler is
+/// `while out.wait(std.time.seconds(1)) { .. }` and costs nothing once its caller is gone.
+pub fn Stream.wait<T>(out: Stream<T>, time: std.time.Duration) -> bool needs { std.tasks.Tasks } {
+    rest(out.line.stop, time)
+}
+
+/// Tells work in the background when to end.
+@derive(Copy)
+pub struct Stop { priv source: view std.tasks.CancelSource }
+
+/// Rests for `time`. False as soon as the work is to end: return then.
+pub fn Stop.wait(stop: Stop, time: std.time.Duration) -> bool needs { std.tasks.Tasks } {
+    rest(stop.source, time)
+}
+
+pub fn Stop.of(source: view std.tasks.CancelSource) -> Stop { Stop { source } }
+
+priv fn rest(stop: std.tasks.CancelSource, time: std.time.Duration) -> bool needs { std.tasks.Tasks } {
+    !stop.token().wait_timeout(if time.ns > 0 { time.ns.to_u64() } else { 0 })
+}

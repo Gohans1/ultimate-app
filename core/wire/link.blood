@@ -1,0 +1,149 @@
+/// The client's end: which calls wait for an answer, and what becomes of them when the connection goes.
+/// It holds no socket and no clock, so every client is the same and tests need neither.
+namespace wire
+
+/// A call that is not over.
+priv struct Waiting {
+    priv id: u64,
+    priv action: str,
+    priv input: str,
+    priv is_read: bool,
+    priv streams: bool,
+    priv cancelled: bool = false,
+}
+
+pub struct Link {
+    priv last: u64 = 0,
+    priv waiting: Vec<Waiting> = [],
+    priv is_open: bool = false,
+    /// Connections in a row that did not get as far as `hello`.
+    priv failures: u32 = 0,
+    /// Of the program at the other end, once it said hello.
+    pub contract: str = "",
+}
+
+/// What a client is told. `id` is the number that [[Link.call]] gave.
+@derive(Eq, Show)
+pub enum Event {
+    /// The program answers. `changed`: its actions are not the ones this link knew before.
+    Open { version: str, contract: str, changed: bool },
+    Item { id: u64, item: str },
+    Done { id: u64, output: str },
+    Failed { id: u64, error: action.Error },
+}
+
+/// What to send now, and the number that the answers will carry. While there is no connection a call that
+/// only looks waits for the next one, and any other fails at once: nobody wants a click from a minute
+/// ago to turn the computer off.
+pub fn Link.call<T>(mut link: Link, request: action.Request<T>, confirm: str = "") -> (u64, Vec<str>) fails { action.Error } {
+    let is_read = request.danger is .Read
+    if !link.is_open && !is_read {
+        fail action.Error {
+            reason: .Unavailable,
+            message: "there is no connection to the program",
+            next: "try again once it is back",
+            code: "wire.closed",
+        }
+    }
+    link.last += 1
+    let id = link.last
+    link.waiting.push(Waiting { id, action: request.action.clone(), input: request.input.clone(), is_read, streams: request.streams })
+    let ask = Ask.Call { id, action: request.action.clone(), input: request.input.clone(), confirm: confirm.clone() }
+    (id, if link.is_open { [std.json.encode(ask)] } else { [] })
+}
+
+/// Stops a call. Its end still comes as an event.
+pub fn Link.cancel(mut link: Link, id: u64) -> Vec<str> {
+    let at = link.place(id) ?? return []
+    link.waiting[at].cancelled = true
+    if link.is_open { [std.json.encode(Ask.Cancel { id })] } else { [] }
+}
+
+/// Takes one message in. Answers what happened, and what to send because of it.
+pub fn Link.receive(mut link: Link, text: str) -> (Vec<Event>, Vec<str>) {
+    let tell = try { std.json.decode<Tell>(text)? } catch { std.json.Bad { .. } => return ([], []) }
+    match tell {
+        .Hello { version, contract } => {
+            let changed = link.contract != "" && link.contract != contract
+            link.contract = contract.clone()
+            link.is_open = true
+            link.failures = 0
+            let asks: Vec<str> = []
+            let events: Vec<Event> = [.Open { version, contract, changed }]
+            let kept: Vec<Waiting> = []
+            for w in std.mem.take(mut link.waiting) {
+                if w.cancelled { events.push(.Failed { id: w.id, error: stopped() }) } else {
+                    asks.push(std.json.encode(Ask.Call { id: w.id, action: w.action.clone(), input: w.input.clone() }))
+                    kept.push(w.clone())
+                }
+            }
+            link.waiting = kept
+            (events, asks)
+        }
+        .Item { id, item } => (if link.place(id) is .Some(_) { [.Item { id, item }] } else { [] }, []),
+        .Done { id, output } => (if link.end(id) { [.Done { id, output }] } else { [] }, []),
+        .Failed { id, error } => {
+            // A stream that the program cut off because this client was slow starts again from the present.
+            if error.code == BEHIND && link.place(id) is .Some(at) && !link.waiting[at].cancelled {
+                let w = link.waiting[at].clone()
+                return ([], [std.json.encode(Ask.Call { id, action: w.action, input: w.input })])
+            }
+            (if link.end(id) { [.Failed { id, error }] } else { [] }, [])
+        }
+    }
+}
+
+/// The connection is gone, or never came. Calls that only look wait for the next one. The others end
+/// here, because sending them twice could do them twice.
+pub fn Link.closed(mut link: Link) -> Vec<Event> {
+    link.is_open = false
+    link.failures = link.failures.saturating_add(1)
+    let events: Vec<Event> = []
+    let kept: Vec<Waiting> = []
+    for w in std.mem.take(mut link.waiting) {
+        if w.is_read && !w.cancelled { kept.push(w.clone()) } else {
+            events.push(.Failed { id: w.id, error: if w.cancelled { stopped() } else { unknown_end() } })
+        }
+    }
+    link.waiting = kept
+    events
+}
+
+/// How long to wait before the next try to connect: at once, then longer and longer, at most 10 s.
+pub fn Link.delay(link: Link) -> std.time.Duration {
+    match link.failures {
+        0 | 1 => std.time.millis(100),
+        2 => std.time.millis(500),
+        3 => std.time.seconds(2),
+        _ => std.time.seconds(10),
+    }
+}
+
+pub fn Link.is_open(link: Link) -> bool { link.is_open }
+
+/// The code of the error that ends a stream whose caller did not keep up.
+pub const BEHIND: str = "wire.behind"
+
+priv fn stopped() -> action.Error { action.Error { reason: .Cancelled, message: "stopped" } }
+
+priv fn unknown_end() -> action.Error {
+    action.Error {
+        reason: .Unavailable,
+        message: "the connection went away before the answer came, so this may have been done or not",
+        next: "look at the present state before you try again",
+        code: "wire.lost",
+    }
+}
+
+priv fn Link.place(link: Link, id: u64) -> Option<u64> {
+    for i in 0..link.waiting.len() { if link.waiting[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Whether the call was still waited for.
+priv fn Link.end(mut link: Link, id: u64) -> bool {
+    match link.place(id) {
+        .Some(at) => { let _ = link.waiting.try_remove(at); true }
+        .None => false,
+    }
+}
