@@ -19,6 +19,8 @@ A text is `[u16]`, as in `core/js`, with `\n` as its only line end.
   changes and own edits into the reviewed copy. `reading.blood`: what counts as read.
 - `compare.blood`, `words.blood`: comparing by line and by word.
 - `headings.blood`, `contents.blood`, `search.blood`, `lines.blood`, `position.blood`, `selection.blood`: places in a note.
+- `words_search.blood`: finding words inside many notes; `Wanted.find_in` takes one note's text at a time, so a caller can
+  show results as they come and stop between two notes.
 - `path.blood`, `trail.blood`, `layout.blood`, `swipe.blood`: addresses, open columns and moving between them.
 - `folder.blood`, `pins.blood`, `seen.blood`: lists, and the copies a device keeps.
 - `timing.blood`: how long clients wait for what.

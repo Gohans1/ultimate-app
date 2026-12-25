@@ -1,0 +1,149 @@
+/// Finds words inside notes, one note at a time. Letter case and accents do not matter, and `đ` is `d`.
+namespace notes.rules
+
+/// What somebody looks for, ready to be tried on many notes.
+pub struct Wanted { priv words: Vec<Vec<u16>> }
+
+/// One line of a note with something in it.
+@derive(Eq)
+pub struct FoundLine {
+    pub line: u64
+    /// Higher is better, also between notes.
+    pub rank: u64
+    /// The piece of the text to show: the whole line, or what is around its best place if that is long.
+    pub from: u64
+    pub to: u64
+    /// All words found between `from` and `to`, by their places in the text. They can overlap.
+    pub matches: Vec<Match>
+}
+
+priv const MAX_WANTED: u64 = 16
+/// Words this close count as together.
+priv const NEAR: u64 = 120
+/// A longer line shows only a piece around its best place.
+priv const MAX_SHOWN: u64 = 160
+/// How much of that stands before the best place.
+priv const SHOWN_BEFORE: u64 = 40
+
+/// What a line gains for each different word close together, for being a heading, and for a whole word.
+priv const NEAR_RANK: u64 = 4
+priv const HEADING_RANK: u64 = 6
+priv const WHOLE_RANK: u64 = 3
+
+pub fn Wanted.new(query: [u16]) -> Wanted {
+    let words: Vec<Vec<u16>> = []
+    let from: u64 = 0
+    for at in 0..query.len() + 1 {
+        if at < query.len() && !js.is_space(query[at]) { continue }
+        let word = fold(query[from..at])
+        if !word.is_empty() && words.len() < MAX_WANTED && !words.contains(word) { words.push(word) }
+        from = at + 1
+    }
+    Wanted { words }
+}
+
+pub fn Wanted.is_empty(wanted: Wanted) -> bool { wanted.words.is_empty() }
+
+@derive(Copy)
+priv struct FoundWord { place: Match, word: u64, is_whole: bool }
+
+/// The best lines of a note, at most `most`, best first. Empty unless every word is somewhere in the note.
+/// Better are lines with more different words close together, in a heading, and with whole words.
+pub fn Wanted.find_in(wanted: Wanted, text: [u16], most: u64) -> Vec<FoundLine> {
+    if wanted.words.is_empty() { return [] }
+    let found: Vec<FoundWord> = []
+    let folded = Folded.new(text)
+    for i in 0..wanted.words.len() {
+        let places = folded.find_folded(wanted.words[i])
+        if places.is_empty() { return [] }
+        for place in places { found.push(FoundWord { place, word: i, is_whole: is_whole_word(text, place) }) }
+    }
+    found.sort_by({ a, b => a.place.start < b.place.start })
+    let lines = Lines.new(text)
+    let all = words_by_line(text, lines, found, words_near(found, wanted.words.len()))
+    all.sort_by({ a, b => a.rank > b.rank || (a.rank == b.rank && a.line < b.line) })
+    let best = Vec.with_capacity<FoundLine>(std.num.min(most, all.len()))
+    for i in 0..std.num.min(most, all.len()) { best.push(found_line(text, lines, found, all[i])) }
+    best
+}
+
+priv fn is_whole_word(text: [u16], place: Match) -> bool {
+    (place.start == 0 || !is_word_unit(text[place.start - 1])) && (place.end == text.len() || !is_word_unit(text[place.end]))
+}
+
+/// Letters, digits and marks; no spaces and no signs of Latin or Chinese texts.
+priv fn is_word_unit(unit: u16) -> bool {
+    if unit < 0x80 { return (unit >= '0' && unit <= '9') || (unit >= 'a' && unit <= 'z') || (unit >= 'A' && unit <= 'Z') }
+    !js.is_space(unit) && unit > 0xBF && !(unit >= 0x2000 && unit <= 0x206F) && !(unit >= 0x3000 && unit <= 0x303F)
+}
+
+/// For each found word how many different ones start within `NEAR` from it.
+priv fn words_near(found: Vec<FoundWord>, count: u64) -> Vec<u64> {
+    let times = Vec.filled<u64>(count, 0)
+    let different: u64 = 0
+    let near: Vec<u64> = []
+    let next: u64 = 0
+    for i in 0..found.len() {
+        while next < found.len() && found[next].place.start < found[i].place.start + NEAR {
+            if times[found[next].word] == 0 { different += 1 }
+            times[found[next].word] += 1
+            next += 1
+        }
+        near.push(different)
+        times[found[i].word] -= 1
+        if times[found[i].word] == 0 { different -= 1 }
+    }
+    near
+}
+
+/// The found words `first..last` that stand in one line, and the best of them.
+@derive(Copy)
+priv struct LineWords { line: u64, rank: u64, first: u64, last: u64, best: u64 }
+
+priv fn words_by_line(text: [u16], lines: Lines, found: Vec<FoundWord>, near: Vec<u64>) -> Vec<LineWords> {
+    let headings = parse_headings(text)
+    let all: Vec<LineWords> = []
+    let first: u64 = 0
+    while first < found.len() {
+        let start = found[first].place.start
+        let line = lines.place_of(start).line
+        let end = lines.end_of(line)
+        let is_heading = if heading_at(headings, start) is .Some(at) { headings[at].line == line } else { false }
+        let words = LineWords { line, rank: 0, first, last: first, best: first }
+        while words.last < found.len() && found[words.last].place.start < end {
+            let rank = near[words.last] * NEAR_RANK + if found[words.last].is_whole { WHOLE_RANK } else { 0 }
+                + if is_heading { HEADING_RANK } else { 0 }
+            if rank > words.rank {
+                words.rank = rank
+                words.best = words.last
+            }
+            words.last += 1
+        }
+        first = words.last
+        all.push(words)
+    }
+    all
+}
+
+priv fn found_line(text: [u16], lines: Lines, found: Vec<FoundWord>, words: LineWords) -> FoundLine {
+    let from = lines.start_of(words.line)
+    let to = lines.end_of(words.line)
+    if to - from > MAX_SHOWN {
+        let best = found[words.best].place
+        from = std.num.max(from, word_start(text, best.start.saturating_sub(SHOWN_BEFORE), best.start))
+        to = std.num.min(to, std.num.max(best.end, word_start(text, from + MAX_SHOWN, to)))
+    }
+    let matches: Vec<Match> = []
+    for i in words.first..words.last {
+        let place = found[i].place
+        if place.start >= from && place.end <= to { matches.push(place) }
+    }
+    FoundLine { line: words.line, rank: words.rank, from, to, matches }
+}
+
+/// The first start of a word from `at` on, so that no word is cut; `at` itself if there is none in the next few units.
+priv fn word_start(text: [u16], at: u64, limit: u64) -> u64 {
+    if at == 0 { return 0 }
+    for i in at..std.num.min(at + SHOWN_BEFORE / 2, limit) { if js.is_space(text[i - 1]) { return i } }
+    if at < text.len() && text[at] >= 0xDC00 && text[at] <= 0xDFFF { at + 1 } else { at }
+}
