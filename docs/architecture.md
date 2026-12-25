@@ -91,7 +91,14 @@ pub shareable service egg.Actions {
   fn restore(left: Egg) fails { action.Error }
   ```
 
-  `off` ends and drops everything, and answers with one struct that says what it was. The program keeps that in memory while "Undo" is offered, writes it nowhere, and gives it to `restore` when the person takes the switching off back. Time has passed by then, so `restore` checks everything anew: an egg that got ready meanwhile does not cook again, the person is told. Switching on later, without Undo, calls neither. The order: calls in progress end, `off`, then the program ends the background work, takes away the statuses and alarms of the mini app, and does nothing for its `Host.start` any more. And back: `restore`, then calls come in and all background work starts.
+  `off` ends what **runs or is planned**, and answers with one struct that says what that was. What the person **made** stays on the disk, untouched: `off` never deletes from `store.Store`. An example with both, reminders:
+
+  - Stored: the list of reminders. Off and on again without Undo, and all of them are still there. That is what everybody expects of a switch.
+  - Running: a reminder that was put off for five minutes, held in memory. `off` answers with it and drops it, `restore` brings back only this.
+
+  The egg has only the second kind: the egg that cooks. Its settings stay. A mini app where nothing runs outside its calls and background work writes neither operation, however much it stores.
+
+  The program keeps that in memory while "Undo" is offered, writes it nowhere, and gives it to `restore` when the person takes the switching off back. Time has passed by then, so `restore` checks everything anew: an egg that got ready meanwhile does not cook again, the person is told. Switching on later, without Undo, calls neither. The order: calls in progress end, `off`, then the program ends the background work, takes away the statuses and alarms of the mini app, and does nothing for its `Host.start` any more. And back: `restore`, then calls come in and all background work starts.
 
 `@derive(action.Api)` writes for the program, under `egg.Actions.ByName`, the list (`.app`) and the way in by name (`.run`, `.work`, `.off`, `.restore`, and `.check`, which only tries the input). For clients it writes one function per action that makes a typed call: `egg.Actions.Api.boil(Boil { minutes: 5 })`.
 
@@ -111,7 +118,7 @@ pub layer Live: egg.Actions needs { action.Host, std.sys.Clock, std.tasks.Tasks 
 
 Several calls run at the same time, each on its own task: guard what they share with a `Mutex`.
 
-**News comes in the order of the changes.** Publish, show a status, start and stop work while you still hold the lock under which the change was made: one lock over change and news. None of these waits. After the lock, another change could overtake yours, and everybody would go on seeing the older one. `Kept` does this by itself. Nothing slow belongs under a lock: no files, no network, no Windows.
+**News comes in the order of the changes.** Publish, show a status, start and stop work while you still hold the lock under which the change was made: one lock over change and news. None of these waits. After the lock, another change could overtake yours, and everybody would go on seeing the older one. `Kept` does this by itself. Nothing slow belongs under a lock: no network, no Windows, no files. One exception: when a topic of your own tells of a change in a `Kept`, hold one lock over `edit` and `publish`, although `edit` writes to the disk. Often the topic of the `Kept` itself is enough, and then you need no lock.
 
 What an engine asks of the program (`action.Host`, `store.Store`, `std.Log`):
 
@@ -128,12 +135,12 @@ What an engine asks of the program (`action.Host`, `store.Store`, `std.Log`):
   fn set(input: action.Patch<egg.Settings>) -> egg.Settings fails { action.Error } { SETTINGS.change(input)? }
   ```
 
-  The engine itself looks with `SETTINGS.get()` and changes with `SETTINGS.edit { mut s => s.volume = 10 }`, which reads, changes and saves as one step and fails when it cannot. Never save what came from `get`.
+  The engine itself looks with `SETTINGS.get()` and changes with `SETTINGS.edit({ mut s => s.volume = egg.Percent(10) })?`, which reads, changes and saves as one step and fails when it cannot. Never save what came from `get`.
 
   Every change is written to the disk before it counts, about 13 ms. What changes many times a second does not belong in `Kept`: keep it in memory, and save it once it rests.
 
   `egg.Settings` also derives `Default`, and every field has one. A patch names only the fields to change, and is checked against the settings before the action runs. A stored field that no longer fits reads as its default, the others stay, and fields written by a newer version are kept for it.
-- **Lists.** A short list that is always shown whole (reminders, permissions, paired phones) is a `Kept` as well: a struct with one field, `pub devices: Vec<Device> = []`, changed with `edit { mut l => l.devices.push(d.clone()) }`. Give every entry an id of its own, since places in a list move. Many or large things (notes) are one piece each in `store.Store`, as `notes.n.17`, found with `Store.names("notes.n.")`: then a change writes only one of them.
+- **Lists.** A short list that is always shown whole (reminders, permissions, paired phones) is a `Kept` as well: a struct with one field, `pub devices: Vec<Device> = []`, changed with `edit({ mut l => l.devices.push(d.clone()) })?`. Give every entry an id of its own, since places in a list move. Many or large things (notes) are one piece each in `store.Store`, as `notes.n.17`, found with `Store.names("notes.n.")`: then a change writes only one of them.
 - **Other data.** `store.Store` keeps JSON under a name. A save says which `version` it saw, and is refused when the text is another by now. The version is made from the text itself, so this also holds after a restart and for a file that was edited by hand.
 - **Log.** Blood's own `std.Log`, with the mini app as target: `std.Log.log(.Warn, "egg", "the pot is dry", [.Int("minutes", 7)])`. All engines share one log. Never log what is private: titles, addresses, contents.
 
