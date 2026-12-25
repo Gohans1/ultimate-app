@@ -1,0 +1,96 @@
+/// The side of the program: starts itself once more for each tool, so that a fault in a tool ends only that.
+namespace win.overlay
+
+/// The first argument with which the program becomes a tool. The second is the name of the tool.
+pub const ROLE: str = "overlay"
+
+/// The screen as the place for one tool at a time.
+pub shareable service Stage {
+    /// Shows a tool until it ends, and gives `hear` each line that it says. `start` is the first line it reads.
+    /// If it is there already, this call ends it instead and the answer is false; another tool ends first.
+    fn show(tool: str, start: str, hear: |str| -> ()) -> bool fails { std.sys.IoError };
+    /// Ends this tool if it is there.
+    fn end(tool: str);
+}
+
+/// Which tool is there. Each call of `show` has its own number, so that it knows whether it still goes on.
+priv struct Shown { tool: str = "", number: u64 = 0 }
+
+/// How long a tool may still be seen after it was ended.
+priv const LOOK_NS: u64 = 100_000_000
+
+priv fn is_shown(shown: std.sync.Mutex<Shown>, number: u64) -> bool { shown.with { mut s => s.tool != "" && s.number == number } }
+
+priv fn forget(shown: std.sync.Mutex<Shown>, number: u64) {
+    shown.with { mut s => if s.number == number { s.tool = "" } }
+}
+
+/// `role` is the first argument of this program. A program that does not know [[win.overlay.ROLE]] would
+/// otherwise start itself without end.
+pub layer Stage.Live(role: Option<str>): Stage needs { std.sys.Process, StageApi } {
+    let shown: std.sync.Mutex<Shown> = std.sync.Mutex.new(Shown {})
+    /// Held while a tool is there, so that the next one waits until the last is gone.
+    let place: std.sync.Mutex<()> = std.sync.Mutex.new(())
+
+    fn show(tool: str, start: str, hear: |str| -> ()) -> bool fails { std.sys.IoError } {
+        if role == .Some(ROLE) { fail std.sys.io(.Unsupported, "a tool on the screen cannot start another") }
+        let mine = shown.with { mut s =>
+            s.number += 1
+            let is_there = s.tool == tool
+            s.tool = if is_there { "" } else { tool.clone() }
+            if is_there { .None } else { .Some(s.number) }
+        }
+        let number = mine ?? return false
+        defer forget(shown, number)
+        place.with { mut _ => if is_shown(shown, number) { run_tool(tool, start, shown, number, hear)? } }
+        true
+    }
+    fn end(tool: str) { shown.with { mut s => if s.tool == tool { s.tool = "" } } }
+}
+
+priv shareable extern service StageApi {
+    fn allow_front(process: u32) -> i32 = "AllowSetForegroundWindow";
+}
+
+/// What the program provides on the real Windows, beside [[win.overlay.Stage.Live]] with its argument.
+pub bundle StageParts = { StageApi }
+
+priv fn run_tool(tool: str, start: str, shown: std.sync.Mutex<Shown>, number: u64, hear: |str| -> ()) needs { std.sys.Process, StageApi } fails { std.sys.IoError } {
+    let command = std.sys.argv_command([std.sys.Process.self_path()?, ROLE, tool])
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: false })?
+    defer child.abort()
+    // Windows lets a program take the keyboard only when the one in front allows it. The tool opens its
+    // window after it has read the first line, so this comes in time.
+    let _ = StageApi.allow_front(child.pid())
+    child.write_all(std.bytes.of_str("$start\n"))?
+    let told = std.bytes.Bytes.new()
+    while is_shown(shown, number) {
+        let more = child.read_stdout_within(mut told, LOOK_NS) catch {
+            e => if e.kind is .TimedOut { continue } else { fail e }
+        }
+        if more == 0 { return }
+        while told.view_of().index_of(10u8) is .Some(end) {
+            hear(std.text.from_utf8_lossy(told.view_of()[..end]).trim())
+            told.drain_front(end + 1)
+        }
+    }
+}
+
+/// Reads back what a [[win.overlay.Stage.Test]] was asked for.
+pub shareable service Stage.TestControl {
+    /// Each tool that was shown with the first line it got, such as `color {"language":"en"}`.
+    fn started() -> Vec<str>;
+}
+
+/// Shows nothing: every tool says `lines` and ends.
+pub layer Stage.Test(lines: Vec<str>): Stage, Stage.TestControl {
+    let shows: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+
+    fn show(tool: str, start: str, hear: |str| -> ()) -> bool fails { std.sys.IoError } {
+        shows.with { mut s => s.push("$tool $start") }
+        for line in lines { hear(line) }
+        true
+    }
+    fn end(tool: str) {}
+    fn started() -> Vec<str> { shows.with { mut s => s.clone() } }
+}

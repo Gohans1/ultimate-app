@@ -1,0 +1,211 @@
+/// The window itself. Mouse, keys and time come out of its queue in `next_event`; the few messages that
+/// Windows sends past the queue are turned into `STOP`.
+namespace win.overlay
+
+@c_fn("win_overlay_message")
+priv fn overlay_message(window: u64, message: u32, w: u64, l: u64) -> u64 needs { WindowApi } {
+    let has_to_go = match message {
+        0x10 | 0x7E => true, // WM_CLOSE, WM_DISPLAYCHANGE
+        0x16 => w != 0, // WM_ENDSESSION
+        0x218 => w == 4, // WM_POWERBROADCAST, PBT_APMSUSPEND
+        0x2B1 => w == 2 || w == 4 || w == 7, // WM_WTSSESSION_CHANGE: another user, gone from afar, locked
+        _ => false,
+    }
+    if has_to_go { let _ = WindowApi.post(window, STOP, 0, 0) }
+    if message == 0x10 { 0 } else { WindowApi.default(window, message, w, l) }
+}
+
+priv const ESC: u32 = 0x1B
+
+@derive(Copy)
+priv struct Opened {
+    window: u64,
+    /// The window that had the keyboard before.
+    before: u64,
+    canvas: Canvas,
+    /// 2 with see-through pixels, 4 without.
+    how: u32,
+    watch: Watch,
+    /// Room for a `MSG`.
+    message: u64,
+}
+
+priv fn open_window(below: Below) -> Opened needs { Inside } fails { win.sys.OsError } {
+    let _ = WindowApi.dpi_awareness(0xFFFFFFFFFFFFFFFC) // per monitor, version 2: real pixels
+    // SM_XVIRTUALSCREEN and the three after it: all screens together.
+    let area = Area.sized(WindowApi.metric(76), WindowApi.metric(77), WindowApi.metric(78), WindowApi.metric(79))
+    let canvas = new_canvas(area)?
+    errdefer drop_canvas(canvas)
+    if below is .Frozen { freeze(canvas)? }
+    let message = win.sys.check_handle(win.sys.Kernel.alloc(0x40, 48))?
+    errdefer win.sys.Kernel.free(message)
+    let before = WindowApi.front()
+    let watch = start_watch()?
+    errdefer end_watch(watch)
+    let window = make_window(area)?
+    errdefer WindowApi.destroy(window)
+    win.sys.store_u64(watch.state + WINDOW, window)
+    // Another program may hold Esc for itself. It still comes as a key while the window has the keyboard.
+    let _ = WindowApi.register_hotkey(window, 1, 0x4000, ESC) // MOD_NOREPEAT
+    let _ = WindowApi.hear_session(window, 0)
+    let _ = win.sys.check_handle(WindowApi.set_timer(window, 1, 500, 0))?
+    let opened = Opened { window, before, canvas, how: if below is .Frozen { 4 } else { 2 }, watch, message }
+    update(opened, area)?
+    let _ = WindowApi.set_shown(window, 5) // SW_SHOW
+    let _ = WindowApi.to_front(window)
+    opened
+}
+
+priv fn freeze(canvas: Canvas) needs { DrawApi, win.sys.Kernel } fails { win.sys.OsError } {
+    let screen = win.sys.check_handle(DrawApi.screen_context(0))?
+    defer DrawApi.release_screen(0, screen)
+    let a = canvas.area
+    win.sys.check(DrawApi.blit(canvas.context, 0, 0, a.width(), a.height(), screen, a.left, a.top, 0x40CC0020))? // SRCCOPY, CAPTUREBLT
+    let _ = DrawApi.flush()
+}
+
+priv fn make_window(area: Area) -> u64 needs { WindowApi, win.sys.Kernel } fails { win.sys.OsError } {
+    let module = WindowApi.module(0)
+    let name = win.sys.Block.new(64)
+    defer win.sys.Block.free(move name)
+    win.sys.store_text(name.address, "UltimateOverlay")
+    let cursor = WindowApi.cursor(0, 32515) // IDC_CROSS
+    let class = WindowApi.register(WindowClass { message: WindowApi.message(), module, cursor, name: name.address })
+    if class == 0 { fail win.sys.OsError.of(win.sys.Kernel.last_error()) }
+    // WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST; WS_POPUP
+    win.sys.check_handle(WindowApi.create(0x80088, name.address, 0, 0x80000000, area.left, area.top, area.width(), area.height(), 0, 0, module, 0))?
+}
+
+/// Brings `area` of the canvas onto the screen.
+priv fn update(o: Opened, area: Area) needs { Inside } fails { win.sys.OsError } {
+    let all = o.canvas.area
+    let part = area.shared(all)
+    if part.is_empty() { return }
+    let block = win.sys.Block.new(120) // UPDATELAYEREDWINDOWINFO, 80 bytes, and what it points to
+    defer win.sys.Block.free(move block)
+    let info = block.address
+    let (size, zero, blend, dirty) = (info + 80, info + 88, info + 96, info + 104)
+    win.sys.store_u32(info, 80)
+    win.sys.store_u64(info + 24, size)
+    win.sys.store_u64(info + 32, o.canvas.context)
+    win.sys.store_u64(info + 40, zero)
+    win.sys.store_u64(info + 56, blend)
+    win.sys.store_u32(info + 64, o.how)
+    win.sys.store_u64(info + 72, dirty)
+    store_i32(size, all.width())
+    store_i32(size + 4, all.height())
+    win.sys.store_u32(blend, 0x01FF0000) // AC_SRC_ALPHA, and opaque as a whole
+    store_i32(dirty, part.left - all.left)
+    store_i32(dirty + 4, part.top - all.top)
+    store_i32(dirty + 8, part.right - all.left)
+    store_i32(dirty + 12, part.bottom - all.top)
+    win.sys.check(WindowApi.update(o.window, info))?
+}
+
+priv fn next_event(o: Opened) -> Event needs { Inside } {
+    loop {
+        o.watch.beat()
+        if WindowApi.get(o.message, 0, 0, 0) <= 0 { return .Stopped }
+        o.watch.beat()
+        let w = win.sys.load_u64(o.message + 16)
+        let l = win.sys.load_u64(o.message + 24)
+        let (x, y) = (half(l) + o.canvas.area.left, half(l >> 16) + o.canvas.area.top)
+        match win.sys.load_u32(o.message + 8) {
+            0x200 => return .Moved { x, y }, // WM_MOUSEMOVE
+            0x201 => return .Pressed { x, y, shift: w & 4 != 0 }, // WM_LBUTTONDOWN, MK_SHIFT
+            0x202 => return .Released { x, y }, // WM_LBUTTONUP
+            0x100 | 0x104 => return .Key { key: (w & 0xFFFF).to_u32(), shift: is_down(0x10), control: is_down(0x11) }, // WM_KEYDOWN, WM_SYSKEYDOWN
+            0x312 => return .Key { key: ESC, shift: false, control: false }, // WM_HOTKEY
+            0x113 => return .Tick, // WM_TIMER
+            STOP => return .Stopped,
+            _ => { let _ = WindowApi.dispatch(o.message) },
+        }
+    }
+}
+
+/// Half of a message's place. It is negative while the mouse is held beyond the left or upper edge.
+priv fn half(word: u64) -> i32 {
+    let value = (word & 0xFFFF).to_i32()
+    if value >= 32768 { value - 65536 } else { value }
+}
+
+priv fn is_down(key: i32) -> bool needs { WindowApi } { WindowApi.key_state(key) < 0 }
+
+priv fn screen_at(x: i32, y: i32) -> Screen needs { WindowApi } {
+    let place = bits_of(x).to_u64() | bits_of(y).to_u64() << 32
+    let monitor = WindowApi.monitor(place, 2) // MONITOR_DEFAULTTONEAREST
+    let info: Vec<i32> = [40, 0, 0, 0, 0, 0, 0, 0, 0, 0] // MONITORINFO
+    let (across, down) = ([96u32], [96u32])
+    let _ = WindowApi.monitor_info(monitor, mut info)
+    let _ = WindowApi.monitor_dpi(monitor, 0, mut across, mut down)
+    Screen { area: Area { left: info[1], top: info[2], right: info[3], bottom: info[4] }, dpi: across[0].to_i32() }
+}
+
+priv fn copy_text(window: u64, text: str) needs { ClipboardApi, win.sys.Kernel } fails { win.sys.OsError } {
+    let tries = 0
+    // Another program may be reading the clipboard at this moment.
+    while ClipboardApi.open(window) == 0 {
+        tries += 1
+        if tries == 20 { fail win.sys.OsError.of(win.sys.Kernel.last_error()) }
+        ClipboardApi.sleep(10)
+    }
+    defer ClipboardApi.close()
+    win.sys.check(ClipboardApi.empty())?
+    let memory = win.sys.check_handle(ClipboardApi.alloc(2, win.sys.wide(text).len() * 2))? // GMEM_MOVEABLE
+    errdefer ClipboardApi.free(memory)
+    win.sys.store_text(win.sys.check_handle(ClipboardApi.lock(memory))?, text)
+    let _ = ClipboardApi.unlock(memory)
+    let _ = win.sys.check_handle(ClipboardApi.set(13, memory))? // CF_UNICODETEXT. From here on the memory is Windows's.
+}
+
+priv fn close_window(o: Opened) needs { Inside } {
+    if o.before != 0 && WindowApi.front() == o.window { let _ = WindowApi.to_front(o.before) }
+    let _ = WindowApi.destroy(o.window)
+    end_watch(o.watch)
+    drop_canvas(o.canvas)
+    let _ = win.sys.Kernel.free(o.message)
+}
+
+priv fn drop_overlay(move state: std.sync.Mutex<Option<Opened>>) needs { Inside } {
+    if std.sync.Mutex.into_inner(move state) is .Some(o) { close_window(o) }
+}
+
+priv fn held(state: std.sync.Mutex<Option<Opened>>) -> Option<Opened> { state.with { mut s => s } }
+
+pub layer Overlay.Live: Overlay needs { Inside, ClipboardApi } {
+    let state: std.sync.Mutex<Option<Opened>> = std.sync.Mutex.new<Option<Opened>>(.None)
+    defer drop_overlay(move state)
+
+    fn open(below: Below) fails { win.sys.OsError } {
+        let o = open_window(below)?
+        state.with { mut s => s = .Some(o) }
+    }
+    fn next() -> Event {
+        match held(state) { .Some(o) => next_event(o), .None => .Stopped }
+    }
+    fn screen(x: i32, y: i32) -> Screen { screen_at(x, y) }
+    fn pointer() -> Point {
+        let at = [0i32, 0]
+        let _ = WindowApi.pointer(mut at)
+        Point { x: at[0], y: at[1] }
+    }
+    fn move_pointer(x: i32, y: i32) { let _ = WindowApi.move_pointer(x, y) }
+    fn read(area: Area) -> Picture {
+        match held(state) { .Some(o) => o.canvas.read(area), .None => Picture.clear(area) }
+    }
+    fn write(picture: Picture) { if held(state) is .Some(o) { o.canvas.write(picture) } }
+    fn show(area: Area) {
+        // Fails when a screen went away, and then `Stopped` is on its way.
+        if held(state) is .Some(o) { let _ = try update(o, area) }
+    }
+    fn letters(text: str, font: Font) -> Letters {
+        draw_letters(text, font) ?? Letters { width: 0, height: 0, coverage: [] }
+    }
+    fn copy(text: str) fails { win.sys.OsError } {
+        if held(state) is .Some(o) { copy_text(o.window, text)? }
+    }
+    fn close() {
+        let last = state.with { mut s => std.mem.take(mut s) }
+        if last is .Some(o) { close_window(o) }
+    }
+}
