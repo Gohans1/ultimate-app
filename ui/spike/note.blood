@@ -6,19 +6,6 @@ pub struct Place { pub line: u64, pub byte: u64 }
 
 pub fn Place.is_before(a: Place, b: Place) -> bool { a.line < b.line || (a.line == b.line && a.byte < b.byte) }
 
-@derive(Copy, Eq)
-pub enum Mark { Added, Removed, Found }
-
-@derive(Copy)
-pub struct Span { pub from: u64, pub to: u64, pub mark: Mark }
-
-pub struct Line {
-    pub text: str
-    /// The bytes where the second and later rows of the line start.
-    pub breaks: Vec<u64>
-    pub spans: Vec<Span>
-}
-
 /// `from..end` holds what replaced `old`.
 priv struct Change { from: Place, end: Place, old: str }
 
@@ -30,34 +17,24 @@ pub struct Note {
     pub composing: str = ""
     pub width: f32
     pub found: u64 = 0
+    pub view: View = .Source
     priv undo: Vec<Change> = []
     priv redo: Vec<Change> = []
 }
 
-pub const TEXT_PT: f32 = 15.0
-pub const ROW_H: f32 = 24.0
 priv const OVER: f32 = 200.0
 
-/// The size of a line's letters, the height of one of its rows, and whether it is bold.
-pub fn look_of(text: str) -> (f32, f32, bool) {
-    if text.starts_with("# ") { (22.0, 36.0, true) } else if text.starts_with("## ") { (18.0, 30.0, true) } else { (TEXT_PT, ROW_H, false) }
-}
-
 pub fn Note.new(text: str, width: f32, height: f32, a: Advances) -> Note {
-    let lines: Vec<Line> = []
-    let heights: Vec<i64> = []
+    let n = Note { lines: [], rows: ui.VList.from(1, 0, [], [], height, OVER), width }
     let from: u64 = 0
     for i in 0..(text.len() + 1) {
         if i == text.len() || text.byte(i) == '\n' {
-            let line = line_of(text[from..i].clone(), sample_spans(lines.len(), i - from), width, a)
-            heights.push(ui.engine.height_units(line.height()))
-            lines.push(move line)
+            n.lines.push(Line { text: text[from..i].clone(), spans: sample_spans(n.lines.len(), i - from) })
             from = i + 1
         }
     }
-    let count = lines.len()
-    let rows = ui.VList.from(count + 1024, 0, heights, Vec.filled(count, false), height, OVER)
-    Note { lines, rows, width }
+    n.dress(a)
+    n
 }
 
 /// A few added and removed words, as the comparison of two versions of a note shows them.
@@ -66,65 +43,27 @@ priv fn sample_spans(line: u64, len: u64) -> Vec<Span> {
     [Span { from: 0, to: 4, mark: .Removed }, Span { from: 40, to: 60, mark: .Added }]
 }
 
-priv fn line_of(move text: str, move spans: Vec<Span>, width: f32, a: Advances) -> Line {
-    let breaks = breaks_of(text, width, a)
-    Line { text, breaks, spans }
-}
-
-pub fn Line.rows(l: Line) -> u64 { l.breaks.len() + 1 }
-
-pub fn Line.height(l: Line) -> f32 {
-    let (_, row, _) = look_of(l.text)
-    row * l.rows().to_f32()
-}
-
-/// The bytes of row `row`.
-pub fn Line.row_bytes(l: Line, row: u64) -> (u64, u64) {
-    (if row == 0 { 0 } else { l.breaks[row - 1] }, if row < l.breaks.len() { l.breaks[row] } else { l.text.len() })
-}
-
-/// Breaks after the last space that fits, or inside a word wider than a row.
-priv fn breaks_of(text: str, width: f32, a: Advances) -> Vec<u64> {
-    let (pt, _, is_bold) = look_of(text)
-    let room = width / pt
-    let breaks: Vec<u64> = []
-    let start: u64 = 0
-    let word: u64 = 0
-    let used: f32 = 0.0
-    let since_word: f32 = 0.0
-    let at: u64 = 0
-    while at < text.len() {
-        let (c, len) = char_at(text, at)
-        let w = a.of(c, is_bold)
-        if used + w > room && c != 32 && at > start {
-            if word > start {
-                breaks.push(word)
-                start = word
-                used = since_word
-            } else {
-                breaks.push(at)
-                start = at
-                used = 0.0
-                word = at
-            }
-        }
-        used += w
-        since_word += w
-        at += len
-        if c == 32 {
-            word = at
-            since_word = 0.0
-        }
+/// Works out every line again. Only a new width, another view or a fence that came or went needs it.
+priv fn Note.dress(mut n: Note, a: Advances) {
+    let is_code = false
+    for i in 0..n.lines.len() {
+        n.lines[i].dress(is_code, n.view, n.width, a)
+        if n.lines[i].is_fence() { is_code = !is_code }
     }
-    breaks
+    n.build_rows()
 }
 
 pub fn Note.wrap(mut n: Note, width: f32, a: Advances) {
     n.width = width
-    for i in 0..n.lines.len() {
-        n.lines[i].breaks = breaks_of(n.lines[i].text, width, a)
-        let _ = n.rows.resize(i, n.lines[i].height())
-    }
+    n.dress(a)
+}
+
+/// Changes the view and keeps the line at the top where it is.
+pub fn Note.show_as(mut n: Note, view: View, a: Advances) {
+    let top = n.rows.anchor.row
+    n.view = view
+    n.dress(a)
+    let _ = n.rows.scroll_to(n.rows.rows.top(top))
 }
 
 pub fn Note.selection(n: Note) -> (Place, Place) {
@@ -185,24 +124,40 @@ priv fn Note.replace(mut n: Note, from: Place, to: Place, text: str, a: Advances
     let end = if count == 1 { Place { line: from.line, byte: from.byte + text.len() } } else {
         Place { line: from.line + count - 1, byte: pieces[count - 1].len() }
     }
+    let is_code = n.is_code_at(from.line)
+    let has_fence = false
+    for i in from.line..(to.line + 1) { if n.lines[i].is_fence() { has_fence = true } }
     let fresh: Vec<Line> = []
     for i in 0..count {
         let whole = "${if i == 0 { head } else { "" }}${pieces[i]}${if i + 1 == count { tail } else { "" }}"
-        fresh.push(line_of(move whole, if i == 0 { spans.clone() } else { [] }, n.width, a))
+        let line = Line { text: whole, spans: if i == 0 { spans.clone() } else { [] } }
+        line.dress(is_code, n.view, n.width, a)
+        if line.is_fence() { has_fence = true }
+        fresh.push(move line)
     }
     if count == 1 && from.line == to.line {
         for line in move fresh { n.lines[from.line] = move line }
         let _ = n.rows.resize(from.line, n.lines[from.line].height())
     } else {
         n.put_lines(from.line, to.line + 1, move fresh)
+        if !has_fence { n.build_rows() }
     }
+    if has_fence { n.dress(a) }
     n.caret = end
     n.anchor = end
     end
 }
 
-/// Puts `fresh` for the lines `from..to`. `ui.VList` can't insert or remove a row in the middle, so the
-/// heights are built again.
+/// Whether line `line` is between two fences, before it is dressed again.
+priv fn Note.is_code_at(n: Note, line: u64) -> bool {
+    match n.lines[line].kind {
+        .Code => true,
+        .Fence { is_end } => is_end,
+        _ => false,
+    }
+}
+
+/// Puts `fresh` for the lines `from..to`.
 priv fn Note.put_lines(mut n: Note, from: u64, to: u64, move fresh: Vec<Line>) {
     let old = std.mem.take(mut n.lines)
     let i: u64 = 0
@@ -214,20 +169,15 @@ priv fn Note.put_lines(mut n: Note, from: u64, to: u64, move fresh: Vec<Line>) {
         if i < from || i >= to { n.lines.push(move line) }
         i += 1
     }
+}
+
+/// `ui.VList` can't insert or remove a row in the middle, so the heights are built again.
+priv fn Note.build_rows(mut n: Note) {
     let heights: Vec<i64> = [ui.engine.height_units(l.height()) for l in n.lines]
     let at = n.rows.offset()
     let view = ui.engine.points(n.rows.view)
-    n.rows = ui.VList.from(n.lines.len() + 1024, 0, heights, Vec.filled(n.lines.len(), false), view, OVER)
+    n.rows = ui.VList.from(n.lines.len(), 0, heights, Vec.filled(n.lines.len(), false), view, OVER)
     let _ = n.rows.scroll_to(at)
-}
-
-/// The spans after `from..to` became `len` bytes long.
-priv fn shifted(spans: Vec<Span>, from: u64, to: u64, len: u64) -> Vec<Span> {
-    let out: Vec<Span> = []
-    for s in spans {
-        if s.to <= from { out.push(s) } else if s.from >= to { out.push(Span { from: s.from - to + from + len, to: s.to - to + from + len, mark: s.mark }) }
-    }
-    out
 }
 
 /// Marks every place `word` is at.
@@ -249,71 +199,67 @@ pub fn Note.find(mut n: Note, word: str) {
 pub fn Note.place_at(n: Note, x: f32, y: f32, a: Advances) -> Place {
     let units = n.rows.offset() + ui.engine.units(if y > 0.0 { y } else { 0.0 })
     let hit = n.rows.rows.seek(units)
-    let (_, row_h, _) = look_of(n.lines[hit.row].text)
-    let inside = ui.engine.points(units - hit.top) / row_h
+    let inside = ui.engine.points(units - hit.top) / n.lines[hit.row].look.row_h
     let row = std.num.min(inside.to_u64(), n.lines[hit.row].rows() - 1)
-    Place { line: hit.row, byte: n.byte_at(hit.row, row, x, a) }
-}
-
-priv fn Note.byte_at(n: Note, line: u64, row: u64, x: f32, a: Advances) -> u64 {
-    let (pt, _, is_bold) = look_of(n.lines[line].text)
-    let (from, to) = n.lines[line].row_bytes(row)
-    let left: f32 = 0.0
-    let at = from
-    while at < to {
-        let (c, len) = char_at(n.lines[line].text, at)
-        let w = a.of(c, is_bold) * pt
-        if left + w / 2.0 > x || (at + len == to && row + 1 < n.lines[line].rows()) { return at }
-        left += w
-        at += len
-    }
-    to
+    Place { line: hit.row, byte: n.lines[hit.row].byte_at(row, x, a) }
 }
 
 /// The row of its line a place is on, and how far from the left.
 pub fn Note.spot(n: Note, p: Place, a: Advances) -> (u64, f32) {
-    let (pt, _, is_bold) = look_of(n.lines[p.line].text)
     let row: u64 = 0
     while row < n.lines[p.line].breaks.len() && p.byte >= n.lines[p.line].breaks[row] { row += 1 }
     let (from, _) = n.lines[p.line].row_bytes(row)
-    (row, a.width(n.lines[p.line].text, from, p.byte, is_bold) * pt)
+    (row, n.lines[p.line].look.left + n.lines[p.line].width(from, p.byte, a))
+}
+
+/// Whether the caret can stand in a line. In the visual view a fence is only the edge of its card.
+priv fn Note.takes_caret(n: Note, line: u64) -> bool { n.view == View.Source || !n.lines[line].is_fence() }
+
+/// The next line up or down the caret can stand in.
+priv fn Note.line_beside(n: Note, line: u64, is_down: bool) -> Option<u64> {
+    let at = line
+    while if is_down { at + 1 < n.lines.len() } else { at > 0 } {
+        at = if is_down { at + 1 } else { at - 1 }
+        if n.takes_caret(at) { return .Some(at) }
+    }
+    .None
 }
 
 pub fn Note.before(n: Note, p: Place) -> Place {
-    if p.byte == 0 {
-        if p.line == 0 { return p }
-        return Place { line: p.line - 1, byte: n.lines[p.line - 1].text.len() }
+    let at = p.byte
+    while at > n.lines[p.line].shown_byte(0) {
+        at -= 1
+        while at > 0 && n.lines[p.line].text.byte(at) & 0xC0 == 0x80 { at -= 1 }
+        let is_hidden = if n.lines[p.line].run_at(at) is .Some(run) { run.is_hidden } else { false }
+        if !is_hidden { return Place { line: p.line, byte: at } }
     }
-    let at = p.byte - 1
-    while at > 0 && n.lines[p.line].text.byte(at) & 0xC0 == 0x80 { at -= 1 }
-    Place { line: p.line, byte: at }
+    if n.line_beside(p.line, false) is .Some(line) { Place { line, byte: n.lines[line].text.len() } } else { p }
 }
 
 pub fn Note.after(n: Note, p: Place) -> Place {
-    if p.byte >= n.lines[p.line].text.len() {
-        return if p.line + 1 < n.lines.len() { Place { line: p.line + 1, byte: 0 } } else { p }
+    let at = p.byte
+    while at < n.lines[p.line].text.len() {
+        let is_hidden = if n.lines[p.line].run_at(at) is .Some(run) { run.is_hidden } else { false }
+        let (_, len) = char_at(n.lines[p.line].text, at)
+        at += len
+        if !is_hidden { return Place { line: p.line, byte: at } }
     }
-    let (_, len) = char_at(n.lines[p.line].text, p.byte)
-    Place { line: p.line, byte: p.byte + len }
+    if n.line_beside(p.line, true) is .Some(line) { Place { line, byte: n.lines[line].shown_byte(0) } } else { p }
 }
 
 /// The place a row above or below, as near to the same distance from the left as it goes.
 pub fn Note.beside(n: Note, p: Place, is_down: bool, a: Advances) -> Place {
     let (row, x) = n.spot(p, a)
-    if is_down {
-        if row + 1 < n.lines[p.line].rows() { return Place { line: p.line, byte: n.byte_at(p.line, row + 1, x, a) } }
-        if p.line + 1 == n.lines.len() { return p }
-        return Place { line: p.line + 1, byte: n.byte_at(p.line + 1, 0, x, a) }
-    }
-    if row > 0 { return Place { line: p.line, byte: n.byte_at(p.line, row - 1, x, a) } }
-    if p.line == 0 { return p }
-    Place { line: p.line - 1, byte: n.byte_at(p.line - 1, n.lines[p.line - 1].rows() - 1, x, a) }
+    if is_down && row + 1 < n.lines[p.line].rows() { return Place { line: p.line, byte: n.lines[p.line].byte_at(row + 1, x, a) } }
+    if !is_down && row > 0 { return Place { line: p.line, byte: n.lines[p.line].byte_at(row - 1, x, a) } }
+    let .Some(line) = n.line_beside(p.line, is_down) else { return p }
+    Place { line, byte: n.lines[line].byte_at(if is_down { 0 } else { n.lines[line].rows() - 1 }, x, a) }
 }
 
 /// Scrolls as little as needed to show the caret.
 pub fn Note.show_caret(mut n: Note, a: Advances) {
     let (row, _) = n.spot(n.caret, a)
-    let (_, row_h, _) = look_of(n.lines[n.caret.line].text)
+    let row_h = n.lines[n.caret.line].look.row_h
     let top = n.rows.rows.top(n.caret.line) + ui.engine.units(row_h * row.to_f32())
     let bottom = top + ui.engine.units(row_h)
     if top < n.rows.offset() {

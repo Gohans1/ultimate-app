@@ -1,0 +1,201 @@
+/// One line of the note: what kind of Markdown it is, how that looks in each view, and where it wraps.
+/// The text is always the source. The visual view hides the syntax and draws the rest, so both views share
+/// places, selection and changes to undo.
+namespace spike
+
+@derive(Copy, Eq)
+pub enum View { Source, Visual }
+
+@derive(Copy, Eq)
+pub enum Kind { Plain, Title { level: u8 }, Task { is_done: bool }, Fence { is_end: bool }, Code }
+
+@derive(Copy, Eq)
+pub enum Mark { Added, Removed, Found }
+
+@derive(Copy)
+pub struct Span { pub from: u64, pub to: u64, pub mark: Mark }
+
+/// Bytes that aren't set like the rest of their line.
+@derive(Copy)
+pub struct Run { pub from: u64, pub to: u64, pub is_hidden: bool }
+
+/// The face of a character. The host has widths for these.
+@derive(Copy, Eq)
+pub enum Face { Regular, Semibold, Mono }
+
+@derive(Copy)
+pub struct Look { pub pt: f32, pub row_h: f32, pub left: f32, pub face: Face }
+
+pub struct Line {
+    pub text: str
+    pub kind: Kind = .Plain
+    pub look: Look = Look { pt: 15.0, row_h: 24.0, left: 0.0, face: .Regular }
+    pub runs: Vec<Run> = []
+    /// The bytes where the second and later rows start.
+    pub breaks: Vec<u64> = []
+    pub spans: Vec<Span> = []
+}
+
+const TASK_TODO: str = "- [ ] "
+const TASK_DONE: str = "- [x] "
+
+/// The kind of a line, given whether it is inside a fence.
+fn kind_of(text: str, is_code: bool) -> Kind {
+    if text.starts_with("```") { return .Fence { is_end: is_code } }
+    if is_code { return .Code }
+    if text.starts_with("# ") { return .Title { level: 1 } }
+    if text.starts_with("## ") { return .Title { level: 2 } }
+    if text.starts_with(TASK_TODO) { return .Task { is_done: false } }
+    if text.starts_with(TASK_DONE) { return .Task { is_done: true } }
+    .Plain
+}
+
+fn look_of(kind: Kind, view: View) -> Look {
+    let is_visual = view == View.Visual
+    match kind {
+        .Title { level } => if level == 1 { Look { pt: 22.0, row_h: 36.0, left: 0.0, face: .Semibold } } else { Look { pt: 18.0, row_h: 30.0, left: 0.0, face: .Semibold } },
+        .Task { .. } => Look { pt: 15.0, row_h: 24.0, left: if is_visual { 28.0 } else { 0.0 }, face: .Regular },
+        .Fence { is_end } => if is_visual { Look { pt: 12.0, row_h: if is_end { 14.0 } else { 34.0 }, left: 16.0, face: .Regular } } else { Look { pt: 13.0, row_h: 24.0, left: 0.0, face: .Mono } },
+        .Code => Look { pt: 13.0, row_h: if is_visual { 21.0 } else { 24.0 }, left: if is_visual { 16.0 } else { 0.0 }, face: .Mono },
+        .Plain => Look { pt: 15.0, row_h: 24.0, left: 0.0, face: .Regular },
+    }
+}
+
+/// How many bytes at the start of a line are syntax.
+pub fn Line.syntax_len(l: Line) -> u64 {
+    match l.kind {
+        .Title { level } => level.to_u64() + 1,
+        .Task { .. } => TASK_TODO.len(),
+        .Fence { .. } => l.text.len(),
+        _ => 0,
+    }
+}
+
+/// The runs of a line in the visual view: hidden syntax, and what stands between two pairs of stars.
+priv fn runs_of(l: Line) -> Vec<Run> {
+    let runs: Vec<Run> = []
+    let at = l.syntax_len()
+    if at > 0 { runs.push(Run { from: 0, to: at, is_hidden: true }) }
+    if l.kind == Kind.Code { return runs }
+    while std.text.find_sub_in(l.text, at, l.text.len(), "**") is .Some(open) {
+        let .Some(end) = std.text.find_sub_in(l.text, open + 2, l.text.len(), "**") else { break }
+        runs.push(Run { from: open, to: open + 2, is_hidden: true })
+        runs.push(Run { from: open + 2, to: end, is_hidden: false })
+        runs.push(Run { from: end, to: end + 2, is_hidden: true })
+        at = end + 2
+    }
+    runs
+}
+
+/// Works out everything but the text.
+pub fn Line.dress(mut l: Line, is_code: bool, view: View, width: f32, a: Advances) {
+    l.kind = kind_of(l.text, is_code)
+    l.look = look_of(l.kind, view)
+    l.runs = if view == View.Visual { runs_of(l) } else { [] }
+    l.wrap(width, a)
+}
+
+pub fn Line.is_fence(l: Line) -> bool { l.kind is .Fence { .. } }
+
+pub fn Line.run_at(l: Line, at: u64) -> Option<Run> {
+    for r in l.runs { if at >= r.from && at < r.to { return .Some(r) } }
+    .None
+}
+
+/// The width in points of the character at byte `at`, and its bytes.
+pub fn Line.advance(l: Line, at: u64, a: Advances) -> (f32, u64) {
+    let (c, len) = char_at(l.text, at)
+    let face = l.look.face
+    if l.run_at(at) is .Some(run) {
+        if run.is_hidden { return (0.0, len) }
+        face = .Semibold
+    }
+    (a.of(c, face) * l.look.pt, len)
+}
+
+pub fn Line.width(l: Line, from: u64, to: u64, a: Advances) -> f32 {
+    let sum: f32 = 0.0
+    let at = from
+    while at < to {
+        let (w, len) = l.advance(at, a)
+        sum += w
+        at += len
+    }
+    sum
+}
+
+pub fn Line.rows(l: Line) -> u64 { l.breaks.len() + 1 }
+
+pub fn Line.height(l: Line) -> f32 { l.look.row_h * l.rows().to_f32() }
+
+/// The bytes of row `row`.
+pub fn Line.row_bytes(l: Line, row: u64) -> (u64, u64) {
+    (if row == 0 { 0 } else { l.breaks[row - 1] }, if row < l.breaks.len() { l.breaks[row] } else { l.text.len() })
+}
+
+/// Breaks after the last space that fits, or inside a word wider than a row.
+pub fn Line.wrap(mut l: Line, width: f32, a: Advances) {
+    let room = width - l.look.left
+    let breaks: Vec<u64> = []
+    let start: u64 = 0
+    let word: u64 = 0
+    let used: f32 = 0.0
+    let since_word: f32 = 0.0
+    let at: u64 = 0
+    while at < l.text.len() {
+        let is_space = l.text.byte(at) == ' '
+        let (w, len) = l.advance(at, a)
+        if used + w > room && !is_space && at > start {
+            if word > start {
+                breaks.push(word)
+                start = word
+                used = since_word
+            } else {
+                breaks.push(at)
+                start = at
+                used = 0.0
+                word = at
+            }
+        }
+        used += w
+        since_word += w
+        at += len
+        if is_space {
+            word = at
+            since_word = 0.0
+        }
+    }
+    l.breaks = breaks
+}
+
+/// The byte of row `row` nearest to `x`.
+pub fn Line.byte_at(l: Line, row: u64, x: f32, a: Advances) -> u64 {
+    let (from, to) = l.row_bytes(row)
+    let left = l.look.left
+    let at = l.shown_byte(from)
+    while at < to {
+        let (w, len) = l.advance(at, a)
+        if left + w / 2.0 > x || (at + len == to && row + 1 < l.rows()) { return l.shown_byte(at) }
+        left += w
+        at += len
+    }
+    to
+}
+
+/// `at`, or the first byte after it that isn't hidden syntax at the start of the line.
+pub fn Line.shown_byte(l: Line, at: u64) -> u64 {
+    if !l.runs.is_empty() && l.runs[0].is_hidden && l.runs[0].from == 0 && at < l.runs[0].to { l.runs[0].to } else { at }
+}
+
+/// The spans after `from..to` became `len` bytes long.
+pub fn shifted(spans: Vec<Span>, from: u64, to: u64, len: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for s in spans {
+        if s.to <= from {
+            out.push(s)
+        } else if s.from >= to {
+            out.push(Span { from: s.from - to + from + len, to: s.to - to + from + len, mark: s.mark })
+        }
+    }
+    out
+}
