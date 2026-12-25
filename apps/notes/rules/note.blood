@@ -4,7 +4,7 @@ namespace notes.rules
 /// and `unsent` says afterwards whether the PC has to hear of it.
 pub struct Note {
     /// The text is `history.text`.
-    pub history: History
+    pub history: edits.History
     pub marks: Vec<Mark>
     pub removed_marks: Vec<Vec<u16>>
     /// The text as far as the reader has seen it. Unread changes are where it differs from the text.
@@ -36,7 +36,7 @@ pub fn Note.open(
     }
 
     let note = Note {
-        history: History.new(text)
+        history: edits.History.new(text)
         marks: []
         removed_marks: []
         reviewed: []
@@ -68,7 +68,7 @@ pub fn Note.open(
     // from the last read text lets Undo bring back anything they removed.
     if !has_steps && !in_conflict && note.reviewed != note.history.text {
         note.history.text = note.reviewed.clone()
-        note.history.record(text, now, .FromPc)
+        note.history.record(text, now, .Outside)
         note.unsent = true
     }
     note
@@ -95,7 +95,7 @@ pub fn Note.state(note: Note) -> NoteState {
 
 /// The user typed, and the note reads `next` now.
 pub fn Note.type_text(mut note: Note, next: [u16], now: i64) {
-    let edit = Edit.between(note.history.text, next)
+    let edit = edits.Edit.between(note.history.text, next)
     note.move_marks(edit, next)
     note.review_own_edit(edit, next)
     note.history.record(next, now, .Typed)
@@ -104,8 +104,8 @@ pub fn Note.type_text(mut note: Note, next: [u16], now: i64) {
 
 /// Someone else changed the file. It becomes one undo step and unread changes.
 pub fn Note.take_from_pc(mut note: Note, next: [u16], now: i64) {
-    note.move_marks(Edit.between(note.history.text, next), next)
-    note.history.record(next, now, .FromPc)
+    note.move_marks(edits.Edit.between(note.history.text, next), next)
+    note.history.record(next, now, .Outside)
     note.unsent = true
 }
 
@@ -124,14 +124,14 @@ pub fn Note.take_from_device(mut note: Note, next: [u16], move remote: NoteState
 }
 
 /// `.None` when there is nothing to undo.
-pub fn Note.undo(mut note: Note) -> Option<Change> {
+pub fn Note.undo(mut note: Note) -> Option<edits.Change> {
     let before = note.history.text.clone()
     let .Some(change) = note.history.undo() else { return .None }
     note.follow_step(before, change)
     .Some(change)
 }
 
-pub fn Note.redo(mut note: Note) -> Option<Change> {
+pub fn Note.redo(mut note: Note) -> Option<edits.Change> {
     let before = note.history.text.clone()
     let .Some(change) = note.history.redo() else { return .None }
     note.follow_step(before, change)
@@ -155,7 +155,7 @@ pub fn Note.take_read(mut note: Note, move reviewed: Vec<u16>) {
 /// Puts the reviewed copy back as the text. Undo brings the changes back, unread.
 pub fn Note.discard_changes(mut note: Note, now: i64) {
     let next = note.reviewed.clone()
-    note.move_marks(Edit.between(note.history.text, next), next)
+    note.move_marks(edits.Edit.between(note.history.text, next), next)
     note.history.record(next, now, .PutBack)
     note.unsent = true
 }
@@ -184,7 +184,7 @@ pub fn Note.remove_mark(mut note: Note, offset: u64) -> bool {
 pub fn Note.keep_mine(mut note: Note, file_text: [u16], now: i64) {
     note.in_conflict = false
     let mine = note.history.text.clone()
-    note.history.record(file_text, now, .FromPc)
+    note.history.record(file_text, now, .Outside)
     note.history.record(mine, now, .PutBack)
     let has_steps = !note.history.done.is_empty() || !note.history.undone.is_empty()
     let steps = note.state().steps
@@ -210,7 +210,7 @@ pub fn Note.use_pc(mut note: Note, file_text: [u16], remote: Option<NoteState>, 
             note.take_from_device(file_text, state.clone())
             if mine.view_of() != file_text {
                 note.history.record(mine, now, .PutBack)
-                note.history.record(file_text, now, .FromPc)
+                note.history.record(file_text, now, .Outside)
                 note.unsent = true
             }
             return
@@ -285,21 +285,22 @@ priv fn Note.take_steps(mut note: Note, steps: Option<SavedSteps>) -> bool {
     true
 }
 
-priv fn Note.move_marks(mut note: Note, edit: Edit, next: [u16]) {
+priv fn Note.move_marks(mut note: Note, edit: edits.Edit, next: [u16]) {
     if follow_edit(note.marks, edit, next) is .Some(moved) { note.marks = moved.clone() }
 }
 
-priv fn Note.review_own_edit(mut note: Note, edit: Edit, next: [u16]) {
+priv fn Note.review_own_edit(mut note: Note, edit: edits.Edit, next: [u16]) {
     note.reviewed = if note.has_changes() { apply_own_edit(note.reviewed, note.history.text, edit) } else { next.to_vec() }
 }
 
 /// Undoing the own typing is typing, and undoing someone else's write takes it into the review.
-priv fn Note.follow_step(mut note: Note, before: [u16], change: Change) {
-    let edit = Edit.between(before, note.history.text)
+priv fn Note.follow_step(mut note: Note, before: [u16], change: edits.Change) {
+    let edit = edits.Edit.between(before, note.history.text)
     note.marks = follow_edit(note.marks, edit, note.history.text) ?? note.marks.clone()
     note.unsent = true
-    if change.keeps_review { return }
-    note.reviewed = if change.from_pc {
+    // Undoing "Discard" or an answer to a conflict leaves the review alone.
+    if change.origin == .PutBack { return }
+    note.reviewed = if change.origin == .Outside {
         undo_into_review(note.reviewed, before, note.history.text)
     } else if note.reviewed.view_of() == before {
         note.history.text.clone()

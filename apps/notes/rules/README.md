@@ -14,7 +14,7 @@ A text is `[u16]`, as in `core/js`, with `\n` as its only line end.
 
 ## The parts
 
-- `history.blood`, `edit.blood`: undo steps. `marks.blood`: marks that find their place again.
+- Undo steps are in `core/edit`. `marks.blood`: marks that find their place again.
 - `changes.blood`: unread changes inside the text. `hunks.blood`: the same as a list. `review.blood`: moving read
   changes and own edits into the reviewed copy. `reading.blood`: what counts as read.
 - `compare.blood`, `words.blood`: comparing by line and by word.
