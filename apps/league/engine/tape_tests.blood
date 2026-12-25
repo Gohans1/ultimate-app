@@ -1,6 +1,5 @@
-/// Replays what the program before this one did in 189 sessions, and what its client for League did
-/// with every kind of answer, line by line: every request, every answer,
-/// every text, and when. The tapes in `fixtures` were recorded from it with a scripted League client.
+/// Replays recorded sessions of the program before this one, line by line: every request, every answer,
+/// every text, and when; also what its client for League and its Discord sender did. The tapes in `fixtures` were recorded from it with a scripted League client.
 ///
 /// `# 3 {...}` is answer 3 of the file, `== name` begins a session. Then come, in the order of events:
 /// what the tape gives (`settings`, `start`, `stop`, `round`, `< 200 #3` or `! error`, `takes 300`, `at 101000` for the
@@ -18,6 +17,7 @@ priv struct TapeState {
     at: u64 = 0,
     settings: league.Settings = league.Settings {},
     problem: Option<str> = .None,
+    is_closed: bool = false,
 }
 
 /// The session that is replayed.
@@ -36,6 +36,10 @@ priv shareable service Tape {
     fn problem() -> Option<str>;
     /// When the next line is due, in milliseconds.
     fn due() -> u64;
+    /// Takes the next line, which tells the test what to do.
+    fn input() -> Vec<str>;
+    /// Whether the program has been closed, or will be before `until`, in milliseconds.
+    fn closes_by(until: u64) -> bool;
 }
 
 priv fn new_tape(session: Session) -> std.sync.Shared<std.sync.Mutex<TapeState>> {
@@ -113,6 +117,22 @@ priv layer Tape.Of(session: Session, answers: Vec<str>): Tape needs { std.sys.Cl
         std.sync.Shared.with_mutex(state) { mut s => s.problem is .Some(_) || s.peek() == "end of the tape" }
     }
     fn problem() -> Option<str> { std.sync.Shared.with_mutex(state) { mut s => s.problem.clone() } }
+    fn input() -> Vec<str> {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let line = s.peek()
+            s.next += 1
+            line.split(" | ")
+        }
+    }
+    fn closes_by(until: u64) -> bool {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            if !s.is_closed && s.peek() == "close" && s.at <= until {
+                s.next += 1
+                s.is_closed = true
+            }
+            s.is_closed
+        }
+    }
     fn due() -> u64 {
         std.sync.Shared.with_mutex(state) { mut s =>
             let _ = s.peek()
@@ -133,9 +153,16 @@ priv fn colour(mood: action.Mood) -> str {
 
 /// Does what the tape does to the engine at this point.
 priv fn obey_tape() needs { Tape, Switch, Feed, std.Log } {
-    if Tape.takes("start") { let _ = (try Switch.start()).is_ok() }
-    if Tape.takes("close") { let _ = Switch.stop() }
-    if !Tape.takes("stop") || !Switch.stop() { return }
+    loop {
+        if Tape.takes("start") { let _ = (try Switch.start()).is_ok() }
+        else if Tape.takes("close") { let _ = Switch.stop() }
+        else if Tape.takes("stop") { stop_for_tape() }
+        else { return }
+    }
+}
+
+priv fn stop_for_tape() needs { Tape, Switch, Feed, std.Log } {
+    if !Switch.stop() { return }
     // Accepting alone was recorded without the watcher, which says this.
     if Tape.settings().auto_ban || Tape.settings().auto_pick {
         let event = Event.AutomationStopped
@@ -150,6 +177,7 @@ priv layer TapedLog: std.Log needs { Tape } {
     fn enabled(_level: std.log.Level, _target: str) -> bool { true }
     fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
         let name = match level { .Info => "INFO", .Warn => "WARNING", .Error => "ERROR", _ => "DEBUG" }
+        if level is .Debug { return }
         Tape.did("log $name ${msg.replace("\n", "\\n")}")
     }
     fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
@@ -245,17 +273,22 @@ priv fn replay_accept() -> Option<str> needs { Accepting, Feed, Tape, std.sys.Cl
     std.sys.Clock.Test.advance(std.time.seconds(100))
     let _ = Tape.settings()
     obey_tape()
-    let run = Switch.run() ?? return .Some("the tape does not start")
-    let gave_up = accept_matches(run) { time =>
-        if !Switch.is_on(run) || Tape.is_over() { return false }
-        std.sys.Clock.Test.advance(time)
-        let _ = Tape.is_over()
+    loop {
+        let run = Switch.run() ?? return .Some(if Tape.is_over() { "the tape does not start" } else { "the tape goes on" })
+        let gave_up = accept_matches(run) { time =>
+            if !Switch.is_on(run) || Tape.is_over() { return false }
+            std.sys.Clock.Test.advance(time)
+            let _ = Tape.is_over()
+            obey_tape()
+            Switch.is_on(run)
+        }
+        let _ = gave_up && Switch.give_up(run)
+        let end: Status = if gave_up { .GaveUp } else { .Stopped }
+        Tape.did("stopped ${colour(end.mood())} ${end.words().vi}")
+        if Tape.is_over() { return Tape.problem() }
+        std.sys.Clock.Test.advance(std.time.nanos((Tape.due() * 1_000_000).saturating_sub(std.sys.Clock.now())))
         obey_tape()
-        Switch.is_on(run)
     }
-    let end: Status = if gave_up { .GaveUp } else { .Stopped }
-    Tape.did("stopped ${colour(end.mood())} ${end.words().vi}")
-    if Tape.is_over() { Tape.problem() } else { .Some("the tape goes on") }
 }
 
 /// The session is named after the call that it makes again and again.
@@ -334,6 +367,83 @@ test "the client answers as it did to every kind of answer" {
             provide { Replayed, Tape.Of(session, tapes.answers), win.process.Processes.Fixed([PROGRAM]) } {
                 make_lockfile()?
                 if replay_client() is .Some(problem) { std.sys.Stdio.eprintln("${session.name}: $problem"); failed += 1 }
+            }
+        }
+    }
+    std.test.assert_eq("sessions that differ", failed, 0)
+}
+
+priv fn now_in_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn wait_until(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms.saturating_sub(now_in_ms()).to_i64())) }
+
+priv fn news_named(name: str) -> News {
+    for i in 0..ALL_NEWS.len { if ALL_NEWS[i].log_name() == name { return ALL_NEWS[i] } }
+    .Banned
+}
+
+/// A `hermes` that behaves as the tape says.
+priv layer TapedPrograms: win.process.Programs needs { Tape, Notifier, std.sys.Clock } {
+    fn run_hidden(args: [str], input: str, limit: std.time.Duration, is_wanted: () -> bool) -> win.process.RunEnd fails { std.sys.IoError } {
+        Tape.did("run ${std.text.join(args.to_vec(), " ")} < $input")
+        let child = Tape.input()
+        if child.len() < 3 { return .Stopped }
+        if child[2] == "missing" { fail std.sys.io_of(std.os.ENOENT, "hermes") }
+        let time = std.text.parse_u64(child[1]) ?? 0
+        let most = (limit.ns / 1_000_000).to_u64()
+        let end = now_in_ms() + std.num.min(time, most)
+        let _ = Tape.due()
+        if Tape.takes("switch | arena.ban_verified | false") { Notifier.set_wanted(.Banned, false) }
+        if Tape.closes_by(end) {
+            wait_until(Tape.due())
+            return .Stopped
+        }
+        wait_until(end)
+        if time > most { .Stopped } else { .Exited { code: (std.text.parse_u64(child[2]) ?? 1).to_u8() } }
+    }
+}
+
+priv fn replay_sender() -> Option<str> needs {
+    Notifier, win.process.Programs, Tape, std.sys.Clock, std.sys.Clock.TestControl, std.Log
+} {
+    let waiting: u64 = 0
+    for i in 0..ALL_NEWS.len { Notifier.set_wanted(ALL_NEWS[i], true) }
+    while !Tape.is_over() {
+        std.sys.Clock.Test.advance(std.time.nanos((Tape.due() * 1_000_000).saturating_sub(std.sys.Clock.now())))
+        let line = Tape.input()
+        match line[0] {
+            "notify" => {
+                let is_taken = Notifier.notify(news_named(line[1]), line[2], line[3])
+                Tape.did("taken $is_taken")
+                if is_taken { waiting += 1 }
+            },
+            "switch" => Notifier.set_wanted(news_named(line[1]), line[2] == "true"),
+            "deliver" => {
+                for _ in 0..waiting {
+                    let message = Notifier.next() catch { std.sync.ChannelClosed { .. } => return .Some("the queue is closed") }
+                    deliver(message) { time =>
+                        let until = now_in_ms() + (time.ns / 1_000_000).to_u64()
+                        if Tape.closes_by(until) { return false }
+                        wait_until(until)
+                        true
+                    }
+                }
+                waiting = 0
+                if Tape.closes_by(0) { for i in 0..ALL_NEWS.len { Notifier.set_wanted(ALL_NEWS[i], false) } }
+            },
+            _ => return .Some("no such line: ${line[0]}"),
+        }
+    }
+    Tape.problem()
+}
+
+test "the Discord sender does what it did in every recorded session" {
+    let failed: u64 = 0
+    provide { std.sys.Host } {
+        let tapes = read_tapes("apps/league/engine/fixtures/sender.tapes")?
+        for session in tapes.sessions {
+            provide { std.sys.Clock.Test, Tape.Of(session, tapes.answers), TapedLog, Notifier.Live, TapedPrograms } {
+                if replay_sender() is .Some(problem) { std.sys.Stdio.eprintln("${session.name}: $problem"); failed += 1 }
             }
         }
     }
