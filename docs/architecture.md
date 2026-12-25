@@ -50,11 +50,11 @@ pub shareable service egg.Actions {
 - An action takes one struct or nothing. Its `///` comment, the comments of the fields, their defaults and the limits in their types (`type Minutes = u32 where 1 <= self && self <= 60`) become the JSON Schema that agents read. Give every input `@std.Json(deny_unknown_fields)`, so a misspelt field is an error and not a surprise.
 - **Danger**: `@action.read` only looks, and may be asked again without thinking. No mark means that it changes something. `@action.dangerous` cannot be taken back or takes something away; it runs only once a person agreed.
 - **Who may run it**, next to the danger. `@action.private`: the answer holds something private, such as command lines, addresses or serial numbers. `@action.local`: only the window on this computer, because Windows asks on that screen or the person has to sit there. `@action.person`: window and phones, never an agent. Clients see these in the list and show them. See "Access".
-- **Errors** are `action.Error`: `reason` (what kind), `message` (what is wrong), `next` (what to do now), and `code`, a stable name by which an interface translates the message.
+- **Errors** are `action.Error`: `reason` (what kind), `message` (what is wrong), `next` (what to do now), `code`, a stable name by which an interface translates the message, and `confirm`, see "Access".
 - **Streams**: `out.send(item)` answers false once nobody wants more. A sampler is `while out.wait(std.time.seconds(1)) { out.send(sample()) }`, so nothing is measured while nobody looks. Whatever can take longer than a second should stream its progress.
 - **Background work** starts with the program and returns when there is nothing to do. `Host.start(egg.Actions.Api.timer())` starts it again, `Host.stop(..)` ends it.
 
-`@derive(action.Api)` writes the list (`egg.Actions.Api.app()`), the way in by name (`.run`, `.work`), and for clients one function per action that makes a typed call: `egg.Actions.Api.boil(Boil { minutes: 5 })`.
+`@derive(action.Api)` writes the list (`egg.Actions.Api.app()`), the way in by name (`.run`, `.work`, and `.check`, which only tries the input), and for clients one function per action that makes a typed call: `egg.Actions.Api.boil(Boil { minutes: 5 })`.
 
 ## The engine
 
@@ -122,7 +122,7 @@ The program decides by **who calls**, and knows that from how the caller connect
 | `@action.person` | runs | runs | refused |
 | `@action.local` | runs | refused | refused |
 
-- **Asks here**: the first call does nothing. It answers `unconfirmed` with a sentence that says what would happen and a code for this action with exactly this input. After the person's tap the same call with the code runs.
+- **Asks here**: the first call does nothing. It answers `unconfirmed` with a sentence that says what would happen, and `error.confirm`: a code for this action with exactly this input. After the person's tap the same call with the code runs, once.
 - **A person allows it elsewhere**: an agent would confirm to itself, so it gets no code. It is told at once that the person has been asked, and may ask again with the same input. The question stands as a status in the window, tray and phone: allow once, always allow this action, or no. Permissions for good are given per action and kind of caller, none exists from the start, and all are seen and taken back in one place.
 - **How the caller is known**: the program starts the window itself and hands it a secret that is written nowhere. A phone has the key it got when it was paired. Command line and MCP read a key from a file in the user's folder.
 - **The limit**: all programs of the same Windows user can read each other's files and memory. So an agent that is out to cheat could take the window's secret, and it could as well turn the computer off without this program. These rules hold back mistakes and hasty agents. They are no wall against malware.
