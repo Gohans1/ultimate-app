@@ -1,0 +1,132 @@
+namespace local.engine
+
+priv fn known(id: u32, name: str, line: str) -> Known {
+    Known { process: Process { id, started: id.to_i64() * 1000, name: name.clone() }, facts: recognise(name, .Some(line)) }
+}
+
+priv fn listens(process: u32, port: u32, own: [str]) -> Vec<Listener> { [Listener { port, own: o.clone(), process } for o in own] }
+
+priv fn tail(state: win.tailscale.State, move mappings: Vec<win.tailscale.Mapping>) -> Tail {
+    let me = win.tailscale.Me { name: "my-pc.example.ts.net", addresses: ["100.64.0.1", "fd7a:115c:a1e0::1"], https: state is .On }
+    Tail { status: win.tailscale.Status { state, me: .Some(me) }, mappings: .Some(mappings) }
+}
+
+/// Process 1 is this program, 2 a project in Node, 3 a part of Windows.
+priv fn look(move listeners: Vec<Listener>, move t: Tail) -> Look {
+    Look {
+        listeners: .Some(listeners)
+        known: [known(1, "ultimate.exe", "ultimate"), known(2, "node.exe", r"node C:\work\shop\server.js"), known(3, "svchost.exe", "svchost")]
+        own_process: 1, tail: t, made: [], checks: []
+    }
+}
+
+priv fn public(port: u32, local_port: u32) -> win.tailscale.Mapping { win.tailscale.Mapping { public: true, ..win.tailscale.pretended(port, local_port) } }
+
+test "one program on one port is one row, however many addresses it listens at" {
+    let all = listens(3, 135, ["0.0.0.0", "::"])
+    all.append_move(listens(2, 3000, ["127.0.0.1", "::1", "127.0.0.1"]))
+    all.append_move(listens(3, 3000, ["192.168.1.5"]))
+    all.append_move(listens(9, 80, ["0.0.0.0"]))
+    let o = look(all, tail(.Off, [])).overview()
+    std.test.assert_eq("rows", ["${s.which.port} ${s.which.process}" for s in o.servers], ["80 9", "135 3", "3000 2", "3000 3"])
+    assert o.servers[0].program is .None && o.servers[0].which.started == 0
+    assert o.servers[2].name == "shop" && o.servers[2].yours && !o.servers[3].yours
+    std.test.assert_eq("urls", [s.url.clone() for s in o.servers], ["http://localhost:80/", "http://localhost:135/", "http://127.0.0.1:3000/", "http://192.168.1.5:3000/"])
+    assert !o.unread
+}
+
+test "who can reach a server follows from where it listens" {
+    for (own, off, on) in [
+        ("127.0.0.1", [local.Reach.ThisPc], [local.Reach.ThisPc]),
+        ("::1", [.ThisPc], [.ThisPc]),
+        ("0.0.0.0", [.HomeNetwork], [.HomeNetwork, .Tailscale]),
+        ("::", [.HomeNetwork], [.HomeNetwork, .Tailscale]),
+        ("192.168.1.5", [.HomeNetwork], [.HomeNetwork]),
+        ("100.64.0.1", [.ThisPc], [.Tailscale]),
+    ] {
+        std.test.assert_eq("off $own", look(listens(2, 3000, [own]), tail(.Off, [])).overview().servers[0].reach, off)
+        std.test.assert_eq("on $own", look(listens(2, 3000, [own]), tail(.On, [])).overview().servers[0].reach, on)
+    }
+}
+
+test "an address and a tunnel widen the reach" {
+    for (what, state, mapping, reach) in [
+        ("shared", win.tailscale.State.On, win.tailscale.pretended(3000, 3000), [local.Reach.Tailscale]),
+        ("public", .On, public(443, 3000), [.Tailscale, .Internet]),
+        ("public and off", .Off, public(443, 3000), [.ThisPc]),
+    ] { std.test.assert_eq(what, look(listens(2, 3000, ["127.0.0.1"]), tail(state, [mapping])).overview().servers[0].reach, reach) }
+    let tunnel = look(listens(2, 3000, ["127.0.0.1"]), tail(.Off, []))
+    tunnel.known.push(known(7, "cloudflared.exe", "cloudflared tunnel --url http://127.0.0.1:3000"))
+    std.test.assert_eq("tunnel", tunnel.overview().servers[0].reach, [local.Reach.Internet])
+}
+
+test "every state of an address" {
+    let ours = Made { at: 3000, to: 3000, program: "node.exe", name: "shop", folder: "work" }
+    let same = win.tailscale.pretended(3000, 3000)
+    let text = win.tailscale.Mapping { target: .Other { what: "a text" }, ..same }
+    let far = win.tailscale.Mapping { target: .Proxy { url: "http://192.168.1.9:80" }, ..same }
+    for (what, state, process, mapping, made, expected, is_ours) in [
+        ("works", win.tailscale.State.On, 2u32, same, [ours], local.AddressState.Works, true),
+        ("outside", .On, 2, same, [], .Works, false),
+        ("off", .Off, 2, same, [ours], .TailscaleOff, true),
+        ("nothing", .Off, 2, win.tailscale.pretended(3000, 9119), [], .NothingThere, false),
+        ("other", .On, 3, same, [ours], .OtherProgram, true),
+        ("other, outside", .On, 3, same, [], .Works, false),
+        ("text", .On, 2, text, [ours], .NoServer, false),
+        ("far", .On, 2, far, [ours], .NoServer, false),
+        ("public", .On, 2, public(3000, 3000), [ours], .Works, false),
+    ] {
+        let l = look(listens(process, 3000, ["127.0.0.1"]), tail(state, [mapping]))
+        l.made = made
+        let all = all_addresses(l.overview())
+        std.test.assert_eq("$what: one", all.len(), 1)
+        std.test.assert_eq(what, all[0].state, expected)
+        std.test.assert_eq("$what: ours", all[0].ours, is_ours)
+    }
+}
+
+test "why a server cannot be shared" {
+    for (process, own, answer, obstacle) in [
+        (2u32, "127.0.0.1", Option<local.Answer>.None, Option<local.Obstacle>.None),
+        (2, "0.0.0.0", .None, .None),
+        (2, "::1", .None, .Some(.Ipv6Only)),
+        (2, "::", .None, .Some(.Ipv6Only)),
+        (2, "192.168.1.5", .None, .Some(.OneAddressOnly)),
+        (1, "0.0.0.0", .None, .Some(.ThisProgram)),
+        (3, "127.0.0.1", .None, .Some(.Unchecked)),
+        (3, "127.0.0.1", .Some(.NoAnswer), .Some(.Unchecked)),
+        (3, "127.0.0.1", .Some(.WebPage { title: "", code: 200 }), .None),
+        (2, "127.0.0.1", .Some(.NoWebServer), .Some(.NoWebServer)),
+        (2, "127.0.0.1", .Some(.NeedsHttps), .Some(.WantsHttps)),
+    ] {
+        let l = look(listens(process, 3000, [own]), tail(.On, []))
+        if answer is .Some(a) { l.checks.push(Check { which: local.Which { port: 3000, process, started: process.to_i64() * 1000 }, answer: a }) }
+        let server = l.overview().servers[0].clone()
+        std.test.assert_eq("$process $own", server.obstacle, obstacle)
+        assert (server.offer is .None) == (obstacle is .Some(_))
+    }
+    // The other program gets the requests to 127.0.0.1.
+    let both = listens(2, 3000, ["0.0.0.0"])
+    both.append_move(listens(3, 3000, ["127.0.0.1"]))
+    assert look(both, tail(.On, [])).overview().servers[0].obstacle is .Some(.OneAddressOnly)
+}
+
+test "an offer is the own port, or the next free one, never one of the internet" {
+    let none: Vec<u32> = []
+    let on = look([], tail(.On, []))
+    for (offer, port) in [
+        (on.offer(3000, none), 3000u32), (on.offer(3000, [3000]), 10001), (on.offer(443, none), 10001),
+        (on.offer(8443, [10001, 10002]), 10003), (on.offer(10000, none), 10001),
+    ] { assert offer is .Some(p) && p.port == port && p.url == "https://my-pc.example.ts.net:$port/" }
+    for state in [win.tailscale.State.Off, .Silent, .SignedOut, .Starting] { assert look([], tail(state, [])).offer(3000, none) is .None }
+    let deaf = look([], tail(.On, []))
+    deaf.tail.mappings = .None
+    assert deaf.offer(3000, none) is .None && deaf.tailscale().unread
+}
+
+test "without the list of ports nothing is claimed about them" {
+    let l = look([], tail(.On, [win.tailscale.pretended(3000, 3000)]))
+    l.listeners = .None
+    let o = l.overview()
+    assert o.unread && o.servers.is_empty() && o.loose[0].state is .Works
+}

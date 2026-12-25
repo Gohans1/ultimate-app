@@ -1,0 +1,76 @@
+/// Every server asked here is one that the test itself starts.
+namespace local.engine
+
+test "the first bytes of an answer tell what is there" {
+    let page = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><head><TITLE lang=x>\n Tom &amp;  Jerry &lt;3 </Title>"
+    for (text, answer) in [
+        (page, local.Answer.WebPage { title: "Tom & Jerry <3", code: 200 }),
+        ("HTTP/1.0 302 Found\r\nLocation: /login\r\n\r\n", .WebPage { title: "", code: 302 }),
+        ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"a\":\"<title>x</title>\"}", .WebPage { title: "", code: 200 }),
+        ("HTTP/1.1 400 Bad Request\r\n\r\nClient sent an HTTP request to an HTTPS server.\n", .NeedsHttps),
+        ("HTTP/1.1 400 Bad Request\r\n\r\nno", .WebPage { title: "", code: 400 }),
+        ("HTTP/1.1 200", .WebPage { title: "", code: 200 }),
+        ("HTTP/", .NoWebServer), ("HTTP/1.1 abc", .NoWebServer), ("HTTP/1.1 999 x", .NoWebServer),
+        ("SSH-2.0-x\r\n", .NoWebServer), ("", .NoWebServer), ("HTTP/1.1\r\n\r\n", .NoWebServer),
+    ] { std.test.assert_eq(text, read_answer(std.bytes.of_str(text)), answer) }
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<title>"
+    let alert: Vec<u8> = [21, 3, 1, 0, 2, 2, 70]
+    assert read_answer(alert) is .NeedsHttps
+    let broken = std.bytes.of_str(head)
+    let bad: Vec<u8> = [0xFF, 0xC3, 0x28]
+    broken.append_copy(bad)
+    broken.append_copy(std.bytes.of_str("</title>"))
+    assert read_answer(broken) is .WebPage { title, code: 200 } && title != ""
+    assert read_answer(std.bytes.of_str("$head${"é".repeat(9000)}</title>")) is .WebPage { title, .. } && title.len == 200
+}
+
+/// Answers one request at `listener` with `text`, and keeps the connection open for `stay_ms` more.
+priv fn serve_once(listener: std.os.Fd, text: str, stay_ms: i64) needs { std.sys.Net, std.tasks.Tasks } {
+    let there = match try std.sys.Net.accept(listener) { .Ok(open) => open, .Err(_) => return }
+    defer std.sys.Net.close_quiet(move there)
+    let request = std.bytes.Bytes.new()
+    let _ = try std.sys.Net.recv(there, mut request)
+    assert std.text.from_utf8_lossy(request.view_of()).starts_with("GET / HTTP/1.1\r\nHost: 127.0.0.1:")
+    let _ = try std.sys.Net.send(there, std.bytes.of_str(text))
+    if stay_ms > 0 { let _ = try std.tasks.sleep(std.time.millis(stay_ms)) }
+}
+
+priv fn timed(there: local.Port) -> (local.Answer, u64) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let timer = std.time.Timer.start()
+    let answer = ask(there)
+    (answer, timer.elapsed_ms())
+}
+
+priv fn asked(text: str, stay_ms: i64) -> (local.Answer, u64) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let number = std.sys.Net.local_port(listener)?.to_u32()
+    let there = (try port(number)) ?? 1
+    let (_, answer) = all { serve_once(listener, text, stay_ms), timed(there) }
+    answer
+}
+
+@timeout(ms: 60000) test "a server is asked once and never waited for longer than three seconds" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let page = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<title>Shop</title>"
+        assert asked(page, 0)?.0 == .WebPage { title: "Shop", code: 200 }
+        assert asked("", 0)?.0 is .NoWebServer
+        assert asked("220 mail\r\n", 0)?.0 is .NoWebServer
+        let (held, soon) = asked(page, 4000)?
+        assert held is .WebPage { .. } && soon < 2500
+        let (part, at_end) = asked("HTTP/1.1 200 OK\r\n", 4000)?
+        assert part is .WebPage { .. } && at_end < 3900
+        let (none, waited) = asked("", 4000)?
+        assert none is .NoAnswer && waited >= 2900 && waited < 3900
+        assert asked("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n${"x".repeat(3_000_000)}", 0)?.0 is .WebPage { title, code: 200 } && title == ""
+    }
+}
+
+@timeout(ms: 60000) test "nobody there is no answer" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        let number = std.sys.Net.local_port(listener)?.to_u32()
+        std.sys.Net.close_quiet(move listener)
+        assert ask((try port(number)) ?? 1) is .NoAnswer
+    }
+}
