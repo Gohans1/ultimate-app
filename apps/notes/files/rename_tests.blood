@@ -15,7 +15,7 @@ test "renames a note, adds .md when missing, and keeps its bytes" {
 }
 
 test "moves the note's pin, state, scroll position and unread-change dot to the new name" {
-    provide { std.sys.Host, Windows, Icu } {
+    provide { std.sys.Host, Windows, Icu, std.tasks.PoolTasks } {
         let desk = new_desk()?
         put_folder(desk, "docs/sub")?
         put(desk, "docs/sub/old.md", "written by AI")?
@@ -110,5 +110,69 @@ test "never loses state: with a damaged pins.json it moves, and when it can't be
         assert (try desk.files.rename_note("docs", "b.md", "c.md")) is .Err(.StateFailed { .. })
         assert names_in(desk, "docs")? == ["b.md"]
         assert desk.files.open_state("/docs/b.md", .Note)?.map { move found => found.bytes } == .Some(std.bytes.of_str(state))
+    }
+}
+
+/// Time in which another program does something: it happens at the first wait.
+priv layer Meanwhile(path: Vec<u16>, handle: u64): std.sys.Clock needs { Windows } {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) {
+        write_new(path, "precious") ?? ()
+        close(handle)
+    }
+}
+
+test "never takes the place of a note that appears meanwhile, and leaves everything as it was" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        put(desk, "docs/a.md", "a")?
+        desk.files.set_pin("/docs/a.md", true)?
+        let _ = desk.files.save_state("/docs/a.md", .Note, .NoneYet, "undo steps")?
+        let handle = hold_open(desk, "docs/a.md", 3)?
+        provide { Meanwhile(in_folder(desk.folder, "docs/b.md"), handle) } {
+            assert (try desk.files.rename_note("docs", "a.md", "b.md")) == .Err(.NameTaken)
+        }
+        assert text_of(desk, "docs/b.md")? == "precious"
+        assert text_of(desk, "docs/a.md")? == "a"
+        assert desk.files.pins()? == ["/docs/a.md"]
+        assert state_text(desk.files, "/docs/a.md", .Note)? == "undo steps"
+        assert state_text(desk.files, "/docs/b.md", .Note)? == "none"
+    }
+}
+
+test "a rename that fails gives back what the other name had" {
+    provide { std.sys.Host, Windows, Icu } { provide { std.sys.Clock.Fixed } {
+        let desk = new_desk()?
+        put(desk, "docs/a.md", "a")?
+        let _ = desk.files.save_state("/docs/a.md", .Note, .NoneYet, "of a")?
+        let _ = desk.files.save_state("/docs/b.md", .Note, .NoneYet, "of an older b")?
+        let handle = hold_open(desk, "docs/a.md", 3)?
+        assert (try desk.files.rename_note("docs", "a.md", "b.md")) == .Err(.InUse)
+        close(handle)
+        assert state_text(desk.files, "/docs/a.md", .Note)? == "of a"
+        assert state_text(desk.files, "/docs/b.md", .Note)? == "of an older b"
+        assert desk.files.rename_note("docs", "a.md", "b.md")? == "b.md"
+        assert state_text(desk.files, "/docs/b.md", .Note)? == "of a"
+        assert state_text(desk.files, "/docs/a.md", .Note)? == "none"
+    } }
+}
+
+test "through a linked folder, pin and state move under the address the person used" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        put_folder(desk, "docs/real")?
+        put(desk, "docs/real/n.md", "n")?
+        link(desk, "docs/near", "docs/real")?
+        desk.files.set_pin("/docs/near/n.md", true)?
+        let _ = desk.files.save_state("/docs/near/n.md", .Note, .NoneYet, "by the link")?
+        let _ = desk.files.save_state("/docs/real/n.md", .Note, .NoneYet, "by the folder")?
+        assert desk.files.rename_note("docs", "near/n.md", "n2")? == "n2.md"
+        assert names_in(desk, "docs/real")? == ["n2.md"]
+        assert desk.files.pins()? == ["/docs/near/n2.md"]
+        assert state_text(desk.files, "/docs/near/n2.md", .Note)? == "by the link"
+        assert state_text(desk.files, "/docs/near/n.md", .Note)? == "none"
+        assert state_text(desk.files, "/docs/real/n.md", .Note)? == "by the folder"
     }
 }

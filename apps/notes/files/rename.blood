@@ -1,91 +1,109 @@
 /// Renaming a note, and with it its pin and its state.
 namespace notes.files
 
-/// The state of a note under its old and its new address, and what it holds.
-priv struct StateMove { from: Vec<u16>, to: Vec<u16>, bytes: Option<Vec<u8>> = .None }
+/// One kind of state under the old and the new address, and what the files hold before the rename.
+priv struct StateMove {
+    from: Vec<u16>
+    to: Vec<u16>
+    bytes: Option<Vec<u8>> = .None
+    /// Left by another note that once had the new name.
+    there: Option<Vec<u8>> = .None
+}
 
 /// Renames a note where it is, and answers its new name.
+///
+/// State and pin are saved for the new name first, the note moves last, and only then the old ones go. So whenever this is
+/// interrupted, the note is found with its state under the name it has.
 pub fn NoteFiles.rename_note(files: NoteFiles, root: str, path: str, new_name: str) -> str needs { Disk } fails { NoteError } {
     let root_name = js.units(root)
-    let target = locate_note(files, root_name, js.units(path))?
+    let place = find(files, root_name, js.units(path))?
+    if !is_note_name(place.target) { fail .NotNote }
     let name = clean_note_name(js.units(new_name))?
-    let folder = path_folder(target)
-    let dest = path_join(folder, name)
-    let base = base_folder(root_path(files.roots, root_name) ?? []) catch { error => fail file_error(error) }
-    let parts = folders_below(base, folder, root_name)
-    let old_parts = parts.clone()
-    old_parts.push(path_name(target).to_vec())
-    parts.push(name.clone())
-    let (old, new) = (note_address(old_parts)?, note_address(parts)?)
-    let moves: Vec<StateMove> = if old == new { [] } else {
-        [StateMove { from: state_file(files.states, kind.name(), old), to: state_file(files.states, kind.name(), new) } for kind in STATE_KINDS]
-    }
-    let busy: Vec<[u16]> = [target.view_of(), dest.view_of()]
-    if old != new { busy.push(files.pins_path.view_of()) }
+    let file = entry_of(place)?
+    let dest = path_join(path_folder(file), name)
+    let folder = parts_of(root_name, place.base, path_folder(place.named))
+    let (old, new) = (address_in(folder, path_name(file))?, address_in(folder, name)?)
+    if old == new { return js.to_utf8(name) }
+    let moves = [StateMove { from: state_file(files.states, kind.name(), old), to: state_file(files.states, kind.name(), new) } for kind in STATE_KINDS]
+    let busy: Vec<[u16]> = [file.view_of(), dest.view_of(), files.pins_path.view_of()]
     for each in moves { busy.push(each.from.view_of()); busy.push(each.to.view_of()) }
 
     let held = take(files.locks, busy)
     defer give(files.locks, held)
-    if old == new { move_note(target, dest)?; return js.to_utf8(name) }
-    // Read before anything moves: whatever can't be read would be lost with the old name.
+    check_free(file, dest)?
     let pins = read_pins(files) catch { error => fail state_error(error) }
     for each in mut moves {
-        if file_stat(each.from).is_some() { each.bytes = .Some(read_file(each.from) catch { error => fail state_error(error) }) }
+        each.bytes = read_if_there(each.from) catch { error => fail state_error(error) }
+        each.there = read_if_there(each.to) catch { error => fail state_error(error) }
     }
-    move_note(target, dest)?
-    take_along(files, pins, moves, js.units(old), js.units(new)) catch {
-        error => { move_note(dest, target) ?? (); fail state_error(error) }
+    let (from, to) = (js.units(old), js.units(new))
+    let pinned = is_pinned(pins, from)
+    let done: Result<(), NoteError> = try {
+        save_ahead(files, moves) catch { error => fail state_error(error) }
+        if pinned { write_pins(files, pins, renamed_pins(pins, from, to, true)) catch { error => fail state_error(error) } }
+        move_note(file, dest)?
     }
+    if done is .Err(error) {
+        take_back(files, moves, if pinned { .Some(pins) } else { .None }) catch { _ => fail .NewNameLeft }
+        fail error
+    }
+    // From here on the note has its new name and everything that belongs to it. What can't be removed is only of no use.
     for each in moves { remove_file(each.from) ?? () }
+    if pinned { write_pins(files, pins, renamed_pins(pins, from, to, false)) ?? () }
     js.to_utf8(name)
 }
 
-/// Writes pin and state under the new address. The old state stays until all of it is done.
-priv fn take_along(files: NoteFiles, pins: Pins, moves: [StateMove], old: [u16], new: [u16])
+/// The file or link that has the name of the address. A link to a note is renamed itself, not the note it leads to.
+priv fn entry_of(place: Place) -> Vec<u16> needs { Windows } fails { NoteError } {
+    if path_inside(place.base, place.named) == .Some([]) { fail .NotNote }
+    let folder = real_path(path_folder(place.named)) catch { error => fail file_error(error) }
+    let entry = path_join(folder, path_name(place.named))
+    let found = link_stat(entry) catch { error => fail file_error(error) }
+    if found.is_folder { fail .Missing }
+    // The target of a plain file is the file, with the letter case it has on the disk.
+    if found.is_file { place.target.clone() } else { entry }
+}
+
+priv fn address_in(folder: [Vec<u16>], name: [u16]) -> str fails { NoteError } {
+    let parts = folder.to_vec()
+    parts.push(name.to_vec())
+    note_address(parts)?
+}
+
+/// Asked early, so that nothing is touched for a name that is taken. What counts is that [[rename]] replaces nothing.
+priv fn check_free(file: [u16], dest: [u16]) needs { Windows } fails { NoteError } {
+    let there = link_stat(dest) catch { DiskError.Missing => return, error => fail file_error(error) }
+    let itself = link_stat(file) catch { error => fail file_error(error) }
+    // The file is found under its new name too when only the letter case changes.
+    let is_same = there.file_id == itself.file_id && there.volume == itself.volume && same_name(file, dest)
+    if !is_same { fail .NameTaken }
+}
+
+priv fn same_name(file: [u16], dest: [u16]) -> bool { js.to_lower_case(path_name(file)) == js.to_lower_case(path_name(dest)) }
+
+priv fn save_ahead(files: NoteFiles, moves: [StateMove]) needs { Windows, std.sys.Random, std.sys.Clock } fails { DiskError } {
+    for each in moves { put_state(each.to, each.bytes)? }
+}
+
+/// Puts everything back as it was. `pins` is what [[read_pins]] gave, when they were written since.
+priv fn take_back(files: NoteFiles, moves: [StateMove], pins: Option<Pins>)
     needs { Windows, std.sys.Random, std.sys.Clock } fails { DiskError }
 {
-    for each in moves {
-        match each.bytes {
-            .Some(bytes) => { let _ = replace_file(each.to, bytes, .Always)? }
-            // What is left there belonged to another note that once had this name.
-            .None => remove_file(each.to) ?? ()
-        }
+    for each in moves { put_state(each.to, each.there)? }
+    if pins is .Some(before) { let _ = replace_file(files.pins_path, pins_text(before.all), .Always)? }
+}
+
+priv fn put_state(path: [u16], bytes: Option<Vec<u8>>) needs { Windows, std.sys.Random, std.sys.Clock } fails { DiskError } {
+    match bytes {
+        .Some(bytes) => { let _ = replace_file(path, bytes, .Always)? }
+        .None => remove_if_there(path)?
     }
-    move_pin(files, pins, old, new)?
 }
 
-/// The root's name and the names of the folders from there to `folder`.
-priv fn folders_below(base: [u16], folder: [u16], root_name: [u16]) -> Vec<Vec<u16>> {
-    let parts: Vec<Vec<u16>> = [root_name.to_vec()]
-    // Only a root that is itself a note has its folder above it.
-    let inside = path_inside(base, folder) ?? js.units("..")
-    if inside.is_empty() { return parts }
-    for part in js.split(inside, BACKSLASH) { parts.push(part.to_vec()) }
-    parts
-}
-
-priv fn move_note(target: [u16], dest: [u16]) needs { Windows, std.sys.Clock } fails { NoteError } {
-    let from = link_stat(target) catch { error => fail file_error(error) }
-    if !from.is_file { fail .Missing }
-    if path_name(target) == path_name(dest) { return }
-    let there: Option<FileStat> = try { .Some(link_stat(dest)?) } catch { DiskError.Missing => .None, error => fail file_error(error) }
-    // Case-insensitive NTFS reports the old file at `dest` when only letter case changes,
-    // so inode or resolved-path equality distinguishes a case-only rename from another file.
-    if there is .Some(found) && !is_same_file(from, found, target, dest) { fail .NameTaken }
-    for attempt in 1..=TRIES {
-        match try rename(target, dest) {
-            .Ok(()) => return
-            .Err(.Exists) | .Err(.NotEmpty) | .Err(.IsFolder) => fail .NameTaken
-            .Err(.Busy { .. }) => if attempt < TRIES { std.time.sleep(std.time.millis(100)) }
-            .Err(error) => fail file_error(error)
-        }
+priv fn move_note(file: [u16], dest: [u16]) needs { Windows, std.sys.Clock } fails { NoteError } {
+    try_often(|| try rename(file, dest)) catch {
+        DiskError.Exists | DiskError.NotEmpty | DiskError.IsFolder => fail .NameTaken
+        DiskError.Busy { .. } => fail .InUse
+        error => fail file_error(error)
     }
-    fail .InUse
-}
-
-priv fn is_same_file(from: FileStat, found: FileStat, target: [u16], dest: [u16]) -> bool needs { Windows } {
-    if !found.is_file { return false }
-    if from.file_id != 0 && from.file_id == found.file_id && from.volume == found.volume { return true }
-    let .Ok(real) = try real_path(dest) else { return false }
-    real == target
 }
