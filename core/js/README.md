@@ -1,4 +1,4 @@
-# text
+# js
 
 Text the way JavaScript has it, for everything that must agree with notes, marks, undo steps and files the old app
 made. Depend on `text`; the names are in the namespace `js`, because nearly every caller has a variable named `text`.
