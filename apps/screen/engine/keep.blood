@@ -4,6 +4,9 @@ namespace screen.engine
 priv const CHECK_EVERY_NS: u64 = 5_000_000_000
 /// Without anything to check.
 priv const IDLE_NS: u64 = 3_600_000_000_000
+/// So long after the start the screen is checked in any case: the guard of a program that was killed a moment
+/// ago may give it back late.
+priv const FIRST_CHECKS_NS: u64 = 11_000_000_000
 /// On the way down, so that the dark does not come as a blow.
 priv const STEPS: [u32; 2] = [90, 70]
 /// A single check can fall into the moment in which another program changes the ramp and puts it back.
@@ -16,55 +19,88 @@ priv const REFUSED: action.Status = action.Status {
     since: 0,
 }
 
+priv const UNKEPT: action.Status = action.Status {
+    name: "screen.unkept",
+    text: action.Words {
+        en: "The brightness from before cannot be read or saved, so the screen is not darkened",
+        vi: "Không đọc hoặc lưu được độ sáng ban đầu, nên màn hình không bị làm tối",
+    },
+    mood: .Alert,
+    since: 0,
+}
+
 /// What the matches have led to so far.
 @derive(Copy)
 priv struct Followed { is_on: bool = false, joined: Option<u64> = .None }
 
-priv fn keep_dark(stop: action.Stop, wanted: std.sync.Mutex<Wanted>, seen: std.sync.Mutex<league.Match>, pokes: std.sync.Channel<()>) needs { Around } {
-    let held = HELD.get().original
-    let dimmer = win.screen.Dimmer.open(held)
+priv fn keep_dark(stop: action.Stop, wanted: std.sync.Mutex<Wanted>, seen: std.sync.Mutex<league.Match>, pokes: std.sync.Channel<()>, known: Vec<win.screen.Original>) needs { Around } {
+    let dimmer = win.screen.Dimmer.open(known)
     defer give_back(move dimmer)
-    keep_original(.Some(dimmer.original()))
-    Guard.hold(dimmer.original())
+    // What the file and the guard know.
+    let told: Vec<win.screen.Original> = []
+    let start = std.sys.Clock.now()
     for step in STEPS {
         let level: u32 = wanted.with { mut w => w.settings.level() }
-        if step > level { let _ = dimmer.set(step) }
+        if step > level { let _ = darken(mut dimmer, mut told, step) }
     }
 
     let (followed, shown, misses): (Followed, Option<u32>, u32) = (Followed {}, .None, 0)
-    let is_refused = false
     while stop.wait(std.time.seconds(0)) {
         let now = wanted.with { mut w => w }
         if now.settings.follows_matches {
-            follow_match(wanted, seen.with { mut s => s }, mut followed, mut dimmer)
+            follow_match(wanted, seen.with { mut s => s }, mut followed, mut dimmer, mut told)
             now = wanted.with { mut w => w }
         } else { followed = Followed {} }
         let preview_left = if now.preview is .Some(_) { std.u64.saturating_sub(now.until, std.sys.Clock.now()) } else { 0 }
         let level: u32 = if preview_left > 0 && now.preview is .Some(preview) { preview } else { now.settings.level() }
         if shown != .Some(level) || misses > MISSES_ALLOWED {
-            let before = dimmer.original()
-            let is_taken = dimmer.set(level)
-            tell(is_taken, mut is_refused)
+            let is_taken = darken(mut dimmer, mut told, level)
+            // A monitor that sleeps refuses nothing.
+            say(REFUSED, !is_taken && told == dimmer.originals() && dimmer.answers())
             shown = if is_taken { .Some(level) } else { .None }
             misses = 0
-            if dimmer.original() != before {
-                keep_original(.Some(dimmer.original()))
-                Guard.hold(dimmer.original())
-            }
         }
-        let is_checked = now.settings.follows_matches || shown is .None
-        let pause = if preview_left > 0 { preview_left } else if is_checked { CHECK_EVERY_NS } else { IDLE_NS }
+        if shown == .Some(level) && preview_left == 0 {
+            dimmer.settle(level)
+            let _ = hold(dimmer.originals(), mut told)
+        }
+        let is_checked = now.settings.follows_matches || shown is .None || std.sys.Clock.now() - start < FIRST_CHECKS_NS
+        let is_owed = dimmer.originals().len() > 1
+        let pause = if preview_left > 0 { preview_left } else if is_checked { CHECK_EVERY_NS } else if is_owed { OWED_NS } else { IDLE_NS }
         let is_quiet = pokes.recv_timeout(pause) is .Err(_)
         if is_quiet && is_checked { misses = if dimmer.shows(level) { 0 } else { misses + 1 } }
+        if is_quiet && is_owed && !is_checked { shown = .None }
+    }
+}
+
+/// Tells the file and the guard. False when the file could not take it.
+priv fn hold(originals: Vec<win.screen.Original>, mut told: Vec<win.screen.Original>) -> bool needs { Around } {
+    if originals == told { return true }
+    let is_saved = save_held(originals)
+    say(UNKEPT, !is_saved)
+    if is_saved {
+        Guard.hold(originals)
+        told = originals.clone()
+    }
+    is_saved
+}
+
+/// True when the screen has taken the level. Nothing gets darker before the file knows how it was.
+priv fn darken(mut dimmer: win.screen.Dimmer, mut told: Vec<win.screen.Original>, level: u32) -> bool needs { Around } {
+    loop {
+        if !hold(dimmer.originals(), mut told) { return false }
+        if dimmer.set(level) { return true }
+        if dimmer.originals() == told { return false }
+        continue()
     }
 }
 
 /// Changes the mode when a match begins or ends, and only then: in between the person may change it too.
-priv fn follow_match(wanted: std.sync.Mutex<Wanted>, news: league.Match, mut followed: Followed, mut dimmer: win.screen.Dimmer) needs { Around } {
+priv fn follow_match(wanted: std.sync.Mutex<Wanted>, news: league.Match, mut followed: Followed, mut dimmer: win.screen.Dimmer, mut told: Vec<win.screen.Original>) needs { Around } {
     if followed.joined is .Some(before) && news.joined > before {
         // Shows at a glance that champion select has come, as the helper always did.
-        let _ = dimmer.set(100)
-        let _ = dimmer.set(wanted.with { mut w => w.settings.gaming })
+        let _ = darken(mut dimmer, mut told, 100)
+        let _ = darken(mut dimmer, mut told, wanted.with { mut w => w.settings.gaming })
     }
     followed.joined = .Some(news.joined)
     if news.is_on == followed.is_on { return }
@@ -76,19 +112,9 @@ priv fn follow_match(wanted: std.sync.Mutex<Wanted>, news: league.Match, mut fol
     followed.is_on = news.is_on
 }
 
-/// Says once that the screen refuses, and takes it back when it no longer does.
-priv fn tell(is_taken: bool, mut is_refused: bool) needs { action.Host, std.sys.Clock } {
-    if is_refused == !is_taken { return }
-    is_refused = !is_taken
-    if is_taken { action.Host.clear(REFUSED.name) } else {
-        action.Host.show(action.Status { since: std.time.wall_ns() / 1_000_000, ..REFUSED })
-    }
-}
-
-/// The screen first: were the program to die in between, the guard would only do it again.
+/// The screen first: were the program to die in between, the guard would only do it again. What the screen
+/// did not take stays with the file and the guard.
 priv fn give_back(move dimmer: win.screen.Dimmer) needs { Around } {
-    dimmer.close()
-    keep_original(.None)
-    Guard.dismiss()
+    let _ = keep_left(dimmer.close())
     action.Host.clear(REFUSED.name)
 }
