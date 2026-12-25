@@ -1,0 +1,201 @@
+namespace win.sensors
+
+/// One SMBIOS structure with its texts.
+priv fn structure(kind: u8, size: u64, fields: [(u64, u8)], texts: [str]) -> Vec<u8> {
+    let d = blank(size)
+    d[0] = kind
+    d[1] = size.to_u8()
+    for (at, x) in fields { d[at] = x }
+    for t in texts {
+        d.push_bytes(std.bytes.of_str(t))
+        d.push(0)
+    }
+    if texts.len == 0 { d.push(0) }
+    d.push(0)
+    d
+}
+
+priv fn firmware_answer() -> Vec<u8> {
+    let d = blank(8)
+    d.push_bytes(structure(0, 24, [(5, 1), (8, 2)], ["F7", "01/02/2026"]))
+    d.push_bytes(structure(1, 27, [(4, 1), (5, 2), (7, 3)], ["ACME", "To Be Filled By O.E.M.", "SN-1"]))
+    d.push_bytes(structure(2, 15, [(4, 1), (5, 2), (7, 0)], ["ACME", "Board 9"]))
+    // 16 GB of DDR5 that could do 5600 and runs at 4800.
+    d.push_bytes(structure(17, 92, [(13, 0x40), (16, 1), (18, 34), (21, 0xE0), (22, 0x15), (23, 2), (24, 3), (26, 4), (32, 0xC0), (33, 0x12)], ["DIMM_A2", "Chips", "SN-2", "Part 5"]))
+    d.push_bytes(structure(17, 92, [], []))
+    // 64 GB do not fit into the short field.
+    let large = structure(17, 92, [(12, 0xFF), (13, 0x7F), (29, 0), (30, 1)], [])
+    d.push_bytes(large)
+    d.push_bytes(structure(127, 4, [], []))
+    d
+}
+
+test "maker, board and memory modules from the firmware" {
+    let f = parse_firmware(firmware_answer())
+    assert f.bios_version == "F7" && f.bios_date == "01/02/2026" && f.computer_maker == "ACME" && f.computer_model == "" && f.board_model == "Board 9"
+    assert f.slots == 3 && f.modules.len() == 2
+    std.test.assert_eq("module", f.modules[0], Module { slot: "DIMM_A2", size: 16 << 30, kind: "DDR5", rated: .Some(5600), running: .Some(4800), maker: "Chips", model: "Part 5" })
+    assert f.modules[1].size == 64 << 30 && f.modules[1].running is .None
+    std.test.assert_eq("serials", f.serials, [Serial { what: .Computer, serial: "SN-1" }, Serial { what: .Module, serial: "SN-2" }])
+    assert parse_firmware([]) == Firmware {}
+    torture(firmware_answer()) { d => let _ = parse_firmware(d) }
+}
+
+priv fn relation(kind: u32, size: u64, fields: [(u64, u32)]) -> Vec<u8> {
+    let d = blank(size)
+    put32(mut d, 0, kind)
+    put32(mut d, 4, size.to_u32())
+    for (at, x) in fields { put32(mut d, at, x) }
+    d
+}
+
+test "cores of two kinds and caches" {
+    let d = relation(3, 48, [])
+    d.push_bytes(relation(0, 48, [(8, 0x0100), (28, 0x10000), (32, 0b11)])) // fast, two threads
+    d.push_bytes(relation(0, 48, [(8, 0), (28, 0x10000), (32, 0b100)]))
+    d.push_bytes(relation(0, 48, [(8, 0), (28, 0x10000), (32, 0b1000)]))
+    d.push_bytes(relation(2, 56, [(8, 3), (12, 1000)]))
+    d.push_bytes(relation(2, 56, [(8, 1), (12, 10)]))
+    d.push_bytes(relation(2, 56, [(8, 1), (12, 10)]))
+    std.test.assert_eq("layout", parse_layout(d), Layout { sockets: 1, cores: 3, threads: 4, fast_cores: 1, efficient_cores: 2, cache1: 20, cache3: 1000 })
+    torture(d) { x => let _ = parse_layout(x) }
+}
+
+priv fn put_text(place: Place, path: str, name: str, text: str) needs { Recorded } {
+    let d: Vec<u8> = []
+    for unit in wide(text) { d.push_u16_le(unit) }
+    Recorded.put_value(place, path, name, 1, d)
+}
+
+priv fn put_word(place: Place, path: str, name: str, x: u32) needs { Recorded } {
+    let d: Vec<u8> = []
+    d.push_u32_le(x)
+    Recorded.put_value(place, path, name, 4, d)
+}
+
+test "Windows 11 is called so, although the registry says 10" {
+    provide { Raw.Test } {
+        std.test.assert_eq("nothing", windows(), Windows { name: "", version: "", build: "", installed: .None, secure_boot: .None })
+        let key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+        put_text(.Computer, key, "ProductName", "Windows 10 Pro")
+        put_text(.Computer, key, "CurrentBuildNumber", "26300")
+        put_text(.Computer, key, "DisplayVersion", "26H2")
+        put_word(.Computer, key, "UBR", 12)
+        put_word(.Computer, r"SYSTEM\CurrentControlSet\Control\SecureBoot\State", "UEFISecureBootEnabled", 1)
+        std.test.assert_eq("windows", windows(), Windows { name: "Windows 11 Pro", version: "26H2", build: "26300.12", installed: .None, secure_boot: .Some(true) })
+    }
+}
+
+test "screens with size, speed and colour" {
+    provide { Raw.Test } {
+        let path = blank(72)
+        put32(mut path, 12, 1)
+        put32(mut path, 48, 143_856)
+        put32(mut path, 52, 1000)
+        let modes = blank(128)
+        put32(mut modes, 64, 1)
+        put32(mut modes, 80, 2560)
+        put32(mut modes, 84, 1440)
+        Recorded.put("screens", path)
+        Recorded.put("modes", modes)
+        let words = blank(420)
+        put_wide(mut words, 36, "ACME 27")
+        Recorded.put("screen 2", words)
+        let colour = blank(32)
+        put32(mut colour, 20, 3)
+        Recorded.put("screen 9", colour)
+        std.test.assert_eq("screens", screens(), [Screen { name: "ACME 27", width: 2560, height: 1440, hertz: .Some(143.856), has_hdr_on: .Some(true) }])
+        put32(mut path, 12, std.u32.MAX) // no mode
+        put32(mut path, 52, 0)
+        Recorded.put("screens", path)
+        Recorded.forget("screen 9")
+        std.test.assert_eq("bare", screens(), [Screen { name: "ACME 27", width: 0, height: 0, hertz: .None, has_hdr_on: .None }])
+    }
+}
+
+test "a battery, and a computer without one" {
+    let none: Vec<u8> = [1, 128, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255]
+    assert parse_battery(none, []) is .None && parse_battery([], []) is .None
+    let status: Vec<u8> = [0, 0, 81, 0, 0x78, 0x2C, 0, 0, 255, 255, 255, 255]
+    let state = blank(32)
+    put32(mut state, 16, 0xFFFFDB48) // -9400 milliwatts
+    assert parse_battery(status, state) == .Some(Battery { percent: .Some(81), is_plugged_in: .Some(false), is_charging: false, seconds_left: .Some(11384), watts: .Some(-9.4) })
+    assert parse_battery(status, []) is .Some(b) && b.watts is .None
+}
+
+test "the life of a battery" {
+    provide { Raw.Test } {
+        Recorded.put_text("paths", "BAT")
+        Recorded.put("open BAT", [])
+        assert battery_health().is_empty()
+        let tag: Vec<u8> = [1, 0, 0, 0]
+        Recorded.put("ask BAT 2703424", tag)
+        let d = blank(36)
+        put32(mut d, 12, 56_000)
+        put32(mut d, 16, 51_000)
+        put32(mut d, 32, 214)
+        Recorded.put("ask BAT 2703428", d)
+        std.test.assert_eq("health", battery_health(), [BatteryHealth { new: 56.0, full: 51.0, cycles: .Some(214) }])
+        put32(mut d, 0, 0x40000000)
+        assert parse_battery_health(d) is .None && Recorded.open_handles() == 0
+    }
+}
+
+priv fn service_blob() -> Vec<u8> {
+    let d = blank(200)
+    put64(mut d, 0, BASE + 120)
+    put64(mut d, 8, BASE + 140)
+    put32(mut d, 20, 4)
+    put32(mut d, 24, 5)
+    put32(mut d, 44, 99)
+    put64(mut d, 56, BASE + 5000) // a name outside
+    put_wide(mut d, 120, "Calm")
+    put_wide(mut d, 140, "Calm Service")
+    d
+}
+
+test "services with their state" {
+    std.test.assert_eq("services", parse_services(2, Answer { base: BASE, data: service_blob() }), [
+        Service { name: "Calm", title: "Calm Service", state: .Running, process: .Some(99), can_stop: true }
+        Service { name: "", title: "", state: .Stopped, process: .None, can_stop: false }
+    ])
+    assert parse_services(std.u32.MAX, Answer { base: BASE, data: service_blob() }).len() == 3
+    torture(service_blob()) { d => let _ = parse_services(9, Answer { base: BASE, data: d.to_vec() }) }
+}
+
+test "how a service starts and what it needs" {
+    let d = blank(200)
+    put32(mut d, 4, 2)
+    put64(mut d, 16, BASE + 64)
+    put64(mut d, 40, BASE + 100)
+    put_wide(mut d, 64, "a.exe -k")
+    put_wide(mut d, 100, "One")
+    put_wide(mut d, 108, "+Group")
+    put_wide(mut d, 122, "Two")
+    let facts = parse_service_facts(Answer { base: BASE, data: d.clone() }, "Says hello.", true, false)
+    assert facts == .Some(ServiceFacts { start: .AutomaticLater, command: "a.exe -k", needs: ["One", "Two"], description: "Says hello.", is_protected: false })
+    torture(d) { x => let _ = parse_service_facts(Answer { base: BASE, data: x.to_vec() }, "", false, false) }
+}
+
+test "programs that start with Windows, on and off" {
+    provide { Raw.Test } {
+        put_text(.Person, RUN, "Chat", r#""C:\Apps\chat.exe" --quiet"#)
+        put_text(.Computer32, RUN, "Sound", r"C:\Program Files\Sound\s.exe /tray")
+        let off: Vec<u8> = [3, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]
+        Recorded.put_value(.Person, "$APPROVED\\Run", "Chat", 3, off)
+        let strange: Vec<u8> = [9, 0, 0, 0]
+        Recorded.put_value(.Computer, "$APPROVED\\Run32", "Sound", 3, strange)
+        put_text(.Person, FOLDERS, "Startup", r"C:\Start")
+        Recorded.put_text(r"files C:\Start", "desktop.ini|Notes.lnk")
+        let list = startup_entries()
+        std.test.assert_eq("on or off", [(e.name.clone(), e.is_on) for e in list], [("Chat", .Some(false)), ("Sound", .None), ("Notes.lnk", .Some(true))])
+        assert list[2].command == r"C:\Start\Notes.lnk"
+        std.test.assert_eq("programs", [program_of(e.command) for e in list], [r"C:\Apps\chat.exe", r"C:\Program Files\Sound\s.exe", r"C:\Start\Notes.lnk"])
+    }
+}
+
+test "the program in strange commands" {
+    for (command, program) in [("", ""), ("\"", ""), ("\"a b", "a b"), ("run dll32", "run"), ("  X.EXE  ", "X.EXE")] {
+        std.test.assert_eq(command, program_of(command), program)
+    }
+}
