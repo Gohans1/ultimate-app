@@ -11,6 +11,8 @@ priv struct Op {
     kind: Kind,
     who: str,
     private: bool,
+    /// In English and Vietnamese, or empty.
+    question: (str, str),
     input: Option<std.meta.Ty>,
     output: std.meta.Ty,
     /// The type of the parameter that takes the items.
@@ -28,11 +30,19 @@ priv fn has_mark(s: std.meta.Schema, op: std.meta.OpSig, path: str) -> bool {
 }
 
 priv fn who_of(s: std.meta.Schema, op: std.meta.OpSig) -> str fails { std.meta.Refused } {
-    match (has_mark(s, op, "action.person"), has_mark(s, op, "action.local")) {
+    let is_at_computer = has_mark(s, op, "action.at_computer")
+    if is_at_computer && has_mark(s, op, "action.read") {
+        fail refuse(op.sig.name, "`@action.at_computer` is for what changes something: to keep an answer from others, write `@action.private`")
+    }
+    let (is_person, is_local) = (has_mark(s, op, "action.person"), has_mark(s, op, "action.local"))
+    if is_at_computer && (is_person || is_local) {
+        fail refuse(op.sig.name, "`@action.at_computer` lets everybody call and asks at the computer, `@action.person` and `@action.local` keep callers out: write only one of them")
+    }
+    match (is_person, is_local) {
         (true, true) => fail refuse(op.sig.name, "`@action.local` says more than `@action.person`: write only that one"),
         (true, false) => "Person",
         (false, true) => "Local",
-        (false, false) => "Anyone",
+        (false, false) => if is_at_computer { "AtComputer" } else { "Anyone" },
     }
 }
 
@@ -55,17 +65,41 @@ priv fn kind_of(s: std.meta.Schema, op: std.meta.OpSig) -> Kind fails { std.meta
     kind
 }
 
+/// See [[About.access]]: whether any caller at all has to wait for a yes.
+priv fn can_ask(op: Op) -> bool {
+    op.kind is .Act { danger } && (danger == "Dangerous" || op.who == "AtComputer" || (op.private && op.who != "Local"))
+}
+
+priv fn question_of(s: std.meta.Schema, op: std.meta.OpSig) -> (str, str) fails { std.meta.Refused } {
+    let (en, vi): (str, str) = ("", "")
+    for attr in op.attrs {
+        if std.meta.def_info(s, attr.by).path != "action.asks" { continue }
+        for arg in attr.args {
+            match (arg.key, arg.value) {
+                ("en", .Str { value }) => { en = value.trim().clone() }
+                ("vi", .Str { value }) => { vi = value.trim().clone() }
+                _ => fail refuse(op.sig.name, "`@action.asks` takes `en` and `vi`, two texts")
+            }
+        }
+        if en == "" || vi == "" { fail refuse(op.sig.name, "`@action.asks` takes the question in both languages, `en` and `vi`") }
+    }
+    (en, vi)
+}
+
 priv fn op_of(s: std.meta.Schema, mut b: std.meta.Builder, app: str, op: std.meta.OpSig) -> Op fails { std.meta.Refused } {
     let name = op.sig.name.clone()
     let kind = kind_of(s, op)?
     let doc = std.text.join(op.doc.lines(), " ").trim().clone()
     let result = Op {
-        full: "$app.$name", doc, kind, who: who_of(s, op)?, private: has_mark(s, op, "action.private"),
+        full: "$app.$name", doc, kind, who: who_of(s, op)?, private: has_mark(s, op, "action.private"), question: question_of(s, op)?,
         input: .None, output: op.sig.return_type, streams: false, answers: "Once", returns_nothing: is_unit(b, op.sig.return_type), fallible: op.sig.fails.len() > 0,
         name,
     }
     for def in op.sig.fails {
         if std.meta.def_info(s, def).path != "action.Error" { fail refuse(op.sig.name, "an action fails with `action.Error` only") }
+    }
+    if result.question.0 != "" && !can_ask(result) {
+        fail refuse(op.sig.name, "nobody is ever asked before this runs, so it has no `@action.asks`")
     }
     if result.kind is .Work {
         let stop = std.meta.named_ty(mut b, std.meta.declared_use(s, "action.Stop")?)
@@ -79,6 +113,9 @@ priv fn op_of(s: std.meta.Schema, mut b: std.meta.Builder, app: str, op: std.met
         return switch_op(s, b, op, result)?
     }
     if result.doc == "" { fail refuse(op.sig.name, "an action needs a `///` comment: it is all that people and agents know about it") }
+    if result.question.0 == "" && can_ask(result) {
+        fail refuse(op.sig.name, "the person is asked before this runs: write the question as `@action.asks(en: \"..?\", vi: \"..?\")`")
+    }
     for p in op.sig.params {
         if !std.meta.is_read(p.convention) { fail refuse(op.sig.name, "a parameter of an action is neither `mut` nor `move`") }
         if std.meta.instance_item(s, p.ty, "action.Stream") is .Some(item) {
@@ -310,7 +347,8 @@ priv fn app_body(mut b: std.meta.Builder, s: std.meta.Schema, app: str, doc: str
                 let answers = std.meta.enum_unit(mut b, answers_ty, op.answers)
                 let who = std.meta.enum_unit(mut b, who_ty, op.who)
                 let private = op.private
-                steps.push(.Do { expr: quote { $add::<$input, $output>(mut $here, $full, $text, $level, $answers, $who, $private) } })
+                let (en, vi) = op.question.clone()
+                steps.push(.Do { expr: quote { $add::<$input, $output>(mut $here, $full, $text, $level, $answers, $who, $private, $en, $vi) } })
             }
         }
     }
