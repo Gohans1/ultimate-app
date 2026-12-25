@@ -74,30 +74,53 @@ priv fn Panel.set(p: Panel, value: u32) -> bool needs { Display, std.sys.Clock }
 priv const FAILURES_ALLOWED: u32 = 3
 
 /// The screen while it is darkened. Give it back with `close`.
-pub linear struct Dimmer { priv original: Original, priv panel: Option<Panel>, priv failures: u32 = 0 }
-
-/// Takes hold of the screen and changes nothing yet. `known` is how the screen was before a run that never
-/// gave it back; without it, what is there now counts as the original.
-pub fn Dimmer.open(known: Option<Original>) -> Dimmer needs { Display, std.Log } {
-    if find_panel(.None) is .Some((panel, name)) {
-        std.Log.log(.Info, "screen", "brightness goes over the backlight of the monitor", [])
-        let value = if known is .Some(.Backlight { monitor, value }) && monitor == name { value } else { panel.range.current }
-        return Dimmer { original: .Backlight { monitor: name, value }, panel: .Some(panel) }
-    }
-    std.Log.log(.Info, "screen", "no monitor answers, brightness goes over the colour ramp", [])
-    Dimmer { original: ramp_original(known), panel: .None }
+pub linear struct Dimmer {
+    priv original: Original,
+    /// Other things that are still darker than they were: a monitor that did not answer when its turn came.
+    priv owed: Vec<Original>,
+    priv panel: Option<Panel>,
+    priv failures: u32 = 0,
 }
 
-priv fn ramp_original(known: Option<Original>) -> Original needs { Display } {
-    if known is .Some(.Ramp { entries }) && entries.len() == 768 { return .Ramp { entries: entries.clone() } }
+/// Takes hold of the screen and darkens nothing yet. `known` is what a run before this one did not give back.
+/// What is there now counts as the original only where `known` says nothing. The rest of `known` is given
+/// back at once.
+pub fn Dimmer.open(known: Vec<Original>) -> Dimmer needs { Display, std.Log, std.sys.Clock } {
+    let owed = known.clone()
+    if find_panel(.None) is .Some((panel, name)) {
+        std.Log.log(.Info, "screen", "brightness goes over the backlight of the monitor", [])
+        let original = take_backlight(mut owed, name) ?? Original.Backlight { monitor: name, value: panel.range.current }
+        return Dimmer { original, owed: give_back(owed), panel: .Some(panel) }
+    }
+    std.Log.log(.Info, "screen", "no monitor answers, brightness goes over the colour ramp", [])
+    let original = ramp_original(mut owed)
+    Dimmer { original, owed: give_back(owed), panel: .None }
+}
+
+priv fn take_backlight(mut owed: Vec<Original>, name: str) -> Option<Original> {
+    for i in 0..owed.len() {
+        if owed[i] is .Backlight { monitor, .. } && monitor == name { return .Some(owed.remove(i)) }
+    }
+    .None
+}
+
+priv fn ramp_original(mut owed: Vec<Original>) -> Original needs { Display } {
+    for i in 0..owed.len() {
+        if owed[i] is .Ramp { entries } && entries.len() == 768 { return owed.remove(i) }
+    }
     .Ramp { entries: Display.ramp() ?? straight_ramp() }
 }
 
-/// What to keep for [[win.screen.give_back]]. It changes when the backlight is given up for the ramp.
-pub fn Dimmer.original(d: Dimmer) -> Original { d.original.clone() }
+/// What to keep for the next [[win.screen.Dimmer.open]] and for [[win.screen.give_back]]. It changes when
+/// the backlight is given up for the ramp.
+pub fn Dimmer.originals(d: Dimmer) -> Vec<Original> {
+    let all = [d.original.clone()]
+    for o in d.owed { all.push(o.clone()) }
+    all
+}
 
-/// Darkens to `level`. True when the screen has taken it. May take 0.4 seconds. Once the backlight has failed
-/// three times in a row, the ramp is used from then on.
+/// Darkens to `level`. True when the screen has taken it. May take 0.4 seconds, and once twice that: when the
+/// backlight has failed three times in a row, the ramp is used from then on.
 pub fn Dimmer.set(mut d: Dimmer, level: u32) -> bool needs { Display, std.Log, std.sys.Clock } {
     if d.panel is .Some(panel) {
         if panel.set(panel.value(level)) {
@@ -107,15 +130,19 @@ pub fn Dimmer.set(mut d: Dimmer, level: u32) -> bool needs { Display, std.Log, s
         d.failures += 1
         if d.failures < FAILURES_ALLOWED { return false }
         std.Log.log(.Warn, "screen", "the backlight does not follow, brightness goes over the colour ramp", [])
-        give_back(d.original)
+        let backlight = std.mem.replace(mut d.original, ramp_original(mut d.owed))
+        if !panel.takes_back(backlight) { d.owed.push(backlight) }
         Display.release(panel.handle)
         d.panel = .None
-        d.original = ramp_original(.None)
     }
     match d.original {
         .Ramp { entries } => Display.set_ramp(dimmed_ramp(entries, level)),
         .Backlight { .. } => false,
     }
+}
+
+priv fn Panel.takes_back(p: Panel, original: Original) -> bool needs { Display, std.sys.Clock } {
+    match original { .Backlight { value, .. } => p.set(value), .Ramp { .. } => false }
 }
 
 /// Whether the screen still shows `level`. Another program, a game or sleep may have changed it.
@@ -127,25 +154,39 @@ pub fn Dimmer.shows(d: Dimmer, level: u32) -> bool needs { Display } {
     }
 }
 
-/// Gives the screen back as it was.
-pub fn Dimmer.close(move d: Dimmer) needs { Display, std.sys.Clock } {
-    let Dimmer { original, panel, failures: _ } = move d
-    match (panel, original) {
-        (.Some(p), .Backlight { value, .. }) => { let _ = p.set(value) },
-        (_, other) => give_back(other),
+/// Gives the screen back as it was. The answer is what could not be given back: keep it, and try again with
+/// [[win.screen.give_back]] or [[win.screen.Dimmer.open]].
+pub fn Dimmer.close(move d: Dimmer) -> Vec<Original> needs { Display, std.sys.Clock } {
+    let Dimmer { original, owed, panel, failures: _ } = move d
+    let left = give_back(owed)
+    match panel {
+        .Some(p) => {
+            if !p.takes_back(original) { left.push(original) }
+            Display.release(p.handle)
+        },
+        .None => left.append_move(give_back([original])),
     }
-    if panel is .Some(p) { Display.release(p.handle) }
+    left
 }
 
-/// Makes the screen as it was, without a [[win.screen.Dimmer]]: for the time after a crash. When the monitor
-/// is not there any more, nothing happens.
-pub fn give_back(original: Original) needs { Display, std.sys.Clock } {
-    match original {
-        .Backlight { monitor, value } => {
-            let (panel, _) = find_panel(.Some(monitor.clone())) ?? return
-            let _ = panel.set(value)
-            Display.release(panel.handle)
-        },
-        .Ramp { entries } => { let _ = Display.set_ramp(entries) },
+/// Makes everything as it was, without a [[win.screen.Dimmer]]: for the time after a crash. The answer is what
+/// is still to be given back, because its monitor is not there or does not answer.
+pub fn give_back(originals: Vec<Original>) -> Vec<Original> needs { Display, std.sys.Clock } {
+    let left: Vec<Original> = []
+    for original in originals {
+        let is_done = match original {
+            .Backlight { monitor, .. } => match find_panel(.Some(monitor.clone())) {
+                .Some((panel, _)) => {
+                    let is_taken = panel.takes_back(original)
+                    Display.release(panel.handle)
+                    is_taken
+                },
+                .None => false,
+            },
+            // A ramp of another size was never one of Windows and will never be taken.
+            .Ramp { entries } => entries.len() != 768 || Display.set_ramp(entries),
+        }
+        if !is_done { left.push(original.clone()) }
     }
+    left
 }
