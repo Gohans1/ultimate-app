@@ -1,0 +1,181 @@
+/// What a champion select shows, read from the client's session, and what follows from it.
+///
+/// A session holds groups of actions, each one ban or pick of one player. In Arena they come in this
+/// order: pick intents, bans, the reveal of the bans, picks. The player's real pick is the one after the
+/// bans; an intent looks the same but must not be touched.
+namespace league.engine
+
+@derive(Copy, Eq)
+pub enum Kind { Ban, Pick }
+
+impl std.Show for Kind {
+    fn show(kind: Kind, mut out: str) { out.push(match kind { .Ban => "Ban", .Pick => "Pick" }) }
+}
+
+/// One ban or pick. Anything the client left out or wrote in an odd way is unknown, never a default.
+@derive(Eq, Show)
+pub struct Action {
+    /// `.None` for an action that cannot be named to the client.
+    pub id: Option<u64>,
+    pub kind: Option<Kind>,
+    pub is_mine: bool,
+    pub champion: ChampionId,
+    /// The champion as the client wrote it, for the log.
+    pub written: str,
+    pub is_locked: Option<bool>,
+    pub is_active: bool,
+}
+
+/// Open, and it is this player's turn.
+pub fn Action.is_open(a: Action) -> bool { a.is_locked == .Some(false) && a.is_active }
+
+/// Either open or locked, so that the champion in it counts.
+pub fn Action.is_settled(a: Action) -> bool { a.is_locked == .Some(true) || a.is_open() }
+
+priv fn Action.is_own(a: Action, kind: Kind) -> bool { a.is_mine && a.kind == .Some(kind) }
+
+@derive(Eq, Show)
+pub struct Board {
+    /// The client answers with an empty session for a moment.
+    pub is_blank: bool,
+    /// Without the player's cell nothing on the board is theirs, and nobody counts as another player.
+    pub has_player: bool,
+    pub actions: Vec<Action>,
+    /// Where in `actions` the real picks begin: after the last group with a ban of the player.
+    pub real_picks: u64,
+    /// The bans of both sides, `.None` when the client does not list them. Holds `none` for a hidden one.
+    pub our_bans: Option<Vec<ChampionId>>,
+    pub their_bans: Option<Vec<ChampionId>>,
+}
+
+/// `.None` when `session` is no champion select at all.
+pub fn Board.from_json(session: std.json.Value) -> Option<Board> {
+    if !session.is_object() { return .None }
+    let cell = integer_at(session, "localPlayerCellId")
+    let actions: Vec<Action> = []
+    let real_picks: Option<u64> = .None
+    if session.get_view("actions") is .Some(.List { items: groups }) {
+        for i in 0..groups.len() {
+            let .List { items: group } = groups.get(i) else { continue }
+            let has_ban = false
+            for j in 0..group.len() {
+                if !group.get(j).is_object() { continue }
+                let action = action_from_json(group.get(j), cell)
+                has_ban = has_ban || action.is_own(.Ban)
+                actions.push(action)
+            }
+            if has_ban { real_picks = .Some(actions.len()) }
+        }
+    }
+    .Some(Board {
+        is_blank: session.len() == 0,
+        has_player: cell is .Some(_),
+        real_picks: real_picks ?? actions.len(),
+        actions,
+        our_bans: bans_at(session, "myTeamBans"),
+        their_bans: bans_at(session, "theirTeamBans"),
+    })
+}
+
+priv fn action_from_json(action: std.json.Value, cell: Option<i64>) -> Action {
+    let champion = action.get("championId") ?? std.json.Value.from_u64(0)
+    let id: Option<u64> = match action.get_view("id") { .Some(v) => v.as_u64(), .None => .None }
+    Action {
+        id: if id == .Some(0) { .None } else { id },
+        kind: match text_at(action, "type") ?? "" {
+            "ban" => .Some(.Ban),
+            "pick" => .Some(.Pick),
+            _ => .None,
+        },
+        is_mine: cell is .Some(_) && integer_at(action, "actorCellId") == cell,
+        champion: ChampionId.from_json(champion),
+        written: written(champion),
+        is_locked: bool_at(action, "completed"),
+        is_active: bool_at(action, "isInProgress") == .Some(true),
+    }
+}
+
+/// The words of the log for a value of the client.
+priv fn written(value: std.json.Value) -> str {
+    match value {
+        .Null => "None",
+        .Bool { value } => if value { "True" } else { "False" },
+        .Str { value } => value.clone(),
+        _ => std.json.encode(value),
+    }
+}
+
+priv fn bans_at(session: std.json.Value, side: str) -> Option<Vec<ChampionId>> {
+    let bans = session.get_view("bans") ?? return .None
+    let .Some(.List { items }) = bans.get_view(side) else { return .None }
+    .Some([ChampionId.from_json(items.get(i)) for i in 0..items.len()])
+}
+
+/// The player's own action with this id, locked or not.
+pub fn Board.own(b: Board, kind: Kind, id: u64) -> Option<Action> {
+    for action in b.actions {
+        if action.is_own(kind) && action.id == .Some(id) { return .Some(action.clone()) }
+    }
+    .None
+}
+
+/// The player's own bans that are not locked yet, whether it is their turn or not.
+pub fn Board.waiting_bans(b: Board) -> Vec<Action> { waiting(b.actions, .Ban) }
+
+pub fn Board.has_locked_ban(b: Board) -> bool { has_locked(b.actions, .Ban) }
+
+/// The player's real picks that are not locked yet, whether it is their turn or not.
+pub fn Board.waiting_picks(b: Board) -> Vec<Action> { waiting(b.actions[b.real_picks..], .Pick) }
+
+/// Whether the player has locked their real pick. A locked intent does not count.
+pub fn Board.has_locked_pick(b: Board) -> bool { has_locked(b.actions[b.real_picks..], .Pick) }
+
+pub fn Board.is_pick_open(b: Board) -> bool {
+    for action in b.waiting_picks() {
+        if action.is_active { return true }
+    }
+    false
+}
+
+priv fn waiting(actions: [Action], kind: Kind) -> Vec<Action> {
+    [a.clone() for a in actions if a.is_own(kind) && a.is_locked == .Some(false)]
+}
+
+priv fn has_locked(actions: [Action], kind: Kind) -> bool {
+    for a in actions {
+        if a.is_own(kind) && a.is_locked == .Some(true) && !a.champion.is_none() { return true }
+    }
+    false
+}
+
+/// All banned champions by id, or `.None` as long as the client may be hiding some of them: it must have
+/// shown bans of both sides. Some clients list none at all; then the ban actions count, but only once
+/// the real pick is open.
+pub fn Board.banned(b: Board) -> Option<Vec<ChampionId>> {
+    let ours = b.our_bans.clone() ?? return .None
+    let theirs = b.their_bans.clone() ?? return .None
+    if ours.is_empty() && theirs.is_empty() {
+        let in_actions = [a.champion for a in b.actions if a.kind == .Some(.Ban)]
+        let known = distinct(in_actions)
+        return if !known.is_empty() && b.is_pick_open() { .Some(known) } else { .None }
+    }
+    if distinct(ours).is_empty() || distinct(theirs).is_empty() { return .None }
+    ours.append_copy(theirs)
+    .Some(distinct(ours))
+}
+
+/// The champions other players hold, hovered or locked. In Arena each champion can be used once.
+pub fn Board.taken(b: Board) -> Vec<ChampionId> {
+    if !b.has_player { return [] }
+    distinct([a.champion for a in b.actions if a.kind == .Some(.Pick) && !a.is_mine])
+}
+
+pub fn Board.is_taken(b: Board, id: ChampionId) -> bool { b.taken().contains(id) }
+
+/// The real champions in `ids`, each once, by id.
+priv fn distinct(ids: Vec<ChampionId>) -> Vec<ChampionId> {
+    let sorted = [id for id in ids if !id.is_none()]
+    sorted.sort()
+    sorted.dedup()
+    sorted
+}

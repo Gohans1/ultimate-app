@@ -1,0 +1,60 @@
+/// The events of the watcher on their way to the log and the player, without repeating themselves.
+namespace league.engine
+
+pub shareable service Feed {
+    /// Whether `line` is news: it is not the newest one, and is not yet 3 seconds old.
+    fn is_news(line: str, tone: Tone) -> bool;
+    /// Notes `line` as the newest.
+    fn note(line: str, tone: Tone);
+}
+
+priv const REPEAT_AFTER: std.time.Duration = std.time.seconds(3)
+
+priv struct Told { line: str, tone: Tone, at: u64 }
+
+/// Lines that may not be repeated yet, and always the newest. Oldest first.
+priv fn new_told() -> std.sync.Mutex<Vec<Told>> { std.sync.Mutex.new<Vec<Told>>([]) }
+
+pub layer Feed.Live: Feed needs { std.sys.Clock } {
+    let told: std.sync.Mutex<Vec<Told>> = new_told()
+
+    fn is_news(line: str, tone: Tone) -> bool {
+        let now = std.sys.Clock.now()
+        told.with { mut told =>
+            for i in 0..told.len() {
+                let entry = told[i]
+                let is_newest = i + 1 == told.len()
+                if is_newest && entry.line == line && entry.tone == tone { return false }
+                if entry.line == line && now - entry.at < REPEAT_AFTER.ns.to_u64() { return false }
+            }
+            true
+        }
+    }
+    fn note(line: str, tone: Tone) {
+        let now = std.sys.Clock.now()
+        told.with { mut told =>
+            told.retain { entry => entry.line != line && now - entry.at < REPEAT_AFTER.ns.to_u64() }
+            told.push(Told { line: line.clone(), tone, at: now })
+        }
+    }
+}
+
+/// Reports `event`, unless it says nothing new.
+priv fn tell(event: Event) needs { Feed, Outside, std.Log } {
+    if Feed.is_news(event.log_line(), event.tone()) { tell_always(event) }
+}
+
+priv fn tell_always(event: Event) needs { Feed, Outside, std.Log } {
+    let line = event.log_line()
+    let tone = event.tone()
+    Feed.note(line, tone)
+    std.Log.log(if tone is .Alert | .Waiting { .Warn } else { .Info }, "", "Arena live: $line")
+    Outside.event(event)
+}
+
+/// Calls the player, who has only seconds to act.
+priv fn raise_alarm(alarm: Alarm) needs { Outside, Bell, std.Log } {
+    std.Log.warn("⚠️ ${alarm.words().vi}")
+    Outside.status(.Alarm { alarm })
+    Bell.ring()
+}

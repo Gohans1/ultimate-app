@@ -1,0 +1,87 @@
+/// Putting a champion into a ban or pick of the player, and making sure that it holds.
+namespace league.engine
+
+/// A champion the client has accepted but does not show yet.
+@derive(Copy, Eq, Show)
+priv struct Pending { action: u64, champion: ChampionId }
+
+@derive(Copy, Eq, Show)
+priv enum SetResult {
+    /// The action shows the champion.
+    Holds,
+    Failed,
+    /// Nothing was tried or found out: STOP came, or the action is no longer ours to change.
+    Dropped,
+}
+
+priv const SHOW_WITHIN: std.time.Duration = std.time.seconds(2)
+priv const LOOK_EVERY: std.time.Duration = std.time.millis(100)
+
+/// Sets `champion` in the action, unless something is in it. For a pick, `given_up` lists the champions
+/// that others took from the automation: such a one may be replaced, because the player did not choose it.
+/// `pending` is noted as soon as the client accepts.
+priv fn set_and_check(
+    run: Run,
+    kind: Kind,
+    id: u64,
+    champion: ChampionId,
+    given_up: Vec<ChampionId>,
+    mut pending: Option<Pending>,
+) -> SetResult needs { Watching } {
+    if !Switch.is_on(run) { return .Dropped }
+    let board = read_board() ?? return .Dropped
+    let action = board.own(kind, id) ?? return .Dropped
+    if !action.is_open() { return .Dropped }
+    if !action.champion.is_none() {
+        if kind is .Ban { return .Dropped }
+        let board = read_board() ?? return .Dropped
+        if !given_up.contains(action.champion) || !board.is_taken(action.champion) { return .Dropped }
+    }
+    if kind is .Pick {
+        let board = read_board() ?? return .Dropped
+        if board.is_taken(champion) { return .Dropped }
+    }
+
+    if !Switch.may_send(run) { return .Dropped }
+    let is_accepted = set_champion(id, champion)
+    Switch.sent()
+    if !Switch.is_on(run) { return .Dropped }
+    if !is_accepted {
+        tell(.Refused { kind })
+        return .Failed
+    }
+    pending = .Some(Pending { action: id, champion })
+
+    let deadline = std.sys.Clock.now() + SHOW_WITHIN.ns.to_u64()
+    let reason: str = "chưa đọc được action"
+    while std.sys.Clock.now() < deadline {
+        if !Switch.is_on(run) { return .Dropped }
+        match read_board() {
+            .None => { reason = "không đọc được session live" },
+            .Some(board) => match board.own(kind, id) {
+                .None => { reason = "action đã biến mất" },
+                .Some(action) => {
+                    if action.champion == champion && action.is_open() {
+                        return if Switch.is_on(run) { .Holds } else { .Dropped }
+                    }
+                    reason = "client báo championId=${action.written} (ID chuẩn=${action.champion})"
+                    if action.champion == champion { reason.push("; action chưa còn active") }
+                },
+            },
+        }
+        std.sys.Clock.sleep(LOOK_EVERY)
+    }
+    if !Switch.is_on(run) { return .Dropped }
+    let name = match kind { .Ban => "ban", .Pick => "pick" }
+    std.Log.warn("Arena $name action $id: PATCH accepted, read-back failed ($reason)")
+    tell(.Unverified { kind })
+    .Failed
+}
+
+/// Whether the champion is in the action for certain, by one more look at the client.
+priv fn still_holds(kind: Kind, set: Pending) -> bool needs { Client } {
+    let board = read_board() ?? return false
+    let action = board.own(kind, set.action) ?? return false
+    if action.champion != set.champion || !action.is_settled() { return false }
+    !(kind is .Pick && board.is_taken(set.champion))
+}

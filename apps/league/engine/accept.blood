@@ -1,0 +1,124 @@
+/// Accepts found matches and follows them until champion select, once a second while the automation is on.
+namespace league.engine
+
+pub bundle Accepting = { Connection, win.LocalHttp, Switch, Outside, std.sys.Clock, std.Log }
+
+/// What accepting remembers from round to round.
+priv struct Search {
+    /// When the last match was accepted, until it is clear what became of it.
+    accepted_at: Option<u64> = .None,
+    in_champ_select: bool = false,
+    /// Until then the status shows that accepting failed.
+    failed_until: u64 = 0,
+}
+
+/// After accepting, the client needs a few seconds to get to champion select. Only later does a queue mean
+/// that somebody did not take the match.
+priv const GRACE: std.time.Duration = std.time.seconds(5)
+priv const JOIN_WITHIN: std.time.Duration = std.time.seconds(25)
+priv const SHOW_FAILURE: std.time.Duration = std.time.seconds(3)
+
+/// Works until STOP, or until an accepted match leads nowhere; true in that case. `rest` waits for the
+/// time given and answers false when the work must end.
+priv fn accept_matches(run: Run, rest: (std.time.Duration) -> bool) -> bool needs { Accepting } {
+    Outside.status(.Starting)
+    std.Log.info("Bot LCU started (auto-accept + dodge detect)")
+    let search = Search {}
+    loop {
+        if !accept_round(mut search, run) { return true }
+        if !rest(std.time.seconds(1)) { return false }
+    }
+}
+
+/// False when champion select did not come in time: the automation ends then, and clicks nothing.
+priv fn accept_round(mut s: Search, run: Run) -> bool needs { Accepting } {
+    let phase = read_phase()
+    if !Switch.is_on(run) { return true }
+    // Without an answer nothing is known about the champion select, so nothing is forgotten either.
+    let phase = phase ?? {
+        Outside.status(.NoClient)
+        return true
+    }
+    if phase == "ChampSelect" {
+        s.accepted_at = .None
+        if !s.in_champ_select {
+            std.Log.info("Champ select confirmed via LCU — auto-accept remains active.")
+            s.in_champ_select = true
+            Outside.status(.ChampSelect)
+            Outside.moment(.MatchJoined)
+        }
+        return true
+    }
+    if s.in_champ_select {
+        std.Log.info("Champ Select ended → phase $phase; auto-accept remains active.")
+        s.in_champ_select = false
+    }
+    if phase == "InProgress" {
+        s.accepted_at = .None
+        Outside.status(.InGame)
+        return true
+    }
+    if s.accepted_at is .Some(at) { return follow_match(mut s, run, phase, at) }
+    search_match(mut s, run, phase, .None)
+    true
+}
+
+/// Shows the state of the queue and takes a match that was found. `check` is the question of the client,
+/// if it was just read.
+priv fn search_match(mut s: Search, run: Run, phase: str, check: Option<ReadyCheck>) needs { Accepting } {
+    if std.sys.Clock.now() < s.failed_until { return }
+    let is_searching = read_searching()
+    if !Switch.is_on(run) { return }
+    Outside.status(match is_searching {
+        .Some(true) => .Searching,
+        .Some(false) => if phase == "Lobby" { .Ready } else { .Queueing },
+        .None => .CheckingQueue,
+    })
+    if !Outside.settings().auto_accept { return }
+
+    let check = check ?? read_ready_check()
+    if !Switch.is_on(run) || !check.is_open { return }
+    std.Log.info("MATCH FOUND! Accepting via LCU...")
+    Outside.status(.MatchFound)
+    if !Switch.may_send(run) { return }
+    let is_accepted = accept_match()
+    Switch.sent()
+    if !Switch.is_on(run) { return }
+    let now = std.sys.Clock.now()
+    if is_accepted {
+        s.accepted_at = .Some(now)
+        Outside.status(.Accepted)
+    } else {
+        std.Log.error("Accept failed via LCU")
+        Outside.status(.AcceptFailed)
+        s.failed_until = now + SHOW_FAILURE.ns.to_u64()
+    }
+}
+
+/// Waits for champion select after accepting. False when it does not come in time.
+priv fn follow_match(mut s: Search, run: Run, phase: str, accepted_at: u64) -> bool needs { Accepting } {
+    let waited = std.sys.Clock.now() - accepted_at
+    let limit = JOIN_WITHIN.ns.to_u64()
+    Outside.status(.Joining { seconds: limit.saturating_sub(waited) / 1_000_000_000 })
+
+    let in_queue = phase == "Matchmaking" || phase == "Lobby"
+    if in_queue || phase == "ReadyCheck" {
+        let check = read_ready_check()
+        if !Switch.is_on(run) { return true }
+        if check.is_open && check.is_unanswered {
+            std.Log.info("New ready-check detected while recovering previous match. Accepting via LCU...")
+            s.accepted_at = .None
+            search_match(mut s, run, phase, .Some(check))
+            return true
+        }
+        if in_queue && waited >= GRACE.ns.to_u64() {
+            std.Log.info("Dodge/decline detected (ChampSelect -> queue). Client requeues itself.")
+            Outside.status(.MatchCancelled)
+            s.accepted_at = .None
+            return true
+        }
+    }
+    if waited <= limit { return true }
+    std.Log.warn("Verify timed out without champ select — stopping (no clicks).")
+    false
+}

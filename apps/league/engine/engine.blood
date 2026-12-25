@@ -1,0 +1,129 @@
+/// The whole engine at work, and the commands to it.
+namespace league.engine
+
+pub bundle Engine = {
+    Outside, Switch, Feed, Bell, Notifier, Connection, win.LocalHttp, win.Desktop, win.Programs, std.sys.Clock, std.Log
+}
+
+priv const ROUND: std.time.Duration = std.time.seconds(1)
+
+/// Works until `rest` says that it is over. `rest` waits for the time given and then answers whether to go on.
+pub fn run_engine(rest: (std.time.Duration) -> bool) needs { Engine, std.tasks.Tasks } {
+    adopt(Settings {}, Outside.settings())
+    scope {
+        let accepting = fork { accept_runs() }
+        let sending = fork { send_messages() }
+        let ringing = fork { ring_alarms() }
+        let watch = Watch {}
+        let has_roster = false
+        loop {
+            let was_connected = watch.is_connected == .Some(true)
+            watch_round(mut watch)
+            if watch.is_connected == .Some(true) && !was_connected && !has_roster { has_roster = refresh_roster() }
+            if !rest(ROUND) { break }
+        }
+        stop()
+        std.tasks.scope_token().cancel()
+        let _ = accepting.join()
+        let _ = sending.join()
+        let _ = ringing.join()
+    }
+}
+
+priv fn accept_runs() needs { Accepting, Feed } {
+    loop {
+        let run = Switch.next_run() catch { _ => return }
+        accept_run(run)
+    }
+}
+
+priv fn send_messages() needs { Notifier, win.Programs, std.sys.Clock, std.Log, std.tasks.Tasks } {
+    loop {
+        let message = Notifier.next() catch { _ => return }
+        deliver(message) { time => (try std.tasks.sleep(time)).is_ok() }
+    }
+}
+
+priv fn ring_alarms() needs { Bell, win.Desktop, std.sys.Clock, std.Log } {
+    loop {
+        Bell.next() catch { _ => return }
+        play_alarm()
+    }
+}
+
+/// One stretch of automatic accepting, from START to the end.
+priv fn accept_run(run: Run) needs { Accepting, Feed } {
+    let is_stopped = Switch.is_on(run) && !accept_matches(run) { time => Switch.rest(time) }
+    if !is_stopped {
+        if Switch.give_up(run) {
+            Outside.status(.GaveUp)
+            return tell_always(.AutomationStopped)
+        }
+        // STOP came at the same moment: take its order, so that the next run does not find it.
+        while Switch.rest(ROUND) {}
+    }
+    Switch.settle()
+    Switch.ended(run)
+    Outside.status(.Stopped)
+}
+
+/// Why START was refused.
+@derive(Eq, Show)
+pub enum StartError {
+    /// The Arena setup has problems.
+    Setup { issues: Vec<Issue> },
+    StillStopping,
+}
+
+pub fn StartError.words(error: StartError) -> Words {
+    match error {
+        .Setup { .. } => Words {
+            vi: "Không thể bắt đầu. Kiểm tra lại Cấu hình Arena.",
+            en: "Cannot start. Check the Arena setup.",
+        },
+        .StillStopping => Words {
+            vi: "Tác vụ trước vẫn đang dừng. Hãy chờ một chút rồi thử lại.",
+            en: "The last run is still stopping. Wait a moment and try again.",
+        },
+    }
+}
+
+/// Turns the automation on. `owned` are the champions of the player, `.None` while unknown: only here a
+/// champion they do not own is an error. A pick like that is skipped later, and a ban raises an alarm.
+pub fn start(owned: Option<Vec<ChampionId>>) needs { Switch, Outside, std.Log } fails { StartError } {
+    std.Log.info("Starting bot...")
+    let issues = setup_issues(Outside.settings(), owned)
+    if !issues.is_empty() { fail .Setup { issues } }
+    let _ = Switch.start() catch { _ => fail .StillStopping }
+}
+
+/// Turns the automation off. Nothing new is sent to League from now on; the status says when all has ended.
+pub fn stop() needs { Switch, Feed, Outside, std.Log } {
+    if !Switch.stop() { return }
+    std.Log.info("Bot Stopping...")
+    tell_always(.AutomationStopped)
+    Outside.status(.Stopping)
+    Switch.interrupt()
+}
+
+/// Asks the client again which champions the player owns.
+/// False when it did not say.
+pub fn refresh_roster() -> bool needs { Client, Outside } {
+    Outside.roster(.Loading)
+    let owned = read_owned()
+    let is_known = owned is .Some(_)
+    Outside.roster(match move owned { .Some(champions) => .Known { champions }, .None => .Failed })
+    is_known
+}
+
+/// Takes over changed settings. Everything but the Discord switches is read again when it is needed.
+pub fn adopt(before: Settings, now: Settings) needs { Notifier, std.Log } {
+    for i in 0..ALL_NEWS.len {
+        let news = ALL_NEWS[i]
+        Notifier.set_wanted(news, now.wants(news))
+        if before.wants(news) != now.wants(news) {
+            std.Log.info("Discord notification toggled: ${news.log_name()}=${now.wants(news)}")
+        }
+    }
+    if before.auto_accept != now.auto_accept { std.Log.info("Auto Accept Match toggled: ${now.auto_accept}") }
+}
