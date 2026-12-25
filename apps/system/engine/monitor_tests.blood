@@ -1,0 +1,100 @@
+namespace system.engine
+
+/// Made by hand after `GenerateJsonForNode` in the source of Libre Hardware Monitor (commit c1b6a53).
+priv const PAGE: str = r#"{"id":0,"Version":"0.9.5","Text":"Sensor","Min":"Min","Value":"Value","Max":"Max","ImageURL":"","Children":[
+ {"id":1,"Text":"MY-PC","Min":"","Value":"","Max":"","ImageURL":"images_icon/computer.png","Children":[
+  {"id":2,"Text":"Some Board","Min":"","Value":"","Max":"","HardwareId":"/motherboard","ImageURL":"","Children":[
+   {"id":3,"Text":"Some Chip","Min":"","Value":"","Max":"","HardwareId":"/lpc/chip/0","ImageURL":"","Children":[
+    {"id":4,"Text":"Voltages","Min":"","Value":"","Max":"","ImageURL":"","Children":[
+     {"id":5,"Text":"+12V","Min":"12,0 V","Value":"12,1 V","Max":"12,2 V","SensorId":"/lpc/chip/0/voltage/0","Type":"Voltage","RawMin":12.0,"RawValue":12.096001,"RawMax":12.2,"ImageURL":"","Children":[]}]},
+    {"id":6,"Text":"Fans","Min":"","Value":"","Max":"","ImageURL":"","Children":[
+     {"id":7,"Text":"Fan #1","Min":"","Value":"","Max":"","SensorId":"/lpc/chip/0/fan/0","Type":"Fan","RawMin":0,"RawValue":940.5,"RawMax":1000,"ImageURL":"","Children":[]},
+     {"id":8,"Text":"Fan #2","Min":"","Value":"","Max":"","SensorId":"/lpc/chip/0/fan/1","Type":"Fan","RawMin":null,"RawValue":null,"RawMax":null,"ImageURL":"","Children":[]}]}]}]},
+  {"id":9,"Text":"Some Processor","Min":"","Value":"","Max":"","HardwareId":"/intelcpu/0","ImageURL":"","Children":[
+   {"id":10,"Text":"Temperatures","Min":"","Value":"","Max":"","ImageURL":"","Children":[
+    {"id":11,"Text":"CPU Package","Min":"","Value":"","Max":"","SensorId":"/intelcpu/0/temperature/0","Type":"Temperature","RawMin":30,"RawValue":61,"RawMax":80,"ImageURL":"","Children":[]},
+    {"id":12,"Text":"Core #1","Min":"","Value":"","Max":"","SensorId":"/intelcpu/0/temperature/1","Type":"Temperature","RawMin":30,"RawValue":"NaN","RawMax":80,"ImageURL":"","Children":[]}]},
+   {"id":13,"Text":"Load","Min":"","Value":"","Max":"","ImageURL":"","Children":[
+    {"id":14,"Text":"CPU Total","Min":"","Value":"","Max":"","SensorId":"/intelcpu/0/load/0","Type":"Load","RawMin":0,"RawValue":5,"RawMax":100,"ImageURL":"","Children":[]}]}]},
+  {"id":15,"Text":"Some Card","Min":"","Value":"","Max":"","HardwareId":"/gpu-nvidia/0","ImageURL":"","Children":[
+   {"id":16,"Text":"Temperatures","Min":"","Value":"","Max":"","ImageURL":"","Children":[
+    {"id":17,"Text":"GPU Core","Min":"","Value":"","Max":"","SensorId":"/gpu-nvidia/0/temperature/0","Type":"Temperature","RawMin":30,"RawValue":50,"RawMax":80,"ImageURL":"","Children":[]}]}]}]}]}"#
+
+test "the page gives what Windows does not tell, and nothing else" {
+    std.test.assert_eq("parts", parse_page(PAGE), .Some([
+        system.HeatPart { name: "Some Chip", readings: [
+            system.HeatReading { kind: .Volts, name: "+12V", value: 12.096 }
+            system.HeatReading { kind: .Fan, name: "Fan #1", value: 940.5 }
+        ] }
+        system.HeatPart { name: "Some Processor", readings: [system.HeatReading { kind: .Celsius, name: "CPU Package", value: 61.0 }] }
+    ]))
+}
+
+test "a page that is something else is no page" {
+    for bad in ["", "{}", "[]", "<html>", "null", r#"{"Children":[]}"#, r#"{"Children":5}"#, r#"{"Children":[{"Children":"#] { assert parse_page(bad) is .None }
+    let i: u64 = 0
+    while i < PAGE.len() {
+        let _ = parse_page(PAGE[..PAGE.floor_char_boundary(i)].clone())
+        i += 97
+    }
+}
+
+test "a page as deep or as wide as a stranger likes does no harm" {
+    let deep = ""
+    for _ in 0..20_000 { deep.push(r#"{"Children":["#) }
+    assert parse_page(deep) is .None
+
+    let long = ""
+    for _ in 0..500 { long.push("é") }
+    let sensors: Vec<str> = [r#"{"Text":"$NAME","Type":"Fan","SensorId":"/x","RawValue":1}"#.replace("$NAME", long) for _ in 0..200]
+    let part = r#"{"HardwareId":"/lpc/0","Text":"chip","Children":[{"Children":[$S]}]}"#.replace("$S", std.text.join(sensors, ","))
+    let wide = parse_page(r#"{"Children":[{"Children":[$P,$P,$P]}]}"#.replace("$P", part)) ?? []
+    assert wide.len() == 1 && wide[0].readings.len() == 200 && wide[0].readings[0].name.len() <= 80
+}
+
+priv layer FakePage(text: Option<str>): MonitorPage { fn read(_port: u32) -> Option<str> { text.clone() } }
+
+test "nobody is asked before the settings allow it" {
+    provide { FakePage(.Some(PAGE)) } {
+        assert read_heat(system.Settings {}) == system.Heat { state: .Off }
+        assert read_heat(system.Settings { reads_libre_hardware_monitor: true }).parts.len() == 2
+    }
+    provide { FakePage(.None) } { assert read_heat(system.Settings { reads_libre_hardware_monitor: true }) == system.Heat { state: .Silent } }
+    provide { FakePage(.Some("<html>")) } { assert read_heat(system.Settings { reads_libre_hardware_monitor: true }).state == .Silent }
+}
+
+/// Answers one connection with `text`.
+priv fn serve(listener: std.os.Fd, text: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let connection = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move connection)
+    let asked = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(asked.view_of()).contains("\r\n\r\n") && std.sys.Net.recv(connection, mut asked)? > 0 {}
+    let _ = try std.sys.Net.send(connection, std.bytes.of_str(text))
+    std.text.from_utf8_lossy(asked.view_of())
+}
+
+/// What we make of a server on this computer that answers with `text`, and what it was asked.
+priv fn read_from(text: str) -> (Option<str>, str) needs { std.sys.Net, std.tasks.Tasks, MonitorPage } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let server = fork { serve(listener, text)? }
+        let page = MonitorPage.read(port.to_u32())
+        (page, std.tasks.Task.join(move server)?)
+    }
+}
+
+@timeout(ms: 60000) test "a page is fetched from this computer, and one that never ends is let go" {
+    provide { http.Client.Host } {
+        provide { MonitorPage.Live } {
+            let (page, asked) = read_from("HTTP/1.1 200 OK\r\nContent-Length: ${PAGE.len()}\r\nConnection: close\r\n\r\n$PAGE")?
+            assert page == .Some(PAGE) && asked.starts_with("GET /data.json HTTP/1.1\r\n")
+            assert read_from("HTTP/1.1 401 No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?.0 is .None
+            assert read_from("HTTP/1.1 302 Away\r\nLocation: http://example.com/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?.0 is .None
+            assert read_from("HTTP/1.1 200 OK\r\nContent-Length: 9000000\r\nConnection: close\r\n\r\n${"x".repeat(2_000_000)}")?.0 is .None
+            assert read_from("nonsense")?.0 is .None
+            assert MonitorPage.read(1) is .None
+        }
+    }
+}

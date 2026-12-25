@@ -1,0 +1,121 @@
+namespace system.engine
+
+/// Everything that is open while somebody watches, and the last reading of whatever needs two.
+/// Each part opens with its first reading.
+pub linear struct Meters {
+    /// When each group was last read, and whether the reading had one before it to compare with.
+    priv read_at: Vec<Option<u64>>
+    priv whole: Vec<bool>
+    priv threads: Vec<win.sensors.ThreadTimes>
+    /// None or one: opening may fail, and is then not tried again.
+    priv chip: Vec<win.sensors.Counters>
+    priv chip_before: Vec<win.sensors.Reading>
+    priv chip_opened: bool
+    priv faults: Option<u32>
+    priv disks: Vec<win.sensors.Disk>
+    priv disk_facts: Vec<win.sensors.DiskFacts>
+    priv disk_totals: Vec<Option<win.sensors.DiskTotals>>
+    priv drives: Vec<win.sensors.Drive>
+    priv cards: Vec<win.sensors.Card>
+    priv card_names: Vec<str>
+    priv card_places: Vec<Option<(u32, u32)>>
+    /// None or one, like `chip`.
+    priv work: Vec<win.sensors.Counters>
+    priv work_opened: bool
+    /// Running time by process, card and engine.
+    priv work_before: Map<(u32, u64, u32), u64>
+    /// Bytes received and sent.
+    priv wires: Map<u32, (u64, u64)>
+    /// Whether Windows guards a service, by its name. That never changes.
+    priv guarded: Map<str, bool>
+}
+
+/// What is read at its own pace. Parts are the disks, drives and cards there are.
+@derive(Copy, Eq)
+pub enum Group { Processor, Memory, Disks, Cards, Network, Programs, Overview, Services, Connections, Battery, Parts }
+
+priv fn Group.place(group: Group) -> u64 {
+    match group { .Processor => 0, .Memory => 1, .Disks => 2, .Cards => 3, .Network => 4, .Programs => 5, .Overview => 6, .Services => 7, .Connections => 8, .Battery => 9, .Parts => 10 }
+}
+
+pub fn Meters.new() -> Meters {
+    Meters {
+        read_at: Vec.filled<Option<u64>>(11, .None), whole: Vec.filled<bool>(11, false), threads: [], chip: Vec.new_linear<win.sensors.Counters>(), chip_before: [], chip_opened: false, faults: .None
+        disks: Vec.new_linear<win.sensors.Disk>(), disk_facts: [], disk_totals: [], drives: []
+        cards: Vec.new_linear<win.sensors.Card>(), card_names: [], card_places: [], work: Vec.new_linear<win.sensors.Counters>(), work_opened: false
+        work_before: Map.new(), wires: Map.new(), guarded: Map.new()
+    }
+}
+
+pub fn Meters.close(move m: Meters) needs { win.sensors.Raw } {
+    let Meters { chip, disks, cards, work, .. } = move m
+    std.Vec.drain_with(move chip) { move c => c.close() }
+    std.Vec.drain_with(move disks) { move d => d.close() }
+    std.Vec.drain_with(move cards) { move c => c.close() }
+    std.Vec.drain_with(move work) { move c => c.close() }
+}
+
+/// After a longer pause than this the computer slept or nobody looked, and an average over it says nothing.
+priv const LONGEST_PAUSE: f64 = 5.0
+
+/// Seconds since the last reading of a group, which is now read again. None when there is nothing to
+/// compare with, so whatever needs two readings has to wait for the next one.
+pub fn Meters.seconds(mut m: Meters, group: Group) -> Option<f64> needs { std.sys.Clock } {
+    let i = group.place()
+    let before = m.read_at[i]
+    m.mark(group)
+    let now = m.read_at[i] ?? return .None
+    let start = before ?? return .None
+    if now <= start { return .None }
+    let seconds = (now - start).to_f64() / 1e9
+    if seconds > LONGEST_PAUSE { return .None }
+    m.whole[i] = true
+    .Some(seconds)
+}
+
+/// Notes that a group is read now.
+pub fn Meters.mark(mut m: Meters, group: Group) needs { std.sys.Clock } {
+    m.read_at[group.place()] = .Some(std.sys.Clock.now())
+    m.whole[group.place()] = false
+}
+
+/// Whether the last reading of a group had one before it.
+pub fn Meters.is_whole(m: Meters, group: Group) -> bool { m.whole[group.place()] }
+
+/// Whether to read a group of rates that is wanted every so many seconds. The second reading comes soon,
+/// so that nobody waits long for a first value.
+pub fn Meters.is_due(m: Meters, group: Group, every: f64) -> bool needs { std.sys.Clock } {
+    m.is_older(group, if m.is_whole(group) { every - 0.05 } else { 0.2 })
+}
+
+/// Whether a group was read at least so long ago, or never.
+pub fn Meters.is_older(m: Meters, group: Group, seconds: f64) -> bool needs { std.sys.Clock } {
+    let before = m.read_at[group.place()] ?? return true
+    let now = std.sys.Clock.now()
+    now < before || (now - before).to_f64() / 1e9 >= seconds
+}
+
+/// Looks once a minute which disks, drives and cards there are: a card is new after its driver was
+/// updated, a disk after it was plugged in.
+pub fn Meters.find_parts(mut m: Meters) needs { win.sensors.Raw, std.sys.Clock } {
+    if !m.is_older(.Parts, 60.0) { return }
+    m.mark(.Parts)
+    std.Vec.drain_with(std.mem.replace(mut m.disks, win.sensors.disks())) { move d => d.close() }
+    std.Vec.drain_with(std.mem.replace(mut m.cards, win.sensors.cards())) { move c => c.close() }
+    m.disk_facts = [m.disks[i].facts() for i in 0..m.disks.len()]
+    m.disk_totals = Vec.filled<Option<win.sensors.DiskTotals>>(m.disks.len(), .None)
+    m.card_names = [m.cards[i].facts().name.clone() for i in 0..m.cards.len()]
+    m.card_places = [m.cards[i].place() for i in 0..m.cards.len()]
+    m.drives = win.sensors.drives()
+    m.read_at[Group.place(.Disks)] = .None
+}
+
+/// One digit behind the point: more is noise, and longer to send.
+priv fn short(x: f64) -> f64 { (x * 10.0).round() / 10.0 }
+
+priv fn short_or_none(x: Option<f64>) -> Option<f64> { match x { .Some(v) => .Some(short(v)), .None => .None } }
+
+/// A second's share of what a running total gained. None when it went back.
+priv fn rate(now: u64, before: u64, seconds: f64) -> Option<u64> {
+    .Some(((win.sensors.growth(now, before) ?? return .None).to_f64() / seconds).to_u64())
+}

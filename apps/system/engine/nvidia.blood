@@ -1,0 +1,99 @@
+/// Watts and clock of NVIDIA's cards. Their library is foreign code, so it runs in a second small program,
+/// which can hang or crash alone: this program started once more. It is gone when nobody watches the cards.
+namespace system.engine
+
+/// The first word on the command line of the second program, which then runs [[tell_cards]].
+pub const NVIDIA: str = "system-nvidia"
+
+@derive(Eq, Show, std.Json)
+priv struct CardAnswer {
+    pub bus: u32
+    pub slot: u32
+    @std.Json(omit_empty)
+    pub watts: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub mhz: Option<u32> = .None
+}
+
+/// The last line of the second program, and the moment after which that is too old to show.
+@derive(Eq, Show)
+priv struct CardAnswers { pub cards: Vec<CardAnswer> = [], pub until: u64 = 0 }
+
+/// The whole work of the second program: a line of JSON every second, until nobody reads them.
+pub fn tell_cards() needs { win.nvidia.Nvidia, std.sys.Stdio, std.sys.Clock } {
+    let library = win.nvidia.Nvidia.open() ?? return
+    loop {
+        try { std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(ask_cards(library))}\n"))? } catch { _ => return }
+        std.time.sleep(std.time.seconds(1))
+    }
+}
+
+priv fn ask_cards(library: win.nvidia.Library) -> Vec<CardAnswer> needs { win.nvidia.Nvidia } {
+    let list: Vec<CardAnswer> = []
+    for i in 0..std.num.min(library.count, 16) {
+        let card = win.nvidia.Nvidia.card(library, i) ?? continue
+        let watts: Option<f64> = match win.nvidia.Nvidia.milliwatts(library, card) { .Some(m) => .Some(short(m.to_f64() / 1000.0)), .None => .None }
+        list.push(CardAnswer { bus: card.bus, slot: card.slot, watts, mhz: win.nvidia.Nvidia.core_mhz(library, card) })
+    }
+    list
+}
+
+/// Seconds without a line after which the second program counts as stuck.
+priv const LONGEST_SILENCE: u64 = 10
+/// Far more than a line has.
+priv const LONGEST_LINE: u64 = 65536
+
+/// Runs `command` and keeps what it says, while somebody watches the cards. When it ends or is stuck, it
+/// is not started again before somebody opens the page anew: what failed once most likely fails again.
+priv fn watch_cards(state: std.sync.Mutex<State>, stop: action.Stop, command: std.sys.Command) needs { action.Host, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: false }
+    match move try std.sys.spawn_io(command, options) {
+        .Ok(child) => {
+            listen(state, stop, mut child)
+            child.abort()
+        }
+        .Err(_) => {}
+    }
+    stopped(state, .Cards)
+}
+
+priv fn listen(state: std.sync.Mutex<State>, stop: action.Stop, mut child: std.sys.IoChild) needs { action.Host, std.sys.Clock, std.tasks.Tasks } {
+    let text = std.bytes.Bytes.new()
+    let heard = std.sys.Clock.now()
+    while action.Host.is_followed(system.GRAPHICS.name) && stop.wait(std.time.millis(250)) {
+        let got = (try child.read_stdout_within(mut text, 1_000_000)).ok() ?? 0
+        let now = std.sys.Clock.now()
+        if got > 0 {
+            heard = now
+            if last_line(mut text) is .Some(cards) { state.with { mut s => s.cards = CardAnswers { cards, until: now + LONGEST_SILENCE * 1_000_000_000 } } }
+        }
+        if now - heard > LONGEST_SILENCE * 1_000_000_000 || text.len() > LONGEST_LINE { return }
+        if ((try child.try_wait()).ok() ?? .None) is .Some(_) { return }
+    }
+}
+
+/// Takes the whole lines out of what came in, and reads the last one.
+priv fn last_line(mut text: std.bytes.Bytes) -> Option<Vec<CardAnswer>> {
+    let all = std.text.from_utf8_lossy(text.view_of())
+    let lines = all.split("\n")
+    if lines.len() < 2 { return .None }
+    text.clear()
+    text.push_str(lines[lines.len() - 1])
+    (try std.json.decode<Vec<CardAnswer>>(lines[lines.len() - 2])).ok()
+}
+
+/// What the second program said about a card, unless that is too old.
+priv fn answer_of(answers: CardAnswers, place: Option<(u32, u32)>, now: u64) -> Option<CardAnswer> {
+    let (bus, slot) = place ?? return .None
+    if answers.until < now { return .None }
+    for c in answers.cards { if c.bus == bus && c.slot == slot { return .Some(c.clone()) } }
+    .None
+}
+
+/// Whether there is a card that the library may know.
+priv fn has_nvidia() -> bool needs { win.sensors.Raw } {
+    let cards = win.sensors.cards()
+    let has = for i in 0..cards.len() { if cards[i].facts().name.contains("NVIDIA") { break true } } else { false }
+    std.Vec.drain_with(move cards) { move c => c.close() }
+    has
+}

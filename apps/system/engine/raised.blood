@@ -1,0 +1,88 @@
+/// What needs an administrator. This program never runs as one: it starts itself once more for one errand,
+/// Windows asks the person at the computer, and that second program does the errand and ends.
+///
+/// Whoever can replace the file of this program can have their own started that way, so it has to be
+/// installed where only an administrator can write.
+namespace system.engine
+
+/// One thing to do as administrator.
+@derive(Eq, Show, std.Json)
+priv enum Errand {
+    End { processes: Vec<system.Target> }
+    Startup { entry: system.StartupName, on: bool }
+    StartService { name: str }
+    StopService { name: str }
+    RestartService { name: str }
+}
+
+/// The first word on the command line of the second program. [[raised]] takes the word after it.
+pub const RAISED: str = "system-as-administrator"
+
+/// Answers of the second program. 0 means done.
+priv const GONE: u32 = 10
+priv const GUARDED: u32 = 11
+priv const STILL_RUNS: u32 = 12
+priv const FAILED: u32 = 13
+priv const NOT_AN_ERRAND: u32 = 14
+
+/// Longer than Windows takes to stop a service with others that need it.
+priv const LONGEST: u32 = 120_000
+
+priv fn ask_administrator(errand: Errand) needs { win.sensors.Raw, win.control.Power } fails { action.Error } {
+    if errand is .End { processes } { let _ = targets_of(system.Targets { processes: processes.clone() })? }
+    let words = "$RAISED ${std.enc.hex_str(std.bytes.of_str(std.json.encode(errand)))}"
+    let helper = try { win.control.Power.run_raised(own_path(), words)? } catch { r => fail not_started(r.code) }
+    defer win.control.Power.close(helper)
+    if !win.control.Power.has_ended(helper, LONGEST) { fail told(.StillRuns) }
+    match win.control.Power.result(helper) {
+        0 => {}
+        GONE => fail told(.Gone)
+        GUARDED => fail told(.Guarded)
+        STILL_RUNS => fail told(.StillRuns)
+        code => fail action.Error { reason: .Unavailable, message: "it did not work as administrator either ($code)", code: "system.refused" }
+    }
+}
+
+priv fn not_started(code: u32) -> action.Error {
+    if code != win.control.SAID_NO { return told(.Failed { code }) }
+    action.Error { reason: .Cancelled, message: "the question of Windows was answered with no", code: "system.said_no" }
+}
+
+/// The whole work of the second program, and its exit code. Trusts nothing it is told: every rule is
+/// checked again here.
+pub fn raised(word: str) -> u32 needs { win.sensors.Raw, win.control.Power, std.sys.Clock } {
+    let errand = read_errand(word) ?? return NOT_AN_ERRAND
+    try {
+        do_errand(errand)?
+        0
+    } catch { p => match p {
+        .Gone => GONE
+        // To an administrator Windows says no only for what it guards.
+        .Guarded | .NeedsAdministrator => GUARDED
+        .StillRuns => STILL_RUNS
+        .Failed { .. } => FAILED
+    } }
+}
+
+priv fn read_errand(word: str) -> Option<Errand> {
+    let bytes = (try std.enc.hex_decode_vec(word)).ok() ?? return .None
+    (try std.json.decode<Errand>(std.text.from_utf8_lossy(bytes))).ok()
+}
+
+priv fn do_errand(errand: Errand) needs { win.sensors.Raw, win.control.Power, std.sys.Clock } fails { win.control.Problem } {
+    match errand {
+        .End { processes } => { let _ = win.control.end_all([target_of(t) for t in processes], own_path())? }
+        .Startup { entry, on } => win.control.set_startup(place_in_windows(entry.place), entry.name, on, since_1601())?
+        .StartService { name } => win.control.start_service(name)?
+        .StopService { name } => { let _ = win.control.stop_service(name)? }
+        .RestartService { name } => {
+            let others = win.control.stop_service(name)?
+            win.control.start_service(name)?
+            let i = others.len()
+            while i > 0 {
+                i -= 1
+                win.control.start_service(others[i])?
+            }
+        }
+    }
+}

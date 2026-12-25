@@ -1,0 +1,138 @@
+namespace system.engine
+
+/// What somebody watches now.
+@derive(Copy)
+priv struct Wanted {
+    pub overview: bool, pub processor: bool, pub memory: bool, pub graphics: bool, pub disks: bool, pub network: bool, pub battery: bool
+    pub programs: bool, pub services: bool, pub connections: bool
+}
+
+priv fn wanted(s: State) -> Wanted needs { action.Host } {
+    Wanted {
+        overview: s.askers > 0 || action.Host.is_followed(system.OVERVIEW.name)
+        processor: action.Host.is_followed(system.PROCESSOR.name)
+        memory: action.Host.is_followed(system.MEMORY.name)
+        graphics: action.Host.is_followed(system.GRAPHICS.name)
+        disks: action.Host.is_followed(system.DISKS.name)
+        network: action.Host.is_followed(system.NETWORK.name)
+        battery: action.Host.is_followed(system.BATTERY.name)
+        programs: s.readers[place_of(.Programs)] > 0
+        services: s.readers[place_of(.Services)] > 0
+        connections: s.readers[place_of(.Connections)] > 0
+    }
+}
+
+priv fn Wanted.is_nothing(w: Wanted) -> bool {
+    !(w.overview || w.processor || w.memory || w.graphics || w.disks || w.network || w.battery || w.programs || w.services || w.connections)
+}
+
+/// What to read now, or none when nobody watches: then the sampler has to end.
+priv fn still_wanted(state: std.sync.Mutex<State>) -> Option<Wanted> needs { action.Host } {
+    state.with { mut s =>
+        let w = wanted(s)
+        if !w.is_nothing() { return .Some(w) }
+        s.runs[place_of_worker(.Sampler)] = false
+        s.programs = []
+        s.services = []
+        s.connections = []
+        .None
+    }
+}
+
+/// How often the sampler looks who watches and which group is due.
+priv const TURN: i64 = 250
+
+priv fn sample(state: std.sync.Mutex<State>, stop: action.Stop) needs { action.Host, win.sensors.Raw, win.control.Power, std.sys.Clock, std.tasks.Tasks } {
+    let m = Meters.new()
+    let book = Book.new()
+    let now = Now {}
+    while still_wanted(state) is .Some(w) {
+        let timer = std.time.Timer.start()
+        tick(mut m, mut book, mut now, state, w)
+        if !stop.wait(std.time.millis(std.num.max(TURN - timer.elapsed_ms().to_i64(), 50))) {
+            stopped(state, .Sampler)
+            break
+        }
+    }
+    m.close()
+}
+
+/// Reads what is wanted and due, and tells whoever watches.
+priv fn tick(mut m: Meters, mut book: Book, mut now: Now, state: std.sync.Mutex<State>, w: Wanted) needs { action.Host, win.sensors.Raw, win.control.Power, std.sys.Clock } {
+    if (w.processor || w.overview) && m.is_due(.Processor, 1.0) {
+        now.processor = m.processor()
+        if m.is_whole(.Processor) { system.PROCESSOR.publish(now.processor) }
+    }
+    if (w.memory || w.overview) && m.is_due(.Memory, 1.0) {
+        now.memory = m.memory()
+        if m.is_whole(.Memory) { system.MEMORY.publish(now.memory) }
+    }
+    if (w.disks || w.overview) && m.is_due(.Disks, 1.0) {
+        now.disks = m.disks()
+        if m.is_whole(.Disks) { system.DISKS.publish(now.disks) }
+    }
+    if (w.network || w.overview) && m.is_due(.Network, 1.0) {
+        now.wires = m.network()
+        if m.is_whole(.Network) { system.NETWORK.publish(now.wires) }
+    }
+    // The programs need the work of the cards too, every time they are read.
+    let has_cards = w.graphics || w.overview
+    if (has_cards || w.programs) && m.is_due(.Cards, if has_cards { 1.0 } else { 2.0 }) {
+        now.work = m.card_work()
+        if has_cards {
+            let answers = state.with { mut s => s.cards.clone() }
+            now.cards = m.cards(now.work, answers)
+            if m.is_whole(.Cards) { system.GRAPHICS.publish(now.cards) }
+        }
+    }
+    if (w.programs || w.overview) && m.is_due(.Programs, 2.0) { look_at_programs(mut m, mut book, state, now.work) }
+    if w.overview && m.is_older(.Overview, 0.95) && is_whole(m) {
+        m.mark(.Overview)
+        system.OVERVIEW.publish(state.with { mut s =>
+            s.overview = overview(now, s.programs)
+            s.overviews += 1
+            s.overview.clone()
+        })
+    }
+    if w.battery && m.is_older(.Battery, 9.9) {
+        m.mark(.Battery)
+        if read_battery() is .Some(b) { system.BATTERY.publish(b) }
+    }
+    if w.services && m.is_older(.Services, 4.9) {
+        let list = m.services()
+        state.with { mut s =>
+            s.services = list
+            s.looks[place_of(.Services)] += 1
+        }
+    }
+    if w.connections && m.is_older(.Connections, 2.9) {
+        m.mark(.Connections)
+        let list = read_connections()
+        state.with { mut s =>
+            s.connections = list
+            s.looks[place_of(.Connections)] += 1
+        }
+    }
+}
+
+/// Whether everything in the overview has its rates.
+priv fn is_whole(m: Meters) -> bool { for g in [Group.Processor, .Memory, .Disks, .Network, .Cards, .Programs] { if !m.is_whole(g) { break false } } else { true } }
+
+priv fn look_at_programs(mut m: Meters, mut b: Book, state: std.sync.Mutex<State>, work: CardWork) needs { win.sensors.Raw, win.control.Power, std.sys.Clock } {
+    if m.threads.is_empty() { m.threads = win.sensors.thread_times() ?? [] }
+    if b.own_path == "" { b.own_path = own_path() }
+    b.shell = win.control.Power.shell()
+    let seconds = m.seconds(.Programs)
+    let programs = b.update(win.sensors.processes() ?? [], seconds, std.num.max(m.threads.len(), 1), work)
+    b.learn_names()
+    if seconds is .Some(_) {
+        state.with { mut s =>
+            s.programs = programs
+            s.desktop = b.desktop()
+            s.looks[place_of(.Programs)] += 1
+        }
+    }
+}
+
+/// The file of this program.
+priv fn own_path() -> str needs { win.sensors.Raw } { win.sensors.Raw.process_path(win.sensors.Raw.own_process()) ?? "" }

@@ -1,0 +1,105 @@
+namespace system.engine
+
+/// The last reading of each group.
+priv struct Now {
+    pub processor: system.ProcessorLoad = system.ProcessorLoad {}
+    pub memory: system.MemoryLoad = system.MemoryLoad {}
+    pub cards: Vec<system.CardLoad> = []
+    pub disks: Vec<system.DiskLoad> = []
+    pub wires: Vec<system.WireLoad> = []
+    pub work: CardWork = CardWork {}
+}
+
+priv fn overview(now: Now, programs: [Ranked]) -> system.Overview {
+    let o = system.Overview { processor: now.processor.used, processor_mhz: now.processor.mhz, processor_watts: now.processor.watts, up: now.processor.up }
+    if now.memory.total > 0 {
+        o.memory_used = .Some(now.memory.total - std.num.min(now.memory.available, now.memory.total))
+        o.memory_total = .Some(now.memory.total)
+    }
+    if main_card(now.cards) is .Some(i) {
+        o.graphics_memory_used = now.cards[i].memory_used
+        o.graphics_memory_total = now.cards[i].memory_total
+        o.graphics_celsius = now.cards[i].celsius
+    }
+    for c in now.cards { o.graphics = larger(o.graphics, c.used) }
+    for d in now.disks {
+        o.disk = larger(o.disk, d.busy)
+        o.disk_read = sum(o.disk_read, d.read)
+        o.disk_written = sum(o.disk_written, d.written)
+    }
+    o.fullest = fullest(now.disks)
+    for w in now.wires {
+        if w.is_virtual || !w.is_up { continue }
+        o.received = sum(o.received, w.received)
+        o.sent = sum(o.sent, w.sent)
+    }
+    o.busiest = heaviest(programs, .Processor)
+    o.largest = heaviest(programs, .Memory)
+    o.warnings = warnings(now, programs)
+    o
+}
+
+priv fn heaviest(programs: [Ranked], by: system.Order) -> Vec<system.Heavy> {
+    [system.Heavy { name: p.name.clone(), processor: p.load.processor, memory: p.load.memory } for p in listed(programs, .None, system.Listing { by, count: 3 }).programs]
+}
+
+/// The card with the most memory of its own: the one that games use.
+priv fn main_card(cards: [system.CardLoad]) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..cards.len {
+        if best is .Some(b) && (cards[i].memory_total ?? 0) <= (cards[b].memory_total ?? 0) { continue }
+        best = .Some(i)
+    }
+    best
+}
+
+/// The drive with the largest share in use.
+priv fn fullest(disks: [system.DiskLoad]) -> Option<system.Drive> {
+    let most = -1.0
+    let found: Option<system.Drive> = .None
+    for d in disks {
+        for drive in d.drives {
+            if used_share(drive) > most {
+                most = used_share(drive)
+                found = .Some(drive.clone())
+            }
+        }
+    }
+    found
+}
+
+priv fn used_share(d: system.Drive) -> f64 { win.sensors.percent(d.total - std.num.min(d.free, d.total), d.total) }
+
+priv fn larger(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    let x = a ?? return b
+    let y = b ?? return a
+    .Some(std.num.max(x, y))
+}
+
+priv fn sum(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let x = a ?? return b
+    let y = b ?? return a
+    .Some(win.sensors.plus(x, y))
+}
+
+/// Percent from which on it is time to say something.
+priv const FULL: f64 = 90.0
+/// Few programs need a tenth of it.
+priv const MANY_HANDLES: u32 = 100_000
+
+priv fn warnings(now: Now, programs: [Ranked]) -> Vec<system.Warning> {
+    let list: Vec<system.Warning> = []
+    let promised = win.sensors.percent(now.memory.promised, now.memory.promised_limit)
+    if promised >= FULL { list.push(system.Warning { kind: .MemoryPromised, value: promised.to_u64() }) }
+    for d in now.disks {
+        for drive in d.drives {
+            if used_share(drive) >= FULL { list.push(system.Warning { kind: .DriveFull, what: drive.letter.clone(), value: used_share(drive).to_u64() }) }
+        }
+    }
+    for p in programs {
+        for one in p.program.processes {
+            if one.handles > MANY_HANDLES { list.push(system.Warning { kind: .HandlesLeak, what: p.program.name.clone(), value: one.handles.to_u64() }) }
+        }
+    }
+    list
+}

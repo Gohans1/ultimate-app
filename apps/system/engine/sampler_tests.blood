@@ -1,0 +1,125 @@
+namespace system.engine
+
+priv fn words(numbers: [u64]) -> Vec<u8> {
+    let d: Vec<u8> = []
+    for n in numbers { d.push_u64_le(n) }
+    d
+}
+
+/// One processor that was busy for `busy` of `time`.
+priv fn record_threads(time: u64, busy: u64) needs { win.sensors.Recorded } {
+    win.sensors.Recorded.put("threads", words([time - busy, time, 0, 0, 0, 0]))
+}
+
+/// What the callers saw, as JSON.
+priv fn received(items: std.sync.Channel<action.Message>) -> Vec<str> {
+    let list: Vec<str> = []
+    while items.len() > 0 { if (try items.recv()).ok() is .Some(message) && message is .Item { item, .. } { list.push(item.clone()) } }
+    list
+}
+
+/// Turns of the sampler, a quarter of a second apart.
+priv fn turns(state: std.sync.Mutex<State>, count: u64) needs { action.Host, win.sensors.Raw, win.control.Power, std.sys.Clock, std.sys.Clock.TestControl } {
+    let m = Meters.new()
+    let book = Book.new()
+    let now = Now {}
+    for _ in 0..count {
+        if still_wanted(state) is .Some(w) { tick(mut m, mut book, mut now, state, w) }
+        std.sys.Clock.TestControl.advance(std.time.millis(250))
+    }
+    m.close()
+}
+
+test "nobody watches and nothing is asked" {
+    let state = std.sync.Mutex.new<State>(State {})
+    defer drop_state(move state)
+    provide { action.Host.Live, win.sensors.Raw.Test, win.control.Power.Test, std.sys.Clock.Test } {
+        turns(state, 5)
+        assert still_wanted(state) is .None && win.sensors.Recorded.asked() == 0
+    }
+}
+
+test "a group is read only while it is watched, soon a second time and then every second" {
+    let items = std.sync.Channel.new<action.Message>(8)
+    defer std.sync.Channel.release(move items)
+    let line = action.Line.new(1, items.sink(), std.tasks.CancelSource.new())
+    defer action.Line.close(move line)
+    let state = std.sync.Mutex.new<State>(State {})
+    defer drop_state(move state)
+    provide { action.Host.Live, win.sensors.Raw.Test, win.control.Power.Test, std.sys.Clock.Test } {
+        let follower = action.Host.follow(system.NETWORK.name, line)
+        action.Host.begin(follower)
+        turns(state, 9) // at 0.25, 1.25, and not yet at 2.25
+        assert win.sensors.Recorded.asked() == 3 && received(items).len() == 2
+        action.Host.unfollow(follower)
+        assert still_wanted(state) is .None
+    }
+}
+
+test "rates need two readings, and a new start after a long pause" {
+    provide { win.sensors.Raw.Test, std.sys.Clock.Test } { read_processor() }
+}
+
+priv fn read_processor() needs { win.sensors.Raw, win.sensors.Recorded, std.sys.Clock, std.sys.Clock.TestControl } {
+    let m = Meters.new()
+    record_threads(1000, 0)
+    let first = m.processor()
+    let one = m.is_whole(.Processor)
+    std.sys.Clock.TestControl.advance(std.time.seconds(1))
+    record_threads(2000, 250)
+    let second = m.processor()
+    let two = m.is_whole(.Processor)
+    std.sys.Clock.TestControl.advance(std.time.seconds(60))
+    record_threads(9000, 100)
+    let third = m.processor()
+    let three = m.is_whole(.Processor)
+    m.close()
+    assert !one && two && !three && win.sensors.Recorded.open_handles() == 0
+    assert first.used is .None && second.used == .Some(25.0) && third.used is .None
+}
+
+test "a computer that answers nothing gives an overview without values" {
+    let state = std.sync.Mutex.new<State>(State { askers: 1 })
+    defer drop_state(move state)
+    provide { action.Host.Live, win.sensors.Raw.Test, win.control.Power.Test, std.sys.Clock.Test } {
+        turns(state, 2)
+        state.with { mut s =>
+            assert s.overviews == 1
+            std.test.assert_eq("overview", s.overview, system.Overview {})
+        }
+    }
+}
+
+test "the sampler is started once, and again after it has ended" {
+    let state = std.sync.Mutex.new<State>(State {})
+    defer drop_state(move state)
+    provide { action.Host.Live } {
+        wake(state, .Sampler)
+        wake(state, .Sampler)
+        let moment = std.time.millis(1)
+        assert action.Orders.next(moment) is .Some(.Stop { .. })
+        assert action.Orders.next(moment) is .Some(.Start { work }) && work == "system.sampler"
+        assert action.Orders.next(moment) is .None
+        assert still_wanted(state) is .None
+        wake(state, .Sampler)
+        assert action.Orders.next(moment) is .Some(.Stop { .. })
+    }
+}
+
+test "a disk is asked when it is due, and its answer grows too old" {
+    let state = std.sync.Mutex.new<State>(State { readers: [0, 0, 0, 1] })
+    defer drop_state(move state)
+    provide { win.sensors.Raw.Test, std.sys.Clock.Test } {
+        win.sensors.Recorded.put("open \\\\.\\PhysicalDrive0", [1])
+        let next: Map<u32, u64> = Map.new()
+        assert is_health_wanted(state)
+        let due = ask_disks(state, mut next)
+        assert due == std.sys.Clock.now() + 60_000_000_000 && fresh_health(state).len() == 1
+        std.sys.Clock.TestControl.advance(std.time.seconds(181))
+        assert fresh_health(state).is_empty()
+        let _ = ask_disks(state, mut next)
+        assert fresh_health(state).len() == 1 && win.sensors.Recorded.open_handles() == 0
+        state.with { mut s => s.readers = [0, 0, 0, 0] }
+        assert !is_health_wanted(state) && fresh_health(state).is_empty()
+    }
+}
