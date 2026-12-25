@@ -15,6 +15,8 @@ priv struct Op {
     output: std.meta.Ty,
     /// The type of the parameter that takes the items.
     streams: bool,
+    /// `Answers`, by the name of the variant.
+    answers: str,
     returns_nothing: bool,
     fallible: bool,
 }
@@ -59,7 +61,7 @@ priv fn op_of(s: std.meta.Schema, mut b: std.meta.Builder, app: str, op: std.met
     let doc = std.text.join(op.doc.lines(), " ").trim().clone()
     let result = Op {
         full: "$app.$name", doc, kind, who: who_of(s, op)?, private: has_mark(s, op, "action.private"),
-        input: .None, output: op.sig.return_type, streams: false, returns_nothing: is_unit(b, op.sig.return_type), fallible: op.sig.fails.len() > 0,
+        input: .None, output: op.sig.return_type, streams: false, answers: "Once", returns_nothing: is_unit(b, op.sig.return_type), fallible: op.sig.fails.len() > 0,
         name,
     }
     for def in op.sig.fails {
@@ -92,6 +94,15 @@ priv fn op_of(s: std.meta.Schema, mut b: std.meta.Builder, app: str, op: std.met
             result.input = .Some(p.ty)
         }
     }
+    let tells_events = has_mark(s, op, "action.events")
+    if tells_events && !(result.streams && result.kind is .Act { danger: "Read" }) {
+        fail refuse(op.sig.name, "`@action.events` is for an action that is `@action.read` and streams")
+    }
+    if result.streams {
+        let is_now = result.kind is .Act { danger: "Read" } && !tells_events
+        result.answers = if is_now { "Now" } else { "Events" }
+        result.doc.push(if is_now { " The first item is what is true now, each later one a change." } else { " Sends items as things happen." })
+    }
     if result.returns_nothing && !result.streams {
         result.output = std.meta.named_ty(mut b, std.meta.declared_use(s, "action.Nothing")?)
     }
@@ -103,8 +114,8 @@ priv fn switch_op(s: std.meta.Schema, b: std.meta.Builder, op: std.meta.OpSig, g
     let result = given.clone()
     let params = op.sig.params
     if given.kind is .Off {
-        if params.len() > 0 || !(given.returns_nothing || is_struct(s, given.output)) {
-            fail refuse(op.sig.name, "`@action.off` takes nothing, and returns one struct with what was running, or nothing")
+        if params.len() > 0 || !(given.returns_nothing || is_own_struct(s, given.output)) {
+            fail refuse(op.sig.name, "`@action.off` takes nothing, and returns one struct of its own with what was running, or nothing")
         }
     } else {
         if params.len() != 1 || !std.meta.is_read(params[0].convention) || !is_unit(b, op.sig.return_type) {
@@ -140,9 +151,18 @@ priv fn check_switch(b: std.meta.Builder, ops: Vec<Op>) fails { std.meta.Refused
 
 priv fn is_unit(b: std.meta.Builder, ty: std.meta.Ty) -> bool { b.types[ty.id] is .Unit }
 
+/// A struct that the mini app wrote for this, not `Patch<..>` or another one with types inside, of which
+/// [[same_type]] would see only the outside.
+priv fn is_own_struct(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    std.meta.ty_node(s, ty) is .Named { args, .. } && args.len() == 0 && is_struct(s, ty)
+}
+
 priv fn is_struct(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
     if std.meta.instance_item(s, ty, "action.Patch") is .Some(whole) { return is_struct(s, whole) }
-    if std.meta.ty_node(s, ty) is .Named { def, args: _ } { std.meta.def_info(s, def).shape is .Struct } else { false }
+    let .Named { def, args: _ } = std.meta.ty_node(s, ty) else { return false }
+    let info = std.meta.def_info(s, def)
+    // `Vec` and `Map` are structs too, but no JSON objects with fields of their own.
+    info.shape is .Struct && !info.path.starts_with("std.")
 }
 
 priv fn same_type(b: std.meta.Builder, a: std.meta.Ty, c: std.meta.Ty) -> bool {
@@ -272,6 +292,7 @@ priv fn app_body(mut b: std.meta.Builder, s: std.meta.Schema, app: str, doc: str
     let add_work = std.meta.declared_use(s, "action.internal.add_work")?
     let danger_ty = std.meta.declared_use(s, "action.Danger")?
     let who_ty = std.meta.declared_use(s, "action.Who")?
+    let answers_ty = std.meta.declared_use(s, "action.Answers")?
     let app_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "action.App")?)
     let nothing = std.meta.named_ty(mut b, std.meta.declared_use(s, "action.Nothing")?)
     let steps: Vec<std.meta.Step> = [.Let { name: "app", ty: app_ty, value: quote { $new($app, $doc) } }]
@@ -286,10 +307,10 @@ priv fn app_body(mut b: std.meta.Builder, s: std.meta.Schema, app: str, doc: str
                 let input = op.input ?? nothing
                 let output = op.output
                 let text = op.doc.clone()
-                let streams = op.streams
+                let answers = std.meta.enum_unit(mut b, answers_ty, op.answers)
                 let who = std.meta.enum_unit(mut b, who_ty, op.who)
                 let private = op.private
-                steps.push(.Do { expr: quote { $add::<$input, $output>(mut $here, $full, $text, $level, $streams, $who, $private) } })
+                steps.push(.Do { expr: quote { $add::<$input, $output>(mut $here, $full, $text, $level, $answers, $who, $private) } })
             }
         }
     }
@@ -340,6 +361,12 @@ priv fn api_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Ref
     ]
     for op in ops {
         let .Act { danger } = op.kind else {
+            if !(op.kind is .Work) {
+                // The compiler wants one function for every operation. These two are nothing that anybody can ask for.
+                let done = std.meta.unit(mut b)
+                items.push(function("$at.${op.name}", [], unit, [], done))
+                continue
+            }
             let name = op.full.clone()
             let name_of = std.meta.declared_use(s, "action.internal.work_name")?
             items.push(function("$at.${op.name}", [], text, [], quote { $name_of($name) }))

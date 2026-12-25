@@ -50,11 +50,36 @@ pub shareable service egg.Actions {
 ```
 
 - The mini app is named by its package and the action by its operation: `egg.boil`. The name never changes.
-- An action takes one struct, an `action.Patch` of one, or nothing. The derive refuses anything else. Its `///` comment, the comments of the fields, their defaults and the limits in their types (`type Minutes = u32 where 1 <= self && self <= 60`) become the JSON Schema that agents read. Give every input `@std.Json(deny_unknown_fields)`, so a misspelt field is an error and not a surprise.
+- An action takes one struct, an `action.Patch` of one, or nothing. The derive refuses anything else. Inputs, outputs and their parts are written with `@derive(Eq, Show, std.Json, action.Schema)`:
+
+  ```blood
+  pub type Minutes = u32 where 1 <= self && self <= 60
+
+  @derive(Copy, Eq, Show, std.Json, action.Schema)
+  @std.Json(deny_unknown_fields)
+  pub struct Boil {
+      /// How long the egg cooks.
+      pub minutes: Minutes = 7,
+  }
+  ```
+
+  `Option<Minutes>` and `Vec<Minutes>` have no JSON in Blood. Give the number a struct of its own that JSON does not see, and use `Option<Pause>`:
+
+  ```blood
+  /// How long it rests.
+  @derive(Copy, Eq, Show, std.Json, action.Schema)
+  @std.Json(transparent)
+  pub struct Pause { pub minutes: Minutes }
+  ```
+
+  Its `///` comment, the comments of the fields, their defaults and the limits in their types (`type Minutes = u32 where 1 <= self && self <= 60`) become the JSON Schema that agents read. Give every input `@std.Json(deny_unknown_fields)`, so a misspelt field is an error and not a surprise. Limits with numbers go into the schema; a limit through a named constant holds just as well, but agents only learn it from the error.
 - **Danger**: `@action.read` only looks, and may be asked again without thinking. No mark means that it changes something. `@action.dangerous` cannot be taken back or takes something away; it runs only once a person agreed.
 - **Who may run it**, next to the danger. `@action.private`: the answer holds something private, such as command lines, addresses or serial numbers. `@action.local`: only the window on this computer, because Windows asks on that screen or the person has to sit there. `@action.person`: window and phones, never an agent. Clients see these in the list and show them. See "Access".
 - **Errors** are `action.Error`: `reason` (what kind), `message` (what is wrong), `next` (what to do now), `code`, a stable name by which an interface translates the message, and `confirm`, see "Access".
-- **Streams**: `out.send(item)` answers false once nobody wants more. A sampler is `while out.wait(std.time.seconds(1)) { out.send(sample()) }`, so nothing is measured while nobody looks. Whatever can take longer than a second should stream its progress.
+- **Streams**: `out.send(item)` answers false once nobody wants more. A sampler is `while out.send(sample()) && out.wait(std.time.seconds(1)) {}`: it shows something at once, and nothing is measured while nobody looks. Whatever can take longer than a second should stream its progress.
+- **The first item.** A stream with `@action.read` begins with what is true now, and every later item is a change. So it is also the way to read once: take one item, as `ultimate egg.settings --first 1`, the MCP tool and a call over plain HTTP do. If the items only tell what happens (messages, the results of a search), say so with `@action.events`. The list tells the two apart (`now`), and so does the description that agents read.
+- **What a stream costs.** A thread for as long as it is open, also when it is quiet: about 2 MB of reserved and 40 KB of real memory, and no processor time. One client has at most 48 calls at a time; the next one fails with the code `app.too_many_calls`. So a page closes what it does not show, and asks for one stream of a list, not one for each row.
+- **Order.** Two calls of one client run side by side. Whoever needs them in order, such as a slider or a note that saves itself, waits for the answer before sending the next.
 - **Background work** starts with the program and returns when there is nothing to do. `Host.start(egg.Actions.Api.timer())` starts it again, `Host.stop(..)` ends it.
 
 - **Switched off and on.** A person can switch every mini app off in Settings. It then has no actions, no background work, no process and no place in the list. Most need to write nothing for this. One that has something running or planned adds two operations, which only the program calls:
@@ -66,7 +91,7 @@ pub shareable service egg.Actions {
   fn restore(left: Egg) fails { action.Error }
   ```
 
-  `off` ends and drops everything, and answers with one struct that says what it was. The program keeps that in memory while "Undo" is offered, writes it nowhere, and gives it to `restore` when the person takes the switching off back. Time has passed by then, so `restore` checks everything anew: an egg that got ready meanwhile does not cook again, the person is told. Switching on later, without Undo, calls neither. The order: calls in progress end, `off`, then background work ends; and back: `restore`, then background work starts, then calls come in.
+  `off` ends and drops everything, and answers with one struct that says what it was. The program keeps that in memory while "Undo" is offered, writes it nowhere, and gives it to `restore` when the person takes the switching off back. Time has passed by then, so `restore` checks everything anew: an egg that got ready meanwhile does not cook again, the person is told. Switching on later, without Undo, calls neither. The order: calls in progress end, `off`, then the program ends the background work, takes away the statuses and alarms of the mini app, and does nothing for its `Host.start` any more. And back: `restore`, then calls come in and all background work starts.
 
 `@derive(action.Api)` writes for the program, under `egg.Actions.ByName`, the list (`.app`) and the way in by name (`.run`, `.work`, `.off`, `.restore`, and `.check`, which only tries the input). For clients it writes one function per action that makes a typed call: `egg.Actions.Api.boil(Boil { minutes: 5 })`.
 
@@ -86,7 +111,7 @@ pub layer Live: egg.Actions needs { action.Host, std.sys.Clock, std.tasks.Tasks 
 
 Several calls run at the same time, each on its own task: guard what they share with a `Mutex`.
 
-**News comes in the order of the changes.** Publish, show a status, start and stop work while you still hold the lock under which the change was made. None of these waits. After the lock, another change could overtake yours, and everybody would go on seeing the older one. Nothing slow belongs under a lock: no files, no network, no Windows.
+**News comes in the order of the changes.** Publish, show a status, start and stop work while you still hold the lock under which the change was made: one lock over change and news. None of these waits. After the lock, another change could overtake yours, and everybody would go on seeing the older one. `Kept` does this by itself. Nothing slow belongs under a lock: no files, no network, no Windows.
 
 What an engine asks of the program (`action.Host`, `store.Store`, `std.Log`):
 
@@ -99,15 +124,56 @@ What an engine asks of the program (`action.Host`, `store.Store`, `std.Log`):
   ```blood
   priv const SETTINGS: store.Kept<egg.Settings> = store.Kept { name: "egg.settings" }
 
-  fn settings(out: action.Stream<egg.Settings>) { SETTINGS.watch(out) }
+  fn settings(out: action.Stream<egg.Settings>) fails { action.Error } { SETTINGS.watch(out)? }
   fn set(input: action.Patch<egg.Settings>) -> egg.Settings fails { action.Error } { SETTINGS.change(input)? }
   ```
 
   The engine itself looks with `SETTINGS.get()` and changes with `SETTINGS.edit { mut s => s.volume = 10 }`, which reads, changes and saves as one step and fails when it cannot. Never save what came from `get`.
 
-  A patch names only the fields to change. A stored field that no longer fits reads as its default, the others stay, and fields written by a newer version are kept for it.
+  Every change is written to the disk before it counts, about 13 ms. What changes many times a second does not belong in `Kept`: keep it in memory, and save it once it rests.
+
+  `egg.Settings` also derives `Default`, and every field has one. A patch names only the fields to change, and is checked against the settings before the action runs. A stored field that no longer fits reads as its default, the others stay, and fields written by a newer version are kept for it.
+- **Lists.** A short list that is always shown whole (reminders, permissions, paired phones) is a `Kept` as well: a struct with one field, `pub devices: Vec<Device> = []`, changed with `edit { mut l => l.devices.push(d.clone()) }`. Give every entry an id of its own, since places in a list move. Many or large things (notes) are one piece each in `store.Store`, as `notes.n.17`, found with `Store.names("notes.n.")`: then a change writes only one of them.
 - **Other data.** `store.Store` keeps JSON under a name. A save says which `version` it saw, and is refused when the text is another by now. The version is made from the text itself, so this also holds after a restart and for a file that was edited by hand.
 - **Log.** Blood's own `std.Log`, with the mini app as target: `std.Log.log(.Warn, "egg", "the pot is dry", [.Int("minutes", 7)])`. All engines share one log. Never log what is private: titles, addresses, contents.
+
+### A package of its own
+
+`api` needs nothing but the actions, the engine says what of Windows it touches, and what a dependency touches is granted to it by name:
+
+```blood
+/// The work behind the egg timer.
+Package {
+    name: "egg.engine",
+    deps: [
+        Dep { name: "action", source: .Path { path: "../../action" } },
+        Dep { name: "store", source: .Path { path: "../../store" } },
+        Dep { name: "egg", source: .Path { path: "../api" } },
+    ],
+    caps: [Clock, Scheduler],
+}
+```
+
+`api` is the same with only `action` in `deps` and `caps: []`. A mini app lives in `apps/`, so its paths begin with `../../../core/`.
+
+### Tests
+
+An engine runs whole in a test, by the names of its actions as the program calls it, with fakes around it:
+
+```blood
+test "an egg is thrown away when the timer is switched off" {
+    provide { Live, store.Store.Memory, action.Host.Live, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        std.test.assert_eq("boil", egg.Actions.boil(egg.Boil { minutes: 2 }), egg.Egg { ready: .Some(120_000) })
+        let _ = egg.Actions.ByName.off()?
+        assert egg.Actions.now().ready is .None
+    }
+}
+```
+
+- `store.Store.Memory` is the store without a disk, and `store.Store.Refusing` one on which every save fails.
+- `action.Host.Live` is the real one: news, statuses and notices can be read back. `action.Orders.next` tells what the engine asked of the program.
+- `std.sys.Clock.Test` stands still until `advance`. Windows itself comes from the packages in `win`, each with its fake.
+- `core/egg/engine/engine_tests.blood` has a test for each kind of thing: calls by name, errors, streams, background work, settings, switching off.
 
 ## The wire
 
