@@ -1,0 +1,138 @@
+namespace egg.engine
+
+/// A caller whose items can be read back.
+priv fn asked(number: u64, sink: std.sync.Channel<action.Message>) -> action.Line {
+    action.Line.new(number, sink.sink(), std.tasks.CancelSource.new())
+}
+
+priv fn about(app: action.App, name: str) -> action.About {
+    for a in app.actions { if a.name == name { return a.clone() } }
+    action.About { name: "missing", description: "", danger: .Read, streams: false, who: .Anyone, private: false, input: "", output: "" }
+}
+
+test "the list of actions says all that a stranger needs" {
+    let app = egg.Actions.Api.app()
+    std.test.assert_eq("name", app.name, "egg")
+    std.test.assert_eq("description", app.description, "An egg timer.")
+    std.test.assert_eq("works", app.works, ["egg.timer"])
+    std.test.assert_eq("actions", [a.name.clone() for a in app.actions], ["egg.now", "egg.watch", "egg.boil", "egg.cancel", "egg.throw_away", "egg.diary", "egg.salt", "egg.settings", "egg.set"])
+    let boil = about(app, "egg.boil")
+    std.test.assert_eq("input", boil.input, r#"{"type":"object","properties":{"minutes":{"type":"integer","description":"How long the egg cooks.","default":7,"minimum":1,"maximum":60}},"additionalProperties":false}"#)
+    assert boil.danger is .Change && !boil.streams
+    assert about(app, "egg.watch").streams
+    assert about(app, "egg.throw_away").danger is .Dangerous
+    assert about(app, "egg.diary").private && about(app, "egg.diary").who is .Anyone
+    assert about(app, "egg.salt").who is .Local && !about(app, "egg.salt").private
+    assert app.find("egg.fry") is .None
+}
+
+test "an action runs by its name, with JSON in and out" {
+    let items = std.sync.Channel.new<action.Message>(8)
+    defer std.sync.Channel.release(move items)
+    let line = asked(1, items)
+    defer action.Line.close(move line)
+    provide { Live, store.Store.Memory, action.Host.Live, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        std.test.assert_eq("now", egg.Actions.Api.run("egg.now", "", line)?, r#"{"ready":null}"#)
+        std.test.assert_eq("boil", egg.Actions.Api.run("egg.boil", r#"{"minutes":2}"#, line)?, r#"{"ready":120000}"#)
+        let request = egg.Actions.Api.boil(egg.Boil { minutes: 3 })
+        let answer = egg.Actions.Api.run(request.action, request.input, line)?
+        std.test.assert_eq("typed", request.read(answer)?, egg.Egg { ready: .Some(180_000) })
+    }
+}
+
+test "what is wrong is said with what to do about it" {
+    let items = std.sync.Channel.new<action.Message>(8)
+    defer std.sync.Channel.release(move items)
+    let line = asked(1, items)
+    defer action.Line.close(move line)
+    provide { Live, store.Store.Memory, action.Host.Live, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        for (name, input, reason) in [
+            ("egg.boil", r#"{"minutes":0}"#, action.Reason.Invalid),
+            ("egg.boil", r#"{"minute":3}"#, action.Reason.Invalid),
+            ("egg.boil", "[", action.Reason.Invalid),
+            ("egg.now", r#"{"a":1}"#, action.Reason.Invalid),
+            ("egg.cancel", "{}", action.Reason.Conflict),
+            ("egg.fry", "{}", action.Reason.NotFound),
+        ] {
+            try { let _ = egg.Actions.Api.run(name, input, line)?; assert false } catch {
+                e => {
+                    std.test.assert_eq("$name $input", e.reason, reason)
+                    assert e.message != "" && e.next != ""
+                }
+            }
+        }
+    }
+}
+
+/// As the program does it: a task takes the caller's line out of a channel, runs, and closes it.
+priv fn watch(lines: std.sync.Channel<action.Line>) needs { egg.Actions } fails { action.Error } {
+    let line = lines.recv() ?? return
+    defer action.Line.close(move line)
+    let _ = egg.Actions.Api.run("egg.watch", "", line)?
+}
+
+priv fn cook(stops: std.sync.Channel<std.tasks.CancelSource>) needs { egg.Actions } {
+    let source = stops.recv() ?? return
+    defer std.tasks.CancelSource.close(move source)
+    egg.Actions.Api.work(egg.Actions.Api.timer(), action.Stop.of(source))
+}
+
+priv fn boil_and_stop(items: std.sync.Channel<action.Message>, stop: std.tasks.CancelSource) needs { egg.Actions, action.Orders } {
+    defer stop.cancel()
+    let soon: u64 = 5_000_000_000
+    assert items.recv_timeout(soon) is .Ok(.Item { call: 7, item }) && item == r#"{"ready":null}"#
+    let boiled = std.json.encode(egg.Actions.boil(egg.Boil { minutes: 5 }))
+    assert items.recv_timeout(soon) is .Ok(.Item { call: 7, item }) && item == boiled
+    assert action.Orders.next(std.time.seconds(5)) is .Some(.Stop { work }) && work == "egg.timer"
+    assert action.Orders.next(std.time.seconds(5)) is .Some(.Start { work }) && work == "egg.timer"
+}
+
+priv fn wait_and_stop(source: std.tasks.CancelSource) needs { action.Host, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    defer source.cancel()
+    while action.Host.statuses().len() == 0 { std.tasks.sleep(std.time.millis(1))? }
+    assert action.Host.statuses()[0].offers[0].action == "egg.cancel"
+}
+
+test "boiling tells who watches and asks for the timer to start again" {
+    let items = std.sync.Channel.new<action.Message>(8)
+    defer std.sync.Channel.release(move items)
+    let lines = std.sync.Channel.new<action.Line>(1)
+    defer std.sync.Channel.close_drain(move lines) { move l => l.close() }
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    match move lines.try_send(action.Line.new(7, items.sink(), stop.share())) { .Ok(_) => {}, .Err(.Full { item } | .Closed { item }) => item.close() }
+    provide { action.Host.Live, store.Store.Memory, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        provide { Live } {
+            let _ = all { watch(lines)?, boil_and_stop(items, stop) }
+        }
+    }
+}
+
+test "the timer shows a status with a stop button, and takes it away when it is stopped" {
+    let stops = std.sync.Channel.new<std.tasks.CancelSource>(1)
+    defer std.sync.Channel.close_drain(move stops) { move s => s.close() }
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    match move stops.try_send(source.share()) { .Ok(_) => {}, .Err(.Full { item } | .Closed { item }) => item.close() }
+    provide { action.Host.Live, store.Store.Memory, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        provide { Live } {
+            let _ = egg.Actions.boil(egg.Boil { minutes: 1 })
+            let _ = all { cook(stops), wait_and_stop(source)? }
+            std.test.assert_eq("gone", action.Host.statuses().len(), 0)
+        }
+    }
+}
+
+test "a setting changes alone, within its limits" {
+    let items = std.sync.Channel.new<action.Message>(8)
+    defer std.sync.Channel.release(move items)
+    let line = asked(1, items)
+    defer action.Line.close(move line)
+    provide { Live, store.Store.Memory, action.Host.Live, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        std.test.assert_eq("one", egg.Actions.Api.run("egg.set", r#"{"volume":10}"#, line)?, r#"{"volume":10,"rings":3}"#)
+        std.test.assert_eq("other", egg.Actions.Api.run("egg.set", r#"{"rings":1}"#, line)?, r#"{"volume":10,"rings":1}"#)
+        try { let _ = egg.Actions.Api.run("egg.set", r#"{"volume":101}"#, line)?; assert false } catch {
+            e => assert e.reason is .Invalid
+        }
+    }
+}

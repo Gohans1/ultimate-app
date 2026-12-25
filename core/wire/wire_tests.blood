@@ -1,0 +1,80 @@
+namespace wire
+
+priv fn look() -> action.Request<u32> { action.Request { action: "egg.now", input: "{}", danger: .Read, streams: false } }
+priv fn watch() -> action.Request<u32> { action.Request { action: "egg.watch", input: "{}", danger: .Read, streams: true } }
+priv fn boil() -> action.Request<u32> { action.Request { action: "egg.boil", input: r#"{"minutes":2}"#, danger: .Change, streams: false } }
+
+priv const HELLO: str = r#"{"type":"hello","version":"1","contract":"a"}"#
+
+priv fn opened() -> Link {
+    let link = Link {}
+    let _ = link.receive(HELLO)
+    link
+}
+
+test "the messages as they are on the wire" {
+    std.test.assert_eq("call", std.json.encode(Ask.Call { id: 3, action: "egg.boil", input: r#"{"minutes":2}"#, confirm: "" }),
+        r#"{"type":"call","id":3,"action":"egg.boil","input":{"minutes":2},"confirm":""}"#)
+    std.test.assert_eq("short call", std.json.decode<Ask>(r#"{"type":"call","id":3,"action":"egg.now"}"#)?,
+        Ask.Call { id: 3, action: "egg.now", input: "{}", confirm: "" })
+    std.test.assert_eq("done", std.json.encode(Tell.Done { id: 3, output: "null" }), r#"{"type":"done","id":3,"output":null}"#)
+    std.test.assert_eq("failed", std.json.encode(Tell.Failed { id: 3, error: action.Error { reason: .NotFound, message: "m" } }),
+        r#"{"type":"failed","id":3,"error":{"reason":"not_found","message":"m"}}"#)
+}
+
+test "an answer goes to its call, once" {
+    let link = opened()
+    let (id, asks) = link.call(boil())?
+    std.test.assert_eq("sent", asks.len(), 1)
+    let done = std.json.encode(Tell.Done { id, output: "1" })
+    std.test.assert_eq("first", link.receive(done).0, [Event.Done { id, output: "1" }])
+    std.test.assert_eq("again", link.receive(done).0, [])
+}
+
+test "after a break, looks are asked again and changes are reported as unknown" {
+    let link = opened()
+    let (a, _) = link.call(watch())?
+    let (b, _) = link.call(boil())?
+    let lost = link.closed()
+    std.test.assert_eq("one lost", lost.len(), 1)
+    assert lost[0] is .Failed { id, error } && id == b && error.code == "wire.lost"
+    let (c, none) = link.call(look())?
+    std.test.assert_eq("nothing to send yet", none, [])
+    try { let _ = link.call(boil())?; assert false } catch { e => std.test.assert_eq("closed", e.code, "wire.closed") }
+    let (events, asks) = link.receive(r#"{"type":"hello","version":"2","contract":"b"}"#)
+    std.test.assert_eq("open", events, [Event.Open { version: "2", contract: "b", changed: true }])
+    std.test.assert_eq("asked again", [std.json.decode<Ask>(t)? for t in asks], [
+        Ask.Call { id: a, action: "egg.watch", input: "{}", confirm: "" },
+        Ask.Call { id: c, action: "egg.now", input: "{}", confirm: "" },
+    ])
+}
+
+test "a stream that fell behind starts again unnoticed, and a stopped one ends" {
+    let link = opened()
+    let (id, _) = link.call(watch())?
+    let behind = std.json.encode(Tell.Failed { id, error: action.Error { reason: .Unavailable, message: "", code: BEHIND } })
+    let (events, asks) = link.receive(behind)
+    std.test.assert_eq("quiet", events, [])
+    std.test.assert_eq("asked", asks.len(), 1)
+    std.test.assert_eq("cancel", link.cancel(id), [r#"{"type":"cancel","id":1}"#])
+    std.test.assert_eq("ended", link.receive(behind).0.len(), 1)
+}
+
+test "whatever the other end sends, nothing breaks" {
+    let link = opened()
+    for text in ["", "{}", "[1]", r#"{"type":"done"}"#, r#"{"type":"done","id":99,"output":1}"#, r#"{"type":"new","id":1}"#] {
+        let (events, asks) = link.receive(text)
+        assert events.len() == 0 && asks.len() == 0
+    }
+}
+
+test "tries to connect come less and less often" {
+    let link = Link {}
+    let last: i64 = 0
+    for _ in 0..6 {
+        let _ = link.closed()
+        assert link.delay().ns >= last
+        last = link.delay().ns
+    }
+    std.test.assert_eq("at most", last, std.time.seconds(10).ns)
+}
