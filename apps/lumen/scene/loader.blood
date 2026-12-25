@@ -1,0 +1,160 @@
+/// Brings everything onto the graphics card in small steps, so that the page stays alive meanwhile.
+namespace lumen.scene
+
+/// The portrait cannot be shown, because of a damaged file or a browser that cannot do it.
+@derive(Eq, Show)
+pub struct Refused { pub what: str }
+
+/// The numbers of the files the page downloads.
+@derive(Copy)
+pub struct Downloads { pub scan: u32, pub field: u32, pub display: u32 }
+
+/// Dots along each side of the table that turns light into the colours of the screen.
+priv const TABLE: u64 = 48
+
+/// The pictures that the shaders read from.
+@derive(Copy)
+pub struct Grids { positions: Texture, normals: Texture, bounce: Texture, field: Texture, grain: Texture, display: Texture }
+
+priv enum Job {
+    Vertices { bust: lumen.model.Bust, band: lumen.model.Band, row: u64 }
+    Corners { triangles: lumen.model.Triangles, some: Vec<u32>, done: u64 }
+    Field { field: lumen.model.Field, slice: Vec<u8>, z: i32 }
+    Done
+}
+
+pub struct Loader {
+    priv files: Downloads,
+    priv scan: lumen.model.Scan,
+    priv shaders: Shaders,
+    priv grids: Grids,
+    priv bust: Mesh,
+    priv job: Job,
+}
+
+/// Corners in one step.
+priv const SOME: u64 = 98_304
+
+pub fn Loader.open(files: Downloads) -> Loader needs { lumen.gl.Web, lumen.model.Files } fails { Refused } {
+    if lumen.gl.Web.get_extension(b"EXT_color_buffer_float") == 0 { fail Refused { what: "pictures of light" } }
+    let shaders = Shaders.compile()
+    lumen.gl.Web.pixel_store_i(lumen.gl.UNPACK_ALIGNMENT, 1)
+    try {
+        let scan = lumen.model.Scan.open(files.scan)?
+        let rows = lumen.model.grid_rows(scan.vertices).to_u32()
+        let size = lumen.Size { width: lumen.model.GRID_WIDTH.to_u32(), height: rows }
+        let grids = Grids {
+            positions: flat(lumen.gl.RGBA32F, size, .Nothing)
+            normals: flat(lumen.gl.RGBA32F, size, .Nothing)
+            bounce: flat(lumen.gl.RGBA8, lumen.Size { width: size.width, height: rows * 2 }, .Nothing)
+            field: cube(
+                lumen.gl.R8, lumen.model.FIELD_WIDTH, lumen.model.FIELD_HEIGHT, lumen.model.FIELD_DEPTH, .Smooth,
+            )
+            grain: grain()
+            display: display_table(files.display)?
+        }
+        let colour = Part { place: COLOUR, count: 3, kind: lumen.gl.UNSIGNED_BYTE, normalized: 1, offset: 24 }
+        let bust = mesh(
+            lumen.model.VERTEX_BYTES, scan.vertices, scan.corners
+            [floats(POSITION, 3, 0), floats(NORMAL, 3, 12), colour]
+        )
+        let job = Job.Vertices {
+            bust: lumen.model.Bust.open(files.scan, scan)?, band: lumen.model.Band.new(), row: 0
+        }
+        Loader { files, scan: move scan, shaders, grids, bust, job: move job }
+    } catch {
+        lumen.model.Broken { what } => fail Refused { what }
+    }
+}
+
+/// One step. Says whether there is more to do.
+pub fn Loader.step(mut l: Loader) -> bool needs { lumen.gl.Web, lumen.model.Files } fails { Refused } {
+    let job = std.mem.replace(mut l.job, Job.Done)
+    let next = try { l.advance(move job)? } catch { lumen.model.Broken { what } => fail Refused { what } }
+    l.job = move next
+    !(l.job is .Done)
+}
+
+priv fn Loader.advance(
+    l: Loader, move job: Job,
+) -> Job needs { lumen.gl.Web, lumen.model.Files } fails { lumen.model.Broken } {
+    lumen.gl.Web.bind_vertex_array(l.bust.array)
+    match move job {
+        .Vertices { bust, band, row } => {
+            bust.next(mut band)?
+            if band.count == 0 {
+                let triangles = lumen.model.Triangles.open(l.files.scan, l.scan.triangles, l.scan.vertices)?
+                return Job.Corners { triangles: move triangles, some: Vec.filled(SOME, 0u32), done: 0 }
+            }
+            l.grids.keep(band, row, lumen.model.grid_rows(l.scan.vertices))
+            let words = band.count * lumen.model.VERTEX_BYTES / 4
+            let from = row / lumen.model.BAND_ROWS * lumen.model.BAND * lumen.model.VERTEX_BYTES
+            lumen.gl.Web.buffer_sub_data_words(lumen.gl.ARRAY_BUFFER, from.to_u32(), band.list.view_of()[..words])
+            Job.Vertices { bust: move bust, band: move band, row: row + lumen.model.BAND_ROWS }
+        }
+        .Corners { triangles, some, done } => {
+            let count = triangles.next(mut some.view_of_mut())?
+            if count == 0 { return Job.Field { field: lumen.model.Field.open(l.files.field)?, slice: [], z: 0 } }
+            lumen.gl.Web.buffer_sub_data_words(
+                lumen.gl.ELEMENT_ARRAY_BUFFER, (done * 4).to_u32(), some.view_of()[..count],
+            )
+            Job.Corners { triangles: move triangles, some: move some, done: done + count }
+        }
+        .Field { field, slice, z } => {
+            if !field.next(mut slice)? { return Job.Done }
+            lumen.gl.Web.bind_texture(lumen.gl.TEXTURE_3D, l.grids.field.id)
+            lumen.gl.Web.tex_sub_image_3d(
+                lumen.gl.TEXTURE_3D, 0, 0, 0, z, lumen.model.FIELD_WIDTH.to_i32(), lumen.model.FIELD_HEIGHT.to_i32()
+                1, lumen.gl.RED, lumen.gl.UNSIGNED_BYTE, slice
+            )
+            Job.Field { field: move field, slice: move slice, z: z + 1 }
+        }
+        .Done => Job.Done
+    }
+}
+
+/// Rows of the bust's pictures. The second half of `bounce` holds the tensor.
+priv fn Grids.keep(g: Grids, band: lumen.model.Band, row: u64, rows: u64) needs { lumen.gl.Web } {
+    let width = lumen.model.GRID_WIDTH.to_i32()
+    let height = lumen.model.BAND_ROWS.to_i32()
+    for (texture, numbers) in [(g.positions, band.positions.view_of()), (g.normals, band.normals.view_of())] {
+        lumen.gl.Web.bind_texture(texture.target, texture.id)
+        lumen.gl.Web.tex_sub_image_2d_floats(
+            texture.target, 0, 0, row.to_i32(), width, height, lumen.gl.RGBA, lumen.gl.FLOAT, numbers,
+        )
+    }
+    lumen.gl.Web.bind_texture(g.bounce.target, g.bounce.id)
+    for (at, bytes) in [(row, band.bounce.view_of()), (rows + row, band.tensor.view_of())] {
+        lumen.gl.Web.tex_sub_image_2d(
+            g.bounce.target, 0, 0, at.to_i32(), width, height, lumen.gl.RGBA, lumen.gl.UNSIGNED_BYTE, bytes,
+        )
+    }
+}
+
+priv fn grain() -> Texture needs { lumen.gl.Web } {
+    let side = lumen.model.GRAIN
+    let t = cube(lumen.gl.RGBA8, side, side, side, .Around)
+    whole(t, side, lumen.model.grain())
+    t
+}
+
+/// Blender's AgX look as a table, three bytes for each colour.
+priv fn display_table(file: u32) -> Texture needs { lumen.gl.Web, lumen.model.Files } fails { lumen.model.Broken } {
+    let len = TABLE * TABLE * TABLE * 3
+    if lumen.model.Files.size(file) != len { fail lumen.model.Broken { what: "the table of colours" } }
+    let packed: Vec<u8> = Vec.filled(len, 0u8)
+    lumen.model.Files.read(file, 0, mut packed.view_of_mut())
+    let colours: Vec<u8> = Vec.with_capacity(len / 3 * 4)
+    for i in 0..len {
+        colours.push(packed[i])
+        if i % 3 == 2 { colours.push(255) }
+    }
+    let t = cube(lumen.gl.RGBA8, TABLE, TABLE, TABLE, .Smooth)
+    whole(t, TABLE, colours)
+    t
+}
+
+priv fn whole(t: Texture, side: u64, colours: [u8]) needs { lumen.gl.Web } {
+    let n = side.to_i32()
+    lumen.gl.Web.tex_sub_image_3d(t.target, 0, 0, 0, 0, n, n, n, lumen.gl.RGBA, lumen.gl.UNSIGNED_BYTE, colours)
+}
