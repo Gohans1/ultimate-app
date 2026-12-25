@@ -3,7 +3,7 @@
 What notes do, without a screen, a disk, a network or a clock. The PC and every client use the same rules, natively and
 as WebAssembly. Time, random ids and the order of names come in as arguments.
 
-A text is `[u16]`, as in `core/text`, with `\n` as its only line end.
+A text is `[u16]`, as in `core/js`, with `\n` as its only line end.
 
 ## Where to start
 
