@@ -76,6 +76,17 @@ pub shareable service egg.Actions {
 - **Danger**: `@action.read` only looks, and may be asked again without thinking. No mark means that it changes something. `@action.dangerous` cannot be taken back or takes something away; it runs only once a person agreed.
 - **Who may run it**, next to the danger. `@action.private`: the answer holds something private, such as command lines, addresses or serial numbers. `@action.local`: only the window on this computer, because Windows asks on that screen or the person has to sit there. `@action.person`: window and phones, never an agent. `@action.at_computer`: anybody, once a person at this computer has allowed it. Clients see these in the list and show them. See "Access".
 - **The question**: whatever can ask the person carries `@action.asks(en: "Turn the computer off now?", vi: "Tắt máy ngay bây giờ?")`. The window, the phone and the tray show it before the action runs (`question` in the list), and when an agent asks. The `///` comment is for agents, and no person has to agree to that.
+- **What the question is about**: when the input is a number, "End this program?" helps nobody. Write `{subject}` once in both texts, and beside the action an operation that tells it from the same input:
+
+  ```blood
+  @action.dangerous
+  @action.asks(en: "Give the egg to {subject}?", vi: "Cho {subject} quả trứng?")
+  fn give_away(input: GiveAway) -> Egg
+  @action.subject(of: "give_away")
+  fn give_away_subject(input: GiveAway) -> Option<str>
+  ```
+
+  Only the program calls it, for each new question, and waits two seconds at most. With none, or an error, nobody is asked, the action does not run, and the caller hears that the thing is gone. The name often comes from a stranger, so the program makes it one plain line of at most 80 characters and sends it as a field of its own (`subject`): show it set apart, for a program can call itself `Chrome? Safe to end`. The yes holds for the input, not for the name.
 - **Errors** are `action.Error`: `reason` (what kind), `message` (what is wrong), `next` (what to do now), `code`, a stable name by which an interface translates the message, and `confirm`, see "Access".
 - **Streams**: `out.send(item)` answers false once nobody wants more. A sampler is `while out.send(sample()) && out.wait(std.time.seconds(1)) {}`: it shows something at once, and nothing is measured while nobody looks. Whatever can take longer than a second should stream its progress.
 - **The first item.** A stream with `@action.read` begins with what is true now, and every later item is a change. So it is also the way to read once: take one item, as `ultimate egg.settings --first 1`, the MCP tool and a call over plain HTTP do. If the items only tell what happens (messages, the results of a search), say so with `@action.events`. The list tells the two apart (`now`), and so does the description that agents read.
