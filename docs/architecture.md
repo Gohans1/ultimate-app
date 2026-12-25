@@ -57,7 +57,18 @@ pub shareable service egg.Actions {
 - **Streams**: `out.send(item)` answers false once nobody wants more. A sampler is `while out.wait(std.time.seconds(1)) { out.send(sample()) }`, so nothing is measured while nobody looks. Whatever can take longer than a second should stream its progress.
 - **Background work** starts with the program and returns when there is nothing to do. `Host.start(egg.Actions.Api.timer())` starts it again, `Host.stop(..)` ends it.
 
-`@derive(action.Api)` writes for the program, under `egg.Actions.ByName`, the list (`.app`) and the way in by name (`.run`, `.work`, and `.check`, which only tries the input). For clients it writes one function per action that makes a typed call: `egg.Actions.Api.boil(Boil { minutes: 5 })`.
+- **Switched off and on.** A person can switch every mini app off in Settings. It then has no actions, no background work, no process and no place in the list. Most need to write nothing for this. One that has something running or planned adds two operations, which only the program calls:
+
+  ```blood
+  @action.off
+  fn off() -> Egg
+  @action.restore
+  fn restore(left: Egg) fails { action.Error }
+  ```
+
+  `off` ends and drops everything, and answers with one struct that says what it was. The program keeps that in memory while "Undo" is offered, writes it nowhere, and gives it to `restore` when the person takes the switching off back. Time has passed by then, so `restore` checks everything anew: an egg that got ready meanwhile does not cook again, the person is told. Switching on later, without Undo, calls neither. The order: calls in progress end, `off`, then background work ends; and back: `restore`, then background work starts, then calls come in.
+
+`@derive(action.Api)` writes for the program, under `egg.Actions.ByName`, the list (`.app`) and the way in by name (`.run`, `.work`, `.off`, `.restore`, and `.check`, which only tries the input). For clients it writes one function per action that makes a typed call: `egg.Actions.Api.boil(Boil { minutes: 5 })`.
 
 ## The engine
 
