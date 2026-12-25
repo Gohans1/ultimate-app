@@ -6,18 +6,18 @@ priv const MAX_UNSENT: u64 = 16 << 20
 /// How long the last messages and the goodbye may take.
 priv const LAST_WORDS: u64 = 2_000_000_000
 
-/// Keep one task in [[Socket.receive]]: it also sends what the other end was not ready for.
-/// Any number of tasks may use it at once.
+/// Any number of tasks may use it at once. What the other end was not ready for goes out whenever a task is in
+/// [[Socket.receive]], or waits in [[Socket.send]]: come back to `receive` after the last `send`.
 pub struct Socket {
     priv state: std.sync.Mutex<State>,
     priv waiter: std.sync.Mutex<Waiter>,
     priv waker: std.sys.Waker,
-    /// One entry lets one waiting [[Socket.send]] try again.
+    /// One entry lets one waiting [[Socket.send]] look again.
     priv room: std.sync.Channel<bool>,
     priv is_ended: std.sync.Shared<std.sync.Atomic<bool>>,
 }
 
-/// What [[Socket.receive]] sleeps on.
+/// What the one task sleeps on that keeps the connection going. Whoever leaves it calls [[Socket.hand_over]].
 priv struct Waiter { priv poller: std.sys.Poller, priv for_writing: bool = false }
 
 priv const TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
@@ -40,24 +40,80 @@ priv fn socket_of(move state: State) -> Socket needs { std.sys.Net, std.sys.Poll
 
 /// The next message, once there is one. None when the connection is over.
 pub fn Socket.receive(socket: Socket) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let message = socket.waiter.with { mut waiter => socket.wait_for(mut waiter) }
-    if message is .None { socket.room.close() }
+    let is_sending = socket.state.with { mut state => state.receivers += 1; state.crowd > 0 }
+    // A `send` that keeps the connection going lets this task do it.
+    if is_sending { socket.waker.wake() }
+    let message = socket.waiter.with { mut waiter =>
+        socket.state.with { mut state => state.receivers -= 1 }
+        socket.wait_for(mut waiter)
+    }
+    if message is .None { socket.room.close() } else { socket.hand_over() }
     message
 }
 
 /// Sends a message, after the earlier ones of the same `lane`; messages of other lanes may pass it. Waits only while very
-/// much is unsent. False once the connection is over. True does not say that it arrived.
-pub fn Socket.send(socket: Socket, lane: u64, text: str) -> bool needs { std.sys.Net } {
+/// much is unsent, and never for another task: what arrives meanwhile is kept for [[Socket.receive]]. False once the
+/// connection is over. True does not say that it arrived: a text longer than the other end's `max` ends the connection.
+pub fn Socket.send(socket: Socket, lane: u64, text: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let is_sent = socket.send_or_wait(lane, text)
+    // Who still waits learns it too.
+    if is_sent { socket.let_in() } else { socket.room.close() }
+    is_sent
+}
+
+priv fn Socket.send_or_wait(socket: Socket, lane: u64, text: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     loop {
         if has_ended(socket.is_ended) { return false }
-        let (put, wake) = socket.state.with { mut state => put(mut state, lane, text) }
+        let (put, wake) = socket.state.with { mut state => put(mut state, lane, text, std.sys.Clock.now()) }
         if wake { socket.waker.wake() }
         match put {
-            .Sent => { socket.let_in(); return true }
+            .Sent => return true
             .Over => return false
-            .Full => { let .Ok(_) = try socket.room.recv() else { return false } }
+            .Full => {
+                let turn = socket.waiter.try_with { mut waiter => socket.wait_for_room(mut waiter) } ?? .Receive
+                match turn {
+                    .Look => {
+                        socket.state.with { mut state => state.crowd = state.crowd.saturating_sub(1) }
+                        socket.hand_over()
+                    }
+                    // Another task keeps the connection going, and hands over when it stops.
+                    .Receive => { let .Ok(_) = try socket.room.recv() else { return false } }
+                }
+            }
         }
     }
+}
+
+/// What a waiting [[Socket.send]] does next: look whether there is room or an end, or leave the work to another task.
+@derive(Copy)
+priv enum Turn { Look, Receive }
+
+priv fn Socket.wait_for_room(socket: Socket, mut waiter: Waiter) -> Turn needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        if has_ended(socket.is_ended) { return .Look }
+        let (step, has_room, is_wanted) = socket.state.with { mut state =>
+            let step = step_unheard(mut state, std.sys.Clock.now())
+            (step, state.post.unsent() <= MAX_UNSENT, state.receivers > 0)
+        }
+        if has_room { return .Look }
+        if is_wanted { return .Receive }
+        match step {
+            .Wait { fd, for_writing, time } => {
+                waiter.for_writing = sleep(mut waiter.poller, fd, waiter.for_writing, for_writing, time)
+            }
+            .Over | .Message { .. } => return .Look
+        }
+    }
+}
+
+/// Nobody keeps the connection going now, so a waiting [[Socket.send]] has to look again and do it.
+priv fn Socket.hand_over(socket: Socket) {
+    let is_waiting = socket.state.with { mut state =>
+        let is_waiting = state.crowd > 0
+        state.crowd = state.crowd.saturating_sub(1)
+        is_waiting
+    }
+    if is_waiting { let _ = socket.room.try_send(true) }
 }
 
 /// Ends the connection: [[Socket.receive]] answers None. Any task may do it.
@@ -97,7 +153,7 @@ pub fn Socket.close(move socket: Socket) needs { std.sys.Net, std.sys.Poll, std.
         part(mut last, mut poller, for_writing)
     } else {
         say_goodbye(mut last, GOING_AWAY)
-        flush(mut last)
+        flush(mut last, std.sys.Clock.now())
     }
     std.sys.Poll.close(mut poller) ?? ()
     close_state(move last)
@@ -110,11 +166,11 @@ priv fn part(mut state: State, mut poller: std.sys.Poller, for_writing: bool) ne
     let until = std.sys.Clock.now().saturating_add(LAST_WORDS)
     let waiter = for_writing
     loop {
-        flush(mut state)
-        if has_sent_all(state) { say_goodbye(mut state, NORMAL); flush(mut state) }
-        // Their last messages come too late to be answered.
-        while next_message(mut state, std.sys.Clock.now()) is .Some(_) {}
         let now = std.sys.Clock.now()
+        flush(mut state, now)
+        if has_sent_all(state) { say_goodbye(mut state, NORMAL); flush(mut state, now) }
+        // Their last messages come too late to be answered.
+        while next_message(mut state, now) is .Some(_) {}
         if state.is_over || now >= until { return }
         waiter = sleep(mut poller, state.fd.borrow().raw_fd(), waiter, state.is_blocked, .Some(until - now))
     }
