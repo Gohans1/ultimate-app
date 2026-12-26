@@ -18,18 +18,41 @@ pub linear struct Line {
     priv stop: std.tasks.CancelSource,
     /// The caller did not keep up, and was cut off.
     priv is_behind: std.sync.Shared<std.sync.Atomic<bool>>,
+    /// How many more items may wait for the caller. Each call has its own, so a busy one takes nothing from a
+    /// quiet one. Only items need room: the end of a call is always taken, so a caller that reads nothing
+    /// holds nobody up.
+    priv room: Option<std.sync.Shared<std.sync.Semaphore>>,
 }
+
+priv fn take_room(room: std.sync.Shared<std.sync.Semaphore>, time: std.time.Duration) -> bool { room.with { f => f.acquire_timeout(1, time) } }
+
+/// How soon a call that waits for room sees that it is cancelled.
+priv const LOOK_MS: i64 = 250
 
 /// The code of the error that ends a stream whose caller did not keep up. It may ask again at once.
 pub const BEHIND: str = "action.behind"
 
 /// Cancelling `stop` ends the call as soon as the action looks.
 pub fn Line.new(call: u64, move out: std.sync.Sink<Message>, move stop: std.tasks.CancelSource) -> Line {
-    Line { call, out, stop, is_behind: std.sync.Shared.new_atomic<bool>(false) }
+    Line { call, out, stop, is_behind: std.sync.Shared.new_atomic<bool>(false), room: .None }
 }
 
+/// The same line, on which at most `most` items wait for the caller, see [[Line.taken]]. Its sink then has to
+/// take everything at once.
+pub fn Line.within(move line: Line, most: u64) -> Line {
+    let Line { call, out, stop, is_behind, room: before } = move line
+    release_room(move before)
+    Line { call, out, stop, is_behind, room: .Some(std.sync.Shared.new(std.sync.Semaphore.new(most))) }
+}
+
+/// One item has reached the caller, which makes room for another.
+pub fn Line.taken(line: Line) { if line.room is .Some(room) { room.with { free => free.release(1) } } }
+
+priv fn release_room(move room: Option<std.sync.Shared<std.sync.Semaphore>>) { match move room { .Some(r) => std.sync.Shared.release(move r), .None => {} } }
+
 pub fn Line.close(move line: Line) {
-    let Line { out, stop, is_behind, .. } = move line
+    let Line { out, stop, is_behind, room, .. } = move line
+    release_room(move room)
     std.sync.Shared.release_atomic(move is_behind)
     std.sync.Sink.release(move out)
     std.tasks.CancelSource.close(move stop)
@@ -39,11 +62,13 @@ pub fn Line.call(line: Line) -> u64 { line.call }
 
 /// Another handle to the same way back, for who keeps it longer than the call borrows it.
 pub fn Line.share(line: Line) -> Line {
-    Line { call: line.call, out: line.out.share(), stop: line.stop.share(), is_behind: line.is_behind.share() }
+    let room: Option<std.sync.Shared<std.sync.Semaphore>> = match line.room { .Some(r) => .Some(r.share()), .None => .None }
+    Line { call: line.call, out: line.out.share(), stop: line.stop.share(), is_behind: line.is_behind.share(), room }
 }
 
 /// Sends one item, which is JSON, only when there is room.
 pub fn Line.offer(line: Line, item: str) -> bool {
+    if line.room is .Some(room) && !take_room(room, std.time.millis(0)) { return false }
     line.out.try_send(.Item { call: line.call, item: item.clone() }).is_ok()
 }
 
@@ -86,6 +111,9 @@ pub fn Stream.of<T>(line: view Line) -> Stream<T> { Stream { line } }
 /// Sends one item, and waits while the caller cannot keep up. False once nobody wants more: return then.
 pub fn Stream.send<T: std.Json>(out: Stream<T>, item: T) -> bool {
     if out.line.stop.is_cancelled() { return false }
+    if out.line.room is .Some(room) {
+        while !take_room(room, std.time.millis(LOOK_MS)) { if out.line.stop.is_cancelled() { return false } }
+    }
     out.line.out.send(.Item { call: out.line.call, item: std.json.encode(item) }).is_ok()
 }
 
@@ -103,6 +131,8 @@ pub struct Stop { priv source: view std.tasks.CancelSource }
 pub fn Stop.wait(stop: Stop, time: std.time.Duration) -> bool needs { std.tasks.Tasks } {
     rest(stop.source, time)
 }
+
+pub fn Stop.is_stopped(stop: Stop) -> bool { stop.source.is_cancelled() }
 
 pub fn Stop.of(source: view std.tasks.CancelSource) -> Stop { Stop { source } }
 

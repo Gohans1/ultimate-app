@@ -1,6 +1,11 @@
 namespace action
 
-priv enum Kind { Act { danger: str }, Work, Off, Restore }
+priv enum Kind {
+    Act { danger: str },
+    Work, Off, Restore,
+    /// Says what the question of the action `of` is about.
+    Subject { of: str },
+}
 
 /// One operation of the service, understood.
 priv struct Op {
@@ -46,6 +51,11 @@ priv fn who_of(s: std.meta.Schema, op: std.meta.OpSig) -> str fails { std.meta.R
     }
 }
 
+priv fn text_arg(attr: std.meta.Attr, key: str) -> str {
+    for arg in attr.args { if arg.key == key && arg.value is .Str { value } { return value.trim().clone() } }
+    ""
+}
+
 priv fn kind_of(s: std.meta.Schema, op: std.meta.OpSig) -> Kind fails { std.meta.Refused } {
     let kind = Kind.Act { danger: "Change" }
     let marked = false
@@ -56,9 +66,10 @@ priv fn kind_of(s: std.meta.Schema, op: std.meta.OpSig) -> Kind fails { std.meta
             "action.background" => .Work,
             "action.off" => .Off,
             "action.restore" => .Restore,
+            "action.subject" => .Subject { of: text_arg(attr, "of") },
             _ => continue,
         }
-        if marked { fail refuse(op.sig.name, "an action has at most one of the marks `@action.read`, `@action.dangerous`, `@action.background`, `@action.off` and `@action.restore`") }
+        if marked { fail refuse(op.sig.name, "an action has at most one of the marks `@action.read`, `@action.dangerous`, `@action.background`, `@action.off`, `@action.restore` and `@action.subject`") }
         kind = found
         marked = true
     }
@@ -71,17 +82,26 @@ priv fn can_ask(op: Op) -> bool {
 }
 
 priv fn question_of(s: std.meta.Schema, op: std.meta.OpSig) -> (str, str) fails { std.meta.Refused } {
+    let (en, vi) = words_of(s, op.sig.name, op.attrs, "action.asks")?
+    for text in [en.clone(), vi.clone()] {
+        if text.replace("{subject}", "").contains("{") { fail refuse(op.sig.name, "a question knows only the word `{subject}` in braces, and the person would read this: $text") }
+    }
+    (en, vi)
+}
+
+/// The two texts of the mark at `path`, in English and Vietnamese, or two empty ones without the mark.
+priv fn words_of(s: std.meta.Schema, owner: str, attrs: Vec<std.meta.Attr>, path: str) -> (str, str) fails { std.meta.Refused } {
     let (en, vi): (str, str) = ("", "")
-    for attr in op.attrs {
-        if std.meta.def_info(s, attr.by).path != "action.asks" { continue }
+    for attr in attrs {
+        if std.meta.def_info(s, attr.by).path != path { continue }
         for arg in attr.args {
             match (arg.key, arg.value) {
                 ("en", .Str { value }) => { en = value.trim().clone() }
                 ("vi", .Str { value }) => { vi = value.trim().clone() }
-                _ => fail refuse(op.sig.name, "`@action.asks` takes `en` and `vi`, two texts")
+                _ => fail refuse(owner, "`@$path` takes `en` and `vi`, two texts")
             }
         }
-        if en == "" || vi == "" { fail refuse(op.sig.name, "`@action.asks` takes the question in both languages, `en` and `vi`") }
+        if en == "" || vi == "" { fail refuse(owner, "`@$path` takes its text in both languages, `en` and `vi`") }
     }
     (en, vi)
 }
@@ -111,6 +131,10 @@ priv fn op_of(s: std.meta.Schema, mut b: std.meta.Builder, app: str, op: std.met
     if result.kind is .Off | .Restore {
         if result.private || result.who != "Anyone" { fail refuse(op.sig.name, "only the program calls this, so it has no mark for who may") }
         return switch_op(s, b, op, result)?
+    }
+    if result.kind is .Subject { .. } {
+        if result.private || result.who != "Anyone" { fail refuse(op.sig.name, "only the program calls this, so it has no mark for who may") }
+        return subject_op(s, op, result)?
     }
     if result.doc == "" { fail refuse(op.sig.name, "an action needs a `///` comment: it is all that people and agents know about it") }
     if result.question.0 == "" && can_ask(result) {
@@ -163,6 +187,53 @@ priv fn switch_op(s: std.meta.Schema, b: std.meta.Builder, op: std.meta.OpSig, g
     result
 }
 
+priv fn subject_op(s: std.meta.Schema, op: std.meta.OpSig, given: Op) -> Op fails { std.meta.Refused } {
+    let result = given.clone()
+    let params = op.sig.params
+    let is_text = if std.meta.instance_item(s, op.sig.return_type, "std.Option") is .Some(item) { std.meta.ty_node(s, item) is .Str } else { false }
+    if !is_text || params.len() > 1 { fail refuse(op.sig.name, "`@action.subject` takes what its action takes, and returns `Option<str>`") }
+    if params.len() == 1 {
+        if !std.meta.is_read(params[0].convention) { fail refuse(op.sig.name, "a parameter of an action is neither `mut` nor `move`") }
+        result.input = .Some(params[0].ty)
+    }
+    result
+}
+
+/// Every question that names its subject has one operation that tells it, and every such operation a question.
+priv fn check_subjects(b: std.meta.Builder, ops: Vec<Op>) fails { std.meta.Refused } {
+    for op in ops {
+        if op.kind is .Act { .. } {
+            let (en, vi) = (subjects_in(op.question.0), subjects_in(op.question.1))
+            if en > 1 || vi > 1 { fail refuse(op.name, "a question names its `{subject}` once") }
+            if en != vi { fail refuse(op.name, "`{subject}` stands in the question of one language only: write it in both, `en` and `vi`") }
+            let tellers = [o.name.clone() for o in ops if o.kind is .Subject { of } && of == op.name].len()
+            if tellers > 1 { fail refuse(op.name, "this has more than one `@action.subject`") }
+            if en == 1 && tellers == 0 {
+                fail refuse(op.name, "the question names a `{subject}`: tell it with `@action.subject(of: \"${op.name}\") fn ${op.name}_subject(input: ..) -> Option<str>`")
+            }
+        }
+        if op.kind is .Subject { of } {
+            if of == "" { fail refuse(op.name, "`@action.subject` names its action: `@action.subject(of: \"end\")`") }
+            let i = for i in 0..ops.len() { if ops[i].name == of && ops[i].kind is .Act { .. } { break i } } else { fail refuse(op.name, "there is no action `$of` whose subject this could be") }
+            if !can_ask(ops[i]) { fail refuse(op.name, "nobody is ever asked before `$of` runs, so it needs no `@action.subject`") }
+            if !ops[i].question.0.contains("{subject}") { fail refuse(op.name, "the question of `$of` does not hold `{subject}`") }
+            let fits = match (op.input, ops[i].input) { (.Some(x), .Some(y)) => same_input(b, x, y), (.None, .None) => true, _ => false }
+            if !fits { fail refuse(op.name, "this takes the same input as `$of`") }
+        }
+    }
+}
+
+priv fn subjects_in(question: str) -> u64 { (question.len() - question.replace("{subject}", "").len()) / 9 }
+
+/// Also what stands inside, as in `Patch<..>`.
+priv fn same_input(b: std.meta.Builder, a: std.meta.Ty, c: std.meta.Ty) -> bool {
+    if b.types[a.id] is .Named { def: x, args: xs } && b.types[c.id] is .Named { def: y, args: ys } {
+        if x.id != y.id || xs.len() != ys.len() { return false }
+        for i in 0..xs.len() { if !same_input(b, xs[i], ys[i]) { return false } }
+        true
+    } else { false }
+}
+
 /// At most one of each, and what one gives the other takes.
 priv fn check_switch(b: std.meta.Builder, ops: Vec<Op>) fails { std.meta.Refused } {
     let off: Option<Op> = .None
@@ -177,7 +248,7 @@ priv fn check_switch(b: std.meta.Builder, ops: Vec<Op>) fails { std.meta.Refused
                 if restore is .Some(_) { fail refuse(op.name, "a mini app has one `@action.restore`") }
                 restore = .Some(op.clone())
             }
-            .Act { .. } | .Work => {}
+            .Act { .. } | .Work | .Subject { .. } => {}
         }
     }
     if restore is .Some(back) {
@@ -323,7 +394,39 @@ priv fn restore_body(mut b: std.meta.Builder, s: std.meta.Schema, ops: Vec<Op>) 
     quote { $none($text)? }
 }
 
-priv fn app_body(mut b: std.meta.Builder, s: std.meta.Schema, app: str, doc: str, ops: Vec<Op>) -> std.meta.Expr fails { std.meta.Refused } {
+/// `match name { "system.end" => .., _ => .None }`
+priv fn subject_body(mut b: std.meta.Builder, s: std.meta.Schema, app: str, ops: Vec<Op>) -> std.meta.Expr fails { std.meta.Refused } {
+    let read_input = std.meta.declared_use(s, "action.internal.input")?
+    let no_input = std.meta.declared_use(s, "action.internal.no_input")?
+    let told = std.meta.declared_use(s, "action.internal.told")?
+    let none = std.meta.declared_use(s, "action.internal.no_subject")?
+    let arms: Vec<std.meta.MatchArm> = []
+    for op in ops {
+        let .Subject { of } = op.kind else { continue }
+        let name = std.meta.param(mut b, 0)
+        let text = std.meta.param(mut b, 1)
+        let body = if op.input is .Some(input_ty) {
+            let call = member(mut b, s.target, op.name, [quote { $read_input::<$input_ty>($name, $text)? }])
+            let done = if op.fallible { quote { $call? } } else { call }
+            quote { $told($done)? }
+        } else {
+            let call = member(mut b, s.target, op.name, [])
+            let done = if op.fallible { quote { $call? } } else { call }
+            let answer = quote { $told($done)? }
+            std.meta.block_tail(mut b, [quote { $no_input($name, $text)? }], answer)
+        }
+        let pat = std.meta.str_pat(mut b, "$app.$of")
+        arms.push(std.meta.arm(mut b, pat, body))
+    }
+    let name = std.meta.param(mut b, 0)
+    let pat = std.meta.wild_pat(mut b)
+    let nothing = quote { $none($name)? }
+    arms.push(std.meta.arm(mut b, pat, nothing))
+    let name_again = std.meta.param(mut b, 0)
+    std.meta.match_expr(mut b, name_again, arms)
+}
+
+priv fn app_body(mut b: std.meta.Builder, s: std.meta.Schema, app: str, doc: str, stays: (str, str), ops: Vec<Op>) -> std.meta.Expr fails { std.meta.Refused } {
     let new = std.meta.declared_use(s, "action.internal.app")?
     let add = std.meta.declared_use(s, "action.internal.add")?
     let add_work = std.meta.declared_use(s, "action.internal.add_work")?
@@ -332,13 +435,19 @@ priv fn app_body(mut b: std.meta.Builder, s: std.meta.Schema, app: str, doc: str
     let answers_ty = std.meta.declared_use(s, "action.Answers")?
     let app_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "action.App")?)
     let nothing = std.meta.named_ty(mut b, std.meta.declared_use(s, "action.Nothing")?)
+    let (stays_en, stays_vi) = stays.clone()
     let steps: Vec<std.meta.Step> = [.Let { name: "app", ty: app_ty, value: quote { $new($app, $doc) } }]
+    if stays_en != "" {
+        let add_stays = std.meta.declared_use(s, "action.internal.stays")?
+        let here = std.meta.local(mut b, "app")
+        steps.push(.Do { expr: quote { $add_stays(mut $here, $stays_en, $stays_vi) } })
+    }
     for op in ops {
         let here = std.meta.local(mut b, "app")
         let full = op.full.clone()
         match op.kind {
             .Work => steps.push(.Do { expr: quote { $add_work(mut $here, $full) } }),
-            .Off | .Restore => {}
+            .Off | .Restore | .Subject { .. } => {}
             .Act { danger } => {
                 let level = std.meta.enum_unit(mut b, danger_ty, danger)
                 let input = op.input ?? nothing
@@ -358,7 +467,7 @@ priv fn app_body(mut b: std.meta.Builder, s: std.meta.Schema, app: str, doc: str
 
 priv fn api_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let info = std.meta.def_info(s, s.target)
-    let .Service { ops: sigs, mounts, attrs: _, doc } = info.shape else { fail refuse("", "actions are derived from a service") }
+    let .Service { ops: sigs, mounts, attrs, doc } = info.shape else { fail refuse("", "actions are derived from a service") }
     if mounts.len() > 0 { fail refuse(mounts[0].name, "a service of actions mounts no other service") }
     if doc.trim() == "" { fail refuse("", "a mini app needs a `///` comment on its service: it is its description") }
     let app = app_of(info.path)
@@ -366,6 +475,7 @@ priv fn api_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Ref
     let ops: Vec<Op> = []
     for sig in sigs { ops.push(op_of(s, mut b, app, sig)?) }
     check_switch(b, ops)?
+    check_subjects(b, ops)?
 
     let text = std.meta.push_ty(mut b, .Str)
     let unit = std.meta.push_ty(mut b, .Unit)
@@ -379,12 +489,14 @@ priv fn api_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Ref
     let nothing = std.meta.named_ty(mut b, std.meta.declared_use(s, "action.Nothing")?)
     let nothing_def = std.meta.declared_use(s, "action.Nothing")?
 
-    let listed = app_body(mut b, s, app, std.text.join(doc.lines(), " ").trim(), ops)?
+    let listed = app_body(mut b, s, app, std.text.join(doc.lines(), " ").trim(), words_of(s, "", attrs, "action.stays")?, ops)?
     let run = run_body(mut b, s, ops)?
     let check = check_body(mut b, s, ops)?
     let work = work_body(mut b, s, ops)
     let off = off_body(mut b, s, ops)?
     let restore = restore_body(mut b, s, ops)?
+    let subject = subject_body(mut b, s, app, ops)?
+    let maybe_text = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "std.Option")?, args: [text] })
     let at = "${info.name}.Api"
     let by_name = "${info.name}.ByName"
     let items: Vec<std.meta.Item> = [
@@ -394,13 +506,14 @@ priv fn api_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Ref
         function("$by_name.check", [read_param("name", text), read_param("input", text)], unit, [], check),
         function("$by_name.run", [read_param("name", text), read_param("input", text), read_param("line", line_ty)], text, [target], run),
         function("$by_name.work", [read_param("name", text), read_param("stop", stop_ty)], unit, [target], work),
+        function("$by_name.subject", [read_param("name", text), read_param("input", text)], maybe_text, [target], subject),
         function("$by_name.off", [], text, [target], off),
         function("$by_name.restore", [read_param("left", text)], unit, [target], restore),
     ]
     for op in ops {
         let .Act { danger } = op.kind else {
             if !(op.kind is .Work) {
-                // The compiler wants one function for every operation. These two are nothing that anybody can ask for.
+                // The compiler wants one function for every operation. These are nothing that anybody can ask for.
                 let done = std.meta.unit(mut b)
                 items.push(function("$at.${op.name}", [], unit, [], done))
                 continue

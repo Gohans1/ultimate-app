@@ -4,6 +4,13 @@ namespace win.screen
 priv const MAX_OUTPUTS: u64 = 256
 /// `sizeof(PHYSICAL_MONITOR)`: a handle and 128 UTF-16 units, packed.
 priv const MONITOR_SIZE: u64 = 264
+/// `sizeof(MONITORINFOEXW)`, and where the name of the output begins.
+priv const OUTPUT_SIZE: u64 = 104
+priv const OUTPUT_NAME: u64 = 40
+/// `sizeof(DISPLAY_DEVICEW)`, and where its flags and its `DeviceID` of 128 units begin.
+priv const DEVICE_SIZE: u64 = 840
+priv const DEVICE_FLAGS: u64 = 324
+priv const DEVICE_ID: u64 = 328
 
 priv shareable extern service DisplayApi {
     fn get_dc(window: u64) -> u64 = "GetDC";
@@ -13,6 +20,8 @@ priv shareable extern service DisplayApi {
     @c_symbol("win_collect_output")
     fn collect_output() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>;
     fn enumerate(dc: u64, clip: u64, each: std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>, list: u64) -> i32 = "EnumDisplayMonitors";
+    fn output_info(output: u64, @ptr mut info: [u8]) -> i32 = "GetMonitorInfoW";
+    fn device(@ptr output: [u16], index: u32, @ptr mut device: [u8], flags: u32) -> i32 = "EnumDisplayDevicesW";
     fn count_monitors(output: u64, @ptr mut count: [u32]) -> i32 = "GetNumberOfPhysicalMonitorsFromHMONITOR";
     fn get_monitors(output: u64, count: u32, @ptr mut monitors: [u8]) -> i32 = "GetPhysicalMonitorsFromHMONITOR";
     fn destroy_monitor(handle: u64) -> i32 = "DestroyPhysicalMonitor";
@@ -38,16 +47,41 @@ priv fn list_outputs() -> Vec<u64> needs { DisplayApi, win.sys.Kernel } {
     outputs
 }
 
-priv fn read_monitor(data: [u8]) -> PhysicalMonitor {
-    PhysicalMonitor { handle: std.bytes.load_u64_le(data, 0), description: win.sys.from_wide(win.sys.units_of(data[8..])) }
+/// `size` bytes that begin with their own number, as Windows wants it.
+priv fn sized(size: u64) -> Vec<u8> {
+    let data = Vec.filled(size, 0u8)
+    data[0] = (size & 0xFF).to_u8()
+    data[1] = (size >> 8).to_u8()
+    data
+}
+
+/// The paths of the monitors that show the picture of this output.
+priv fn paths_of(output: u64) -> Vec<str> needs { DisplayApi } {
+    let info = sized(OUTPUT_SIZE)
+    if DisplayApi.output_info(output, mut info) == 0 { return [] }
+    let name = win.sys.units_of(info.view_of()[OUTPUT_NAME..])
+    let paths: Vec<str> = []
+    for i in 0u32..64 {
+        let device = sized(DEVICE_SIZE)
+        if DisplayApi.device(name, i, mut device, 1) == 0 { break } // EDD_GET_DEVICE_INTERFACE_NAME
+        // DISPLAY_DEVICE_ACTIVE
+        if device[DEVICE_FLAGS] & 1 != 0 { paths.push(win.sys.from_wide(win.sys.units_of(device.view_of()[DEVICE_ID..DEVICE_ID + 256]))) }
+    }
+    paths
 }
 
 priv fn list_monitors(output: u64) -> Vec<PhysicalMonitor> needs { DisplayApi } {
+    let before = paths_of(output)
     let count = [0u32]
     if DisplayApi.count_monitors(output, mut count) == 0 || count[0] == 0 { return [] }
     let data: Vec<u8> = Vec.filled(count[0].to_u64() * MONITOR_SIZE, 0u8)
     if DisplayApi.get_monitors(output, count[0], mut data) == 0 { return [] }
-    [read_monitor(data.view_of()[i * MONITOR_SIZE..(i + 1) * MONITOR_SIZE]) for i in 0..count[0].to_u64()]
+    // Nothing ties a handle to a path but the output that both come from. So with several monitors on one output, or
+    // when the screens changed in between, nobody can say which is which.
+    let after = paths_of(output)
+    let is_certain = count[0] == 1 && before.len() == 1 && before == after
+    let path = if is_certain { before[0].clone() } else { "" }
+    [PhysicalMonitor { handle: std.bytes.load_u64_le(data.view_of(), i * MONITOR_SIZE), path: path.clone() } for i in 0..count[0].to_u64()]
 }
 
 /// The real screen.
@@ -78,5 +112,5 @@ pub layer Display.Live: Display needs { DisplayApi, win.sys.Kernel } {
     fn set_backlight(handle: u64, value: u32) { let _ = DisplayApi.set_brightness(handle, value) }
 }
 
-/// All that a program provides to get [[win.screen.Display]] on the real Windows.
-pub bundle Live = { win.sys.Kernel, DisplayApi, Display.Live }
+/// What a program provides to get [[win.screen.Display]] on the real Windows, beside [[win.sys.Kernel]].
+pub bundle Live = { DisplayApi, Display.Live }

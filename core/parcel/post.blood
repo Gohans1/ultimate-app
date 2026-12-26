@@ -1,0 +1,180 @@
+/// One end of a connection: what still has to go out, and what has come in part.
+///
+/// A message of at most [[WHOLE]] bytes is one text frame, exactly as given. A longer one goes as binary frames:
+///
+///     kind (1 byte) | number of the message (4 bytes, big endian) | gzip of the next 64 KiB of the text
+///
+/// Kind 0 is a piece and 1 the last piece. The other end confirms each with a frame of kind 2, which has no text. A short
+/// message waits behind the pieces that are under way, whatever buffers lie between, so there are only as many of those as
+/// the line needs to stay busy: see [[Line]].
+namespace parcel
+
+/// The longest text that goes in one frame.
+pub const WHOLE: u64 = 16 << 10
+priv const PIECE: u64 = 64 << 10
+/// Long messages that one sender may have begun and not finished.
+priv const UNFINISHED: u64 = 4
+
+priv const MORE: u8 = 0
+priv const LAST: u8 = 1
+priv const GOT: u8 = 2
+priv const HEAD: u64 = 5
+
+/// One message of a WebSocket.
+@derive(Eq, Show)
+pub enum Frame { Text { text: str }, Binary { bytes: Vec<u8> } }
+
+/// What came is not from another [[Post]], or longer than allowed. The connection is of no more use.
+@derive(Copy, Eq, Show)
+pub struct Bad {}
+
+/// Messages that must arrive in the order they were given.
+priv struct Lane {
+    priv id: u64,
+    priv texts: std.VecDeque<str>,
+    /// Of the first text, when it is a long one: its number, and how much of it is gone.
+    priv number: u32 = 0,
+    priv gone: u64 = 0,
+}
+
+priv struct Coming { priv number: u32, priv text: Vec<u8> }
+
+pub struct Post {
+    /// The longest message taken in.
+    priv max: u64,
+    priv lanes: Vec<Lane> = [],
+    /// The lane whose turn it is to send a piece.
+    priv turn: u64 = 0,
+    priv last: u32 = 0,
+    priv line: Line = Line {},
+    priv unsent: u64 = 0,
+    priv to_confirm: Vec<u32> = [],
+    priv coming: Vec<Coming> = [],
+}
+
+/// `max`: the longest message to take in, in bytes.
+pub fn Post.new(max: u64) -> Post { Post { max } }
+
+/// Bytes of text that are not sent yet.
+pub fn Post.unsent(post: Post) -> u64 { post.unsent }
+
+/// Puts a message in line. It arrives after the earlier ones of its `lane`; other lanes may pass it.
+pub fn Post.add(mut post: Post, lane: u64, move text: str) {
+    post.unsent += text.len()
+    for i in 0..post.lanes.len() {
+        if post.lanes[i].id == lane { post.lanes[i].texts.push_back(text); return }
+    }
+    let texts = std.VecDeque.new<str>()
+    texts.push_back(text)
+    post.lanes.push(Lane { id: lane, texts })
+}
+
+/// The next frame to send. None while there is nothing, or while the other end has yet to confirm. `now` is in nanoseconds,
+/// by any clock that never goes back.
+pub fn Post.next(mut post: Post, now: u64) -> Option<Frame> {
+    if (try post.to_confirm.pop()) is .Ok(number) { return .Some(.Binary { bytes: head(GOT, number) }) }
+    for i in 0..post.lanes.len() {
+        if post.lanes[i].texts.front() is .Some(text) && text.len() <= WHOLE { return post.next_whole(i) }
+    }
+    if is_full(post.line) { return .None }
+    let i = post.next_lane() ?? return .None
+    let bytes = post.next_piece(i)
+    put_on(mut post.line, bytes.len(), now)
+    .Some(.Binary { bytes })
+}
+
+/// Long messages take turns, but the other end holds only so many that are not whole.
+priv fn Post.next_lane(mut post: Post) -> Option<u64> {
+    let begun: u64 = 0
+    for lane in post.lanes { if lane.gone > 0 { begun += 1 } }
+    for step in 0..post.lanes.len() {
+        let i = (post.turn + step) % post.lanes.len()
+        if begun < UNFINISHED || post.lanes[i].gone > 0 { post.turn = i + 1; return .Some(i) }
+    }
+    .None
+}
+
+priv fn Post.next_whole(mut post: Post, i: u64) -> Option<Frame> {
+    let text = post.lanes[i].texts.pop_front() ?? return .None
+    post.unsent -= text.len()
+    post.drop_if_empty(i)
+    .Some(.Text { text })
+}
+
+priv fn Post.next_piece(mut post: Post, i: u64) -> Vec<u8> {
+    if post.lanes[i].gone == 0 {
+        post.last = post.last.wrapping_add(1)
+        post.lanes[i].number = post.last
+    }
+    let from = post.lanes[i].gone
+    let (packed, len): (Vec<u8>, u64) = match post.lanes[i].texts.front() {
+        .Some(text) => {
+            let to = std.num.min(from + PIECE, text.len())
+            let bytes: [u8] = text
+            (std.compress.gzip.compress_level(bytes[from..to], 4), text.len())
+        }
+        .None => ([], 0)
+    }
+    let is_last = from + PIECE >= len
+    let bytes = head(if is_last { LAST } else { MORE }, post.lanes[i].number)
+    bytes.push_bytes(packed)
+    post.unsent -= std.num.min(PIECE, len - from)
+    if is_last {
+        let _ = post.lanes[i].texts.pop_front()
+        post.lanes[i].gone = 0
+        post.drop_if_empty(i)
+    } else { post.lanes[i].gone = from + PIECE }
+    bytes
+}
+
+priv fn Post.drop_if_empty(mut post: Post, i: u64) {
+    if post.lanes[i].texts.is_empty() { let _ = post.lanes.try_remove(i) }
+}
+
+priv fn head(kind: u8, number: u32) -> Vec<u8> {
+    let bytes: Vec<u8> = [kind]
+    bytes.push_u32_be(number)
+    bytes
+}
+
+/// Takes one frame in, and answers a message once it is whole. Ask [[Post.next]] afterwards: there may be something to
+/// confirm, or room for more. `now` is by the clock of [[Post.next]].
+pub fn Post.take(mut post: Post, move frame: Frame, now: u64) -> Option<str> fails { Bad } {
+    match frame {
+        .Text { text } => { if text.len() > post.max { fail Bad {} }; .Some(text) }
+        .Binary { bytes } => {
+            if bytes.len() < HEAD { fail Bad {} }
+            let number = std.bytes.load_u32_be(bytes, 1)
+            match bytes[0] {
+                GOT => { confirm(mut post.line, now); .None }
+                MORE => { post.take_piece(number, bytes.view_of()[HEAD..])?; .None }
+                LAST => { post.take_piece(number, bytes.view_of()[HEAD..])?; .Some(post.finish(number)?) }
+                _ => fail Bad {}
+            }
+        }
+    }
+}
+
+priv fn Post.take_piece(mut post: Post, number: u32, packed: [u8]) fails { Bad } {
+    let piece = std.compress.gzip.decompress(packed, PIECE) catch { _ => fail Bad {} }
+    if piece.is_empty() { fail Bad {} }
+    post.to_confirm.push(number)
+    for i in 0..post.coming.len() {
+        if post.coming[i].number == number {
+            if post.coming[i].text.len() + piece.len() > post.max { fail Bad {} }
+            post.coming[i].text.push_bytes(piece)
+            return
+        }
+    }
+    if post.coming.len() >= UNFINISHED || piece.len() > post.max { fail Bad {} }
+    post.coming.push(Coming { number, text: piece })
+}
+
+priv fn Post.finish(mut post: Post, number: u32) -> str fails { Bad } {
+    for i in 0..post.coming.len() {
+        if post.coming[i].number != number { continue }
+        let .Some(whole) = post.coming.try_remove(i) else { break }
+        return std.text.from_utf8(whole.text) catch { _ => fail Bad {} }
+    }
+    fail Bad {}
+}

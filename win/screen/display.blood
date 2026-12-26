@@ -1,9 +1,10 @@
 namespace win.screen
 
-/// One monitor behind a display output, as DDC/CI names it. A `handle` of 0 means that the driver only
-/// simulates the monitor.
+/// One monitor. A `handle` of 0 means that the driver only simulates it. `path` is what Windows calls it (model
+/// and connection), the same after it was away or Windows was started again, and different for two monitors of one
+/// model. It is empty when nobody can say which monitor the handle belongs to.
 @derive(Eq, Show)
-pub struct PhysicalMonitor { pub handle: u64, pub description: str }
+pub struct PhysicalMonitor { pub handle: u64, pub path: str }
 
 /// What a monitor reports about its backlight.
 @derive(Copy, Eq, Show)
@@ -27,19 +28,30 @@ pub shareable service Display {
 pub shareable service Display.TestControl {
     /// Whether Windows takes ramps from now on.
     fn set_ramp_works(works: bool);
+    /// While true, Windows says yes to a ramp and keeps the old one, as some graphics drivers do.
+    fn set_ramp_stuck(stuck: bool);
     /// Plugs in one monitor. `answers` says whether it speaks DDC/CI.
     fn plug(monitor: PhysicalMonitor, range: Backlight, answers: bool);
     /// While true, monitors keep their old value whatever they are told.
     fn set_stuck(stuck: bool);
+    /// The monitor sleeps: it answers nothing and takes nothing.
+    fn sleep(handle: u64);
+    /// Windows does not list the monitor any more, as when it is switched off or unplugged.
+    fn leave(handle: u64);
+    /// The next answers of the monitor say these values, whatever is true.
+    fn misread(handle: u64, values: Vec<u32>);
+    /// It is awake again, and has the handle `new_handle` from now on.
+    fn wake(handle: u64, new_handle: u64);
     /// Every change so far, in order: `backlight 7 = 40`, `release 7`, `ramp 32768` (the last entry).
     fn calls() -> Vec<str>;
 }
 
-priv struct TestMonitor { monitor: PhysicalMonitor, range: Backlight, answers: bool }
+priv struct TestMonitor { monitor: PhysicalMonitor, range: Backlight, answers: bool, sleeps: bool = false, is_away: bool = false, misread: Vec<u32> = [] }
 
 priv struct TestDisplay {
     ramp: Vec<u16>,
     ramp_works: bool = true,
+    ramp_stuck: bool = false,
     monitors: Vec<TestMonitor> = [],
     stuck: bool = false,
     calls: Vec<str> = [],
@@ -53,16 +65,20 @@ pub layer Display.Test: Display, Display.TestControl {
     fn set_ramp(ramp: [u16]) -> bool {
         state.with { mut s =>
             if !s.ramp_works { return false }
+            if s.ramp_stuck { return true }
             s.ramp = ramp.to_vec()
             s.calls.push("ramp ${ramp[767]}")
             true
         }
     }
-    fn monitors() -> Vec<PhysicalMonitor> { state.with { mut s => [m.monitor.clone() for m in s.monitors] } }
+    fn monitors() -> Vec<PhysicalMonitor> { state.with { mut s => [m.monitor.clone() for m in s.monitors if !m.is_away] } }
     fn release(handle: u64) { state.with { mut s => s.calls.push("release $handle") } }
     fn backlight(handle: u64) -> Option<Backlight> {
         state.with { mut s =>
-            for m in s.monitors { if m.monitor.handle == handle && m.answers { return .Some(m.range) } }
+            for m in mut s.monitors { if m.monitor.handle == handle && m.answers && !m.sleeps {
+                if m.misread.is_empty() { return .Some(m.range) }
+                return .Some(Backlight { current: m.misread.remove(0) ?? 0, ..m.range })
+            } }
             .None
         }
     }
@@ -70,13 +86,35 @@ pub layer Display.Test: Display, Display.TestControl {
         state.with { mut s =>
             s.calls.push("backlight $handle = $value")
             if s.stuck { return }
-            for m in mut s.monitors { if m.monitor.handle == handle { m.range.current = value } }
+            for m in mut s.monitors { if m.monitor.handle == handle && !m.sleeps { m.range.current = value } }
         }
     }
     fn set_ramp_works(works: bool) { state.with { mut s => s.ramp_works = works } }
+    fn set_ramp_stuck(stuck: bool) { state.with { mut s => s.ramp_stuck = stuck } }
     fn plug(monitor: PhysicalMonitor, range: Backlight, answers: bool) {
         state.with { mut s => s.monitors.push(TestMonitor { monitor: monitor.clone(), range, answers }) }
     }
     fn set_stuck(stuck: bool) { state.with { mut s => s.stuck = stuck } }
+    fn sleep(handle: u64) { state.with { mut s => for m in mut s.monitors { if m.monitor.handle == handle { m.sleeps = true } } } }
+    fn leave(handle: u64) {
+        state.with { mut s =>
+            for m in mut s.monitors { if m.monitor.handle == handle {
+                m.sleeps = true
+                m.is_away = true
+            } }
+        }
+    }
+    fn misread(handle: u64, values: Vec<u32>) {
+        state.with { mut s => for m in mut s.monitors { if m.monitor.handle == handle { m.misread = values.clone() } } }
+    }
+    fn wake(handle: u64, new_handle: u64) {
+        state.with { mut s =>
+            for m in mut s.monitors { if m.monitor.handle == handle {
+                m.sleeps = false
+                m.is_away = false
+                m.monitor.handle = new_handle
+            } }
+        }
+    }
     fn calls() -> Vec<str> { state.with { mut s => s.calls.clone() } }
 }

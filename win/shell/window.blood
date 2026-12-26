@@ -21,8 +21,6 @@ priv struct WindowClass {
 }
 
 priv shareable extern service WindowApi {
-    @c_symbol("win_shell_message")
-    fn message() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>;
     fn module(name: u64) -> u64 = "GetModuleHandleW";
     fn register(class: WindowClass) -> u16 = "RegisterClassExW";
     fn create(extended: u32, class: u64, title: u64, style: u32, x: i32, y: i32, width: i32, height: i32, parent: u64, menu: u64, module: u64, data: u64) -> u64 = "CreateWindowExW";
@@ -35,7 +33,9 @@ priv shareable extern service WindowApi {
     fn post(window: u64, message: u32, w: u64, l: u64) -> i32 = "PostMessageW";
     fn quit(code: i32) = "PostQuitMessage";
     fn dpi_awareness(context: u64) -> u64 = "SetThreadDpiAwarenessContext";
-    fn metric(index: i32) -> i32 = "GetSystemMetrics";
+    fn dpi(window: u64) -> u32 = "GetDpiForWindow";
+    fn metric(index: i32, dpi: u32) -> i32 = "GetSystemMetricsForDpi";
+    fn find(@ptr class: [u16], title: u64) -> u64 = "FindWindowW";
     fn create_icon(data: u64, size: u32, is_icon: i32, version: u32, width: i32, height: i32, flags: u32) -> u64 = "CreateIconFromResourceEx";
     fn destroy_icon(icon: u64) -> i32 = "DestroyIcon";
     fn notify(what: u32, data: u64) -> i32 = "Shell_NotifyIconW";
@@ -47,10 +47,80 @@ priv shareable extern service WindowApi {
     fn unregister_hotkey(window: u64, id: i32) -> i32 = "UnregisterHotKey";
     fn tell(port: u64, kind: u32, value: u64, overlapped: u64) -> i32 = "PostQueuedCompletionStatus";
     fn set_event(event: u64) -> i32 = "SetEvent";
-    fn wait(handle: u64, milliseconds: u32) -> u32 = "WaitForSingleObject";
+    fn reset_event(event: u64) -> i32 = "ResetEvent";
+    fn now() -> u64 = "GetTickCount64";
+    fn wait_or_message(count: u32, @ptr handles: [u64], all: i32, milliseconds: u32, which: u32) -> u32 = "MsgWaitForMultipleObjects";
+    fn peek(message: u64, window: u64, first: u32, last: u32, how: u32) -> i32 = "PeekMessageW";
 }
 
-priv bundle Inside = { WindowApi, win.sys.Kernel }
+/// What the window makes Windows do, apart from living and hearing.
+priv shareable service Effects {
+    fn tell(port: u64, kind: u32, value: u64);
+    /// `Shell_NotifyIconW`. False when the taskbar refuses.
+    fn notify(what: u32, data: u64) -> bool;
+    fn has_taskbar() -> bool;
+    /// An icon of the size that the taskbar has where `window` is, from `size` bytes of PNG. 0 when it is none.
+    fn make_icon(window: u64, png: u64, size: u32) -> u64;
+    fn destroy_icon(icon: u64);
+    fn destroy_menu(menu: u64);
+    /// Shows the menu until the person has chosen: the id, or 0.
+    fn choose(window: u64, menu: u64, x: i32, y: i32) -> i32;
+    fn end_menu();
+    /// 0 or the error.
+    fn register_hotkey(window: u64, id: i32, modifiers: u32, key: u32) -> u32;
+    fn unregister_hotkey(window: u64, id: i32);
+    fn reset(event: u64);
+    /// Waits for the event, and answers what other threads send meanwhile.
+    fn wait(event: u64, milliseconds: u64);
+    fn destroy(window: u64);
+    fn quit();
+    /// What Windows does with a message that is not ours.
+    fn default(window: u64, message: u32, w: u64, l: u64) -> u64;
+}
+
+priv layer Effects.Live: Effects needs { WindowApi, win.sys.Kernel } {
+    fn tell(port: u64, kind: u32, value: u64) { let _ = WindowApi.tell(port, kind, value, 0) }
+    fn notify(what: u32, data: u64) -> bool { WindowApi.notify(what, data) != 0 }
+    fn has_taskbar() -> bool { WindowApi.find(win.sys.wide("Shell_TrayWnd"), 0) != 0 }
+    fn make_icon(window: u64, png: u64, size: u32) -> u64 {
+        let width = WindowApi.metric(49, WindowApi.dpi(window)) // SM_CXSMICON
+        WindowApi.create_icon(png, size, 1, 0x30000, width, width, 0)
+    }
+    fn destroy_icon(icon: u64) { let _ = WindowApi.destroy_icon(icon) }
+    fn destroy_menu(menu: u64) { let _ = WindowApi.destroy_menu(menu) }
+    fn choose(window: u64, menu: u64, x: i32, y: i32) -> i32 {
+        // Without this the menu stays when the user clicks somewhere else.
+        let _ = WindowApi.to_front(window)
+        let chosen = WindowApi.track(menu, 0x182, x, y, 0, window, 0) // TPM_RETURNCMD, TPM_NONOTIFY, TPM_RIGHTBUTTON
+        let _ = WindowApi.post(window, 0, 0, 0)
+        chosen
+    }
+    fn end_menu() { let _ = WindowApi.end_menu() }
+    fn register_hotkey(window: u64, id: i32, modifiers: u32, key: u32) -> u32 {
+        if WindowApi.register_hotkey(window, id, modifiers, key) != 0 { 0 } else { win.sys.Kernel.last_error() }
+    }
+    fn unregister_hotkey(window: u64, id: i32) { let _ = WindowApi.unregister_hotkey(window, id) }
+    fn reset(event: u64) { let _ = WindowApi.reset_event(event) }
+    fn wait(event: u64, milliseconds: u64) {
+        let until = WindowApi.now() + milliseconds
+        let message = win.sys.Block.new(48) // room for `MSG`
+        defer win.sys.Block.free(move message)
+        loop {
+            let left = std.u64.saturating_sub(until, WindowApi.now())
+            if left == 0 { return }
+            // QS_SENDMESSAGE
+            if WindowApi.wait_or_message(1, [event], 0, left.to_u32(), 0x40) != 1 { return }
+            // It lets the sent messages through and finds none itself. PM_QS_SENDMESSAGE
+            let _ = WindowApi.peek(message.address, 0, 0, 0, 0x400000)
+            continue()
+        }
+    }
+    fn destroy(window: u64) { let _ = WindowApi.destroy(window) }
+    fn quit() { WindowApi.quit(0) }
+    fn default(window: u64, message: u32, w: u64, l: u64) -> u64 { WindowApi.default(window, message, w, l) }
+}
+
+priv bundle Inside = { Effects, win.sys.Kernel }
 
 // The block. The first seven are written before the thread starts or by it alone.
 priv const PORT: u64 = 0
@@ -65,11 +135,15 @@ priv const IS_ENDING: u64 = 64
 priv const HAS_LOOK: u64 = 72
 priv const CLASS_NAME: u64 = 80
 priv const MSG: u64 = 128 // room for `MSG`, 48 bytes
-priv const ICON: u64 = 176 // `NOTIFYICONDATAW`
+priv const LOOK: u64 = 176 // our copy of the tip and the PNG
+priv const LOOK_SIZE: u64 = 184
+priv const HOTKEYS: u64 = 192 // for each of the 256 ids its keys, and `SECOND` while its second number is in use
+priv const ICON: u64 = HOTKEYS + 256 * 8 // `NOTIFYICONDATAW`
 priv const ICON_SIZE: u64 = 976
 priv const STATE_SIZE: u64 = ICON + ICON_SIZE
 
-// What other threads send. The answer is 0 or an error of Windows.
+// What other threads send. The answer is `DONE` or an error of Windows, and 0 when the window is gone.
+priv const DONE: u64 = 0x100000000
 priv const SET_LOOK: u32 = 0x8001 // the address and the size of a tip of 256 bytes with the PNG after it
 priv const SET_MENU: u32 = 0x8002
 priv const SET_HOTKEY: u32 = 0x8003 // the id, and the modifiers above the key
@@ -86,15 +160,18 @@ priv const SIGN_OUT: u32 = 5
 priv const CLOSED: u32 = 6
 
 /// Windows ends a program that does not answer within 5 seconds.
-priv const LET_GO_MILLISECONDS: u32 = 4000
+priv const LET_GO_MILLISECONDS: u64 = 4000
 
-priv fn tell(state: u64, kind: u32, value: u64) needs { Inside } { let _ = WindowApi.tell(win.sys.load_u64(state + PORT), kind, value, 0) }
+/// Beside the keys of a hotkey: it is registered under its id and 256.
+priv const SECOND: u64 = 1 << 63
+
+priv fn tell(state: u64, kind: u32, value: u64) needs { Inside } { Effects.tell(win.sys.load_u64(state + PORT), kind, value) }
 
 @c_fn("win_shell_thread")
-priv fn shell_thread(state: u64) -> u32 needs { WindowApi, win.sys.Kernel } {
+priv fn shell_thread(state: u64) -> u32 needs { WindowApi, ShellApi, win.sys.Kernel } {
     let _ = WindowApi.dpi_awareness(0xFFFFFFFFFFFFFFFC) // per monitor, version 2: a sharp menu
     let module = WindowApi.module(0)
-    let _ = WindowApi.register(WindowClass { message: WindowApi.message(), module, name: state + CLASS_NAME })
+    let _ = WindowApi.register(WindowClass { message: ShellApi.message(), module, name: state + CLASS_NAME })
     // Not a message-only window: those hear neither of Explorer's restart nor of the sign-out. WS_EX_TOOLWINDOW
     let window = WindowApi.create(0x80, state + CLASS_NAME, 0, 0, 0, 0, 0, 0, 0, 0, module, 0)
     if window == 0 { win.sys.store_u64(state + ERROR, win.sys.Kernel.last_error().to_u64()) }
@@ -110,6 +187,10 @@ priv fn shell_thread(state: u64) -> u32 needs { WindowApi, win.sys.Kernel } {
 priv fn shell_message(window: u64, message: u32, w: u64, l: u64) -> u64 needs { WindowApi, win.sys.Kernel } {
     let state = WindowApi.data(window, -21)
     if state == 0 { return WindowApi.default(window, message, w, l) }
+    provide { Effects.Live } { handle(state, window, message, w, l) }
+}
+
+priv fn handle(state: u64, window: u64, message: u32, w: u64, l: u64) -> u64 needs { Inside } {
     if message.to_u64() == win.sys.load_u64(state + TASKBAR) {
         if win.sys.load_u64(state + HAS_LOOK) != 0 { let _ = add_icon(state) }
         return 0
@@ -120,30 +201,42 @@ priv fn shell_message(window: u64, message: u32, w: u64, l: u64) -> u64 needs { 
         0x10 => tell(state, QUIT_ASKED, 0), // WM_CLOSE
         0x11 => return 1, // WM_QUERYENDSESSION
         0x16 => if w != 0 { // WM_ENDSESSION
-            tell(state, SIGN_OUT, 0)
-            let _ = WindowApi.wait(win.sys.load_u64(state + LET_GO), LET_GO_MILLISECONDS)
+            // From an earlier sign-out that somebody stopped.
+            Effects.reset(win.sys.load_u64(state + LET_GO))
+            // With ENDSESSION_CLOSEAPP an installer wants only this program to end.
+            tell(state, if l & 1 != 0 { QUIT_ASKED } else { SIGN_OUT }, 0)
+            // Windows goes on with the sign-out as soon as this returns. Whoever ends the work may still want to
+            // change the menu, and is answered meanwhile.
+            Effects.wait(win.sys.load_u64(state + LET_GO), LET_GO_MILLISECONDS)
         },
-        SET_LOOK => return set_look(state, w, l).to_u64(),
+        0x2E0 | 0x7E => { // WM_DPICHANGED, WM_DISPLAYCHANGE: the icon may need another size
+            let look = win.sys.load_u64(state + LOOK)
+            if look != 0 { let _ = draw_icon(state, look, win.sys.load_u64(state + LOOK_SIZE)) }
+        },
+        SET_LOOK => return answer(set_look(state, w, l)),
         SET_MENU => {
             let old = win.sys.load_u64(state + MENU)
             win.sys.store_u64(state + MENU, w)
-            if old != 0 && old != win.sys.load_u64(state + OPEN_MENU) { let _ = WindowApi.destroy_menu(old) }
+            if old != 0 && old != win.sys.load_u64(state + OPEN_MENU) { Effects.destroy_menu(old) }
+            return DONE
         },
-        SET_HOTKEY => return set_hotkey(window, w, l).to_u64(),
+        SET_HOTKEY => return answer(set_hotkey(state, window, w, l)),
         END => {
             win.sys.store_u64(state + IS_ENDING, 1)
-            if win.sys.load_u64(state + OPEN_MENU) != 0 { let _ = WindowApi.end_menu() } else { let _ = WindowApi.destroy(window) }
+            if win.sys.load_u64(state + OPEN_MENU) != 0 { Effects.end_menu() } else { Effects.destroy(window) }
         },
         0x2 => { // WM_DESTROY, which takes the hotkeys away too
-            let _ = WindowApi.notify(2, state + ICON) // NIM_DELETE
-            let _ = WindowApi.destroy_icon(win.sys.load_u64(state + ICON + 32))
-            let _ = WindowApi.destroy_menu(win.sys.load_u64(state + MENU))
-            WindowApi.quit(0)
+            let _ = Effects.notify(2, state + ICON) // NIM_DELETE
+            Effects.destroy_icon(win.sys.load_u64(state + ICON + 32))
+            Effects.destroy_menu(win.sys.load_u64(state + MENU))
+            Effects.quit()
         },
-        _ => return WindowApi.default(window, message, w, l),
+        _ => return Effects.default(window, message, w, l),
     }
     0
 }
+
+priv fn answer(error: u32) -> u64 { if error == 0 { DONE } else { error.to_u64() } }
 
 priv fn icon_message(state: u64, window: u64, w: u64, l: u64) needs { Inside } {
     match (l & 0xFFFF).to_u32() {
@@ -163,30 +256,46 @@ priv fn open_menu(state: u64, window: u64, x: i32, y: i32) needs { Inside } {
     let menu = win.sys.load_u64(state + MENU)
     if menu == 0 || win.sys.load_u64(state + OPEN_MENU) != 0 { return }
     win.sys.store_u64(state + OPEN_MENU, menu)
-    // Without this the menu stays when the user clicks somewhere else.
-    let _ = WindowApi.to_front(window)
-    let chosen = WindowApi.track(menu, 0x182, x, y, 0, window, 0) // TPM_RETURNCMD, TPM_NONOTIFY, TPM_RIGHTBUTTON
-    let _ = WindowApi.post(window, 0, 0, 0)
+    let chosen = Effects.choose(window, menu, x, y)
     win.sys.store_u64(state + OPEN_MENU, 0)
-    if win.sys.load_u64(state + MENU) != menu { let _ = WindowApi.destroy_menu(menu) }
+    if win.sys.load_u64(state + MENU) != menu { Effects.destroy_menu(menu) }
     if chosen > 0 { tell(state, CHOSEN, chosen.to_u64()) }
-    if win.sys.load_u64(state + IS_ENDING) != 0 { let _ = WindowApi.destroy(window) }
+    if win.sys.load_u64(state + IS_ENDING) != 0 { Effects.destroy(window) }
 }
 
 /// Explorer may not run yet. Then the message `TaskbarCreated` brings the icon later.
 priv fn add_icon(state: u64) -> bool needs { Inside } {
-    if WindowApi.notify(0, state + ICON) == 0 { return false } // NIM_ADD
-    WindowApi.notify(4, state + ICON) != 0 // NIM_SETVERSION
+    // NIM_ADD, NIM_SETVERSION
+    Effects.notify(0, state + ICON) && Effects.notify(4, state + ICON)
 }
 
+/// `look` belongs to the caller, so it is copied: the icon is made again when the screen changes.
 priv fn set_look(state: u64, look: u64, size: u64) -> u32 needs { Inside } {
-    let width = WindowApi.metric(49) // SM_CXSMICON
-    let icon = WindowApi.create_icon(look + 256, (size - 256).to_u32(), 1, 0x30000, width, width, 0)
-    if icon == 0 { return 13 } // ERROR_INVALID_DATA. Windows often gives no reason itself.
+    let copy = win.sys.Kernel.alloc(0, size)
+    if copy == 0 { return win.sys.Kernel.last_error() }
+    win.sys.Kernel.store(copy, win.sys.load_bytes(look, size), size)
+    let error = draw_icon(state, copy, size)
+    if error == NO_PICTURE {
+        let _ = win.sys.Kernel.free(copy)
+        return error
+    }
+    let _ = win.sys.Kernel.free(win.sys.load_u64(state + LOOK))
+    win.sys.store_u64(state + LOOK, copy)
+    win.sys.store_u64(state + LOOK_SIZE, size)
+    error
+}
+
+/// ERROR_INVALID_DATA. Windows often gives no reason itself.
+priv const NO_PICTURE: u32 = 13
+
+priv fn draw_icon(state: u64, look: u64, size: u64) -> u32 needs { Inside } {
+    let window = win.sys.load_u64(state + WINDOW)
+    let icon = Effects.make_icon(window, look + 256, (size - 256).to_u32())
+    if icon == 0 { return NO_PICTURE }
     let data = state + ICON
     let old = win.sys.load_u64(data + 32)
     win.sys.store_u32(data, ICON_SIZE.to_u32())
-    win.sys.store_u64(data + 8, win.sys.load_u64(state + WINDOW))
+    win.sys.store_u64(data + 8, window)
     win.sys.store_u32(data + 16, 1)
     win.sys.store_u32(data + 20, 0x87) // NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_SHOWTIP
     win.sys.store_u32(data + 24, ICON_MESSAGE)
@@ -194,16 +303,27 @@ priv fn set_look(state: u64, look: u64, size: u64) -> u32 needs { Inside } {
     for i in 0u64..32 { win.sys.store_u64(data + 40 + i * 8, win.sys.load_u64(look + i * 8)) }
     win.sys.store_u32(data + 816, 4) // NOTIFYICON_VERSION_4
     win.sys.store_u64(state + HAS_LOOK, 1)
-    if WindowApi.notify(1, data) == 0 { let _ = add_icon(state) } // NIM_MODIFY
-    if old != 0 { let _ = WindowApi.destroy_icon(old) }
-    0
+    // NIM_MODIFY, NIM_SETVERSION. An icon that the taskbar took after it had said no has no version yet, and its clicks
+    // would not be understood.
+    let is_there = Effects.notify(1, data) && Effects.notify(4, data) || add_icon(state)
+    if old != 0 { Effects.destroy_icon(old) }
+    // Without a taskbar `TaskbarCreated` will bring the icon. One that is there and refuses says nothing later. ERROR_TIMEOUT
+    if is_there || !Effects.has_taskbar() { 0 } else { 1460 }
 }
 
-/// `keys` is 0 to end the hotkey.
-priv fn set_hotkey(window: u64, id: u64, keys: u64) -> u32 needs { Inside } {
-    let _ = WindowApi.unregister_hotkey(window, id.to_i32())
-    if keys == 0 { return 0 }
-    let modifiers = (keys >> 32).to_u32() | 0x4000 // MOD_NOREPEAT
-    if WindowApi.register_hotkey(window, id.to_i32(), modifiers, (keys & 0xFFFFFFFF).to_u32()) != 0 { return 0 }
-    win.sys.Kernel.last_error()
+/// `keys` is 0 to end the hotkey. The new one is registered under the number that the old one does not use, so
+/// the old one goes only when the new one works.
+priv fn set_hotkey(state: u64, window: u64, id: u64, keys: u64) -> u32 needs { Inside } {
+    let place = state + HOTKEYS + (id & 0xFF) * 8
+    let old = win.sys.load_u64(place)
+    if old & (SECOND - 1) == keys { return 0 }
+    let (old_number, new_number) = if old & SECOND != 0 { (id + 256, id) } else { (id, id + 256) }
+    if keys != 0 {
+        let modifiers = (keys >> 32).to_u32() | 0x4000 // MOD_NOREPEAT
+        let error = Effects.register_hotkey(window, new_number.to_i32(), modifiers, (keys & 0xFFFFFFFF).to_u32())
+        if error != 0 { return error }
+    }
+    if old != 0 { Effects.unregister_hotkey(window, old_number.to_i32()) }
+    win.sys.store_u64(place, if keys != 0 && new_number > id { keys | SECOND } else { keys })
+    0
 }

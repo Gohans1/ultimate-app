@@ -3,6 +3,8 @@ namespace win.startup
 /// Opens a registry file of its own, which only this process sees.
 priv shareable extern service HiveApi {
     fn load(@ptr file: [u16], @ptr mut key: [u64], access: u32, options: u32, reserved: u32) -> u32 = "RegLoadAppKeyW";
+    /// From now on `key` means `to`, in this process only. 0 ends that.
+    fn redirect(key: u64, to: u64) -> u32 = "RegOverridePredefKey";
 }
 
 /// A new, empty registry that is not the one of this computer.
@@ -88,8 +90,53 @@ test "a change that fails half way leaves everything as it was" {
     }
 }
 
+/// Says yes to every write and keeps none, as some guards against malware do.
+priv layer Deaf: Registry {
+    fn read(_path: str, _name: str) -> Option<Value> fails { win.sys.OsError } { .None }
+    fn write(_path: str, _name: str, _value: Option<Value>) fails { win.sys.OsError } {}
+}
+
+test "a change that does not stay is an error" {
+    provide { Deaf } { assert (try change("App", .Some(Value.text("new")))) is .Err(e) && e.code == 13 }
+}
+
+/// An entry with `note` beside it.
+priv layer Noted(note: u8): Registry {
+    fn read(path: str, _name: str) -> Option<Value> fails { win.sys.OsError } {
+        if path == RUN { .Some(Value.text("x")) } else { .Some(Value { kind: BYTES, data: [note, 0, 0, 0] }) }
+    }
+    fn write(_path: str, _name: str, _value: Option<Value>) fails { win.sys.OsError } {}
+}
+
+test "every odd note of Windows means switched off" {
+    for (note, state) in [(2u8, StartupState.On), (3u8, .OffInWindows), (6u8, .On), (7u8, .OffInWindows)] {
+        provide { Noted(note) } { std.test.assert_eq("$note", read_state("App")?, state) }
+    }
+}
+
+test "the live entry lands where Windows looks, in a registry of our own" {
+    provide { std.sys.Host, HiveApi, win.sys.Kernel, Live } {
+        let hive = Hive.open()?
+        defer Hive.close(move hive)
+        // Before anything is written, or it would land in the registry of this computer.
+        assert HiveApi.redirect(0xFFFFFFFF80000001, hive.root) == 0
+        defer HiveApi.redirect(0xFFFFFFFF80000001, 0)
+        Startup.turn_on("App", "\"C:\\a.exe\"")?
+        assert Startup.state("App")? == .On
+        provide { OpenRegistry(hive.root) } {
+            let value = Registry.read("Software\\Microsoft\\Windows\\CurrentVersion\\Run", "App")?
+            assert value == .Some(Value.text("\"C:\\a.exe\""))
+        }
+        for (name, command) in [("", "x"), ("App", ""), ("A\u{0}b", "x"), ("App", "x\u{0}"), ("App", "${"x".repeat(261)}")] {
+            assert (try Startup.turn_on(name, command)) is .Err(e) && e.code == 87
+        }
+        Startup.turn_off("App")?
+        assert Startup.state("App")? == .Off
+    }
+}
+
 test "the real entries can be read" {
-    provide { Live } { assert Startup.state("no such entry of ours")? == .Off }
+    provide { win.sys.Kernel, Live } { assert Startup.state("no such entry of ours")? == .Off }
 }
 
 test "the fake behaves like Windows" {
