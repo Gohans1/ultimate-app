@@ -37,10 +37,11 @@ test "what this program does not know keeps its port" {
         "AllowFunnel": {"h:9000": true, "h:9001": false},
         "Later": {"a": 1}
     }"#)?]
-    std.test.assert_eq("ports", other, [0, 0, 0, 0, 0, 5000, 6000, 6001, 7000, 9000])
+    std.test.assert_eq("ports", other, [0, 0, 0, 0, 0, 5000, 6000, 6001, 6002, 7000, 9000])
     for m in mappings_of(r#"{"TCP":[],"Web":"x","Services":4,"AllowFunnel":[true],"Foreground":{"a":null}}"#)? { assert m.port == 0 }
     let odd = mappings_of(r#"{"Web": {"h:6000": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:1", "New": true}}}}}"#)?
-    assert odd[0].target == .Other { what: "something new" }
+    assert odd[0].target == .Proxy { url: "http://127.0.0.1:1" }
+    assert mappings_of(r#"{"Web": {"h:6000": {"Handlers": {"/": {"New": true}}}}}"#)?[0].target == .Other { what: "something new" }
 }
 
 test "a password in a target is not shown" {
@@ -105,6 +106,7 @@ priv fn share_error(port: Port) -> str needs { Tailscale } {
     try { let _ = Tailscale.share(port, .V4, 3000)?; "shared" } catch {
         Taken { by } => "taken by ${by.port} ${by.target}",
         NeedsConsent { url } => "consent $url",
+        Unsure {} => "unsure",
         TailError { message } => message,
     }
 }
@@ -113,6 +115,32 @@ test "a server at ::1 is given to Tailscale as such" {
     provide { std.sys.Clock.Live, Test } {
         assert Tailscale.share(3000, .V6, 5173)?.mapping.target == .Proxy { url: "http://[::1]:5173" }
         std.test.assert_eq("command", Program.Control.changes(), ["serve --bg --https=3000 http://[::1]:5173"])
+    }
+}
+
+test "after the command, what cannot be read or looks different may be shared" {
+    provide { std.sys.Clock.Live, Test } {
+        Program.Control.answer("serve status", Printed { out: "{}", errors: "", code: .Some(0), cut: false })
+        Program.Control.answer("serve status", Printed { out: "hello", errors: "", code: .Some(0), cut: false })
+        std.test.assert_eq("unread", share_error(3000), "unsure")
+        Program.Control.answer("serve status", Printed { out: "{}", errors: "", code: .Some(0), cut: false })
+        Program.Control.answer("serve --bg", Printed { out: "", errors: "", code: .Some(0), cut: false })
+        Program.Control.put(pretended(3000, 7777))
+        std.test.assert_eq("another", share_error(3000), "unsure")
+        // Ours is there, and somebody added a path at the same port.
+        Program.Control.put_before_change(Mapping { port: 4000, path: "/sub", url: "", target: .Other { what: "a text" }, public: false })
+        std.test.assert_eq("both", share_error(4000), "shared")
+    }
+}
+
+test "while Tailscale is off nothing changes" {
+    provide { std.sys.Clock.Live, Test } {
+        Program.Control.put(pretended(3000, 3000))
+        Program.Control.become(.Off)
+        std.test.assert_eq("share", share_error(4000), "Tailscale is stopped.")
+        let said = try { let _ = Tailscale.unshare(pretended(3000, 3000))?; "removed" } catch { Changed {} => "changed", TailError { message } => message }
+        std.test.assert_eq("unshare", said, "Tailscale is stopped.")
+        assert Tailscale.mappings()? == [pretended(3000, 3000)]
     }
 }
 

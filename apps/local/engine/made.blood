@@ -1,41 +1,67 @@
 /// Which Tailscale addresses this program made. Tailscale itself does not remember who made one.
 namespace local.engine
 
+/// One address that this program made, and for whom. The person's phone and agents never get the name in it.
+@derive(Eq, Show, std.Json)
+priv struct Made {
+    /// The HTTPS port.
+    pub at: u32
+    /// The name of this computer in the Tailscale network it was made for. Each network has its own addresses.
+    pub tail: str
+    /// The port on this computer.
+    pub to: u32
+    /// The server listens at `::1`, not at `127.0.0.1`.
+    pub is_v6: bool = false
+    /// The program at that moment. Its process has another number after every start.
+    pub program: str
+    pub name: str
+    pub folder: str
+}
+
 @derive(Eq, Show, Default, std.Json)
-priv struct Shares { pub made: Vec<local.Made> = [] }
+priv struct Shares { pub made: Vec<Made> = [] }
 
 priv const SHARES: store.Kept<Shares> = store.Kept { name: "local.shares" }
 
-priv fn made_for(row: local.Server, at: u32) -> local.Made {
-    local.Made { at, to: row.which.port, is_v6: row.own == "::1", program: row.program.clone() ?? "", name: row.name.clone(), folder: row.folder.clone() ?? "" }
+priv fn made_for(row: local.Server, at: u32, tail: str) -> Made {
+    Made { at, tail: tail.clone(), to: row.which.port, is_v6: row.own == "::1", program: row.program.clone() ?? "", name: row.name.clone(), folder: row.folder.clone() ?? "" }
 }
 
-priv fn is_same(m: local.Made, row: Row) -> bool {
+priv fn is_same(m: Made, row: Row) -> bool {
     m.program == (row.program ?? "") && m.name == row.facts.name && m.folder == (row.facts.folder ?? "")
 }
 
 /// The target that such an address was given.
-priv fn target_of(made: local.Made) -> win.tailscale.Target { .Proxy { url: own_side(made).url(made.to) } }
+priv fn target_of(made: Made) -> win.tailscale.Target { .Proxy { url: own_side(made).url(made.to) } }
 
-priv fn own_side(made: local.Made) -> win.tailscale.Own { if made.is_v6 { .V6 } else { .V4 } }
+priv fn own_side(made: Made) -> win.tailscale.Own { if made.is_v6 { .V6 } else { .V4 } }
 
 /// An address is ours only while it still leads exactly where we made it lead.
-priv fn made_as(made: Vec<local.Made>, m: win.tailscale.Mapping) -> Option<local.Made> {
-    for old in made { if old.at == m.port && m.path == "/" && !m.public && m.target == target_of(old) { return .Some(old.clone()) } }
+priv fn made_as(made: Vec<Made>, m: win.tailscale.Mapping) -> Option<Made> {
+    for old in made { if m.url == "https://${old.tail}:${old.at}/" && !m.public && m.target == target_of(old) { return .Some(old.clone()) } }
     .None
 }
 
 /// Fails when they cannot be read, where `get` would say that there are none.
-priv fn records() -> Vec<local.Made> needs { store.Store, action.Host } fails { action.Error } { SHARES.edit({ mut _ => () })?.made }
+priv fn records() -> Vec<Made> needs { store.Store, action.Host } fails { action.Error } { SHARES.edit({ mut _ => () })?.made }
 
-priv fn remember(made: local.Made) needs { store.Store, action.Host } fails { action.Error } {
+priv fn remember(made: Made) needs { store.Store, action.Host } fails { action.Error } {
     let _ = SHARES.edit { mut s =>
-        s.made.retain { old => old.at != made.at }
+        s.made.retain { old => old.at != made.at || old.tail != made.tail }
         s.made.push(made.clone())
     }?
 }
 
+/// Forgets one that Tailscale does not keep any more. While it is off, or somebody is signed in to another network,
+/// it shows nothing of what it keeps, so then the record stays. One too many harms nobody.
+priv fn forget_if_gone(made: Made) needs { win.tailscale.Tailscale, store.Store, action.Host } fails { action.Error } {
+    let status = win.tailscale.Tailscale.status()
+    if !(status.state is .On) || !(status.me is .Some(me) && me.name == made.tail) { return }
+    let there = (try win.tailscale.Tailscale.mappings()).ok() ?? return
+    if !there.any({ m => m.port == made.at && m.path == "/" }) { forget_made(made)? }
+}
+
 /// Forgets exactly this one: at its port there may be a newer one.
-priv fn forget_made(made: local.Made) needs { store.Store, action.Host } fails { action.Error } {
+priv fn forget_made(made: Made) needs { store.Store, action.Host } fails { action.Error } {
     let _ = SHARES.edit { mut s => s.made.retain { old => old != made } }?
 }
