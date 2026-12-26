@@ -3,6 +3,8 @@ namespace win.shell
 priv shareable extern service ShellApi {
     @c_symbol("win_shell_thread")
     fn thread() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("win_shell_message")
+    fn message() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>;
     fn create_thread(security: u64, stack: u64, body: std.ffi.CFn<fn(u64) -> u32>, state: u64, flags: u32, id: u64) -> u64 = "CreateThread";
     fn create_event(security: u64, manual: i32, set: i32, name: u64) -> u64 = "CreateEventW";
     fn set_event(event: u64) -> i32 = "SetEvent";
@@ -69,6 +71,11 @@ priv fn make() -> Hold needs { Outside } fails { win.sys.OsError } {
     Hold { state, window, port, ready, let_go, thread }
 }
 
+/// Ends the wait of the window at sign-out.
+priv fn end_wait(phase: std.sync.Mutex<Phase>) needs { ShellApi } {
+    phase.with { mut p => if p is .Made { hold } { let _ = ShellApi.set_event(hold.let_go) } }
+}
+
 /// Ends the thread. Port and memory stay for whoever still waits in `next`, until `drop_phase`.
 priv fn close_window(phase: std.sync.Mutex<Phase>) needs { ShellApi } {
     phase.with { mut p =>
@@ -86,18 +93,20 @@ priv fn close_window(phase: std.sync.Mutex<Phase>) needs { ShellApi } {
     }
 }
 
-priv fn drop_phase(move phase: std.sync.Mutex<Phase>) needs { ShellApi } {
+priv fn drop_phase(move phase: std.sync.Mutex<Phase>) needs { Outside } {
     close_window(phase)
     if std.sync.Mutex.into_inner(move phase) is .Closed { hold: .Some(h) } {
         for handle in [h.port, h.ready, h.let_go, h.thread] { let _ = ShellApi.close_handle(handle) }
+        let _ = ShellApi.free(win.sys.load_u64(h.state + LOOK))
         let _ = ShellApi.free(h.state)
     }
 }
 
 /// Sends a message to the window and gives its error on.
 priv fn send(hold: Hold, message: u32, w: u64, l: u64) needs { Outside } fails { win.sys.OsError } {
-    let error = ShellApi.send(hold.window, message, w, l).to_u32()
-    if error != 0 { fail win.sys.OsError.of(error) }
+    let answer = ShellApi.send(hold.window, message, w, l)
+    if answer == 0 { fail win.sys.OsError.of(1400) } // The window is gone. ERROR_INVALID_WINDOW_HANDLE
+    if answer != DONE { fail win.sys.OsError.of(answer.to_u32()) }
 }
 
 priv fn build_menu(items: [MenuItem]) -> u64 needs { Outside } fails { win.sys.OsError } {
@@ -157,14 +166,19 @@ pub layer Shell.Live: Shell needs { Outside } {
         send(window, SET_LOOK, block.address, block.size)?
     }
     fn set_menu(items: [MenuItem]) fails { win.sys.OsError } {
-        send(hold(phase)?, SET_MENU, build_menu(items)?, 0)?
+        let window = hold(phase)?
+        let menu = build_menu(items)?
+        errdefer ShellApi.destroy_menu(menu)
+        send(window, SET_MENU, menu, 0)?
     }
     fn set_hotkey(id: u8, hotkey: Option<Hotkey>) fails { win.sys.OsError } {
         let keys = match hotkey { .Some(h) => h.modifiers.to_u64() << 32 | h.key.to_u64(), .None => 0 }
         send(hold(phase)?, SET_HOTKEY, id.to_u64(), keys)?
     }
     fn next() -> Option<ShellEvent> { hear(phase) }
-    fn let_go() { if (try hold(phase)) is .Ok(h) { let _ = ShellApi.set_event(h.let_go) } }
+    fn let_go() {
+        end_wait(phase)
+    }
     fn close() { close_window(phase) }
 }
 
@@ -172,5 +186,5 @@ pub layer Front.Live: Front needs { ShellApi } {
     fn hand_to(id: u32) { let _ = ShellApi.allow_front(id) }
 }
 
-/// All that a program provides to get this package on the real Windows.
-pub bundle Live = { win.sys.Kernel, ShellApi, Shell.Live, Front.Live }
+/// What a program provides to get this package on the real Windows, beside [[win.sys.Kernel]].
+pub bundle Live = { ShellApi, Shell.Live, Front.Live }

@@ -1,0 +1,209 @@
+/// An open connection.
+namespace socket
+
+/// A client that takes nothing can't fill the memory: [[Socket.send]] waits above this.
+priv const MAX_UNSENT: u64 = 16 << 20
+/// How long the last messages and the goodbye may take.
+priv const LAST_WORDS: u64 = 2_000_000_000
+
+/// Any number of tasks may use it at once. What the other end was not ready for goes out whenever a task is in
+/// [[Socket.receive]], or waits in [[Socket.send]]: come back to `receive` after the last `send`.
+pub struct Socket {
+    priv state: std.sync.Mutex<State>,
+    priv waiter: std.sync.Mutex<Waiter>,
+    priv waker: std.sys.Waker,
+    /// One entry lets one waiting [[Socket.send]] look again.
+    priv room: std.sync.Channel<bool>,
+    priv is_ended: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+/// What the one task sleeps on that keeps the connection going. Whoever leaves it calls [[Socket.hand_over]].
+priv struct Waiter { priv poller: std.sys.Poller, priv for_writing: bool = false }
+
+priv const TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+
+/// Around a socket that never blocks, whose handshake is over.
+priv fn socket_of(move state: State) -> Socket needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    errdefer close_state(move state)
+    let poller = std.sys.Poll.open()?
+    errdefer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(mut poller, state.fd.borrow(), TOKEN, .of(.Readable))?
+    let waker = poller.waker(std.sys.WAKE_TOKEN)?
+    Socket {
+        state: std.sync.Mutex.new(move state)
+        waiter: std.sync.Mutex.new(Waiter { poller })
+        waker
+        room: std.sync.Channel.unbounded<bool>()
+        is_ended: std.sync.Shared.new_atomic(false)
+    }
+}
+
+/// The next message, once there is one. None when the connection is over.
+pub fn Socket.receive(socket: Socket) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let is_sending = socket.state.with { mut state => state.receivers += 1; state.crowd > 0 }
+    // A `send` that keeps the connection going lets this task do it.
+    if is_sending { socket.waker.wake() }
+    let message = socket.waiter.with { mut waiter =>
+        socket.state.with { mut state => state.receivers -= 1 }
+        socket.wait_for(mut waiter)
+    }
+    if message is .None { socket.room.close() } else { socket.hand_over() }
+    message
+}
+
+/// Sends a message, after the earlier ones of the same `lane`; messages of other lanes may pass it. Waits only while very
+/// much is unsent, and never for another task: what arrives meanwhile is kept for [[Socket.receive]]. False once the
+/// connection is over. True does not say that it arrived: a text longer than the other end's `max` ends the connection.
+pub fn Socket.send(socket: Socket, lane: u64, text: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let is_sent = socket.send_or_wait(lane, text)
+    // Who still waits learns it too.
+    if is_sent { socket.let_in() } else { socket.room.close() }
+    is_sent
+}
+
+priv fn Socket.send_or_wait(socket: Socket, lane: u64, text: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        if has_ended(socket.is_ended) { return false }
+        let (put, wake) = socket.state.with { mut state => put(mut state, lane, text, std.sys.Clock.now()) }
+        if wake { socket.waker.wake() }
+        match put {
+            .Sent => return true
+            .Over => return false
+            .Full => {
+                let turn = socket.waiter.try_with { mut waiter => socket.wait_for_room(mut waiter) } ?? .Receive
+                match turn {
+                    .Look => {
+                        socket.state.with { mut state => state.crowd = state.crowd.saturating_sub(1) }
+                        socket.hand_over()
+                    }
+                    // Another task keeps the connection going, and hands over when it stops.
+                    .Receive => { let .Ok(_) = try socket.room.recv() else { return false } }
+                }
+            }
+        }
+    }
+}
+
+/// What a waiting [[Socket.send]] does next: look whether there is room or an end, or leave the work to another task.
+@derive(Copy)
+priv enum Turn { Look, Receive }
+
+priv fn Socket.wait_for_room(socket: Socket, mut waiter: Waiter) -> Turn needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        if has_ended(socket.is_ended) { return .Look }
+        let (step, has_room, is_wanted) = socket.state.with { mut state =>
+            let step = step_unheard(mut state, std.sys.Clock.now())
+            (step, state.post.unsent() <= MAX_UNSENT, state.receivers > 0)
+        }
+        if has_room { return .Look }
+        if is_wanted { return .Receive }
+        match step {
+            .Wait { fd, for_writing, time } => {
+                waiter.for_writing = sleep(mut waiter.poller, fd, waiter.for_writing, for_writing, time)
+            }
+            .Over | .Message { .. } => return .Look
+        }
+    }
+}
+
+/// Nobody keeps the connection going now, so a waiting [[Socket.send]] has to look again and do it.
+priv fn Socket.hand_over(socket: Socket) {
+    let is_waiting = socket.state.with { mut state =>
+        let is_waiting = state.crowd > 0
+        state.crowd = state.crowd.saturating_sub(1)
+        is_waiting
+    }
+    if is_waiting { let _ = socket.room.try_send(true) }
+}
+
+/// Ends the connection: [[Socket.receive]] answers None. Any task may do it.
+pub fn Socket.end(socket: Socket) {
+    end(socket.is_ended, socket.waker)
+    socket.room.close()
+}
+
+/// A way to end the connection for somebody who does not hold the socket.
+pub struct Closer { priv is_ended: std.sync.Shared<std.sync.Atomic<bool>>, priv waker: std.sys.Waker }
+
+pub fn Socket.closer(socket: Socket) -> Closer { Closer { is_ended: socket.is_ended.share(), waker: socket.waker.share() } }
+
+pub fn Closer.end(closer: Closer) { end(closer.is_ended, closer.waker) }
+
+pub fn Closer.release(move closer: Closer) {
+    let Closer { is_ended, waker } = move closer
+    std.sync.Shared.release_atomic(move is_ended)
+    waker.release()
+}
+
+priv fn end(is_ended: std.sync.Shared<std.sync.Atomic<bool>>, waker: std.sys.Waker) {
+    is_ended.with { ended => ended.store(true, .Release) }
+    waker.wake()
+}
+
+priv fn has_ended(is_ended: std.sync.Shared<std.sync.Atomic<bool>>) -> bool { is_ended.with { ended => ended.load(.Acquire) } }
+
+/// Sends what is left, says goodbye and closes. Takes at most two seconds, and longer than a moment only when the other end
+/// is slow.
+pub fn Socket.close(move socket: Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Socket { state, waiter, waker, room, is_ended } = move socket
+    let has_time = !has_ended(is_ended)
+    let last = std.sync.Mutex.into_inner(move state)
+    let Waiter { poller, for_writing } = std.sync.Mutex.into_inner(move waiter)
+    if has_time {
+        part(mut last, mut poller, for_writing)
+    } else {
+        say_goodbye(mut last, GOING_AWAY)
+        flush(mut last, std.sys.Clock.now())
+    }
+    std.sys.Poll.close(mut poller) ?? ()
+    close_state(move last)
+    waker.release()
+    std.sync.Channel.release(move room)
+    std.sync.Shared.release_atomic(move is_ended)
+}
+
+priv fn part(mut state: State, mut poller: std.sys.Poller, for_writing: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let until = std.sys.Clock.now().saturating_add(LAST_WORDS)
+    let waiter = for_writing
+    loop {
+        let now = std.sys.Clock.now()
+        flush(mut state, now)
+        if has_sent_all(state) { say_goodbye(mut state, NORMAL); flush(mut state, now) }
+        // Their last messages come too late to be answered.
+        while next_message(mut state, now) is .Some(_) {}
+        if state.is_over || now >= until { return }
+        waiter = sleep(mut poller, state.fd.borrow().raw_fd(), waiter, state.is_blocked, .Some(until - now))
+    }
+}
+
+/// Lets one waiting [[Socket.send]] try again when there is room.
+priv fn Socket.let_in(socket: Socket) {
+    let has_room = socket.state.with { mut state => admit_one(mut state) }
+    if has_room { let _ = socket.room.try_send(true) }
+}
+
+priv fn Socket.wait_for(socket: Socket, mut waiter: Waiter) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        if has_ended(socket.is_ended) { return .None }
+        let step = socket.state.with { mut state => step(mut state, std.sys.Clock.now()) }
+        socket.let_in()
+        match step {
+            .Message { text } => return .Some(text)
+            .Over => return .None
+            .Wait { fd, for_writing, time } => {
+                waiter.for_writing = sleep(mut waiter.poller, fd, waiter.for_writing, for_writing, time)
+            }
+        }
+    }
+}
+
+/// Waits until the socket is ready, somebody wakes this end, or `time` is over. Answers what it now waits for.
+priv fn sleep(mut poller: std.sys.Poller, fd: i32, was_writing: bool, for_writing: bool, time: Option<u64>) -> bool needs { std.sys.Poll } {
+    if was_writing != for_writing {
+        let readable = std.sys.Interest.of(.Readable)
+        std.sys.Poll.modify(mut poller, fd, TOKEN, if for_writing { readable.with(.Writable) } else { readable }) ?? ()
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut poller, mut events, time) ?? 0
+    for_writing
+}

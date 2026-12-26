@@ -1,0 +1,93 @@
+/// Who is connected now, and how much each client asks for at a time.
+namespace host
+
+pub shareable service Guests {
+    /// `gone` ends the connection, and `out` takes the reason. The number is for [[leave]].
+    fn enter(client: Client, move out: std.sync.Sink<action.Message>, move gone: std.tasks.CancelSource) -> u64
+    fn leave(number: u64)
+    /// Ends the connections of the phone with this id, or of everybody for "". Waits for none of them.
+    fn dismiss(id: str, why: action.Error)
+    /// A place for one more call of this client, over all its connections. False when it has too many.
+    fn take(client: Client) -> bool
+    fn give_back(client: Client)
+}
+
+/// Calls that run at the same time for one client. Each holds a thread, also a stream that is quiet.
+priv const MAX_CALLS_EACH: u64 = 48
+
+priv linear struct Guest { priv number: u64, priv id: str, priv out: std.sync.Sink<action.Message>, priv gone: std.tasks.CancelSource }
+
+priv struct Taken { priv client: Client, priv calls: u64 }
+
+priv linear struct Lobby { priv last: u64, priv guests: Vec<Guest>, priv taken: Vec<Taken> }
+
+pub layer Guests.Live: Guests {
+    let lobby: std.sync.Mutex<Lobby> = std.sync.Mutex.new(Lobby { last: 0, guests: [], taken: [] })
+    defer close_lobby(move lobby)
+
+    fn enter(client: Client, move out: std.sync.Sink<action.Message>, move gone: std.tasks.CancelSource) -> u64 {
+        lobby.with { mut l => enter_lobby(mut l, client.id, move out, move gone) }
+    }
+    fn leave(number: u64) { lobby.with { mut l => leave_lobby(mut l, number) } }
+    fn dismiss(id: str, why: action.Error) {
+        lobby.with { mut l =>
+            for i in 0..l.guests.len() {
+                if id != "" && l.guests[i].id != id { continue }
+                let _ = l.guests[i].out.try_send(.Failed { call: GOODBYE, error: why.clone() })
+                l.guests[i].gone.cancel()
+            }
+        }
+    }
+    fn take(client: Client) -> bool { lobby.with { mut l => take_place(mut l.taken, client) } }
+    fn give_back(client: Client) { lobby.with { mut l => give_place(mut l.taken, client) } }
+}
+
+priv fn close_lobby(move lobby: std.sync.Mutex<Lobby>) {
+    let Lobby { guests, .. } = move std.sync.Mutex.into_inner(move lobby)
+    std.Vec.drain_with(move guests) { move g => guest_close(move g) }
+}
+
+priv fn guest_close(move g: Guest) {
+    let Guest { out, gone, .. } = move g
+    std.sync.Sink.release(move out)
+    std.tasks.CancelSource.close(move gone)
+}
+
+priv fn enter_lobby(mut l: Lobby, id: str, move out: std.sync.Sink<action.Message>, move gone: std.tasks.CancelSource) -> u64 {
+    l.last += 1
+    l.guests.push(Guest { number: l.last, id: id.clone(), out, gone })
+    l.last
+}
+
+priv fn leave_lobby(mut l: Lobby, number: u64) {
+    let i = for i in 0..l.guests.len() { if l.guests[i].number == number { break i } } else { return }
+    match move l.guests.try_remove(i) { .Some(g) => guest_close(move g), .None => {} }
+}
+
+priv fn take_place(mut taken: Vec<Taken>, client: Client) -> bool {
+    for i in 0..taken.len() {
+        if taken[i].client != client { continue }
+        if taken[i].calls >= MAX_CALLS_EACH { return false }
+        taken[i].calls += 1
+        return true
+    }
+    taken.push(Taken { client: client.clone(), calls: 1 })
+    true
+}
+
+priv fn give_place(mut taken: Vec<Taken>, client: Client) {
+    for i in 0..taken.len() {
+        if taken[i].client != client { continue }
+        taken[i].calls -= 1
+        if taken[i].calls == 0 { let _ = taken.try_remove(i) }
+        return
+    }
+}
+
+priv const TOO_MANY: str = "app.too_many_calls"
+
+priv fn too_many_calls() -> action.Error {
+    action.Error {
+        reason: .Unavailable, message: "$MAX_CALLS_EACH calls of this client run already", next: "end one, such as a stream that nobody looks at", code: TOO_MANY,
+    }
+}

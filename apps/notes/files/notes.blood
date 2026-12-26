@@ -1,0 +1,69 @@
+/// Opening, saving and creating notes.
+namespace notes.files
+
+/// Other files are only shown as plain text, and a phone gains nothing from megabytes of it.
+priv const RAW_MAX_BYTES: u64 = 2_000_000
+
+/// The longest note, for opening, saving, listing and copying alike. The editor was tried with 5 MB, and with its marks and
+/// undo steps a note of this size still fits into one message of [[MAX_STATE]].
+pub const MAX_NOTE: u64 = 8_000_000
+
+/// A file's text as it is on the disk, a byte order mark and "\r\n" included, and the name of this version of it.
+@derive(std.Eq, std.Show)
+pub struct Opened { pub bytes: Vec<u8>, pub version: str }
+
+pub fn Opened.of(move bytes: Vec<u8>) -> Opened { Opened { version: version_of(bytes), bytes } }
+
+priv fn is_utf8(bytes: [u8]) -> bool { (try std.bytes.to_str(bytes)) is .Ok(_) }
+
+pub fn NoteFiles.open_note(files: NoteFiles, root: str, path: str) -> Opened needs { Disk } fails { NoteError } {
+    let bytes = read_at(files, root, path, MAX_NOTE, true)?
+    if !is_utf8(bytes) { if utf16_text(bytes).is_some() { fail .Utf16 } else { fail .NotUtf8 } }
+    Opened.of(bytes)
+}
+
+/// The text of any file, to be shown and not edited.
+pub fn NoteFiles.read_text(files: NoteFiles, root: str, path: str) -> Vec<u8> needs { Disk } fails { NoteError } {
+    let bytes = read_at(files, root, path, RAW_MAX_BYTES, false)?
+    if !is_utf8(bytes) { fail .NotText }
+    bytes
+}
+
+/// Saves a note that is still in the version `seen`, and answers its new version.
+pub fn NoteFiles.save_note(files: NoteFiles, root: str, path: str, seen: Option<str>, bytes: [u8]) -> str needs { Disk } fails { NoteError } {
+    let target = locate_note(files, js.units(root), js.units(path))?
+    let .Some(version) = seen else { fail .NeedsVersion }
+    // What could not be opened again must not be saved.
+    if bytes.len() > MAX_NOTE { fail .TooBig { limit: MAX_NOTE } }
+    if !is_utf8(bytes) { fail .BadText }
+    let held = take(files.locks, [target.view_of()])
+    defer give(files.locks, held)
+    let saved = replace_file(target, bytes, .Note { version: version.clone() }) catch { error => fail file_error(error) }
+    if saved { return version_of(bytes) }
+    let now = read_file(target, MAX_NOTE) catch { error => fail file_error(error) }
+    fail .Changed { now: .Some(version_of(now)) }
+}
+
+/// Creates an empty note in a folder, and answers its name: `.md` is added when it is missing.
+pub fn NoteFiles.create_note(files: NoteFiles, root: str, folder: str, name: str) -> str needs { Disk } fails { NoteError } {
+    let root_name = js.units(root)
+    let place = find(files, root_name, js.units(folder))?
+    let cleaned = clean_note_name(js.units(name))?
+    let file = path_join(place.target, cleaned)
+    let held = take(files.locks, [file.view_of()])
+    defer give(files.locks, held)
+    create_file(file) catch {
+        DiskError.Exists => fail .NameTaken
+        error => fail file_error(error)
+    }
+    forget_state(files, parts_of(root_name, place.base, place.named), cleaned) catch { error => { remove_file(file) ?? (); fail error } }
+    js.to_utf8(cleaned)
+}
+
+/// A new note must not get the marks and undo steps of an older one that had its name.
+priv fn forget_state(files: NoteFiles, folder: [Vec<u16>], name: [u16]) needs { Windows } fails { NoteError } {
+    let parts = folder.to_vec()
+    parts.push(name.to_vec())
+    let address = note_address(parts)?
+    for kind in STATE_KINDS { remove_if_there(state_file(files.states, kind.name(), address)) catch { error => fail state_error(error) } }
+}

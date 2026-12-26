@@ -21,6 +21,9 @@ test "the fake shell passes everything on" {
         std.test.assert_eq("hotkeys", Shell.TestControl.hotkeys(), [(3u8, hotkey)])
         Shell.TestControl.take(hotkey)
         assert (try Shell.set_hotkey(4, .Some(hotkey))) is .Err(_)
+        Shell.TestControl.take(Hotkey.parse("F9") ?? hotkey)
+        assert (try Shell.set_hotkey(3, Hotkey.parse("F9"))) is .Err(_)
+        std.test.assert_eq("the old one stays", Shell.TestControl.hotkeys(), [(3u8, hotkey)])
         Shell.TestControl.happen(.Chosen { id: 1 })
         assert Shell.next() == .Some(.Chosen { id: 1 })
         Shell.close()
@@ -31,6 +34,8 @@ test "the fake shell passes everything on" {
 priv shareable extern service TestApi {
     fn post(window: u64, message: u32, w: u64, l: u64) -> i32 = "PostMessageW";
     fn send(window: u64, message: u32, w: u64, l: u64) -> u64 = "SendMessageW";
+    fn item_id(menu: u64, place: i32) -> u32 = "GetMenuItemID";
+    fn item_state(menu: u64, place: u32, how: u32) -> u32 = "GetMenuState";
 }
 
 // The live tests make the window, which nobody can see, and no icon. What Windows and Explorer would send is
@@ -44,6 +49,7 @@ priv shareable extern service TestApi {
         for (message, w, l, event) in [
             (ICON_MESSAGE, 0u64, 0x400u64, ShellEvent.Clicked),
             (0x312u32, 9u64, 0u64, .Pressed { hotkey: 9 }),
+            (0x312u32, 258u64, 0u64, .Pressed { hotkey: 2 }), // its second number
             (0x10u32, 0u64, 0u64, .QuitAsked),
         ] {
             assert TestApi.post(window, message, w, l) != 0
@@ -69,7 +75,7 @@ priv shareable extern service TestApi {
             }
             assert hear(phase) == .Some(.SignOut)
             assert ShellApi.wait(made.let_go, 300) != 0
-            let _ = ShellApi.set_event(made.let_go)
+            end_wait(phase)
             let waited = std.tasks.Task.join_ok(move windows)
             assert waited >= 250_000_000 && waited < 3_000_000_000
         }
@@ -77,20 +83,24 @@ priv shareable extern service TestApi {
 }
 
 @timeout(ms: 30000) test "a hotkey can be taken once, changed and given back" {
-    provide { Live } {
+    provide { win.sys.Kernel, Live } {
         let rare = Hotkey.parse("Ctrl+Alt+Shift+Win+F23")
         let other = Hotkey.parse("Ctrl+Alt+Shift+Win+F22")
         Shell.set_hotkey(1, rare)?
+        Shell.set_hotkey(1, rare)?
+        Shell.set_hotkey(2, other)?
+        assert (try Shell.set_hotkey(1, other)) is .Err(e) && e.code == 1409
         assert (try Shell.set_hotkey(2, rare)) is .Err(e) && e.code == 1409
+        Shell.set_hotkey(2, .None)?
         Shell.set_hotkey(1, other)?
         Shell.set_hotkey(2, rare)?
         Shell.set_hotkey(2, .None)?
     }
-    provide { Live } { Shell.set_hotkey(1, Hotkey.parse("Ctrl+Alt+Shift+Win+F22"))? }
+    provide { win.sys.Kernel, Live } { Shell.set_hotkey(1, Hotkey.parse("Ctrl+Alt+Shift+Win+F22"))? }
 }
 
 @timeout(ms: 30000) test "menus are replaced and a picture that is none is an error" {
-    provide { Live } {
+    provide { win.sys.Kernel, Live } {
         for _ in 0..50 {
             Shell.set_menu([
                 MenuItem.action(1, "Mở & đóng"),
@@ -99,5 +109,151 @@ priv shareable extern service TestApi {
             ])?
         }
         assert (try Shell.show(Look { png: [1, 2, 3], tip: "" })) is .Err(_)
+    }
+}
+
+@timeout(ms: 30000) test "the menu holds what it was given" {
+    provide { Outside, TestApi } {
+        let menu = build_menu([.Action { id: 65535, text: "x", is_checked: true, is_enabled: false }, MenuItem.action(0, "y")])?
+        defer ShellApi.destroy_menu(menu)
+        for (place, id) in [(0i32, 65535u16), (1i32, 0u16)] {
+            std.test.assert_eq("chosen", event_of(CHOSEN, TestApi.item_id(menu, place).to_u64()), .Some(.Chosen { id }))
+        }
+        // MF_BYPOSITION. MF_CHECKED and MF_GRAYED
+        std.test.assert_eq("ticks", (TestApi.item_state(menu, 0, 0x400), TestApi.item_state(menu, 1, 0x400)), (9u32, 0u32))
+    }
+}
+
+@timeout(ms: 30000) test "during sign-out other calls go on" {
+    provide { Outside, TestApi, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let phase = std.sync.Mutex.new<Phase>(.Unmade)
+        defer drop_phase(move phase)
+        let made = hold(phase)?
+        let menu = build_menu([.Line])?
+        scope {
+            let windows = fork { let _ = TestApi.send(made.window, 0x16, 1, 0) }
+            assert hear(phase) == .Some(.SignOut)
+            let start = std.sys.Clock.now()
+            assert (try send(made, SET_MENU, menu, 0)) is .Ok(_) && (try send(made, SET_HOTKEY, 1, 0)) is .Ok(_)
+            assert std.sys.Clock.now() - start < 1_000_000_000
+            let _ = ShellApi.set_event(made.let_go)
+            let _ = std.tasks.Task.join(move windows)
+        }
+    }
+}
+
+@timeout(ms: 30000) test "a call after the end is an error, and letting go of nothing makes nothing" {
+    provide { Outside } {
+        let phase = std.sync.Mutex.new<Phase>(.Unmade)
+        defer drop_phase(move phase)
+        let made = hold(phase)?
+        close_window(phase)
+        assert (try send(made, SET_HOTKEY, 1, 0)) is .Err(e) && e.code == 1400
+    }
+}
+
+// What the window does, with effects that are only written down.
+
+priv shareable service Seen {
+    /// Since the last time.
+    fn asked() -> Vec<str>;
+    /// While true, the taskbar and the hotkeys say no.
+    fn refuse(is_so: bool);
+}
+
+priv struct FakeState { asked: Vec<str> = [], is_refusing: bool = false }
+
+priv layer Effects.Noted: Effects, Seen {
+    let state: std.sync.Mutex<FakeState> = std.sync.Mutex.new(FakeState {})
+
+    fn tell(_port: u64, kind: u32, value: u64) { state.with { mut s => s.asked.push("tell $kind $value") } }
+    fn notify(what: u32, _data: u64) -> bool {
+        state.with { mut s =>
+            s.asked.push("notify $what")
+            !s.is_refusing
+        }
+    }
+    fn has_taskbar() -> bool { true }
+    fn make_icon(_window: u64, _png: u64, size: u32) -> u64 {
+        state.with { mut s => s.asked.push("icon of $size bytes") }
+        9
+    }
+    fn destroy_icon(icon: u64) { state.with { mut s => s.asked.push("destroy icon $icon") } }
+    fn destroy_menu(menu: u64) { state.with { mut s => s.asked.push("destroy menu $menu") } }
+    fn choose(_window: u64, menu: u64, x: i32, y: i32) -> i32 {
+        state.with { mut s => s.asked.push("menu $menu at $x $y") }
+        4
+    }
+    fn end_menu() {}
+    fn register_hotkey(_window: u64, id: i32, modifiers: u32, key: u32) -> u32 {
+        state.with { mut s =>
+            s.asked.push("hotkey $id $modifiers $key")
+            if s.is_refusing { 1409 } else { 0 }
+        }
+    }
+    fn unregister_hotkey(_window: u64, id: i32) { state.with { mut s => s.asked.push("no hotkey $id") } }
+    fn reset(event: u64) { state.with { mut s => s.asked.push("reset $event") } }
+    fn wait(event: u64, milliseconds: u64) { state.with { mut s => s.asked.push("wait $milliseconds for $event") } }
+    fn destroy(window: u64) { state.with { mut s => s.asked.push("destroy $window") } }
+    fn quit() { state.with { mut s => s.asked.push("quit") } }
+    fn default(_window: u64, message: u32, _w: u64, _l: u64) -> u64 {
+        state.with { mut s => s.asked.push("default $message") }
+        0
+    }
+    fn asked() -> Vec<str> { state.with { mut s => std.mem.take(mut s.asked) } }
+    fn refuse(is_so: bool) { state.with { mut s => s.is_refusing = is_so } }
+}
+
+test "the window does what each message asks" {
+    provide { win.sys.Kernel } {
+        let block = win.sys.Block.new(STATE_SIZE)
+        defer win.sys.Block.free(move block)
+        let state = block.address
+        win.sys.store_u64(state + TASKBAR, 0xC123)
+        win.sys.store_u64(state + LET_GO, 55)
+        win.sys.store_u64(state + WINDOW, 7)
+        provide { Effects.Noted } {
+            let _ = handle(state, 7, 0xC123, 0, 0)
+            assert Seen.asked().is_empty()
+
+            let look = win.sys.Block.new(300)
+            defer win.sys.Block.free(move look)
+            std.test.assert_eq("look", handle(state, 7, SET_LOOK, look.address, 300), DONE)
+            std.test.assert_eq("look", Seen.asked(), ["icon of 44 bytes", "notify 1", "notify 4"])
+            std.test.assert_eq("NOTIFYICONDATAW, version 4", (win.sys.load_u32(state + ICON), win.sys.load_u32(state + ICON + 24)), (976u32, ICON_MESSAGE))
+            let _ = handle(state, 7, 0xC123, 0, 0)
+            std.test.assert_eq("Explorer started again", Seen.asked(), ["notify 0", "notify 4"])
+            let _ = handle(state, 7, 0x2E0, 0, 0)
+            std.test.assert_eq("another scale", Seen.asked(), ["icon of 44 bytes", "notify 1", "notify 4", "destroy icon 9"])
+
+            std.test.assert_eq("menu", (handle(state, 7, SET_MENU, 70, 0), handle(state, 7, SET_MENU, 71, 0)), (DONE, DONE))
+            std.test.assert_eq("the old menu goes", Seen.asked(), ["destroy menu 70"])
+            let _ = handle(state, 7, ICON_MESSAGE, 0x0014FFFB, 0x1007B)
+            std.test.assert_eq("right click", Seen.asked(), ["menu 71 at -5 20", "tell $CHOSEN 4"])
+            let _ = handle(state, 7, ICON_MESSAGE, 0, 0x10400)
+            std.test.assert_eq("click", Seen.asked(), ["tell $CLICKED 0"])
+
+            let _ = handle(state, 7, 0x16, 1, 0)
+            std.test.assert_eq("sign-out", Seen.asked(), ["reset 55", "tell $SIGN_OUT 0", "wait 4000 for 55"])
+            let _ = handle(state, 7, 0x16, 1, 1)
+            std.test.assert_eq("an installer", Seen.asked(), ["reset 55", "tell $QUIT_ASKED 0", "wait 4000 for 55"])
+            let _ = handle(state, 7, 0x16, 0, 0)
+            assert Seen.asked().is_empty()
+
+            let keys = 3u64 << 32 | 0x44
+            assert handle(state, 7, SET_HOTKEY, 2, keys) == DONE && handle(state, 7, SET_HOTKEY, 2, keys) == DONE
+            std.test.assert_eq("Ctrl Alt D once", Seen.asked(), ["hotkey 258 16387 68"])
+            Seen.refuse(true)
+            assert handle(state, 7, SET_HOTKEY, 2, keys + 1) == 1409
+            std.test.assert_eq("the old one stays", Seen.asked(), ["hotkey 2 16387 69"])
+            std.test.assert_eq("a taskbar that refuses", handle(state, 7, SET_LOOK, look.address, 300), 1460)
+            let _ = Seen.asked()
+            Seen.refuse(false)
+            std.test.assert_eq("it had the icon after all", handle(state, 7, SET_LOOK, look.address, 300), DONE)
+            std.test.assert_eq("and learns the version", Seen.asked(), ["icon of 44 bytes", "notify 1", "notify 4", "destroy icon 9"])
+            let _ = handle(state, 7, 0x2, 0, 0)
+            std.test.assert_eq("the end", Seen.asked(), ["notify 2", "destroy icon 9", "destroy menu 71", "quit"])
+        }
+        let _ = win.sys.Kernel.free(win.sys.load_u64(state + LOOK))
     }
 }
