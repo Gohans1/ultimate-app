@@ -1,0 +1,90 @@
+/// Where a picture goes that the person saves, and how it is called.
+namespace win.desktop
+
+@derive(Copy, Eq, Show)
+pub struct WallTime { pub year: u16, pub month: u16, pub day: u16, pub hour: u16, pub minute: u16, pub second: u16 }
+
+/// `2026-12-26 09.05.07`: fit for the name of a file, and such names stand in the order of time.
+pub fn WallTime.file_name(t: WallTime) -> str {
+    "${t.year}-${two(t.month)}-${two(t.day)} ${two(t.hour)}.${two(t.minute)}.${two(t.second)}"
+}
+
+priv fn two(n: u16) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub shareable service Pictures {
+    /// The person's own folder for pictures, wherever it was moved to.
+    fn folder() -> str fails { win.sys.OsError };
+    /// What the clock on this computer shows.
+    fn now() -> WallTime;
+    /// Opens the folder of this file, with the file marked.
+    fn show(path: str) fails { win.sys.OsError };
+}
+
+priv shareable extern service PicturesApi {
+    fn start_com(reserved: u64, how: u32) -> i32 = "CoInitializeEx";
+    fn end_com() = "CoUninitialize";
+    fn known_folder(@ptr id: [u32], flags: u32, person: u64, @ptr mut path: [u64]) -> i32 = "SHGetKnownFolderPath";
+    fn free_path(path: u64) = "CoTaskMemFree";
+    fn local_time(@ptr mut time: [u16]) = "GetLocalTime";
+    fn new_item(@ptr path: [u16]) -> u64 = "ILCreateFromPathW";
+    fn free_item(item: u64) = "ILFree";
+    fn show_item(item: u64, count: u32, items: u64, flags: u32) -> i32 = "SHOpenFolderAndSelectItems";
+}
+
+/// FOLDERID_Pictures, 33E28130-4E1E-4676-835A-98395C3BC3BB, as it lies in memory.
+priv const FOLDER: [u32; 4] = [0x33E28130, 0x46764E1E, 0x39985A83, 0xBBC33B5C]
+
+/// What a program provides to get [[win.desktop.Pictures]] on the real Windows, beside [[win.sys.Kernel]].
+pub bundle PicturesLive = { PicturesApi, Pictures.Live }
+
+pub layer Pictures.Live: Pictures needs { PicturesApi, win.sys.Kernel } {
+    fn folder() -> str fails { win.sys.OsError } {
+        let path = [0u64]
+        let result = PicturesApi.known_folder(FOLDER, 0, 0, mut path)
+        defer PicturesApi.free_path(path[0])
+        if result < 0 || path[0] == 0 { fail win.sys.OsError { code: 3, message: "Windows does not name a folder for pictures" } } // ERROR_PATH_NOT_FOUND
+        text_at(path[0])
+    }
+    fn now() -> WallTime {
+        let t: Vec<u16> = Vec.filled(8, 0u16) // SYSTEMTIME, the third is the day of the week
+        PicturesApi.local_time(mut t)
+        WallTime { year: t[0], month: t[1], day: t[3], hour: t[4], minute: t[5], second: t[6] }
+    }
+    fn show(path: str) fails { win.sys.OsError } {
+        // COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE
+        let has_com = PicturesApi.start_com(0, 6) >= 0
+        defer if has_com { PicturesApi.end_com() }
+        let item = PicturesApi.new_item(win.sys.wide(path))
+        if item == 0 { fail win.sys.OsError { code: 2, message: "The file is not there any more" } } // ERROR_FILE_NOT_FOUND
+        defer PicturesApi.free_item(item)
+        if PicturesApi.show_item(item, 0, 0, 0) < 0 { fail win.sys.OsError { code: 1, message: "The folder did not open" } }
+    }
+}
+
+/// The text up to its closing zero.
+priv fn text_at(address: u64) -> str needs { win.sys.Kernel } {
+    let units: Vec<u16> = []
+    let at = address
+    loop {
+        let unit = win.sys.units_of(win.sys.load_bytes(at, 2))[0]
+        if unit == 0 { return std.utf16.utf16_to_utf8_lossy(units) }
+        units.push(unit)
+        at += 2
+    }
+}
+
+/// Reads back what a [[win.desktop.Pictures.Test]] was asked for.
+pub shareable service Pictures.TestControl {
+    /// Each file that was to be shown.
+    fn shown() -> Vec<str>;
+}
+
+/// Opens nothing. The clock stands still.
+pub layer Pictures.Test(folder_is: str, time: WallTime): Pictures, Pictures.TestControl {
+    let state: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+
+    fn folder() -> str fails { win.sys.OsError } { folder_is.clone() }
+    fn now() -> WallTime { time }
+    fn show(path: str) fails { win.sys.OsError } { state.with { mut s => s.push(path.clone()) } }
+    fn shown() -> Vec<str> { state.with { mut s => s.clone() } }
+}

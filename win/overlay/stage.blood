@@ -7,55 +7,93 @@ pub const ROLE: str = "overlay"
 /// The screen as the place for one tool at a time.
 pub shareable service Stage {
     /// Shows a tool until it ends, and gives `hear` each line that it says. `start` is the first line it reads.
-    /// If it is there already, this call ends it instead and the answer is false; another tool ends first.
+    /// If it is there already, this call ends it instead and the answer is false; another tool ends first, unless it rests.
     fn show(tool: str, start: str, hear: |str| -> ()) -> bool fails { std.sys.IoError };
+    /// This tool only shows something from now on and is in nobody's way: others may come beside it.
+    fn rest(tool: str);
+    fn is_there(tool: str) -> bool;
     /// Ends this tool if it is there.
     fn end(tool: str);
 }
 
-/// Which tool is there. Each call of `show` has its own number, so that it knows whether it still goes on.
-priv struct Shown { tool: str = "", number: u64 = 0 }
+/// A tool whose process may live. Each call of `show` has its own number.
+@derive(Eq)
+priv struct Shown { tool: str, number: u64, is_resting: bool = false, is_over: bool = false }
+
+@derive(Eq)
+priv struct Shows { tools: Vec<Shown> = [], last: u64 = 0 }
 
 /// How long a tool may still be seen after it was ended.
 priv const LOOK_NS: u64 = 100_000_000
+/// The same while it rests, perhaps for hours.
+priv const REST_NS: u64 = 250_000_000
 
-priv fn is_shown(shown: std.sync.Mutex<Shown>, number: u64) -> bool { shown.with { mut s => s.tool != "" && s.number == number } }
+/// Ends every tool that `test` names, and says whether there was one.
+priv fn end_all(mut s: Shows, test: |Shown| -> bool) -> bool {
+    let was_there = false
+    for i in 0..s.tools.len() {
+        if !s.tools[i].is_over && test(s.tools[i]) {
+            s.tools[i].is_over = true
+            was_there = true
+        }
+    }
+    was_there
+}
 
-priv fn forget(shown: std.sync.Mutex<Shown>, number: u64) {
-    shown.with { mut s => if s.number == number { s.tool = "" } }
+/// How long to wait for the next line of this show, or nothing when it is over.
+priv fn patience(shown: std.sync.Mutex<Shows>, number: u64) -> Option<u64> {
+    shown.with { mut s =>
+        for t in s.tools { if t.number == number && !t.is_over { return .Some(if t.is_resting { REST_NS } else { LOOK_NS }) } }
+        .None
+    }
+}
+
+priv fn forget(shown: std.sync.Mutex<Shows>, number: u64) {
+    shown.with { mut s => s.tools = [t.clone() for t in s.tools if t.number != number] }
+}
+
+/// Whether a tool of an earlier call still has the screen.
+priv fn is_taken(shown: std.sync.Mutex<Shows>, number: u64) -> bool {
+    shown.with { mut s =>
+        for t in s.tools { if t.number < number && (t.is_over || !t.is_resting) { return true } }
+        false
+    }
 }
 
 /// `role` is the first argument of this program. A program that does not know [[win.overlay.ROLE]] would
 /// otherwise start itself without end.
 pub layer Stage.Live(role: Option<str>): Stage needs { std.sys.Process, StageApi } {
-    let shown: std.sync.Mutex<Shown> = std.sync.Mutex.new(Shown {})
-    /// Held while a tool is there, so that the next one waits until the last is gone.
-    let place: std.sync.Mutex<()> = std.sync.Mutex.new(())
+    let shown: std.sync.Mutex<Shows> = std.sync.Mutex.new(Shows {})
 
     fn show(tool: str, start: str, hear: |str| -> ()) -> bool fails { std.sys.IoError } {
         if role == .Some(ROLE) { fail std.sys.io(.Denied, "a tool on the screen cannot start another") }
         let mine: Option<u64> = shown.with { mut s =>
-            s.number += 1
-            let is_there = s.tool == tool
-            s.tool = if is_there { "" } else { tool.clone() }
-            if is_there { Option<u64>.None } else { Option<u64>.Some(s.number) }
+            if end_all(mut s) { t => t.tool == tool } { return Option<u64>.None }
+            let _ = end_all(mut s) { t => !t.is_resting }
+            s.last += 1
+            s.tools.push(Shown { tool: tool.clone(), number: s.last })
+            Option<u64>.Some(s.last)
         }
         let number = mine ?? return false
         defer forget(shown, number)
-        place.with { mut _ => if is_shown(shown, number) { run_tool(tool, start, shown, number, hear)? } }
+        while patience(shown, number) is .Some(_) && is_taken(shown, number) && !std.tasks.scope_cancelled() { StageApi.sleep(10) }
+        if patience(shown, number) is .Some(_) { run_tool(tool, start, shown, number, hear)? }
         true
     }
-    fn end(tool: str) { shown.with { mut s => if s.tool == tool { s.tool = "" } } }
+    fn rest(tool: str) { shown.with { mut s => for i in 0..s.tools.len() { if s.tools[i].tool == tool { s.tools[i].is_resting = true } } } }
+    fn is_there(tool: str) -> bool { shown.with { mut s => [t.tool == tool && !t.is_over for t in s.tools].contains(true) } }
+    fn end(tool: str) { shown.with { mut s => { let _ = end_all(mut s) { t => t.tool == tool } } } }
 }
 
 priv shareable extern service StageApi {
     fn allow_front(process: u32) -> i32 = "AllowSetForegroundWindow";
+    fn sleep(milliseconds: u32) = "Sleep";
 }
 
 /// What the program provides on the real Windows, beside [[win.overlay.Stage.Live]] with its argument.
 pub bundle StageParts = { StageApi }
 
-priv fn run_tool(tool: str, start: str, shown: std.sync.Mutex<Shown>, number: u64, hear: |str| -> ()) needs { std.sys.Process, StageApi } fails { std.sys.IoError } {
+priv fn run_tool(tool: str, start: str, shown: std.sync.Mutex<Shows>, number: u64, hear: |str| -> ()) needs { std.sys.Process, StageApi } fails { std.sys.IoError } {
     let command = std.sys.argv_command([std.sys.Process.self_path()?, ROLE, tool.clone()])
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: false })?
     defer child.abort()
@@ -65,8 +103,9 @@ priv fn run_tool(tool: str, start: str, shown: std.sync.Mutex<Shown>, number: u6
     child.write_all(std.bytes.of_str("$start\n"))?
     let told = std.bytes.Bytes.new()
     // In a cancelled scope the read below answers at once, and the loop would never end.
-    while is_shown(shown, number) && !std.tasks.scope_cancelled() {
-        let more = child.read_stdout_within(mut told, LOOK_NS) catch {
+    while !std.tasks.scope_cancelled() {
+        let wait = patience(shown, number) ?? return
+        let more = child.read_stdout_within(mut told, wait) catch {
             e => if e.kind is .TimedOut { continue } else { fail e }
         }
         if more == 0 { return }
@@ -81,17 +120,23 @@ priv fn run_tool(tool: str, start: str, shown: std.sync.Mutex<Shown>, number: u6
 pub shareable service Stage.TestControl {
     /// Each tool that was shown with the first line it got, such as `color {"language":"en"}`.
     fn started() -> Vec<str>;
+    /// Each tool that was told to rest, and each that was ended.
+    fn told() -> Vec<str>;
 }
 
 /// Shows nothing: every tool says `lines` and ends.
 pub layer Stage.Test(lines: Vec<str>): Stage, Stage.TestControl {
     let shows: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    let orders: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
 
     fn show(tool: str, start: str, hear: |str| -> ()) -> bool fails { std.sys.IoError } {
         shows.with { mut s => s.push("$tool $start") }
         for line in lines { hear(line) }
         true
     }
-    fn end(tool: str) {}
+    fn rest(tool: str) { orders.with { mut o => o.push("rest $tool") } }
+    fn is_there(tool: str) -> bool { false }
+    fn end(tool: str) { orders.with { mut o => o.push("end $tool") } }
+    fn told() -> Vec<str> { orders.with { mut o => o.clone() } }
     fn started() -> Vec<str> { shows.with { mut s => s.clone() } }
 }

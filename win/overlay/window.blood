@@ -36,7 +36,10 @@ priv fn open_window(below: Below) -> Opened needs { Inside } fails { win.sys.OsE
     let area = Area.sized(WindowApi.metric(76), WindowApi.metric(77), WindowApi.metric(78), WindowApi.metric(79))
     let canvas = new_canvas(area)?
     errdefer drop_canvas(canvas)
-    if below is .Frozen { freeze(canvas)? }
+    match below {
+        .Frozen => copy_screen(canvas)?,
+        .Live => write_canvas(canvas, Picture { area, pixels: Vec.filled((area.width() * area.height()).to_u64(), HELD) }),
+    }
     let message = win.sys.check_handle(win.sys.Kernel.alloc(0x40, 48))?
     errdefer win.sys.Kernel.free(message)
     let before = WindowApi.front()
@@ -56,7 +59,8 @@ priv fn open_window(below: Below) -> Opened needs { Inside } fails { win.sys.OsE
     opened
 }
 
-priv fn freeze(canvas: Canvas) needs { DrawApi, win.sys.Kernel } fails { win.sys.OsError } {
+/// Copies what is on the screens now.
+priv fn copy_screen(canvas: Canvas) needs { DrawApi, win.sys.Kernel } fails { win.sys.OsError } {
     let screen = win.sys.check_handle(DrawApi.screen_context(0))?
     defer DrawApi.release_screen(0, screen)
     let a = canvas.area
@@ -107,20 +111,41 @@ priv fn next_event(o: Opened) -> Event needs { Inside } {
         beat(o.watch)
         if WindowApi.get(o.message, 0, 0, 0) <= 0 { return .Stopped }
         beat(o.watch)
+        // Makes a WM_CHAR of a key, where it writes something.
+        let _ = WindowApi.translate(o.message)
         let w = win.sys.load_u64(o.message + 16)
         let l = win.sys.load_u64(o.message + 24)
         let (x, y) = (half(l) + o.canvas.area.left, half(l >> 16) + o.canvas.area.top)
         match win.sys.load_u32(o.message + 8) {
-            0x200 => return .Moved { x, y }, // WM_MOUSEMOVE
+            0x200 => return .Moved { x, y, shift: w & 4 != 0 }, // WM_MOUSEMOVE
             0x201 => return .Pressed { x, y, shift: w & 4 != 0 }, // WM_LBUTTONDOWN, MK_SHIFT
             0x202 => return .Released { x, y }, // WM_LBUTTONUP
             0x100 | 0x104 => return .Key { key: (w & 0xFFFF).to_u32(), shift: is_down(0x10), control: is_down(0x11) }, // WM_KEYDOWN, WM_SYSKEYDOWN
+            0x102 => return .Typed { unit: (w & 0xFFFF).to_u16() }, // WM_CHAR
             0x312 => return .Key { key: ESC, shift: false, control: false }, // WM_HOTKEY
             0x113 => return .Tick, // WM_TIMER
             STOP => return .Stopped,
             _ => { let _ = WindowApi.dispatch(o.message) },
         }
     }
+}
+
+priv fn photo_of(area: Area) -> Picture needs { Inside } fails { win.sys.OsError } {
+    // What was changed last is on the screen when this returns.
+    let _ = DrawApi.shown()
+    let canvas = new_canvas(area)?
+    defer drop_canvas(canvas)
+    copy_screen(canvas)?
+    read_canvas(canvas, area)
+}
+
+priv fn step_aside(o: Opened) needs { Inside } {
+    let _ = WindowApi.unregister_hotkey(o.window, 1)
+    // GWL_EXSTYLE: WS_EX_TRANSPARENT, WS_EX_NOACTIVATE
+    let _ = WindowApi.set_style(o.window, -20, WindowApi.style(o.window, -20) | 0x08000020)
+    // The watch still wants a sign of life every five seconds.
+    let _ = WindowApi.set_timer(o.window, 1, 2000, 0)
+    if o.before != 0 && WindowApi.front() == o.window { let _ = WindowApi.to_front(o.before) }
 }
 
 /// Half of a message's place. It is negative while the mouse is held beyond the left or upper edge.
@@ -183,6 +208,7 @@ pub layer Overlay.Live: Overlay needs { Inside, ClipboardApi } {
     fn next() -> Event {
         match held(state) { .Some(o) => next_event(o), .None => .Stopped }
     }
+    fn area() -> Area { match held(state) { .Some(o) => o.canvas.area, .None => Area {} } }
     fn screen(x: i32, y: i32) -> Screen { screen_at(x, y) }
     fn pointer() -> Point {
         let at = [0i32, 0]
@@ -201,6 +227,8 @@ pub layer Overlay.Live: Overlay needs { Inside, ClipboardApi } {
     fn letters(text: str, font: Font) -> Letters {
         draw_letters(text, font) ?? Letters { width: 0, height: 0, coverage: [] }
     }
+    fn photograph(area: Area) -> Picture fails { win.sys.OsError } { photo_of(area)? }
+    fn let_through() { if held(state) is .Some(o) { step_aside(o) } }
     fn copy(text: str) fails { win.sys.OsError } {
         if held(state) is .Some(o) { copy_text(o.window, text)? }
     }
