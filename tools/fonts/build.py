@@ -20,17 +20,12 @@ HERE = pathlib.Path(__file__).parent
 PACKAGE = HERE.parent.parent / "ui" / "icons"
 SOURCES = pathlib.Path(sys.argv[1])
 
-# Latin with all of Vietnamese, Greek for formulas, punctuation, currency, arrows, mathematics, keys, shapes.
-LETTERS = [
-    (0x20, 0x24F), (0x2B0, 0x36F), (0x370, 0x3FF), (0x1E00, 0x1EFF), (0x2000, 0x20CF), (0x2100, 0x22FF), (0x2300, 0x23FF),
-    (0x25A0, 0x25FF), (0x2600, 0x27BF), (0xFFFD, 0xFFFD),
-]
 # No "calt": it turns "->" into an arrow and "2x3" into "2×3", but a note has to look like what was typed.
 FEATURES = ["kern", "mark", "mkmk", "ccmp", "locl"]
 
 
 def letters(source, name, digits=False):
-    font = TTFont(SOURCES / source)
+    font = TTFont(SOURCES / source, recalcTimestamp=False)
     if digits:
         # The equal-width digits stand in for the ordinary ones: pkg/ui can switch no font features on Windows.
         equal = next(f.Feature for f in font["GSUB"].table.FeatureList.FeatureRecord if f.FeatureTag == "tnum")
@@ -43,7 +38,8 @@ def letters(source, name, digits=False):
                 table.cmap = {code: swap.get(glyph, glyph) for code, glyph in table.cmap.items()}
     options = subset.Options(layout_features=FEATURES, hinting=False, notdef_outline=True, name_IDs=[0, 1, 2, 3, 4, 5, 6, 13, 14, 16, 17])
     job = subset.Subsetter(options)
-    job.populate(unicodes=[code for first, last in LETTERS for code in range(first, last + 1)])
+    # Everything but the private signs of the makers.
+    job.populate(unicodes=[code for code in font.getBestCmap() if not 0xE000 <= code <= 0xF8FF])
     job.subset(font)
     if digits:
         assert len({font["hmtx"][font.getBestCmap()[code]][0] for code in range(0x30, 0x3A)}) == 1
@@ -80,15 +76,18 @@ def icons():
     font.setupHorizontalMetrics({name: (24 * UNIT, getattr(glyph, "xMin", 0)) for name, glyph in glyphs.items()})
     # The line is as high as the grid, so an icon fills a square of its size.
     font.setupHorizontalHeader(ascent=24 * UNIT, descent=0)
-    licence = (SOURCES / "lucide" / "LICENSE").read_text(encoding="utf-8")
+    licence = (PACKAGE.parent.parent / "licenses" / "lucide.txt").read_text(encoding="utf-8")
     font.setupNameTable({"familyName": "Ultimate Icons", "styleName": "Regular", "copyright": "Lucide Contributors, Cole Bemis (Feather)", "licenseDescription": licence})
-    font.setupOS2(sTypoAscender=24 * UNIT, sTypoDescender=0, sTypoLineGap=0, usWinAscent=24 * UNIT, usWinDescent=0)
+    font.setupOS2(fsType=0, sTypoAscender=24 * UNIT, sTypoDescender=0, sTypoLineGap=0, usWinAscent=24 * UNIT, usWinDescent=0)
     font.setupPost(keepGlyphNames=False)
+    # The same drawings give the same file.
+    font.font.recalcTimestamp = False
+    font.updateHead(created=0, modified=0)
     font.save(PACKAGE / "fonts" / "icons.ttf")
 
     signs = "".join(f"    {''.join(part.capitalize() for part in name.split('-'))}\n" for name in names)
     lines = ", ".join(str(line) for line in LINES)
-    (PACKAGE / "icon.blood").write_text(f"""/// Written by tools/fonts/build.py. To add an icon, add its name to tools/fonts/icons.txt.
+    (PACKAGE / "icon.blood").write_text(f"""/// Written by tools/fonts/build.py. To add an icon, add its name at the end of tools/fonts/icons.txt.
 namespace icons
 
 /// The names are Lucide's.

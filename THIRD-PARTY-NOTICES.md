@@ -18,5 +18,5 @@ In `ui/icons/fonts`, cut down to the letters and signs the app needs. The texts 
 The themes in `ui/theme/gallery.blood` use the colours of these palettes.
 
 - Flexoki, Copyright (c) 2023 Steph Ango, MIT License: [licenses/flexoki.txt](licenses/flexoki.txt).
-- GitHub's Primer, Catppuccin, Everforest, Dracula, Nord and Rosé Pine, MIT License, and Tokyo Night, Apache License 2.0: [licenses/themes.txt](licenses/themes.txt).
+- GitHub's Primer, Catppuccin, Everforest, Dracula, Nord and Rosé Pine, MIT License, and Tokyo Night by Folke Lemaitre, Apache License 2.0, after the theme of Enkia: [licenses/themes.txt](licenses/themes.txt).
 - Gruvbox by Pavel Pertsev, MIT/X11 as its readme says. Its repository has no text of the licence.
