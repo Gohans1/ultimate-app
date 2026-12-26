@@ -1,0 +1,120 @@
+/// Which programs have a window for a person to work with.
+///
+/// Windows draws a frame around every Store app, and all frames belong to one process of Windows. The window of the
+/// app is inside its frame, but not while the app sleeps or is minimised: then it stands at the top level, with the
+/// title that its frame has.
+namespace win.sensors
+
+/// A window at the top level that Windows calls visible.
+priv struct TopWindow {
+    pub process: u32
+    pub is_hung: bool = false
+    /// Whether somebody finds it on the taskbar.
+    pub is_on_taskbar: bool = true
+    /// Only for the frame around a Store app.
+    pub frame: Option<Frame> = .None
+}
+
+/// Titles are compared and then forgotten: they can hold anything.
+priv struct Frame { pub title: str, pub inside: Option<u32> = .None }
+
+/// The window of a Store app that is in no frame.
+priv struct Loose { pub process: u32, pub title: str }
+
+/// What the windows say about each process.
+priv fn windows_of(tops: [TopWindow], loose: [Loose]) -> Vec<Window> {
+    let list: Vec<Window> = []
+    for w in tops {
+        let app = app_behind(w, loose)
+        let process = app ?? w.process
+        let is_app = app is .Some(_)
+        match list.find_index({ x => x.process == process }) {
+            .Some(i) => {
+                list[i].is_hung = list[i].is_hung || w.is_hung
+                list[i].is_app = list[i].is_app || is_app
+            }
+            .None => list.push(Window { process, is_hung: w.is_hung, is_app })
+        }
+    }
+    list
+}
+
+priv fn app_behind(w: TopWindow, loose: [Loose]) -> Option<u32> {
+    if !w.is_on_taskbar { return .None }
+    let f = w.frame ?? return .Some(w.process)
+    if f.inside is .Some(_) { f.inside } else { loose_app(f.title, loose) }
+}
+
+/// None also when two apps have that title: a wrong one is worse than none.
+priv fn loose_app(title: str, loose: [Loose]) -> Option<u32> {
+    let found: Option<u32> = .None
+    for w in loose {
+        if w.title != title || found == .Some(w.process) { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(w.process)
+    }
+    found
+}
+
+priv fn window_list() -> Vec<Window> needs { Calls } {
+    let tops: Vec<TopWindow> = []
+    let shell = Calls.shell_window()
+    let window = Calls.top_window(0)
+    for _ in 0..20_000 { // windows can change places while we go from one to the next
+        if window == 0 { break }
+        if Calls.window_shows(window) != 0 {
+            let is_on_taskbar = window != shell && is_app_window(window)
+            tops.push(TopWindow { process: process_behind(window), is_hung: Calls.window_hangs(window) != 0, is_on_taskbar, frame: if is_on_taskbar { frame_of(window) } else { .None } })
+        }
+        window = Calls.next_window(window, 2)
+    }
+    let is_one_empty = tops.find_index({ w => w.frame is .Some(f) && f.inside is .None }) is .Some(_)
+    let loose: Vec<Loose> = if is_one_empty { loose_windows() } else { [] }
+    windows_of(tops, loose)
+}
+
+priv fn is_app_window(window: u64) -> bool needs { Calls } {
+    // Asking an own window for its title waits for its thread, and none of ours is on the taskbar.
+    if process_behind(window) == Calls.own_process() { return false }
+    if Calls.next_window(window, 4) != 0 || Calls.window_title_units(window) == 0 { return false }
+    if Calls.window_style(window, -20) & 0x80 != 0 { return false } // WS_EX_TOOLWINDOW
+    // Windows hides those of sleeping Store apps and of other desktops this way, and still calls them visible.
+    let cloaked: u32 = 0
+    Calls.window_attribute(window, 14, mut cloaked, 4) != 0 || cloaked == 0 // DWMWA_CLOAKED
+}
+
+priv fn process_behind(window: u64) -> u32 needs { Calls } {
+    let id: u32 = 0
+    let _ = Calls.window_process(window, mut id)
+    id
+}
+
+priv const STORE_WINDOW: str = "Windows.UI.Core.CoreWindow"
+
+priv fn frame_of(window: u64) -> Option<Frame> needs { Calls } {
+    let class = Vec.filled<u16>(64, 0)
+    let _ = Calls.window_class(window, mut class, 64)
+    if narrow(class) != "ApplicationFrameWindow" { return .None }
+    let inside = Calls.window_inside(window, 0, wide(STORE_WINDOW), 0)
+    .Some(Frame { title: title_of(window), inside: if inside == 0 { .None } else { .Some(process_behind(inside)) } })
+}
+
+priv fn loose_windows() -> Vec<Loose> needs { Calls } {
+    let list: Vec<Loose> = []
+    let own = Calls.own_process()
+    let window: u64 = 0
+    for _ in 0..1000 {
+        window = Calls.window_inside(0, window, wide(STORE_WINDOW), 0)
+        if window == 0 { break }
+        let process = process_behind(window)
+        if process != own { list.push(Loose { process, title: title_of(window) }) }
+    }
+    list
+}
+
+/// Never for a window of this program: see [[is_app_window]].
+priv fn title_of(window: u64) -> str needs { Calls } {
+    let title = Vec.filled<u16>(512, 0)
+    let _ = Calls.window_title(window, mut title, 512)
+    narrow(title)
+}
