@@ -13,3 +13,5 @@ Working title. Nothing to run yet.
 | `ui` | design system, shell and editor |
 | `win` | what Windows offers, as Blood services |
 | `programs` | the programs that are built |
+
+Measured numbers: [docs/benchmarks.md](docs/benchmarks.md).
