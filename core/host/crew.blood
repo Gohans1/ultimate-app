@@ -31,6 +31,10 @@ pub shareable service Crew {
     /// Finds out what the question of this call is about, as a call of the same kind, and ends `line` with it:
     /// an `Option<str>`.
     fn find_subject(name: str, input: str, by: action.Caller, move line: action.Line)
+    /// Runs `action.off` of a mini app, and ends `line` with what it answers. Not twice at the same time.
+    fn end_app(app: str, move line: action.Line)
+    /// The same for `action.restore`.
+    fn restore_app(app: str, left: str, move line: action.Line)
     /// Ends the running calls of one action by one kind of caller, and does not wait for that.
     fn end_calls(name: str, by: action.Caller)
     /// See [[action.Host.start]] and [[action.Host.stop]].
@@ -66,6 +70,8 @@ pub linear enum Job {
     Call { number: u64, name: str, input: str, line: action.Line },
     Subject { number: u64, name: str, input: str, line: action.Line },
     Work { number: u64, name: str, stop: std.tasks.CancelSource },
+    Off { number: u64, app: str, line: action.Line },
+    Restore { number: u64, app: str, left: str, line: action.Line },
 }
 
 /// Far more than one person's clients need. It stops a client gone wild from taking every thread: Blood's
@@ -73,6 +79,9 @@ pub linear enum Job {
 priv const MAX_CALLS: u64 = 128
 /// So many of them are for the window alone. The person can always look, stop things and quit.
 priv const FOR_WINDOW: u64 = 16
+/// So many subjects of one mini app may go on after nobody waits for them any more. Each holds a thread, and an
+/// agent that asks again and again would take them all.
+priv const MAX_LATE: u64 = 4
 /// How long a mini app has to end what it does, in steps of `STEP_MS`.
 priv const STEPS: u32 = 250
 priv const STEP_MS: i64 = 20
@@ -84,6 +93,8 @@ priv linear struct Running {
     /// Who called. None: background work.
     priv by: Option<action.Caller>,
     priv stop: std.tasks.CancelSource,
+    /// It only finds out what a question is about.
+    priv is_subject: bool = false,
     /// Work that was asked to start again after it was told to stop.
     priv again: bool = false,
 }
@@ -118,14 +129,26 @@ pub layer Crew.Live(apps: Vec<action.App>): Crew needs { std.sys.Clock, std.task
         if rota.with({ mut r => off_error(r, action.app_of(name)) }) is .Some(why) { fail why }
     }
     fn call(name: str, input: str, by: action.Caller, move line: action.Line) {
-        match rota.with({ mut r => admit_call(mut r, wanted, name, by, line) }) {
+        match rota.with({ mut r => admit_call(mut r, wanted, name, by, line, false) }) {
             .Ok(number) => push(jobs, .Call { number, name: name.clone(), input: input.clone(), line })
             .Err(why) => refuse(move line, why)
         }
     }
     fn find_subject(name: str, input: str, by: action.Caller, move line: action.Line) {
-        match rota.with({ mut r => admit_call(mut r, wanted, name, by, line) }) {
+        match rota.with({ mut r => admit_call(mut r, wanted, name, by, line, true) }) {
             .Ok(number) => push(jobs, .Subject { number, name: name.clone(), input: input.clone(), line })
+            .Err(why) => refuse(move line, why)
+        }
+    }
+    fn end_app(app: str, move line: action.Line) {
+        match rota.with({ mut r => admit_switch(mut r, wanted, app, line) }) {
+            .Ok(number) => push(jobs, .Off { number, app: app.clone(), line })
+            .Err(why) => refuse(move line, why)
+        }
+    }
+    fn restore_app(app: str, left: str, move line: action.Line) {
+        match rota.with({ mut r => admit_switch(mut r, wanted, app, line) }) {
+            .Ok(number) => push(jobs, .Restore { number, app: app.clone(), left: left.clone(), line })
             .Err(why) => refuse(move line, why)
         }
     }
@@ -197,7 +220,7 @@ priv fn push(jobs: std.sync.Channel<Job>, move job: Job) {
 
 priv fn job_drop(move job: Job) {
     match move job {
-        .Call { line, .. } | .Subject { line, .. } => refuse(move line, closing())
+        .Call { line, .. } | .Subject { line, .. } | .Off { line, .. } | .Restore { line, .. } => refuse(move line, closing())
         .Work { stop, .. } => std.tasks.CancelSource.close(move stop)
     }
 }
@@ -217,18 +240,35 @@ priv fn off_error(r: Rota, app: str) -> Option<action.Error> {
     }
 }
 
-priv fn admit_call(mut r: Rota, wanted: std.sync.Channel<bool>, name: str, by: action.Caller, line: action.Line) -> Result<u64, action.Error> {
+priv fn admit_call(mut r: Rota, wanted: std.sync.Channel<bool>, name: str, by: action.Caller, line: action.Line, is_subject: bool) -> Result<u64, action.Error> {
     if r.is_closed { return .Err(closing()) }
     if off_error(r, action.app_of(name)) is .Some(why) { return .Err(why) }
-    let calls: u64 = 0
-    for i in 0..r.running.len() { if r.running[i].by is .Some(_) { calls += 1 } }
+    let (calls, late): (u64, u64) = (0, 0)
+    for i in 0..r.running.len() {
+        if r.running[i].by is .Some(_) { calls += 1 }
+        if r.running[i].is_subject && r.running[i].stop.is_cancelled() && action.app_of(r.running[i].name) == action.app_of(name) { late += 1 }
+    }
+    if is_subject && late >= MAX_LATE { return .Err(no_subject(name)) }
     let most = if by is .Window { MAX_CALLS } else { MAX_CALLS - FOR_WINDOW }
     if calls >= most {
         return .Err(action.Error { reason: .Unavailable, message: "$most calls run already", next: "stop some, or try again later", code: "app.busy" })
     }
     book_task(mut r, wanted)
     r.last += 1
-    r.running.push(Running { number: r.last, name: name.clone(), by: .Some(by), stop: line.stopper() })
+    r.running.push(Running { number: r.last, name: name.clone(), by: .Some(by), stop: line.stopper(), is_subject })
+    .Ok(r.last)
+}
+
+/// The name it runs under is none that an operation can have.
+priv fn admit_switch(mut r: Rota, wanted: std.sync.Channel<bool>, app: str, line: action.Line) -> Result<u64, action.Error> {
+    if r.is_closed { return .Err(closing()) }
+    let name = "$app.@switch"
+    if place(r, name) is .Some(_) {
+        return .Err(action.Error { reason: .Unavailable, message: "`$app` is still busy with the last time it was switched off or on", next: "try again in a moment", code: "app.busy" })
+    }
+    book_task(mut r, wanted)
+    r.last += 1
+    r.running.push(Running { number: r.last, name, by: .None, stop: line.stopper() })
     .Ok(r.last)
 }
 
@@ -283,11 +323,11 @@ priv fn end_job(mut r: Rota, jobs: std.sync.Channel<Job>, wanted: std.sync.Chann
 
 /// Runs everything the crew is given, and first the background work of every mini app that is on. Returns
 /// after [[Crew.close]], once all have ended.
-pub fn run_crew() needs { Crew, Apps, Switches, action.Orders, std.tasks.Tasks } {
+pub fn run_crew() needs { Crew, Apps, MiniApps, Switches, action.Orders, std.tasks.Tasks } {
     let _ = all { hire(), follow_orders(), Switches.start_all() }
 }
 
-priv fn hire() needs { Crew, Apps, action.Orders, std.tasks.Tasks } {
+priv fn hire() needs { Crew, Apps, MiniApps, action.Orders, std.tasks.Tasks } {
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         defer std.Vec.drain_with(move tasks) { move t => t.join_ok() }
@@ -297,7 +337,7 @@ priv fn hire() needs { Crew, Apps, action.Orders, std.tasks.Tasks } {
     action.Orders.end()
 }
 
-priv fn work_through() needs { Crew, Apps } {
+priv fn work_through() needs { Crew, Apps, MiniApps } {
     loop {
         match move Crew.next() {
             .Some(.Call { number, name, input, line }) => {
@@ -307,6 +347,16 @@ priv fn work_through() needs { Crew, Apps } {
             }
             .Some(.Subject { number, name, input, line }) => {
                 line.finish(find_subject(name, input))
+                line.close()
+                Crew.done(number)
+            }
+            .Some(.Off { number, app, line }) => {
+                line.finish(try MiniApps.off(app))
+                line.close()
+                Crew.done(number)
+            }
+            .Some(.Restore { number, app, left, line }) => {
+                line.finish(match try MiniApps.restore(app, left) { .Ok(_) => .Ok("{}"), .Err(e) => .Err(e) })
                 line.close()
                 Crew.done(number)
             }
