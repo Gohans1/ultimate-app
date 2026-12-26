@@ -83,7 +83,8 @@ int WINAPI wWinMain(HINSTANCE self, HINSTANCE before, PWSTR line, int show) {
   UINT dpi = GetDpiForSystem();
   RECT r = {0, 0, MulDiv(900, dpi, 96), MulDiv(600, dpi, 96)};
   AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
-  HWND w = CreateWindowW(L"small", L"Small window", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, 0, 0, self, 0);
+  // WS_EX_COMPOSITED: the rows appear at once and not one after the other, as in the other versions
+  HWND w = CreateWindowExW(WS_EX_COMPOSITED, L"small", L"Small window", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, 0, 0, self, 0);
   ShowWindow(w, show);
   for (MSG m; GetMessageW(&m, 0, 0, 0) > 0;) {
     if (IsDialogMessageW(w, &m)) continue;
