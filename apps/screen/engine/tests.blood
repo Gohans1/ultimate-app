@@ -19,15 +19,42 @@ priv fn change(fields: str) -> screen.Settings needs { screen.Actions } fails { 
 
 /// Runs the background work as the program does while `body` runs, and then ends it.
 // Inline, so that the body may assert.
-@inline priv fn while_dimming(body: || -> ()) needs { screen.Actions, std.tasks.Tasks } {
+@inline priv fn while_dimming(body: || -> ()) needs { screen.Actions, action.Orders, std.tasks.Tasks } {
     let source = std.tasks.CancelSource.new()
     scope {
         let work = fork { screen.Actions.dim(action.Stop.of(source)) }
+        let following = fork { follow_when_asked(action.Stop.of(source)) }
         body()
         source.cancel()
         std.tasks.Task.join(move work)
+        std.tasks.Task.join(move following)
     }
     std.tasks.CancelSource.close(move source)
+}
+
+/// Begins to follow as the program does, on the word of the engine. It takes all orders.
+priv fn follow_when_asked(stop: action.Stop) needs { screen.Actions, action.Orders, std.tasks.Tasks } {
+    while !stop.is_stopped() {
+        if action.Orders.next(std.time.millis(20)) is .Some(.Start { work }) && work == screen.Actions.Api.follow() { screen.Actions.follow(stop) }
+    }
+}
+
+/// Waits until the file and the guard know that the monitor stays at `level`.
+priv fn await_told(level: u32) needs { Guard.TestControl, std.sys.Clock, std.test.Asserts } {
+    for _ in 0..500 {
+        for o in Guard.TestControl.held() { if o is .Backlight { set_to: .Some(value), .. } && value == level { return } }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    std.test.assert_eq("told", Guard.TestControl.held(), [dark_at(level)])
+}
+
+/// Waits until the file and the guard know of so many things.
+priv fn await_owed(count: u64) needs { store.Store, Guard.TestControl, std.sys.Clock, std.test.Asserts } {
+    for _ in 0..500 {
+        if HELD.or_default().originals.len() == count && Guard.TestControl.held().len() == count { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    std.test.assert_eq("owed", (HELD.or_default().originals.len(), Guard.TestControl.held().len()), (count, count))
 }
 
 /// Waits until the last change of the screen was `call`.
@@ -44,7 +71,7 @@ priv fn plug() needs { win.screen.Display.TestControl } {
     win.screen.Display.TestControl.plug(win.screen.PhysicalMonitor { handle: 7, path: PANEL }, RANGE, true)
 }
 
-priv fn news(is_on: bool, joined: u64) needs { action.Host } { league.MATCH.publish(league.Match { is_on, joined }) }
+priv fn news(is_on: bool, joined: u64) needs { action.Host } { league.MATCH.publish(league.Match { is_on: .Some(is_on), joined }) }
 
 @timeout(ms: 20000) test "off and nothing owed: no monitor is listed, no guard is held, and the work ends at once" {
     provide { Fakes } {
@@ -62,7 +89,7 @@ priv fn news(is_on: bool, joined: u64) needs { action.Host } { league.MATCH.publ
         while_dimming() {
             await_call("backlight 7 = 60")
             std.test.assert_eq("steps", win.screen.Display.TestControl.calls(), ["backlight 7 = 90", "backlight 7 = 70", "backlight 7 = 60"])
-            std.sys.Clock.sleep(std.time.millis(50))
+            await_told(60)
             std.test.assert_eq("told", (HELD.or_default().originals, Guard.TestControl.held()), ([dark_at(60)], [dark_at(60)]))
             assert (try change("{\"browsing\":55}")).is_ok()
             await_call("backlight 7 = 55")
@@ -86,9 +113,12 @@ priv fn news(is_on: bool, joined: u64) needs { action.Host } { league.MATCH.publ
             assert SETTINGS.or_default().mode == .Gaming
             assert (try change("{\"mode\":\"browsing\"}")).is_ok()
             await_call("backlight 7 = 60")
+            // The same match says nothing new.
+            news(true, 0)
+            assert (try change("{\"mode\":\"gaming\"}")).is_ok()
+            await_call("backlight 7 = 85")
             news(false, 0)
-            std.sys.Clock.sleep(std.time.millis(50))
-            assert SETTINGS.or_default().mode == .Browsing
+            await_call("backlight 7 = 60")
             news(true, 1)
             await_call("backlight 7 = 85")
             assert win.screen.Display.TestControl.calls().contains("backlight 7 = 100")
@@ -100,10 +130,10 @@ priv fn news(is_on: bool, joined: u64) needs { action.Host } { league.MATCH.publ
     provide { Fakes } {
         plug()
         news(false, 0)
-        let _ = change("{\"is_on\":true,\"follows_matches\":true,\"browsing\":60,\"gaming\":85}")?
+        let _ = change("{\"is_on\":true,\"follows_matches\":true,\"mode\":\"gaming\",\"browsing\":60,\"gaming\":85}")?
         while_dimming() {
+            // The change of the mode shows that the first news has been heard.
             await_call("backlight 7 = 60")
-            std.sys.Clock.sleep(std.time.millis(50))
             news(false, 1)
             for _ in 0..500 {
                 if win.screen.Display.TestControl.calls().contains("backlight 7 = 85") { break }
@@ -166,7 +196,7 @@ test "what a crashed run left is given back at the next start" {
     provide { Fakes } {
         plug()
         assert save_held([light(33)])
-        while_dimming() { std.sys.Clock.sleep(std.time.millis(50)) }
+        until_it_ends() { () }
         assert win.screen.Display.TestControl.calls().contains("backlight 7 = 33") && HELD.or_default().originals.is_empty()
     }
 }
@@ -211,8 +241,8 @@ test "the guard gives back the last thing it was told, which is nothing when the
             assert now is .Some(range) && range.current == 80
             assert HELD.or_default().originals.is_empty() && Guard.TestControl.held().is_empty()
         }
-        let level: u32 = SETTINGS.or_default().level()
-        while_dimming() { await_call("backlight 7 = $level") }
+        // A match is on.
+        while_dimming() { await_call("backlight 7 = 85") }
     }
 }
 
