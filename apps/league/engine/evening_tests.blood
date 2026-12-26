@@ -27,7 +27,6 @@ priv layer Paced: Switch, Pace needs { Switch, std.sys.Clock } {
     fn interrupt() { Switch.interrupt() }
     fn ended(run: Run) { Switch.ended(run) }
     fn give_up(run: Run) -> bool { Switch.give_up(run) }
-    fn next_run() -> Run fails { std.sync.ChannelClosed } { Switch.next_run()? }
     fn may_send(run: Run) -> bool { Switch.may_send(run) }
     fn sent() { Switch.sent() }
     fn settle() { Switch.settle() }
@@ -42,6 +41,7 @@ priv bundle EveningAround = { Switch.Live, std.sys.MemFs, std.sys.Clock.Test, st
 priv const STATE_CALL: u64 = 1
 priv const CHAMPIONS_CALL: u64 = 2
 priv const NOTICES_CALL: u64 = 3
+priv const MATCH_CALL: u64 = 4
 
 priv fn newest(mark: str) -> Option<str> needs { Notes } {
     let found: Option<str> = .None
@@ -75,6 +75,8 @@ priv fn look(items: std.sync.Channel<action.Message>) needs { Notes, StandIn, le
             Notes.add("state $item")
         } else if call == CHAMPIONS_CALL {
             Notes.add("champions $item")
+        } else if call == MATCH_CALL {
+            Notes.add("match $item")
         } else if (try std.json.decode<action.Notice>(item)) is .Ok(notice) {
             Notes.add("${if notice.reaches { "phone" } else { "notice" }} ${notice.text.en}")
         }
@@ -102,9 +104,9 @@ priv fn story() -> Vec<str> needs { Notes } {
 priv fn beat(time: std.time.Duration, items: std.sync.Channel<action.Message>, script: (u64) -> bool) -> bool needs {
     Switch, Pace, Notes, StandIn, league.Actions, action.Host, action.Orders, Outside, std.sys.Clock.TestControl, std.tasks.Tasks
 } {
-    if time.ns > ROUND.ns {
-        while count_notes("over") == 0 { pause() }
-        return false
+    if time.ns < ROUND.ns {
+        pause()
+        return count_notes("over") == 0
     }
     wait_for_accepting()
     look(items)
@@ -113,16 +115,31 @@ priv fn beat(time: std.time.Duration, items: std.sync.Channel<action.Message>, s
         Notes.add("over")
         return false
     }
-    std.sys.Clock.Test.advance(std.time.seconds(1))
+    std.sys.Clock.Test.advance(time)
     wait_for_accepting()
     true
 }
 
+/// The host's part: accepts each time the engine asks for that work, until the evening is over.
+priv fn accept_when_asked() needs { Accepting, Feed, Notes, action.Orders } {
+    while count_notes("over") == 0 || !(Switch.position() is .Off) {
+        if action.Orders.next(std.time.millis(1)) is .Some(.Start { work }) {
+            if work == league.Actions.Api.accept() { accept_run { count_notes("over") > 0 } }
+        }
+    }
+}
+
+priv fn follow_one(topic: str, call: u64, items: std.sync.Channel<action.Message>) -> u64 needs { action.Host } {
+    let line = action.Line.new(call, items.sink(), std.tasks.CancelSource.new())
+    defer action.Line.close(move line)
+    let follower = action.Host.follow(topic, line)
+    action.Host.begin(follower)
+    follower
+}
+
 priv fn follow_all(items: std.sync.Channel<action.Message>) needs { action.Host } {
     for (topic, call) in [(league.STATE.name, STATE_CALL), (league.CHAMPIONS.name, CHAMPIONS_CALL), (action.NOTICES.name, NOTICES_CALL)] {
-        let line = action.Line.new(call, items.sink(), std.tasks.CancelSource.new())
-        defer action.Line.close(move line)
-        action.Host.begin(action.Host.follow(topic, line))
+        let _ = follow_one(topic, call, items)
     }
 }
 
@@ -159,8 +176,12 @@ priv fn long_evening(second: u64) -> bool needs { StandIn, league.Actions } {
         StandIn.play(Game { is_closed: true })
         follow_all(items)
         let _ = league.Actions.set(patch(r#"{"auto_ban":true,"auto_pick":true,"ban":53,"main":1,"backup1":2,"backup2":3}"#))?
-        run_engine { time => beat(time, items) { second => long_evening(second) } }
-        Outside.closed()
+        scope {
+            let accepting = fork { accept_when_asked() }
+            run_engine { time => beat(time, items) { second => long_evening(second) } }
+            accepting.join()
+        }
+        Outside.forget()
         look(items)
 
         let called = "says ${Alarm.NothingLeft.words().en} | NeedsPlayer"
@@ -231,6 +252,7 @@ priv fn closed_for_a_while(second: u64) -> bool needs { StandIn, Notes, league.A
     defer std.sync.Channel.release(move items)
     provide { EveningAround } { provide { Evening, win.process.Processes.Fixed([PROGRAM]) } {
         make_lockfile()?
+        follow_all(items)
         run_engine { time => beat(time, items) { second => closed_for_a_while(second) } }
         note_list()
         std.test.assert_eq("open, closed, open again", [note.clone() for note in Notes.all() if note.starts_with("list ")], ["list Known 5", "list Failed 5", "list Known 5"])
@@ -241,10 +263,10 @@ test "STOP says that it has stopped only when nothing is on its way to League an
     provide { EveningAround } { provide { Evening, win.process.Processes.Fixed([PROGRAM]) } {
         let _ = league.Actions.start()?
         std.test.assert_eq("the answer to START", league.Actions.now().stage, .LeagueClosed)
-        let run = Switch.next_run()?
+        let run = Switch.run() ?? fail std.NotFound {}
         assert Switch.may_send(run)
         scope {
-            let work = fork { accept_run(run) }
+            let work = fork { accept_run { false } }
             let _ = league.Actions.stop()
             for _ in 0..50 { pause() }
             std.test.assert_eq("a change is on its way", league.Actions.now().stage, .Stopping)
@@ -308,7 +330,9 @@ test "an alarm stays until its reason is gone, whatever League answers and which
                     },
                     "away for good" => {
                         play { mut g => g.is_closed = true }
-                        for _ in 0..62 { second(mut w, mut s, run, watcher_first) }
+                        for _ in 0..60 { second(mut w, mut s, run, watcher_first) }
+                        std.test.assert_eq("$name: 59 seconds", said(), alarm)
+                        for _ in 0..2 { second(mut w, mut s, run, watcher_first) }
                         std.test.assert_eq(name, said(), "League of Legends is not running")
                     },
                     "picked" => {
@@ -319,6 +343,20 @@ test "an alarm stays until its reason is gone, whatever League answers and which
                         play { mut g => put(mut g, 22, 3) }
                         for _ in 0..2 { second(mut w, mut s, run, watcher_first) }
                         std.test.assert_eq(name, said(), "Champion select")
+                        while action.Orders.next_ring() is .Some(_) {}
+                        // The client empties the field for a moment, then somebody else takes the champion.
+                        play { mut g => put(mut g, 22, 0) }
+                        for _ in 0..2 { second(mut w, mut s, run, watcher_first) }
+                        std.test.assert_eq("$name: empty for a moment", said(), "Champion select")
+                        play { mut g => put(mut g, 22, 3) }
+                        second(mut w, mut s, run, watcher_first)
+                        play { mut g => put(mut g, 24, 3) }
+                        for _ in 0..4 { second(mut w, mut s, run, watcher_first) }
+                        std.test.assert_eq("$name: taken after all", said(), alarm)
+                        std.test.assert_eq("$name: rings again", action.Orders.next_ring() is .Some(_), true)
+                        play { mut g => put(mut g, 22, 2) }
+                        second(mut w, mut s, run, watcher_first)
+                        std.test.assert_eq("$name: picked again", said(), "Champion select")
                     },
                     "left" => {
                         StandIn.play(Game { phase: "InProgress" })
@@ -340,18 +378,21 @@ test "an alarm stays until its reason is gone, whatever League answers and which
 }
 
 test "an alarm about the ban goes when the player has banned, or has picked" {
-    let board = Board { is_blank: false, has_player: true, real_picks: 1, actions: [], our_bans: .None, their_bans: .None }
+    let board = Board { is_blank: false, has_player: true, real_picks: 2, actions: [], our_bans: .None, their_bans: .None }
     let ban = Action { id: .Some(12), kind: .Some(.Ban), is_mine: true, champion: league.ChampionId.none(), written: "0", is_locked: .Some(false), is_active: true }
     let pick = Action { id: .Some(22), kind: .Some(.Pick), ..ban.clone() }
-    for (banned, picked, is_locked, after_ban, after_pick) in [
-        (0u64, 0u64, false, false, false), (5, 0, false, true, false), (0, 5, false, false, true), (0, 5, true, true, true),
+    for (intent, banned, picked, is_locked, after_ban, after_pick) in [
+        (0u64, 0u64, 0u64, false, false, false), (0, 5, 0, false, true, false), (0, 0, 5, false, false, true), (0, 0, 5, true, true, true),
+        // What the player showed before the bans is no pick.
+        (5, 0, 0, false, false, false), (5, 0, 0, true, false, false),
     ] {
         board.actions = [
+            Action { id: .Some(2), champion: league.ChampionId.new(intent), is_locked: .Some(is_locked), ..pick.clone() },
             Action { champion: league.ChampionId.new(banned), ..ban.clone() },
             Action { champion: league.ChampionId.new(picked), is_locked: .Some(is_locked), ..pick.clone() },
         ]
-        let name = "ban $banned, pick $picked, locked $is_locked"
-        std.test.assert_eq(name, [board.answers(alarm) for alarm in [Alarm.BanUnverified, .BanGone]], [after_ban, after_ban])
+        let name = "intent $intent, ban $banned, pick $picked, locked $is_locked"
+        std.test.assert_eq(name, board.answers(.BanGone), after_ban)
         std.test.assert_eq(name, [board.answers(alarm) for alarm in [Alarm.BansHidden, .NothingLeft, .PickRefused, .PickCleared]], [after_pick, after_pick, after_pick, after_pick])
     }
 }
@@ -373,4 +414,66 @@ test "outside a queue the status says what is true" {
             std.test.assert_eq(phase, (said(), league.Actions.now().stage), (text.clone(), stage))
         } }
     }
+}
+
+/// The automation runs in a champion select. League was closed at START, so nobody knew what the player owns.
+priv fn begin(setup: str) -> Run needs { league.Actions, Switch, StandIn, std.sys.Fs, std.sys.Clock.TestControl } fails {
+    action.Error, std.sys.IoError, std.NotFound
+} {
+    let _ = league.Actions.set(patch(setup))?
+    let _ = league.Actions.start()?
+    make_lockfile()?
+    std.sys.Clock.Test.advance(std.time.seconds(5))
+    StandIn.play(bans_open([0, 2, 4]))
+    Switch.run() ?? fail std.NotFound {}
+}
+
+test "the call to ban ends when nobody can ban any more" {
+    for watcher_first in [true, false] {
+        provide { EveningAround } { provide { Evening, win.process.Processes.Fixed([PROGRAM]) } {
+            let run = begin(r#"{"auto_ban":true,"auto_pick":true,"ban":999,"main":1}"#)?
+            let w = Watch {}
+            let s = Search {}
+            for _ in 0..3 { second(mut w, mut s, run, watcher_first) }
+            std.test.assert_eq("bans open", said(), "${Alarm.BanGone.words().en} (alarm)")
+            play { mut g => open_picks(mut g); put(mut g, 12, 0) }
+            for _ in 0..2 { second(mut w, mut s, run, watcher_first) }
+            std.test.assert_eq("picks open", (said(), writes(0)), ("Champion select", [PICK]))
+        } }
+    }
+}
+
+test "a new champion select begins without the call of the one before" {
+    for watcher_first in [true, false] {
+        provide { EveningAround } { provide { Evening, win.process.Processes.Fixed([PROGRAM]) } {
+            let run = begin(r#"{"auto_ban":true,"auto_pick":true,"ban":53,"main":1}"#)?
+            let w = Watch {}
+            let s = Search {}
+            for _ in 0..2 { second(mut w, mut s, run, watcher_first) }
+            play { mut g => open_picks(mut g); g.their_bans = [1] }
+            for _ in 0..2 { second(mut w, mut s, run, watcher_first) }
+            play { mut g => g.is_closed = true }
+            for _ in 0..30 { second(mut w, mut s, run, watcher_first) }
+            std.test.assert_eq("League is away", said(), "${Alarm.NothingLeft.words().en} (alarm)")
+            StandIn.play(bans_open([0, 2, 4]))
+            for _ in 0..8 { second(mut w, mut s, run, watcher_first) }
+            std.test.assert_eq("the next one", said(), "Champion select")
+        } }
+    }
+}
+
+test "a round of accepting that began before the alarm does not end it, and agents see the alarm at once" {
+    provide { EveningAround } { provide { Evening, win.process.Processes.Fixed([PROGRAM]) } {
+        let run = begin(r#"{"auto_ban":true,"ban":999}"#)?
+        let w = Watch {}
+        let s = Search {}
+        let alarm = "${Alarm.BanGone.words().en} (alarm)"
+        watch_round(mut w)
+        std.test.assert_eq("before the run has said anything", (said(), league.Actions.now().stage), (alarm.clone(), league.Stage.NeedsPlayer))
+        // It had read "Matchmaking", and League was slow with the rest.
+        search_match(mut s, run, "Matchmaking", .None)
+        std.test.assert_eq("the late round", said(), alarm)
+        for _ in 0..3 { second(mut w, mut s, run, true) }
+        std.test.assert_eq("afterwards", said(), alarm)
+    } }
 }

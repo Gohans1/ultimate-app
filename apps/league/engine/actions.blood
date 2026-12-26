@@ -6,8 +6,20 @@ pub bundle Live = { Actions, Outside.Live, Switch.Live, Feed.Live, Connection.Li
 
 pub layer Actions: league.Actions needs { Engine, store.Store, action.Host, std.tasks.Tasks } {
     fn now() -> league.State { Outside.state() }
-    fn watch(out: action.Stream<league.State>) { out.follow(league.STATE) { Outside.state() } }
-    fn champions(out: action.Stream<league.Champions>) { out.follow(league.CHAMPIONS) { Outside.champions() } }
+    fn watch(out: action.Stream<league.State>) {
+        out.follow(league.STATE) {
+            // Lost settings are reported when the page opens.
+            let _ = (try Outside.settings()).is_ok()
+            wake()
+            Outside.state()
+        }
+    }
+    fn champions(out: action.Stream<league.Champions>) {
+        out.follow(league.CHAMPIONS) {
+            wake()
+            Outside.champions()
+        }
+    }
     fn settings(out: action.Stream<league.Settings>) fails { action.Error } { SETTINGS.watch(out)? }
     fn check() -> Vec<league.Problem> fails { action.Error } { problems()? }
 
@@ -28,6 +40,7 @@ pub layer Actions: league.Actions needs { Engine, store.Store, action.Host, std.
         Outside.state()
     }
     fn show() fails { action.Error } {
+        defer let_go()
         if show_client() { return }
         fail action.Error {
             reason: .Conflict,
@@ -36,15 +49,20 @@ pub layer Actions: league.Actions needs { Engine, store.Store, action.Host, std.
             code: "league.closed",
         }
     }
-    fn refresh() { refresh_roster() }
+    fn refresh() {
+        defer let_go()
+        refresh_roster()
+    }
 
     fn follow(stop: action.Stop) {
         run_engine { time => stop.wait(time) }
-        Outside.closed()
+        if stop.is_stopped() { Outside.forget() }
     }
+    fn accept(stop: action.Stop) { accept_run { stop.is_stopped() } }
     fn off() -> league.Left {
         let left = league.Left { is_on: Switch.run() is .Some(_) }
         stop()
+        Outside.forget()
         left
     }
     fn restore(left: league.Left) fails { action.Error } { if left.is_on { start()? } }
@@ -57,10 +75,17 @@ priv fn problems() -> Vec<league.Problem> needs { Outside } fails { action.Error
     [league.Problem { issue: issue.clone(), text: issue.words(settings, champions) } for issue in issues]
 }
 
+/// Keeps no way into League for which there is no reason.
+priv fn let_go() needs { Switch, Connection, action.Host } { if !has_reason() { Connection.forget() } }
+
 /// Turns the automation on. Here a champion that the player does not own counts as an error. Later such a
 /// pick is only skipped, and such a ban raises an alarm.
-priv fn start() needs { Switch, Outside, std.Log } fails { action.Error } {
+priv fn start() needs { Switch, Client, Outside, action.Host } fails { action.Error } {
+    defer let_go()
     std.Log.info("Starting bot...")
+    let settings = Outside.settings()?
+    let needs_list = (settings.auto_ban || settings.auto_pick) && Outside.champions().roster is .Unknown
+    if needs_list && Connection.link() is .Some(_) { refresh_roster() }
     let problems = problems()?
     if !problems.is_empty() {
         fail action.Error {
@@ -76,6 +101,8 @@ priv fn start() needs { Switch, Outside, std.Log } fails { action.Error } {
         next: "wait a moment, then start again",
         code: "league.stopping",
     } }
+    wake()
+    action.Host.start(league.Actions.Api.accept())
 }
 
 /// Turns the automation off. Nothing new is sent to League from now on; the status says when all has ended.

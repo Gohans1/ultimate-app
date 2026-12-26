@@ -19,12 +19,15 @@ pub shareable service Outside {
     fn settings() -> league.Settings fails { action.Error };
     /// The one place where settings change.
     fn change_settings(patch: action.Patch<league.Settings>) -> league.Settings fails { action.Error };
-    /// What the run is doing. Any but `NoClient` and `ChampSelect` ends a standing alarm.
+    /// What the run is doing. A standing alarm goes on until [[calm]] or the end of the run.
     fn status(status: Status);
     /// Calls the player, unless `run` is over. It stands above every status, and each call rings anew.
     fn alarm(run: Run, alarm: Alarm);
+    /// The alarm that was raised last and has not ended, also while it is answered.
     fn standing() -> Option<Alarm>;
-    /// The reason for the alarm is gone.
+    /// Whether the player has done what the alarm asks for. It is silent only as long as that is so.
+    fn answered(is_answered: bool);
+    /// The reason for the alarm is gone for good.
     fn calm();
     fn event(event: Event);
     fn news(news: News);
@@ -37,8 +40,10 @@ pub shareable service Outside {
     /// The player has put `champion` into `field`.
     fn chosen(field: league.Field, champion: league.ChampionId);
     fn moment(moment: Moment);
-    /// The engine does not work any more.
-    fn closed();
+    /// Nobody follows League any more, so nothing is known of it.
+    fn rests();
+    /// The mini app ends: it says nothing any more.
+    fn forget();
     fn state() -> league.State;
     fn champions() -> league.Champions;
 }
@@ -48,12 +53,15 @@ priv const MEMORY: store.Kept<league.Memory> = store.Kept { name: "league.memory
 
 priv const STATUS: str = "league.automation"
 
+@derive(Copy)
+priv struct Call { alarm: Alarm, is_answered: bool = false }
+
 /// What nobody else keeps, gone when the program ends.
 priv struct Shown {
     /// As last read or changed. From then on the file is not read again: another program may hold it.
     settings: Option<league.Settings> = .None,
     status: Option<Status> = .None,
-    alarm: Option<Alarm> = .None,
+    call: Option<Call> = .None,
     is_connected: bool = false,
     activity: Vec<league.Activity> = [],
     roster: league.Roster = .Unknown,
@@ -88,23 +96,30 @@ pub layer Outside.Live: Outside needs { Switch, store.Store, action.Host, std.sy
     }
     fn status(status: Status) {
         shown.with { mut s =>
-            let alarm: Option<Alarm> = if status is .NoClient | .ChampSelect { s.alarm } else { .None }
-            s.say(.Some(status), alarm)
+            let call: Option<Call> = if status is .Stopping | .Stopped | .GaveUp { .None } else { s.call }
+            s.say(.Some(status), call)
         }
     }
     fn alarm(run: Run, alarm: Alarm) {
         shown.with { mut s =>
             if !Switch.is_on(run) { return }
             // The program rings when an alarm begins, not when its text changes.
-            if s.alarm is .Some(_) {
-                s.alarm = .None
+            if s.call is .Some(_) {
+                s.call = .None
                 action.Host.clear(STATUS)
             }
             let status = s.status
-            s.say(status, .Some(alarm))
+            s.say(status, .Some(Call { alarm }))
         }
     }
-    fn standing() -> Option<Alarm> { shown.with { mut s => s.alarm } }
+    fn standing() -> Option<Alarm> { shown.with { mut s => match s.call { .Some(call) => .Some(call.alarm), .None => .None } } }
+    fn answered(is_answered: bool) {
+        shown.with { mut s =>
+            let .Some(call) = s.call else { return }
+            let status = s.status
+            s.say(status, .Some(Call { alarm: call.alarm, is_answered }))
+        }
+    }
     fn calm() {
         shown.with { mut s =>
             let status = s.status
@@ -120,6 +135,7 @@ pub layer Outside.Live: Outside needs { Switch, store.Store, action.Host, std.sy
             }
             s.activity = activity
             league.STATE.publish(s.state())
+            if event is .BanUnconfirmed { publish_notice(event.words(), event.mood()) }
         }
     }
     fn news(news: News) {
@@ -165,18 +181,19 @@ pub layer Outside.Live: Outside needs { Switch, store.Store, action.Host, std.sy
             league.MATCH.publish(s.match_now)
         }
     }
-    fn closed() {
+    fn rests() {
         shown.with { mut s =>
-            let was_on = s.match_now.is_on
-            s.status = .None
-            s.alarm = .None
+            // A held file may be free again, and nobody looks. A damaged one stays damaged.
+            if s.status is .Some(.SettingsUnknown { is_damaged: false }) { s.say(.None, .None) }
             s.is_connected = false
-            s.match_now.is_on = false
-            if was_on { league.MATCH.publish(s.match_now) }
-            action.Host.clear(STATUS)
+            if s.match_now.is_on {
+                s.match_now.is_on = false
+                league.MATCH.publish(s.match_now)
+            }
             league.STATE.publish(s.state())
         }
     }
+    fn forget() { shown.with { mut s => s.say(.None, .None) } }
     fn state() -> league.State { shown.with { mut s => s.state() } }
     fn champions() -> league.Champions { shown.with { mut s => s.champions() } }
 }
@@ -198,12 +215,14 @@ priv fn Shown.know(mut s: Shown, settings: league.Settings) needs { Switch, acti
 }
 
 /// The one line for people.
-priv fn Shown.line(s: Shown) -> Option<Status> { if s.alarm is .Some(alarm) { .Some(.Alarm { alarm }) } else { s.status } }
+priv fn Shown.line(s: Shown) -> Option<Status> {
+    if s.call is .Some(call) && !call.is_answered { .Some(.Alarm { alarm: call.alarm }) } else { s.status }
+}
 
-priv fn Shown.say(mut s: Shown, status: Option<Status>, alarm: Option<Alarm>) needs { Switch, action.Host, std.sys.Clock } {
+priv fn Shown.say(mut s: Shown, status: Option<Status>, call: Option<Call>) needs { Switch, action.Host, std.sys.Clock } {
     let before = s.line()
     s.status = status
-    s.alarm = alarm
+    s.call = call
     let now = s.line()
     if is_same(before, now) { return }
     match now {
@@ -231,7 +250,9 @@ priv fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000
 priv fn Shown.state(s: Shown) -> league.State needs { Switch } {
     let running: league.Running = match Switch.position() { .Off => .Off, .On { .. } => .On, .Stopping { .. } => .Stopping }
     // START counts at once, also before the run has said anything.
-    let status: Status = if running is .On && s.status is .None | .Some(.Stopped) | .Some(.GaveUp) { .Starting } else { s.line() ?? .Stopped }
+    let is_new = running is .On && s.status is .None | .Some(.Stopped) | .Some(.GaveUp)
+    let line = s.line()
+    let status: Status = if is_new && !(line is .Some(.Alarm { .. })) { .Starting } else { line ?? .Stopped }
     league.State { running, stage: status.stage(s.is_connected), is_connected: s.is_connected, activity: s.activity.clone() }
 }
 
@@ -249,10 +270,10 @@ priv fn shown_status(status: Status) -> action.Status needs { std.sys.Clock } {
     let offers: Vec<action.Offer> = match status {
         .Stopping | .SettingsUnknown { is_damaged: false } => [],
         .SettingsUnknown { is_damaged: true } => [
-            league.Actions.Api.set(action.Patch { fields: "{}" }).offer(action.Words { en: "Use the defaults", vi: "Dùng mặc định" }),
+            league.Actions.Api.set(action.Patch { fields: "{}" }).offer(action.Words { en: "Use default settings", vi: "Dùng cài đặt mặc định" }),
         ],
-        .Stopped | .GaveUp => [league.Actions.Api.start().offer(action.Words { en: "Start", vi: "Bắt đầu" })],
-        _ => [league.Actions.Api.stop().offer(action.Words { en: "Stop", vi: "Dừng" })],
+        .Stopped | .GaveUp => [league.Actions.Api.start().offer(action.Words { en: "Start automation", vi: "Bật tự động" })],
+        _ => [league.Actions.Api.stop().offer(action.Words { en: "Stop automation", vi: "Dừng tự động" })],
     }
     action.Status {
         name: STATUS,
