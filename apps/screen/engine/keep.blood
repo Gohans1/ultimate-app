@@ -7,6 +7,8 @@ priv const IDLE_NS: u64 = 3_600_000_000_000
 /// So long after the start the screen is checked in any case, but only for the old brightness: the guard of a program
 /// that was killed a moment ago may give it back late. Anything else is the choice of a person.
 priv const FIRST_CHECKS_NS: u64 = 11_000_000_000
+/// Between two looks at a silent monitor. Longer, and the computer itself has slept: that time says nothing about the monitor.
+priv const GAP_NS: u64 = 60_000_000_000
 /// On the way down, so that the dark does not come as a blow.
 priv const STEPS: [u32; 2] = [90, 70]
 /// A single check can fall into the moment in which another program changes the ramp and puts it back.
@@ -31,6 +33,9 @@ priv fn keep_dark(stop: action.Stop, wanted: std.sync.Mutex<Wanted>, seen: std.s
     let (check_at, owed_at) = (start + CHECK_EVERY_NS, start + CHECK_EVERY_NS)
     // Since when the monitor in use has not answered. Seen only when a level is to be set.
     let silent_since: Option<u64> = .None
+    // Since when another one answers meanwhile. Screens that sleep together wake one after the other.
+    let replaceable_since: Option<u64> = .None
+    let looked_at = start
     let is_retried = false
     while stop.wait(std.time.seconds(0)) {
         let now = wanted.with { mut w => w }
@@ -49,15 +54,20 @@ priv fn keep_dark(stop: action.Stop, wanted: std.sync.Mutex<Wanted>, seen: std.s
                 dimmer.start_over(all[1..].to_vec())
                 shown = .None
                 silent_since = .None
+                replaceable_since = .None
             } else { for o in all { if number_of(o) == number { dimmer.forget(o) } } }
         }
-        let is_away = silent_since is .Some(since) && time >= since + PATIENCE_NS
-        if is_away && dimmer.has_other() {
+        if time > looked_at + GAP_NS {
+            silent_since = .None
+            replaceable_since = .None
+        }
+        looked_at = time
+        if replaceable_since is .Some(since) && time >= since + PATIENCE_NS && dimmer.has_other() {
             dimmer.start_over(dimmer.originals())
             shown = .None
             silent_since = .None
+            replaceable_since = .None
             owed_at = time + CHECK_EVERY_NS
-            is_away = false
         }
 
         if shown == .Some(level) && time >= check_at {
@@ -70,6 +80,7 @@ priv fn keep_dark(stop: action.Stop, wanted: std.sync.Mutex<Wanted>, seen: std.s
             // A monitor that sleeps refuses nothing.
             let is_silent = !is_taken && !dimmer.answers()
             silent_since = if is_silent { .Some(silent_since ?? time) } else { .None }
+            replaceable_since = if is_silent && dimmer.has_other() { .Some(replaceable_since ?? time) } else { .None }
             say(REFUSED, !is_taken && told == dimmer.originals() && !is_silent)
             shown = if is_taken { .Some(level) } else { .None }
             misses = 0
@@ -85,6 +96,7 @@ priv fn keep_dark(stop: action.Stop, wanted: std.sync.Mutex<Wanted>, seen: std.s
             owed_at = std.sys.Clock.now() + if is_double { CHECK_EVERY_NS } else { OWED_NS }
         }
         let all = dimmer.originals()
+        let is_away = silent_since is .Some(since) && time >= since + PATIENCE_NS
         let dark: Option<win.screen.Original> = if is_away && all.len() > 0 { .Some(all[0].clone()) } else if is_retried && all.len() > 1 { .Some(all[1].clone()) } else { .None }
         if all.len() < 2 || dark is .Some(_) { say_dark(dark) }
         // What cannot be saved now is not dark without a record: `darken` sees to that.
@@ -147,13 +159,11 @@ priv fn follow_match(wanted: std.sync.Mutex<Wanted>, news: league.Match, mut fol
 }
 
 /// The screen first: were the program to die in between, the guard would only do it again. What the screen
-/// did not take stays with the file and the guard.
+/// did not take stays in the file, and the guard tries it once more.
 priv fn give_back(move dimmer: win.screen.Dimmer) needs { Around } {
     let left = dimmer.close()
     let _ = save_held(left)
-    if left.is_empty() {
-        Guard.dismiss()
-        say_dark(.None)
-    } else { Guard.hold(left) }
+    Guard.leave(left)
+    if left.is_empty() { say_dark(.None) }
     action.Host.clear(REFUSED.name)
 }
