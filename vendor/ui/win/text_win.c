@@ -1412,7 +1412,9 @@ static uint32_t text_shape_impl(
         bool banded = clip_indexed && (tr->align & UI_RUN_BANDED) != 0u;
         ClipRect ref_clip = { { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f } };
         bool has_ref = false;
-        float cx = tr->rect[0] + shift_x, cy = tr->rect[1] + shift_y, cw = tr->rect[2], ch = tr->rect[3];
+        // Marks of capitals like U+1EA4 stand above a tight line, as in a browser. Only the clip from outside cuts them.
+        float room = (float)tr->size_milli / 32.0f * ui_run_scale_y(tr, ui_run_scale(tr));
+        float cx = tr->rect[0] + shift_x, cy = tr->rect[1] + shift_y - room, cw = tr->rect[2], ch = tr->rect[3] + 2.0f * room;
         if (clip_indexed) {
             uint32_t ref_ix = 0u;
             memcpy(&ref_ix, &tr->clip, sizeof(ref_ix));

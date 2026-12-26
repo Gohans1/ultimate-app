@@ -1,0 +1,143 @@
+/// Lines of text as Windows draws them, at 100 and 150 %.
+namespace ui_tests
+
+priv const WIDTH: f32 = 400.0
+priv const HEIGHT: f32 = 900.0
+
+@derive(Copy)
+priv enum Msg { Nothing, Changed }
+
+/// What one picture shows: `text` at `x`, or in a text field. `small` stands in front of it on the same baseline.
+priv struct Page {
+    text: str
+    font: ui.Font
+    width: ui.Sizing = .Hug
+    x: f32 = 20.0
+    is_clipped: bool = false
+    small: str = ""
+    field: ui.TextField = ui.TextField {}
+    is_field: bool = false
+}
+
+priv struct Shot {
+    pixels: Vec<u8>
+    columns: u64
+    rows: u64
+    scale: f32
+    text: ui.Rect
+}
+
+priv fn draw(p: Page, mut v: ui.View<Msg>) {
+    let page = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 1.0)), pad: ui.Insets { left: p.x, top: 40.0, right: 0.0, bottom: 0.0, specified: true } })
+    let white = ui.Color.from_rgb(0xffffff, 1.0)
+    let text = v.style(ui.Style { color: .Some(white), font: p.font })
+    let small = v.style(ui.Style { color: .Some(white), font: line(14.0, 20.0) })
+    let clip = v.style(ui.Style { clip_children: p.is_clipped })
+    v.col("page", ui.Box { style: page, h: .Fill }) { mut v =>
+        if p.is_field {
+            v.text_field("text", "Name", p.field, ui.FieldSpec { font: .Some(p.font), w: .Fixed(200.0), h: .Fixed(26.0) }, |move _c| .Changed)
+        } else {
+            v.row("clip", ui.Box { style: clip, align: .Baseline }) { mut v =>
+                if p.small != "" { v.text_box("small", p.small, .Fixed(100.0), .Hug, small) }
+                v.text_box("text", p.text, p.width, .Hug, text)
+            }
+        }
+    }
+}
+
+priv fn on(mut _p: Page, move _msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> { move cmds }
+
+priv fn line(size: f32, height: f32) -> ui.Font { ui.Font { line_height: height, trim_line_height: false, ..ui.Font.sized(size, ui.FACE_REGULAR) } }
+
+priv fn shoot(mut window: ui.Window, move page: Page) -> Shot needs { ui.WindowHost } {
+    let scene = ui.Scene.open<Msg>(256, WIDTH, HEIGHT)
+    for i in 0..2u64 {
+        scene.input_with(mut page, .Tick { now_ns: 500000000 * (i + 1) }, draw, on)
+        let kind = scene.step_host_with(page, mut window, draw)
+        let _ = window.present_offscreen(mut scene, if kind is .Idle { .Paint } else { kind }, false)
+    }
+    let size = window.pixel_size()
+    let pixels = Vec.filled<u8>(size.byte_len(), 0)
+    assert window.read_pixels(mut pixels) == size.byte_len()
+    let home = ui.key("page")
+    let id = if page.is_field { home.child("text") } else { home.child("clip").child("text") }
+    let .Some(text) = scene.rect_of(id) else { assert false; return Shot { pixels: move pixels, columns: 0, rows: 0, scale: 1.0, text: ui.Rect.zero() } }
+    Shot { pixels: move pixels, columns: size.w.to_u64(), rows: size.h.to_u64(), scale: size.w.to_f32() / WIDTH, text }
+}
+
+/// The rows with ink between two columns, as (first, behind the last), one pair for each line of text without marks.
+priv fn ink(shot: Shot, from: f32, to: f32) -> Vec<(u64, u64)> {
+    let found: Vec<(u64, u64)> = []
+    let start: Option<u64> = .None
+    let left = (from * shot.scale).to_u64()
+    let right = std.num.min((to * shot.scale).to_u64(), shot.columns)
+    for y in 0..shot.rows {
+        let has_ink = false
+        for x in left..right { if shot.pixels[(y * shot.columns + x) * 4] > 100 { has_ink = true; break } }
+        if has_ink && start is .None { start = .Some(y) }
+        if !has_ink && start is .Some(first) { found.push((first, y)); start = .None }
+    }
+    found
+}
+
+priv fn all_ink(shot: Shot) -> Vec<(u64, u64)> { ink(shot, 0.0, WIDTH) }
+
+priv fn is_near(a: f32, b: f32, room: f32) -> bool { std.f32.abs(a - b) <= room }
+
+priv fn open(percent: u64) -> ui.Window needs { ui.WindowHost } {
+    let window = ui.Window.open(WIDTH, HEIGHT, "Test", .Dark, .Headless { scale: .Scale1x })
+    assert window.is_open()
+    assert percent == 100 || window.set_ui_scale(percent * 10)
+    window
+}
+
+priv const PERCENTS: [u64; 2] = [100, 150]
+
+test "a mark may stand above its line, and a clip asked for still cuts it" {
+    let log = ""
+    provide { ui.WindowHost } {
+        for percent in PERCENTS {
+            let window = open(percent)
+            defer window.close()
+            for size in [14.0f32, 20.0, 28.0, 40.0] {
+                let whole = all_ink(shoot(mut window, Page { text: "Ấ", font: line(size, size * 3.0) }))
+                let tight = shoot(mut window, Page { text: "Ấ", font: line(size, size * 0.8) })
+                if heights(all_ink(tight)) != heights(whole) { log.push("\n$percent %, $size: ${heights(all_ink(tight))} rows and not ${heights(whole)}") }
+                let cut = shoot(mut window, Page { text: "Ấ", font: line(size, size * 0.8), is_clipped: true })
+                let top = cut.text.y * cut.scale
+                let rows = all_ink(cut)
+                if rows.len() == 0 || rows[0].0.to_f32() < top - 1.0 { log.push("\n$percent %, $size: ink above the clip at $top") }
+                if heights(rows) >= heights(whole) { log.push("\n$percent %, $size: the clip cuts nothing") }
+            }
+        }
+    }
+    std.test.assert_msg(log.is_empty(), log)
+}
+
+test "a mark in a text field is whole" {
+    let log = ""
+    provide { ui.WindowHost } {
+        for percent in PERCENTS {
+            let window = open(percent)
+            defer window.close()
+            for size in [16.0f32, 20.0] {
+                let whole = heights(all_ink(shoot(mut window, Page { text: "Ấ", font: line(size, size * 3.0) })))
+                let field = ui.TextField {}
+                field.set("Ấ")
+                let page = Page { text: "", font: line(size, size), field, is_field: true }
+                // The edge of the field is not ink of its text.
+                let shot = shoot(mut window, move page)
+                let got = heights(ink(shot, shot.text.x + 4.0, shot.text.x + 40.0))
+                if got != whole { log.push("\n$percent %, $size: $got rows and not $whole") }
+            }
+        }
+    }
+    std.test.assert_msg(log.is_empty(), log)
+}
+
+/// All rows with ink, counted.
+priv fn heights(rows: Vec<(u64, u64)>) -> u64 {
+    let sum: u64 = 0
+    for row in rows { sum += row.1 - row.0 }
+    sum
+}
