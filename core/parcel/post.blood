@@ -4,15 +4,15 @@
 ///
 ///     kind (1 byte) | number of the message (4 bytes, big endian) | gzip of the next 64 KiB of the text
 ///
-/// Kind 0 is a piece and 1 the last piece. The other end confirms each with a frame of kind 2, which has no text. Only
-/// [[AHEAD]] pieces are under way, whatever buffers lie between: a short message waits behind those and no more.
+/// Kind 0 is a piece and 1 the last piece. The other end confirms each with a frame of kind 2, which has no text. A short
+/// message waits behind the pieces that are under way, whatever buffers lie between, so there are only as many of those as
+/// the line needs to stay busy: see [[Line]].
 namespace parcel
 
 /// The longest text that goes in one frame.
 pub const WHOLE: u64 = 16 << 10
 priv const PIECE: u64 = 64 << 10
-priv const AHEAD: u64 = 4
-/// Unfinished long messages of one sender may hold this many times what one message may.
+/// Long messages that one sender may have begun and not finished.
 priv const UNFINISHED: u64 = 4
 
 priv const MORE: u8 = 0
@@ -46,7 +46,7 @@ pub struct Post {
     /// The lane whose turn it is to send a piece.
     priv turn: u64 = 0,
     priv last: u32 = 0,
-    priv ahead: u64 = 0,
+    priv line: Line = Line {},
     priv unsent: u64 = 0,
     priv to_confirm: Vec<u32> = [],
     priv coming: Vec<Coming> = [],
@@ -69,16 +69,29 @@ pub fn Post.add(mut post: Post, lane: u64, move text: str) {
     post.lanes.push(Lane { id: lane, texts })
 }
 
-/// The next frame to send. None while there is nothing, or while the other end has yet to confirm.
-pub fn Post.next(mut post: Post) -> Option<Frame> {
+/// The next frame to send. None while there is nothing, or while the other end has yet to confirm. `now` is in nanoseconds,
+/// by any clock that never goes back.
+pub fn Post.next(mut post: Post, now: u64) -> Option<Frame> {
     if (try post.to_confirm.pop()) is .Ok(number) { return .Some(.Binary { bytes: head(GOT, number) }) }
     for i in 0..post.lanes.len() {
         if post.lanes[i].texts.front() is .Some(text) && text.len() <= WHOLE { return post.next_whole(i) }
     }
-    if post.ahead >= AHEAD || post.lanes.is_empty() { return .None }
-    let i = post.turn % post.lanes.len()
-    post.turn = i + 1
-    .Some(.Binary { bytes: post.next_piece(i) })
+    if is_full(post.line) { return .None }
+    let i = post.next_lane() ?? return .None
+    let bytes = post.next_piece(i)
+    put_on(mut post.line, bytes.len(), now)
+    .Some(.Binary { bytes })
+}
+
+/// Long messages take turns, but the other end holds only so many that are not whole.
+priv fn Post.next_lane(mut post: Post) -> Option<u64> {
+    let begun: u64 = 0
+    for lane in post.lanes { if lane.gone > 0 { begun += 1 } }
+    for step in 0..post.lanes.len() {
+        let i = (post.turn + step) % post.lanes.len()
+        if begun < UNFINISHED || post.lanes[i].gone > 0 { post.turn = i + 1; return .Some(i) }
+    }
+    .None
 }
 
 priv fn Post.next_whole(mut post: Post, i: u64) -> Option<Frame> {
@@ -105,7 +118,6 @@ priv fn Post.next_piece(mut post: Post, i: u64) -> Vec<u8> {
     let is_last = from + PIECE >= len
     let bytes = head(if is_last { LAST } else { MORE }, post.lanes[i].number)
     bytes.push_bytes(packed)
-    post.ahead += 1
     post.unsent -= std.num.min(PIECE, len - from)
     if is_last {
         let _ = post.lanes[i].texts.pop_front()
@@ -126,15 +138,15 @@ priv fn head(kind: u8, number: u32) -> Vec<u8> {
 }
 
 /// Takes one frame in, and answers a message once it is whole. Ask [[Post.next]] afterwards: there may be something to
-/// confirm, or room for more.
-pub fn Post.take(mut post: Post, move frame: Frame) -> Option<str> fails { Bad } {
+/// confirm, or room for more. `now` is by the clock of [[Post.next]].
+pub fn Post.take(mut post: Post, move frame: Frame, now: u64) -> Option<str> fails { Bad } {
     match frame {
         .Text { text } => { if text.len() > post.max { fail Bad {} }; .Some(text) }
         .Binary { bytes } => {
             if bytes.len() < HEAD { fail Bad {} }
             let number = std.bytes.load_u32_be(bytes, 1)
             match bytes[0] {
-                GOT => { post.ahead = post.ahead.saturating_sub(1); .None }
+                GOT => { confirm(mut post.line, now); .None }
                 MORE => { post.take_piece(number, bytes.view_of()[HEAD..])?; .None }
                 LAST => { post.take_piece(number, bytes.view_of()[HEAD..])?; .Some(post.finish(number)?) }
                 _ => fail Bad {}
@@ -145,9 +157,7 @@ pub fn Post.take(mut post: Post, move frame: Frame) -> Option<str> fails { Bad }
 
 priv fn Post.take_piece(mut post: Post, number: u32, packed: [u8]) fails { Bad } {
     let piece = std.compress.gzip.decompress(packed, PIECE) catch { _ => fail Bad {} }
-    let held: u64 = 0
-    for c in post.coming { held += c.text.len() }
-    if held + piece.len() > UNFINISHED * post.max { fail Bad {} }
+    if piece.is_empty() { fail Bad {} }
     post.to_confirm.push(number)
     for i in 0..post.coming.len() {
         if post.coming[i].number == number {
@@ -156,6 +166,7 @@ priv fn Post.take_piece(mut post: Post, number: u32, packed: [u8]) fails { Bad }
             return
         }
     }
+    if post.coming.len() >= UNFINISHED || piece.len() > post.max { fail Bad {} }
     post.coming.push(Coming { number, text: piece })
 }
 

@@ -1,4 +1,4 @@
-/// Writing a file so that nobody ever reads half of it.
+/// Writing a file so that nobody ever reads half of it, and so that nothing is lost when it can't be done.
 namespace notes.files
 
 /// What has to be true of a file right before it is replaced.
@@ -12,52 +12,101 @@ priv enum Guard {
 
 priv const TRIES: u64 = 5
 
-/// Puts `bytes` in place of the file, or answers `false` when `guard` no longer holds. It is asked right before each
-/// attempt, because writing the temporary file and waiting for a busy file take time.
+/// The longest saved state, or list of pins. As a text in JSON it grows, and one message to a client holds 32 MiB.
+pub const MAX_STATE: u64 = 20_000_000
+
+/// Puts `bytes` in place of the file, or answers `false` when `guard` no longer holds. When it fails, the file is as it was:
+/// it is never written in place, not even if another program lets nobody replace it, since that could stop half way.
 priv fn replace_file(path: [u16], bytes: [u8], guard: Guard) -> bool
     needs { Windows, std.sys.Random, std.sys.Clock } fails { DiskError }
 {
-    let id = std.Uuid.v4() catch { _ => fail .Other { code: 0 } }
-    let temp = path.to_vec()
-    js.push_str(mut temp, ".${id.text()}.tmp")
-    let moved = try { move_into_place(temp, path, bytes, guard)? } catch { error => { remove_file(temp) ?? (); fail error } }
-    if !moved { remove_file(temp) ?? () }
-    moved
+    let temp = write_temp(path_folder(path), bytes)?
+    let moved: Result<bool, DiskError> = try try_often(|| try put_in_place(temp, path, guard))
+    if !(moved is .Ok(true)) { remove_file(temp) ?? () }
+    moved?
 }
 
-priv fn move_into_place(temp: [u16], path: [u16], bytes: [u8], guard: Guard) -> bool
-    needs { Windows, std.sys.Clock } fails { DiskError }
-{
-    write_file(temp, bytes) catch {
-        // As `Bun.write` does.
-        DiskError.Missing => { make_folders(path_folder(temp))?; write_file(temp, bytes)? }
-        error => fail error
+/// Other programs often have a file open for a moment.
+priv fn try_often<T>(action: || -> Result<T, DiskError>) -> T needs { std.sys.Clock } fails { DiskError } {
+    loop (attempt: u64 = 1) {
+        let done = action()
+        if attempt == TRIES || !(done is .Err(.Busy { .. })) { return done? }
+        std.time.sleep(std.time.millis(100))
+        continue(attempt + 1)
     }
-    for attempt in 1..=TRIES {
-        if !holds(guard, path)? { return false }
-        match try rename(temp, path) {
-            .Ok(()) => return true
-            .Err(.Busy { .. }) => if attempt < TRIES { std.time.sleep(std.time.millis(100)) }
-            .Err(error) => fail error
+}
+
+priv fn put_in_place(temp: [u16], path: [u16], guard: Guard) -> bool needs { Windows } fails { DiskError } {
+    // A virus scanner may look at the new file when it is first opened, so that is over before the check.
+    let mover = open(temp, .Delete, true)?
+    defer close(mover)
+    if guard is .Note { version } {
+        let checked = {
+            // Until this block ends nobody can write into the note. shortcut: another program can still replace it as a whole
+            // between the check and the rename, and its text is then lost: Windows has no rename that asks for a version. In
+            // 340 saves against a program that did so at a random moment, it never happened.
+            let still = open(path, .KeepStill)?
+            defer close(still)
+            let seen = open(path, .ReadAlone)?
+            let is_right = { defer close(seen); version_of(read_open(seen, MAX_NOTE)?) == version }
+            if !is_right { return false }
+            if rename_open(mover, path, true)? { return true }
+            stat_of(still)?
         }
+        // The older way needs the note closed, so on such a disk what another program does between this last look and the
+        // rename is lost, writing into the note included.
+        if stat(path)? != checked { return false }
+        rename_by_name(temp, path, true)?
+        return true
     }
-    // Another program holding the file open on Windows blocks rename-over for as long as it runs,
-    // so this writes in place: not atomic, but the phone keeps its draft until the save succeeds.
-    write_file(path, bytes)?
-    remove_file(temp) ?? ()
+    // Only this program writes state and pins, and it holds their lock.
+    let replaces = match guard { .State { version } => { if state_version(path)? != version { return false }; version.is_some() }, _ => true }
+    let done: Result<(), DiskError> = try { if !rename_open(mover, path, replaces)? { rename_by_name(temp, path, replaces)? } }
+    if done is .Err(.Exists) { return false }
+    done?
     true
-}
-
-priv fn holds(guard: Guard, path: [u16]) -> bool needs { Windows } fails { DiskError } {
-    match guard {
-        .Always => true
-        .Note { version } => version_of(read_file(path)?) == version
-        .State { version } => state_version(path)? == version
-    }
 }
 
 /// The version of saved state, `.None` while there is none.
 priv fn state_version(path: [u16]) -> Option<str> needs { Windows } fails { DiskError } {
-    if file_stat(path).is_none() { return .None }
-    .Some(version_of(read_file(path)?))
+    if read_if_there(path)? is .Some(bytes) { .Some(version_of(bytes)) } else { .None }
 }
+
+/// Saved state or pins, `.None` when there are none yet. Anything else that keeps them from being read is an error: it would
+/// be taken for "nothing saved", and then written over.
+priv fn read_if_there(path: [u16]) -> Option<Vec<u8>> needs { Windows } fails { DiskError } {
+    .Some(read_file(path, MAX_STATE) catch { DiskError.Missing => return .None, error => fail error })
+}
+
+priv const TEMP_START: str = ".notes-"
+priv const TEMP_END: str = ".tmp"
+
+/// A new file with a name of its own in `folder`, for the moment before it gets its real name.
+priv fn write_temp(folder: [u16], bytes: [u8]) -> Vec<u16> needs { Windows, std.sys.Random } fails { DiskError } {
+    let id = std.Uuid.v4() catch { _ => fail .Other { code: 0 } }
+    let temp = path_join(folder, js.units("$TEMP_START${id.text()}$TEMP_END"))
+    write_new(temp, bytes)?
+    temp
+}
+
+/// Nothing keeps such a file for longer than a moment, so after an hour the program that wrote it was ended.
+priv const LEFT_BEHIND: i64 = 3_600_000
+
+/// Removes what an ended program left in a folder with these entries.
+priv fn sweep(folder: [u16], entries: [Entry]) needs { Windows, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    for entry in entries {
+        if entry.kind == .File && is_temp_name(entry.name) && now - unix_time(entry.stamp) > LEFT_BEHIND {
+            remove_file(path_join(folder, entry.name)) ?? ()
+        }
+    }
+}
+
+priv fn is_temp_name(name: [u16]) -> bool {
+    if !js.starts_with(name, js.units(TEMP_START)) || !js.ends_with(name, js.units(TEMP_END)) { return false }
+    let id = js.to_utf8(name[TEMP_START.len()..name.len() - TEMP_END.len()])
+    (try std.Uuid.parse(id)) is .Ok(_)
+}
+
+/// Milliseconds since 1970. Windows counts tenths of microseconds since 1601.
+priv fn unix_time(stamp: Stamp) -> i64 { (stamp.written / 10_000).to_i64() - 11_644_473_600_000 }

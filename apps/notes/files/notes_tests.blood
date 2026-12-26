@@ -100,7 +100,7 @@ test "stays inside the allowed folders" {
 }
 
 test "refuses a link that points out of the root, and follows one inside" {
-    provide { std.sys.Host, Windows, Icu } {
+    provide { std.sys.Host, Windows, Icu, std.tasks.PoolTasks } {
         let desk = new_desk()?
         put_folder(desk, "outside")?
         put(desk, "outside/secret.md", "secret")?
@@ -163,18 +163,18 @@ test "shows other files as text, but not what is no text, too big, or a folder" 
         assert desk.files.read_text("docs", "page.html")? == b"<script>alert(1)</script>"
         assert (try desk.files.read_text("docs", "photo.png")) == .Err(.NotText)
         assert desk.files.read_text("docs", "full.log")?.len() == 2_000_000
-        assert (try desk.files.read_text("docs", "big.log")) == .Err(.TooBig)
+        assert (try desk.files.read_text("docs", "big.log")) == .Err(.TooBig { limit: 2_000_000 })
         assert (try desk.files.read_text("docs", "sub")) == .Err(.Missing)
         assert (try desk.files.read_text("docs", "../secret.txt")) == .Err(.Outside)
         assert (try desk.files.read_text("docs", "missing.txt")) == .Err(.Missing)
     }
 }
 
-/// Another program that keeps a file open and lets nobody replace it.
-priv fn hold_open(desk: Desk, path: str) -> u64 needs { Windows } {
-    let name = in_folder(desk.folder, path)
-    name.push(0)
-    Windows.create_file(name, 0x8000_0000, 3, 0, 3, 0, 0)
+/// Another program that keeps a file open for reading. `share` is what it lets others do: 1 read, 2 write, 4 replace it.
+priv fn hold_open(desk: Desk, path: str, share: u32) -> u64 needs { Windows } fails { DiskError } {
+    let handle = Windows.create_file(wide(in_folder(desk.folder, path))?, 0x8000_0000, share, 0, 3, 0, 0)
+    if handle == NO_HANDLE { fail .Other { code: Windows.last_error() } }
+    handle
 }
 
 /// Time in which the other program lets go of its file: the first wait closes the handle.
@@ -189,30 +189,108 @@ test "waits for another program to let go of the file" {
     provide { std.sys.Host, Windows, Icu } {
         let desk = new_desk()?
         put(desk, "docs/a.md", "old")?
-        let id = file_stat(in_folder(desk.folder, "docs/a.md")).map { move found => found.file_id }
-        let handle = hold_open(desk, "docs/a.md")
+        let id = stat(in_folder(desk.folder, "docs/a.md"))?.file_id
+        let handle = hold_open(desk, "docs/a.md", 3)?
         provide { LetsGo(handle) } {
             let _ = desk.files.save_note("docs", "a.md", .Some(version_of("old")), "new")?
         }
         assert text_of(desk, "docs/a.md")? == "new"
-        // Replaced, not written over.
-        assert file_stat(in_folder(desk.folder, "docs/a.md")).map { move found => found.file_id } != id
+        // Replaced, not written over: a save that is cut off never leaves half a note.
+        assert stat(in_folder(desk.folder, "docs/a.md"))?.file_id != id
         assert names_in(desk, "docs")? == ["a.md"]
     }
 }
 
-test "writes over the file itself when another program never lets go of it" {
+test "a save changes nothing and says why while another program lets nobody replace the note" {
     provide { std.sys.Host, Windows, Icu } {
         let desk = new_desk()?
         put(desk, "docs/a.md", "old and longer")?
-        let handle = hold_open(desk, "docs/a.md")
+        let handle = hold_open(desk, "docs/a.md", 3)?
         provide { std.sys.Clock.Fixed } {
-            assert desk.files.save_note("docs", "a.md", .Some(version_of("old and longer")), "new")? == version_of("new")
+            assert (try desk.files.save_note("docs", "a.md", .Some(version_of("old and longer")), "new")) == .Err(.InUse)
             assert (try desk.files.rename_note("docs", "a.md", "b.md")) == .Err(.InUse)
         }
         close(handle)
-        assert text_of(desk, "docs/a.md")? == "new"
+        assert text_of(desk, "docs/a.md")? == "old and longer"
         assert names_in(desk, "docs")? == ["a.md"]
+    }
+}
+
+test "a program that reads the note and shares it goes on with the old text, and the save does not wait for it" {
+    provide { std.sys.Host, Windows, Icu } { provide { std.sys.Clock.Fixed } {
+        let desk = new_desk()?
+        put(desk, "docs/a.md", "old")?
+        let id = stat(in_folder(desk.folder, "docs/a.md"))?.file_id
+        let handle = hold_open(desk, "docs/a.md", 7)?
+        defer close(handle)
+        let _ = desk.files.save_note("docs", "a.md", .Some(version_of("old")), "new")?
+        assert text_of(desk, "docs/a.md")? == "new"
+        assert stat(in_folder(desk.folder, "docs/a.md"))?.file_id != id
+        let buffer: [u8; 3] = [0; 3]
+        let done: u32 = 0
+        assert Windows.read_file(handle, mut buffer, 3, mut done, 0) != 0
+        let read: [u8] = buffer
+        assert read == b"old"
+    } }
+}
+
+test "a note with the longest name can be saved, and one that nobody could open again can't" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        let name = "${std.text.repeat("ệ", 252)}.md"
+        assert desk.files.create_note("docs", "", name)? == name
+        let version = desk.files.save_note("docs", name, .Some(version_of("")), "text")?
+        assert desk.files.open_note("docs", name)?.version == version
+        assert (try desk.files.save_note("docs", name, .Some(version.clone()), b"\x1f\x8b\x08")) == .Err(.BadText)
+        let full: Vec<u8> = Vec.filled(MAX_NOTE, 65)
+        let last = desk.files.save_note("docs", name, .Some(version), full)?
+        full.push(65)
+        assert (try desk.files.save_note("docs", name, .Some(last.clone()), full)) == .Err(.TooBig { limit: MAX_NOTE })
+        assert desk.files.open_note("docs", name)?.version == last
+        write_file(in_folder(desk.folder, "docs/long.md"), full)?
+        assert (try desk.files.open_note("docs", "long.md")) == .Err(.TooBig { limit: MAX_NOTE })
+        assert (try desk.files.copy_as_utf8("docs", "long.md")) == .Err(.TooBig { limit: MAX_NOTE })
+        assert NoteError.TooBig { limit: MAX_NOTE }.text().contains("8 MB")
+    }
+}
+
+test "a new note has nothing of an older one that had its name" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        let _ = desk.files.save_state("/docs/a%20b.md", .Note, .NoneYet, "undo steps")?
+        let _ = desk.files.create_note("docs", "", "a b")?
+        assert desk.files.open_state("/docs/a%20b.md", .Note)? is .None
+    }
+}
+
+/// Sets when a file was last written, in tenths of microseconds since 1601.
+priv fn set_written(path: [u16], time: u64) needs { Windows, std.test.Asserts } fails { DiskError } {
+    // FILE_WRITE_ATTRIBUTES, and FileBasicInfo: four times and the attributes. A zero leaves a time as it is.
+    let handle = Windows.create_file(wide(path)?, 0x100, 7, 0, 3, 0, 0)
+    defer close(handle)
+    let info: [u8; 40] = [0; 40]
+    for i in 0..8 { info[16 + i] = (time >> (8 * i) & 255).to_u8() }
+    assert Windows.set_handle_info(handle, 0, info, 40) != 0
+}
+
+test "removes what an ended program left behind, and nothing else" {
+    provide { std.sys.Host, Windows, Icu, std.tasks.PoolTasks } {
+        let desk = new_desk()?
+        let old = ".notes-0b9f3f0e-5a55-4d5c-9a41-3f1f7d3c2b1a.tmp"
+        let new = ".notes-1b9f3f0e-5a55-4d5c-9a41-3f1f7d3c2b1a.tmp"
+        for folder in ["docs", "state", "."] {
+            put_folder(desk, folder)?
+            for name in [old.clone(), ".notes-mine.tmp", "a.md.tmp"] {
+                put(desk, "$folder/$name", "x")?
+                set_written(in_folder(desk.folder, "$folder/$name"), stat(in_folder(desk.folder, "$folder/$name"))?.stamp.written - 72_000_000_000)?
+            }
+            put(desk, "$folder/$new", "x")?
+        }
+        assert desk.files.list("docs", "")?.others == ["a.md.tmp"]
+        let _ = NoteFiles.open(desk.folder)?
+        assert names_in(desk, "docs")? == [new.clone(), ".notes-mine.tmp", "a.md.tmp"]
+        assert names_in(desk, "state")? == [new, ".notes-mine.tmp", "a.md.tmp"]
+        assert !names_in(desk, "")?.contains(old)
     }
 }
 
@@ -224,9 +302,9 @@ test "a note that can't be read is an error, never an empty note, and can't be w
         // For itself alone, as a program does that is writing.
         let handle = Windows.create_file(wide(in_folder(desk.folder, "docs/a.md"))?, 0x8000_0000, 0, 0, 3, 0, 0)
         provide { std.sys.Clock.Fixed } {
-            assert (try desk.files.open_note("docs", "a.md")) is .Err(.Failed { .. })
-            assert (try desk.files.read_text("docs", "a.md")) is .Err(.Failed { .. })
-            assert (try desk.files.save_note("docs", "a.md", .Some(version.clone()), "")) is .Err(.Failed { .. })
+            assert (try desk.files.open_note("docs", "a.md")) == .Err(.InUse)
+            assert (try desk.files.read_text("docs", "a.md")) == .Err(.InUse)
+            assert (try desk.files.save_note("docs", "a.md", .Some(version.clone()), "")) == .Err(.InUse)
         }
         close(handle)
         assert desk.files.open_note("docs", "a.md")? == Opened { bytes: std.bytes.of_str("what nobody may lose"), version }
@@ -247,5 +325,46 @@ test "while two versions are in conflict nothing is written, however often it is
         }
         // Only who has seen the other text may replace it.
         assert desk.files.save_note("docs", "a.md", .Some(now), "both")? == version_of("both")
+    }
+}
+
+test "saves and renames on a network share, and says what is in the way" {
+    provide { std.sys.Host, Windows, Icu, std.tasks.PoolTasks } { provide { std.sys.Clock.Fixed } {
+        let .Some(desk) = over_the_network(new_desk()?)? else { return }
+        let _ = desk.files.create_note("docs", "", "a")?
+        let first = desk.files.save_note("docs", "a.md", .Some(version_of("")), "first")?
+        assert (try desk.files.save_note("docs", "a.md", .Some(version_of("")), "stale")) == .Err(.Changed { now: .Some(first.clone()) })
+        let handle = hold_open(desk, "docs/a.md", 7)?
+        assert (try desk.files.save_note("docs", "a.md", .Some(first.clone()), "second")) == .Err(.InUse)
+        close(handle)
+        assert text_of(desk, "docs/a.md")? == "first"
+        let _ = desk.files.save_note("docs", "a.md", .Some(first), "second")?
+        desk.files.set_pin("/docs/a.md", true)?
+        let _ = desk.files.save_state("/docs/a.md", .Note, .NoneYet, "undo steps")?
+        let _ = desk.files.create_note("docs", "", "b")?
+        assert (try desk.files.rename_note("docs", "a.md", "b.md")) == .Err(.NameTaken)
+        assert desk.files.rename_note("docs", "a.md", "c.md")? == "c.md"
+        assert text_of(desk, "docs/c.md")? == "second"
+        assert names_in(desk, "docs")? == ["b.md", "c.md"]
+    } }
+}
+
+test "who reads a note while it is saved again and again never hears that it is gone or outside" {
+    provide { std.sys.Host, Windows, Icu, std.tasks.PoolTasks } {
+        let desk = new_desk()?
+        put(desk, "docs/a.md", "0")?
+        let is_done: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        scope {
+            let reading = fork {
+                let wrong: u64 = 0
+                while !is_done.load(.Acquire) { if (try desk.files.open_note("docs", "a.md")) is .Err(_) { wrong += 1 } }
+                wrong
+            }
+            let version = version_of("0")
+            for number in 1..300 { version = desk.files.save_note("docs", "a.md", .Some(version.clone()), "$number") ?? version }
+            is_done.store(true, .Release)
+            assert reading.join_ok() == 0
+        }
+        assert text_of(desk, "docs/a.md")? == "299"
     }
 }

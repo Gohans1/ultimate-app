@@ -4,9 +4,7 @@ namespace notes.files
 /// INVALID_DATA: the file can be read, but not understood.
 priv const BROKEN: u32 = 13
 
-/// `await Bun.file(path).json()`
-priv fn read_json(path: [u16]) -> js.Json needs { Windows } fails { DiskError } {
-    let bytes = read_file(path)?
+priv fn json_of(bytes: [u8]) -> js.Json fails { DiskError } {
     let start: u64 = if bytes.len() >= 3 && bytes[..3] == b"\xEF\xBB\xBF"[..] { 3 } else { 0 }
     js.Json.parse(js.from_utf8(bytes[start..])) catch { _ => fail .Other { code: BROKEN } }
 }
@@ -15,8 +13,8 @@ priv fn read_json(path: [u16]) -> js.Json needs { Windows } fails { DiskError } 
 priv struct Pins { all: Vec<js.Json>, is_damaged: bool }
 
 priv fn read_pins(files: NoteFiles) -> Pins needs { Windows } fails { DiskError } {
-    if file_stat(files.pins_path).is_none() { return Pins { all: [], is_damaged: false } }
-    match read_json(files.pins_path) catch { DiskError.Other { code: BROKEN } => js.Json.Null, error => fail error } {
+    let .Some(bytes) = read_if_there(files.pins_path)? else { return Pins { all: [], is_damaged: false } }
+    match json_of(bytes) ?? js.Json.Null {
         .Array(all) => Pins { all, is_damaged: false }
         _ => Pins { all: [], is_damaged: true }
     }
@@ -27,15 +25,17 @@ priv fn set_aside(files: NoteFiles) needs { Windows } fails { DiskError } {
     let folder = path_folder(files.pins_path)
     for number in 1..1000 {
         let aside = path_join(folder, js.units("pins.damaged-$number.json"))
-        if file_stat(aside).is_none() { rename(files.pins_path, aside)?; return }
+        match try rename(files.pins_path, aside) { .Err(.Exists) => {}, done => { done?; return } }
     }
     fail .Exists
 }
 
 priv fn write_pins(files: NoteFiles, before: Pins, move pins: Vec<js.Json>) needs { Windows, std.sys.Random, std.sys.Clock } fails { DiskError } {
     if before.is_damaged { set_aside(files)? }
-    let _ = replace_file(files.pins_path, js.to_utf8(js.Json.stringify(.Array(pins))), .Always)?
+    let _ = replace_file(files.pins_path, pins_text(pins), .Always)?
 }
+
+priv fn pins_text(pins: Vec<js.Json>) -> str { js.to_utf8(js.Json.stringify(.Array(pins.clone()))) }
 
 priv fn is_text(value: js.Json, text: [u16]) -> bool {
     match value {
@@ -70,15 +70,17 @@ priv fn change_pin(files: NoteFiles, pin: [u16], pinned: bool)
     write_pins(files, pins, kept)?
 }
 
-/// Lets the pin of a renamed note follow it. `pins` is what [[read_pins]] gave.
-priv fn move_pin(files: NoteFiles, pins: Pins, old: [u16], new: [u16]) needs { Windows, std.sys.Random, std.sys.Clock } fails { DiskError } {
-    if !(pins.all.any { saved => is_text(saved, old) }) { return }
+priv fn is_pinned(pins: Pins, address: [u16]) -> bool { pins.all.any { saved => is_text(saved, address) } }
+
+/// The pins with `new` in the place of `old`, or behind it when `keeps_old`.
+priv fn renamed_pins(pins: [js.Json], old: [u16], new: [u16], keeps_old: bool) -> Vec<js.Json> {
     let kept: Vec<js.Json> = []
-    for saved in pins.all {
+    for saved in pins {
+        if keeps_old && is_text(saved, old) { kept.push(saved.clone()) }
         let next = if is_text(saved, old) { js.Json.String(new.to_vec()) } else { saved.clone() }
         if !(kept.any { known => is_same_value(known, next) }) { kept.push(next) }
     }
-    write_pins(files, pins, kept)?
+    kept
 }
 
 /// Whether a `Set` keeps only one of two values: lists and objects from a file are all different.

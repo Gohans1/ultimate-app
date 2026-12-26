@@ -14,6 +14,8 @@ priv const READY: u64 = 32 << 10
 priv const READ: u64 = 64 << 10
 /// Only a client that asks and never listens lets this much gather.
 priv const MAX_READY: u64 = 1 << 20
+/// The same for messages that nobody receives while a [[Socket.send]] waits.
+priv const MAX_INBOX: u64 = 32 << 20
 
 priv linear struct State {
     priv fd: std.os.Fd,
@@ -33,8 +35,13 @@ priv linear struct State {
     priv asked: Option<u64> = .None,
     priv said_goodbye: bool = false,
     priv is_over: bool = false,
-    /// How many wait for room.
+    /// Messages that came while a task was in [[Socket.send]] and none in [[Socket.receive]].
+    priv inbox: std.VecDeque<str> = std.VecDeque.new<str>(),
+    priv inbox_size: u64 = 0,
+    /// How many wait in [[Socket.send]].
     priv crowd: u64 = 0,
+    /// How many want to be in [[Socket.receive]] and are not yet.
+    priv receivers: u64 = 0,
 }
 
 priv fn close_state(move state: State) needs { std.sys.Net } {
@@ -45,12 +52,36 @@ priv fn close_state(move state: State) needs { std.sys.Net } {
 priv enum Step { Message { text: str }, Over, Wait { fd: i32, for_writing: bool, time: Option<u64> } }
 
 priv fn step(mut state: State, now: u64) -> Step needs { std.sys.Net } {
-    flush(mut state)
-    let message = next_message(mut state, now)
+    flush(mut state, now)
+    let message = if state.inbox.is_empty() { next_message(mut state, now) } else { from_inbox(mut state) }
+    if message is .Some(text) {
+        // There may be something to confirm now, or room for more.
+        flush(mut state, now)
+        return .Message { text }
+    }
+    rest(mut state, now)
+}
+
+/// The next step while nobody receives: what comes is kept.
+priv fn step_unheard(mut state: State, now: u64) -> Step needs { std.sys.Net } {
+    flush(mut state, now)
+    while next_message(mut state, now) is .Some(text) {
+        state.inbox_size += text.len() + 1
+        state.inbox.push_back(text)
+        if state.inbox_size > MAX_INBOX { state.is_over = true }
+    }
+    rest(mut state, now)
+}
+
+priv fn from_inbox(mut state: State) -> Option<str> {
+    let text = state.inbox.pop_front() ?? return .None
+    state.inbox_size -= text.len() + 1
+    .Some(text)
+}
+
+priv fn rest(mut state: State, now: u64) -> Step needs { std.sys.Net } {
     ask_if_quiet(mut state, now)
-    // There may be something to confirm now, or room for more.
-    flush(mut state)
-    if message is .Some(text) { return .Message { text } }
+    flush(mut state, now)
     if state.is_over { return .Over }
     .Wait { fd: state.fd.borrow().raw_fd(), for_writing: state.is_blocked, time: time_left(state, now) }
 }
@@ -60,12 +91,12 @@ priv fn step(mut state: State, now: u64) -> Step needs { std.sys.Net } {
 priv enum Put { Sent, Full, Over }
 
 /// Also answers whether the task in `receive` has to look again.
-priv fn put(mut state: State, lane: u64, text: str) -> (Put, bool) needs { std.sys.Net } {
+priv fn put(mut state: State, lane: u64, text: str, now: u64) -> (Put, bool) needs { std.sys.Net } {
     if state.is_over || state.said_goodbye { return (.Over, false) }
     if state.post.unsent() > MAX_UNSENT { state.crowd += 1; return (.Full, false) }
     let was_blocked = state.is_blocked
     state.post.add(lane, text.clone())
-    flush(mut state)
+    flush(mut state, now)
     (.Sent, state.is_over || state.is_blocked != was_blocked)
 }
 
@@ -78,13 +109,13 @@ priv fn admit_one(mut state: State) -> bool {
 priv fn has_sent_all(state: State) -> bool { state.post.unsent() == 0 && state.sent == state.ready.len() }
 
 /// Sends as much as the system and the other end take.
-priv fn flush(mut state: State) needs { std.sys.Net } {
+priv fn flush(mut state: State, now: u64) needs { std.sys.Net } {
     while !state.is_over {
         if state.sent == state.ready.len() {
             state.ready.clear()
             state.sent = 0
             while !state.said_goodbye && state.ready.len() < READY {
-                let frame = state.post.next() ?? break
+                let frame = state.post.next(now) ?? break
                 match frame {
                     .Text { text } => write(mut state, http.WS_OPCODE_TEXT, text)
                     .Binary { bytes } => write(mut state, http.WS_OPCODE_BINARY, bytes)
@@ -120,9 +151,9 @@ priv fn say_goodbye(mut state: State, code: u16) {
 }
 
 /// The other end broke the rules, so nothing it says can be trusted.
-priv fn give_up(mut state: State) needs { std.sys.Net } {
+priv fn give_up(mut state: State, now: u64) needs { std.sys.Net } {
     say_goodbye(mut state, WRONG)
-    flush(mut state)
+    flush(mut state, now)
     state.is_over = true
 }
 
@@ -133,10 +164,10 @@ priv fn next_message(mut state: State, now: u64) -> Option<str> needs { std.sys.
         match http.ws_decode_frame(state.came.view_of(), state.max) {
             .Frame { frame, consumed } => {
                 state.came.consume(consumed)
-                if take(mut state, frame) is .Some(text) { return .Some(text) }
+                if take(mut state, frame, now) is .Some(text) { return .Some(text) }
             }
             .Incomplete => if !read(mut state, now) { break }
-            .TooLarge { .. } | .Malformed => give_up(mut state)
+            .TooLarge { .. } | .Malformed => give_up(mut state, now)
         }
     }
     .None
@@ -158,8 +189,8 @@ priv fn read(mut state: State, now: u64) -> bool needs { std.sys.Net } {
     }
 }
 
-priv fn take(mut state: State, move frame: http.WsFrame) -> Option<str> needs { std.sys.Net } {
-    if frame.masked == state.masks.is_some() { give_up(mut state); return .None }
+priv fn take(mut state: State, move frame: http.WsFrame, now: u64) -> Option<str> needs { std.sys.Net } {
+    if frame.masked == state.masks.is_some() { give_up(mut state, now); return .None }
     match frame.opcode {
         http.WS_OPCODE_PING => {
             write(mut state, http.WS_OPCODE_PONG, frame.payload)
@@ -169,35 +200,35 @@ priv fn take(mut state: State, move frame: http.WsFrame) -> Option<str> needs { 
         http.WS_OPCODE_PONG => .None
         http.WS_OPCODE_CLOSE => {
             say_goodbye(mut state, NORMAL)
-            flush(mut state)
+            flush(mut state, now)
             state.is_over = true
             .None
         }
-        _ => take_data(mut state, frame)
+        _ => take_data(mut state, frame, now)
     }
 }
 
 /// Browsers may cut a message into several frames.
-priv fn take_data(mut state: State, move frame: http.WsFrame) -> Option<str> needs { std.sys.Net } {
+priv fn take_data(mut state: State, move frame: http.WsFrame, now: u64) -> Option<str> needs { std.sys.Net } {
     let is_first = frame.opcode != http.WS_OPCODE_CONTINUATION
     if is_first == state.part_kind.is_some() || state.part.len() + frame.payload.len() > state.max {
-        give_up(mut state)
+        give_up(mut state, now)
         return .None
     }
     let kind = state.part_kind ?? frame.opcode
     if is_first { state.part = frame.payload } else { state.part.push_bytes(frame.payload) }
     if !frame.fin { state.part_kind = .Some(kind); return .None }
     state.part_kind = .None
-    match try arrived(mut state.post, kind, std.mem.take(mut state.part)) {
+    match try arrived(mut state.post, kind, std.mem.take(mut state.part), now) {
         .Ok(message) => message
-        .Err(_) => { give_up(mut state); .None }
+        .Err(_) => { give_up(mut state, now); .None }
     }
 }
 
-priv fn arrived(mut post: parcel.Post, kind: u8, move bytes: Vec<u8>) -> Option<str> fails { parcel.Bad } {
-    if kind == http.WS_OPCODE_BINARY { return post.take(.Binary { bytes })? }
+priv fn arrived(mut post: parcel.Post, kind: u8, move bytes: Vec<u8>, now: u64) -> Option<str> fails { parcel.Bad } {
+    if kind == http.WS_OPCODE_BINARY { return post.take(.Binary { bytes }, now)? }
     let text = std.text.from_utf8(bytes) catch { _ => fail parcel.Bad {} }
-    post.take(.Text { text })?
+    post.take(.Text { text }, now)?
 }
 
 /// Only the program asks. Its clients on this computer learn from the system when it is gone, and a browser can't ask.

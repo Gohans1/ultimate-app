@@ -6,11 +6,11 @@ priv const MAX: u64 = 8 << 20
 priv fn carry(mut from: Post, mut to: Post) -> Vec<str> fails { Bad } {
     let arrived: Vec<str> = []
     loop {
-        let sent = from.next()
-        let answered = to.next()
+        let sent = from.next(0)
+        let answered = to.next(0)
         if sent is .None && answered is .None { return arrived }
-        if sent is .Some(frame) && to.take(frame)? is .Some(text) { arrived.push(text) }
-        if answered is .Some(frame) { let _ = from.take(frame)? }
+        if sent is .Some(frame) && to.take(frame, 0)? is .Some(text) { arrived.push(text) }
+        if answered is .Some(frame) { let _ = from.take(frame, 0)? }
     }
 }
 
@@ -24,8 +24,8 @@ priv fn noise(seed: u64, len: u64) -> str {
 test "a short message is one frame of its own text" {
     let post = Post.new(MAX)
     post.add(1, "{}")
-    std.test.assert_eq("frame", post.next(), Option.Some(Frame.Text { text: "{}" }))
-    std.test.assert_eq("nothing more", post.next(), Option<Frame>.None)
+    std.test.assert_eq("frame", post.next(0), Option.Some(Frame.Text { text: "{}" }))
+    std.test.assert_eq("nothing more", post.next(0), Option<Frame>.None)
     std.test.assert_eq("unsent", post.unsent(), 0)
 }
 
@@ -35,7 +35,7 @@ test "messages of every size arrive as they were" {
         let text = noise(len, len)
         a.add(1, text.clone())
         std.test.assert_eq("text of $len", carry(mut a, mut b)?, [text])
-        assert a.unsent() == 0 && a.ahead == 0 && b.coming.is_empty()
+        assert a.unsent() == 0 && a.line.under_way == 0 && b.coming.is_empty()
     }
 }
 
@@ -62,20 +62,76 @@ test "short messages pass a long one, but not in their own lane" {
     std.test.assert_eq("last", arrived[3], "after")
 }
 
-test "no more than four pieces are under way" {
-    let post = Post.new(MAX)
-    post.add(1, noise(1, 20 * PIECE))
-    let sent: u64 = 0
-    while post.next() is .Some(_) { sent += 1 }
-    std.test.assert_eq("sent", sent, 4)
-    post.add(2, "short")
-    assert post.next() is .Some(.Text { .. })
-    let _ = post.take(.Binary { bytes: head(GOT, 1) })?
-    assert post.next() is .Some(.Binary { .. }) && post.next() is .None
+/// Milliseconds.
+priv const MS: u64 = 1_000_000
+
+/// Sends 8 MB over a line that carries `speed` bytes in a millisecond and takes `delay` ms each way. Answers how many ms
+/// that took, and the longest that one piece was under way.
+priv fn over_a_line(speed: u64, delay: u64) -> (u64, u64) {
+    let (a, b) = (Post.new(MAX), Post.new(MAX))
+    a.add(1, noise(3, 8_000_000))
+    let there = std.VecDeque.new<(u64, u64, Frame)>()
+    let back = std.VecDeque.new<(u64, Frame)>()
+    // When the line has carried what was put on it so far, in bytes.
+    let busy: u64 = 0
+    let longest: u64 = 0
+    for ms in 0u64..60_000 {
+        while there.front() is .Some(first) && first.0 <= ms {
+            let (_, sent, frame) = there.pop_front() ?? break
+            longest = std.num.max(longest, ms - sent)
+            if (try b.take(frame, ms * MS)) is .Ok(.Some(_)) { return (ms, longest) }
+            while b.next(ms * MS) is .Some(answer) { back.push_back((ms + delay, answer)) }
+        }
+        while back.front() is .Some(first) && first.0 <= ms {
+            let (_, frame) = back.pop_front() ?? break
+            let _ = try a.take(frame, ms * MS)
+        }
+        while a.next(ms * MS) is .Some(frame) {
+            let size = match frame { .Binary { bytes } => bytes.len(), .Text { text } => text.len() }
+            busy = std.num.max(busy, ms * speed) + size
+            there.push_back((busy / speed + delay, ms, frame))
+        }
+    }
+    (60_000, longest)
+}
+
+test "a far line is kept busy, and a slow one is not filled up" {
+    // 100 Mbit/s and 50 ms each way: the text packs to about 6.7 MB, so half a second is the least.
+    let (far, _) = over_a_line(12_500, 50)
+    assert far < 1500
+    // 8 Mbit/s and 10 ms: whatever is sent, a short message is behind less than half a second of pieces.
+    let (slow, wait) = over_a_line(1_000, 10)
+    assert slow < 8_000
+    assert wait < 500
+}
+
+test "a line that has got slower is given less" {
+    let line = Line {}
+    for i in 0u64..100 {
+        while !is_full(line) { put_on(mut line, 50_000, i * 100 * MS) }
+        while !line.pieces.is_empty() { confirm(mut line, (i * 100 + 50) * MS) }
+    }
+    std.test.assert_eq("widest", line.allowed, WIDE)
+    let start = 100_000 * MS
+    while !is_full(line) { put_on(mut line, 50_000, start) }
+    confirm(mut line, start + 50 * MS)
+    let at = start + 50 * MS
+    for _ in 0..500 {
+        at += 100 * MS
+        confirm(mut line, at)
+        while !is_full(line) { put_on(mut line, 50_000, at) }
+    }
+    std.test.assert_eq("narrowest", line.allowed, NARROW)
+}
+
+test "five long messages at once are not more than the other end holds" {
+    let (a, b) = (Post.new(PIECE * 3), Post.new(PIECE * 3))
+    for lane in 0u64..9 { a.add(lane, noise(lane, PIECE * 3)) }
+    std.test.assert_eq("count", carry(mut a, mut b)?.len(), 9)
 }
 
 priv fn is_bad(mut post: Post, move bytes: Vec<u8>) -> bool {
-    try { let _ = post.take(.Binary { bytes })?; false } catch { Bad {} => true }
+    try { let _ = post.take(.Binary { bytes }, 0)?; false } catch { Bad {} => true }
 }
 
 priv fn piece(kind: u8, number: u32, text: [u8]) -> Vec<u8> {
@@ -87,7 +143,7 @@ priv fn piece(kind: u8, number: u32, text: [u8]) -> Vec<u8> {
 priv fn letters(count: u64) -> Vec<u8> { Vec.filled(count, 65) }
 
 test "nonsense and too much are refused" {
-    let bad: Vec<Vec<u8>> = [[], [1], head(LAST, 1), head(9, 1), piece(LAST, 1, b"\xff"), piece(LAST, 1, letters(PIECE + 1))]
+    let bad: Vec<Vec<u8>> = [[], [1], head(LAST, 1), piece(LAST, 1, b""), piece(MORE, 1, b""), head(9, 1), piece(LAST, 1, b"\xff"), piece(LAST, 1, letters(PIECE + 1))]
     for bytes in bad {
         assert is_bad(mut Post.new(MAX), bytes.clone())
     }
@@ -100,7 +156,7 @@ test "nonsense and too much are refused" {
     // A confirmation that nobody waits for does no harm.
     assert !is_bad(mut Post.new(MAX), head(GOT, 1))
     let long = std.text.repeat("x", PIECE + 1)
-    assert (try small.take(.Text { text: long })) is .Err(_)
+    assert (try small.take(.Text { text: long }, 0)) is .Err(_)
 }
 
 test "random bytes never break it" {
@@ -111,7 +167,7 @@ test "random bytes never break it" {
         let bytes: Vec<u8> = [random.below(256).to_u8() for _ in 0..random.below(40)]
         if bytes.len() > 0 { bytes[0] = random.below(4).to_u8() }
         if is_bad(mut post, bytes) { refused += 1 }
-        let _ = post.next()
+        let _ = post.next(0)
     }
     assert refused > 1500 && post.coming.is_empty()
 }

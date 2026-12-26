@@ -59,7 +59,7 @@ test "a short message passes a long one that is under way" {
         let (here, there) = pair()?
         let long = long_text(1, 4_000_000)
         scope {
-            // Only who receives also sends the rest.
+            // Who receives also sends the rest.
             let sending = fork { here.receive() }
             assert here.send(1, long)
             assert here.send(2, "short")
@@ -147,6 +147,75 @@ test "a slow reader gets everything in the end" {
             assert answering.join_ok() == .None
         }
         here.close()
+    }
+}
+
+test "one task that answers what it gets is never stuck, however much both ends send" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (here, there) = pair()?
+        let long = long_text(5, 9_000_000)
+        scope {
+            let answering = fork { echo(here) }
+            let sending = fork { [there.send(1, long) for _ in 0..5].all { sent => sent } }
+            for _ in 0..5 { assert there.receive() == .Some(long.clone()) }
+            assert sending.join_ok()
+            there.close()
+            answering.join_ok()
+        }
+        here.close()
+    }
+}
+
+/// Returns once so many tasks wait in `send`.
+priv fn wait_for_crowd(end: Socket, count: u64) {
+    let pause = std.sync.WaitFlag.new()
+    while (end.state.with { mut state => state.crowd < count }) { let _ = pause.wait_timeout(1_000_000) }
+}
+
+/// Whether a `send` that has to wait answers false once `ends` has run. Nobody is in `receive`.
+priv fn is_let_go(ends: |Socket, std.os.Fd| -> ()) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let (near, far) = wires()?
+    let here = {
+        errdefer std.sys.Net.close_quiet(move far)
+        socket_of(state_for(move near, .None))?
+    }
+    let long = long_text(3, 9_000_000)
+    let _ = here.send(1, long) && here.send(1, long)
+    let is_sent = scope {
+        let two = fork { std.tasks.par_map([1u64, 2]) { lane => here.send(lane, long) } }
+        wait_for_crowd(here, 2)
+        ends(here, far)
+        two.join_ok()
+    }
+    std.sys.Net.close_quiet(move far)
+    here.close()
+    is_sent == [false, false]
+}
+
+test "who waits in send is let go when the connection is lost or ended, though nobody receives" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert is_let_go(|_, far| { std.sys.Net.shutdown_write(far) ?? () })?
+        assert is_let_go(|here, _| { here.end() })?
+        assert is_let_go(|here, _| { let closer = here.closer(); closer.end(); closer.release() })?
+    }
+}
+
+test "a stop is received while another task waits in send" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (here, there) = pair()?
+        let long = long_text(6, 9_000_000)
+        scope {
+            let sending = fork { while here.send(1, long) {} }
+            wait_for_crowd(here, 1)
+            assert there.send(1, "stop")
+            assert here.receive() == .Some("stop")
+            here.end()
+            sending.join_ok()
+        }
+        here.close()
+        there.close()
     }
 }
 

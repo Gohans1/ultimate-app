@@ -10,11 +10,8 @@ pub struct Route { pub area: u32, pub number: u32 }
 ///
 /// A trap ends the whole program, whatever thread it happens on. An area answers a failure with a status instead.
 pub shareable service Site {
-    /// How many areas there are, counted from 0.
-    fn areas() -> u32
-
-    /// Adds the routes of every area with [[add_route]] and [[add_socket]].
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict }
+    /// Adds all routes with [[add_route]] and [[add_socket]]. An area is there once it has a route.
+    fn routes(mut b: Routes)
 
     /// The addresses other devices reach this program at, each with its port as they type it: `my-pc.example.ts.net:8450`.
     /// They arrive over https, through a proxy on this PC. Asked for every request from outside, so it must never wait.
@@ -25,27 +22,63 @@ pub shareable service Site {
     /// are gone already.
     fn refuse(request: http.Request) -> Option<http.Response>
 
-    /// Answers one request, on a thread that may wait for a disk. `body` is what was sent, unpacked.
+    /// Answers one request, on a thread that may wait for a disk. `body` is what was sent, unpacked. What it calls itself is
+    /// not looked at: who wants JSON asks [[takes_json]].
     fn answer(route: Route, request: http.Request, body: [u8]) -> http.Response
 
     /// Speaks with one client over a WebSocket, on a thread of its own, until `end.receive()` answers None. The connection
     /// closes when this returns. `request` is what opened it.
+    ///
+    /// Answering inside that loop is fine for short work. While an answer takes long, or `end.send` waits for a slow client,
+    /// nothing new is received, so who must hear a "stop" meanwhile sends from a second task. Either way `send` answers
+    /// false as soon as the connection is over; end every task then.
     fn talk(end: socket.Socket, request: http.Request)
 }
 
-priv const ROUTES_PER_AREA: u32 = 1000
-priv const SOCKET_ROUTE: u32 = 4_000_000_000
+/// The routes of a [[Site]].
+pub struct Routes { priv all: Vec<Added> = [], priv areas: Vec<u32> = [] }
 
-/// Adds a route whose requests carry at most `max_body` bytes.
-pub fn add_route(mut b: http.RouterBuilder, route: Route, method: http.Method, pattern: str, max_body: u64 = 0)
-    fails { http.RouteConflict } requires route.number < ROUTES_PER_AREA
-{
-    b.add_with_plan(method, pattern, route.area * ROUTES_PER_AREA + route.number, .Worker { max_bytes: .Some(max_body) })?
+/// `http` knows a route by its place in [[Routes]].
+priv struct Added {
+    priv method: http.Method
+    priv pattern: str
+    /// None for the place where WebSockets open.
+    priv work: Option<Work>
 }
 
-/// Where the WebSockets of [[Site.talk]] open. There is one such place.
-pub fn add_socket(mut b: http.RouterBuilder, pattern: str) fails { http.RouteConflict } {
-    b.add_with_plan(.Get, pattern, SOCKET_ROUTE, .Discard)?
+@derive(Copy)
+priv struct Work {
+    priv route: Route
+    /// The place of its area in [[Routes]].
+    priv lane: u64
+    priv max_body: u64
 }
 
-priv fn route_of(id: u32) -> Route { Route { area: id / ROUTES_PER_AREA, number: id % ROUTES_PER_AREA } }
+/// The most a request or an answer may hold, unpacked.
+pub const MAX_BODY: u64 = 32 << 20
+
+/// Adds a route whose requests carry at most `max_body` bytes, packed or not.
+pub fn add_route(mut b: Routes, route: Route, method: http.Method, pattern: str, max_body: u64 = 0) requires max_body <= MAX_BODY {
+    let lane = for i in 0..b.areas.len() { if b.areas[i] == route.area { break i } } else { b.areas.len() }
+    if lane == b.areas.len() { b.areas.push(route.area) }
+    b.all.push(Added { method, pattern: pattern.clone(), work: .Some(Work { route, lane, max_body }) })
+}
+
+/// Where the WebSockets of [[Site.talk]] open.
+pub fn add_socket(mut b: Routes, pattern: str) { b.all.push(Added { method: .Get, pattern: pattern.clone(), work: .None }) }
+
+priv fn compile(routes: Routes, mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    for i in 0..routes.all.len() {
+        let added = routes.all[i]
+        let plan: http.BodyPlan = match added.work { .Some(work) => .Worker { max_bytes: .Some(work.max_body) }, .None => .Discard }
+        b.add_with_plan(added.method, added.pattern, i.to_u32(), plan)?
+    }
+}
+
+/// The work of a route, or nothing for WebSockets and for what no route takes.
+priv fn work_of(routes: Routes, id: u32) -> Option<Work> {
+    if id.to_u64() >= routes.all.len() { return .None }
+    routes.all[id.to_u64()].work
+}
+
+priv fn is_socket(routes: Routes, id: u32) -> bool { id.to_u64() < routes.all.len() && routes.all[id.to_u64()].work.is_none() }
