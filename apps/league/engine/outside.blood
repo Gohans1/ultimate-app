@@ -14,9 +14,9 @@ pub enum Moment {
 }
 
 pub shareable service Outside {
-    /// The settings as they are now, `.None` as long as they could never be read. Asked again for every step,
-    /// so changes count at once.
-    fn settings() -> Option<league.Settings>;
+    /// The settings as they are now. Fails as long as they could never be read, and then the status says so. Asked
+    /// again for every step, so changes count at once.
+    fn settings() -> league.Settings fails { action.Error };
     /// The one place where settings change.
     fn change_settings(patch: action.Patch<league.Settings>) -> league.Settings fails { action.Error };
     /// The engine works now, so Discord hears what the settings want. False while they cannot be read.
@@ -67,12 +67,13 @@ pub layer Outside.Live: Outside needs { Switch, Notifier, store.Store, action.Ho
     // Held while settings are saved and passed on, so that of two changes the later one also counts last.
     let changing: std.sync.Mutex<()> = std.sync.Mutex.new(())
 
-    fn settings() -> Option<league.Settings> { shown.with { mut s => s.known_settings() } }
+    fn settings() -> league.Settings fails { action.Error } { shown.with { mut s => s.known_settings()? } }
     fn change_settings(patch: action.Patch<league.Settings>) -> league.Settings fails { action.Error } {
         changing.with { mut _ =>
-            let before = shown.with { mut s => s.known_settings() }
+            let before: Option<league.Settings> = try shown.with { mut s => s.known_settings()? }
+            if before is .Some(known) { mend(known)? }
             let now = SETTINGS.change(patch)?
-            shown.with { mut s => s.settings = .Some(now) }
+            shown.with { mut s => s.know(now) }
             want_news(now)
             if before is .Some(before) { log_change(before, now) }
             now
@@ -80,20 +81,13 @@ pub layer Outside.Live: Outside needs { Switch, Notifier, store.Store, action.Ho
     }
     fn opened() -> bool {
         changing.with { mut _ =>
-            let settings = shown.with { mut s => s.known_settings() } ?? return false
+            let read: Option<league.Settings> = try shown.with { mut s => s.known_settings()? }
+            let settings = read ?? return false
             want_news(settings)
             true
         }
     }
-    fn status(status: Status) {
-        shown.with { mut s =>
-            if s.status is .Some(last) { if last.looks_like(status) { return } }
-            s.status = .Some(status)
-            action.Host.show(shown_status(status))
-            if status.notice() is .Some(text) { publish_notice(text.clone(), status.mood()) }
-            league.STATE.publish(s.state())
-        }
-    }
+    fn status(status: Status) { shown.with { mut s => s.show(status) } }
     fn event(event: Event) {
         let news = league.Activity { at: now_ms(), topic: event.topic(), text: event.words(), mood: event.mood() }
         shown.with { mut s =>
@@ -120,7 +114,7 @@ pub layer Outside.Live: Outside needs { Switch, Notifier, store.Store, action.Ho
             if roster is .Known {
                 s.owned = owned.clone()
                 s.owned.sort_by_key { champion => champion.name.lower() }
-                let memory = MEMORY.get()
+                let memory = MEMORY.or_default()
                 if memory.learn(owned) { remember { mut kept => let _ = kept.learn(owned) } }
             }
             league.CHAMPIONS.publish(s.champions())
@@ -160,20 +154,42 @@ pub layer Outside.Live: Outside needs { Switch, Notifier, store.Store, action.Ho
     fn champions() -> league.Champions { shown.with { mut s => s.champions() } }
 }
 
-priv fn Shown.known_settings(mut s: Shown) -> Option<league.Settings> needs { store.Store } {
-    if s.settings is .None { s.settings = stored_settings() }
-    s.settings
+/// The settings, read once. While that fails nothing can start, and the status says so until they are known.
+priv fn Shown.known_settings(mut s: Shown) -> league.Settings needs { Switch, store.Store, action.Host, std.sys.Clock } fails { action.Error } {
+    if s.settings is .Some(known) { return known }
+    let read = SETTINGS.get() catch { e => {
+        s.show(.SettingsUnknown { is_damaged: e.code == store.DAMAGED })
+        fail e
+    } }
+    s.know(read)
+    read
 }
 
-/// The settings on the disk, `.None` when they cannot be read. `Kept.get` answers the defaults then, and by
-/// default matches are accepted. So it is asked only for a text that was read and has fields of another
-/// version, and defaults are not believed.
-priv fn stored_settings() -> Option<league.Settings> needs { store.Store } {
-    let read = (try store.Store.load(SETTINGS.name)).ok() ?? return .None
-    let entry = read ?? return .Some(league.Settings {})
-    if (try std.json.decode<league.Settings>(entry.text)) is .Ok(settings) { return .Some(settings) }
-    let settings = SETTINGS.get()
-    if settings == (league.Settings {}) { .None } else { .Some(settings) }
+priv fn Shown.know(mut s: Shown, settings: league.Settings) needs { Switch, action.Host } {
+    s.settings = .Some(settings)
+    if s.status is .Some(.SettingsUnknown { .. }) {
+        s.status = .None
+        action.Host.clear(STATUS)
+        league.STATE.publish(s.state())
+    }
+}
+
+priv fn Shown.show(mut s: Shown, status: Status) needs { Switch, action.Host, std.sys.Clock } {
+    if s.status is .Some(last) {
+        if last.looks_like(status) { return }
+        // The program rings when an alarm begins, not when its text changes.
+        if last is .Alarm { .. } && status is .Alarm { .. } { action.Host.clear(STATUS) }
+    }
+    s.status = .Some(status)
+    action.Host.show(shown_status(status))
+    if status.notice() is .Some(text) { publish_notice(text.clone(), status.mood()) }
+    league.STATE.publish(s.state())
+}
+
+/// A change of a damaged file starts from the defaults, and by default matches are accepted. So what is known goes
+/// back into it first.
+priv fn mend(known: league.Settings) needs { store.Store, action.Host } fails { action.Error } {
+    if (try SETTINGS.get()) is .Err(e) && e.code == store.DAMAGED { let _ = SETTINGS.edit { mut kept => kept = known }? }
 }
 
 priv fn want_news(settings: league.Settings) needs { Notifier } {
@@ -203,16 +219,22 @@ priv fn Shown.state(s: Shown) -> league.State needs { Switch } {
 }
 
 priv fn Shown.champions(s: Shown) -> league.Champions needs { store.Store } {
-    league.Champions { roster: s.roster, owned: s.owned.clone(), memory: MEMORY.get() }
+    league.Champions { roster: s.roster, owned: s.owned.clone(), memory: MEMORY.or_default() }
 }
 
-/// The engine repeats its status every second. Only a change is worth telling; a countdown runs by itself.
-priv fn Status.looks_like(a: Status, b: Status) -> bool { a == b || (a is .Joining { .. } && b is .Joining { .. }) }
+/// The engine repeats its status every second. Only a change is worth telling; a countdown runs by itself. An alarm
+/// is never repeated: each one calls the player anew.
+priv fn Status.looks_like(a: Status, b: Status) -> bool {
+    (a == b && !(a is .Alarm { .. })) || (a is .Joining { .. } && b is .Joining { .. })
+}
 
 priv fn shown_status(status: Status) -> action.Status needs { std.sys.Clock } {
     let now = now_ms()
     let offers: Vec<action.Offer> = match status {
-        .Stopping => [],
+        .Stopping | .SettingsUnknown { is_damaged: false } => [],
+        .SettingsUnknown { is_damaged: true } => [
+            league.Actions.Api.set(action.Patch { fields: "{}" }).offer(action.Words { en: "Use the defaults", vi: "Dùng mặc định" }),
+        ],
         .Stopped | .GaveUp => [league.Actions.Api.start().offer(action.Words { en: "Start", vi: "Bắt đầu" })],
         _ => [league.Actions.Api.stop().offer(action.Words { en: "Stop", vi: "Dừng" })],
     }
@@ -223,7 +245,7 @@ priv fn shown_status(status: Status) -> action.Status needs { std.sys.Clock } {
         since: now,
         until: match status { .Joining { seconds } => .Some(now + seconds.to_i64() * 1000), _ => .None },
         offers,
-        alarm: status is .Alarm { .. },
+        alarm: if status is .Alarm { .. } { .Some(.Thrice) } else { .None },
     }
 }
 
