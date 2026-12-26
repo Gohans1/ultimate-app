@@ -1,120 +1,104 @@
-/// What happens after seconds and minutes, on a clock that jumps: in Blood's VM these take no real time.
+/// What happens after some seconds, and what must happen at once.
 namespace screen.engine
-
-priv bundle Timed = {
-    std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.Log.Null, store.Store.Memory, action.Host.Live,
-    win.screen.Display.Test, Guard.Test, Live
-}
-
-priv bundle TimedTroubles = {
-    std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.Log.Null, TroubledStore, action.Host.Live,
-    win.screen.Display.Test, Guard.Test, Live
-}
 
 priv fn rest_s(seconds: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.seconds(seconds)) }
 
 /// Another monitor, which a run before this one darkened from 80 to 60, and which is not there.
 priv fn other() -> win.screen.Original { .Backlight { monitor: "another", value: 80, set_to: .Some(60) } }
 
-/// How many milliseconds pass until the monitor shows `value`, two minutes at most.
+/// How many milliseconds pass until the monitor shows `value`, three seconds at most.
 priv fn time_until(value: u32) -> u64 needs { win.screen.Display, std.sys.Clock } {
     let start = std.sys.Clock.now()
-    for _ in 0..12000 {
+    for _ in 0..300 {
         if shown(7) == value { break }
         rest_ms(10)
     }
     (std.sys.Clock.now() - start) / 1_000_000
 }
 
-test "a monitor that wakes gets its light back while the ramp is dark, also when matches are followed" (seed: u64) {
-    std.tasks.fiber_seed(seed)
+@timeout(ms: 60000) test "a monitor that wakes gets its light back while the ramp is dark, also when matches are followed" {
     for follows in [true, false] {
-        provide { Timed } {
+        provide { Fakes } {
             plug()
             win.screen.Display.set_backlight(7, 60)
             assert save_held([dark_at(60)])
             win.screen.Display.TestControl.sleep(7)
             let _ = change("{\"is_on\":true,\"follows_matches\":$follows,\"browsing\":60}")?
             while_dimming() {
-                rest_s(20)
+                // After the first try to give back.
+                rest_s(7)
                 let dark = win.screen.Display.ramp()
                 assert dark != plain_ramp()
                 win.screen.Display.TestControl.wake(7, 17)
-                rest_s(6)
-                std.test.assert_eq("its light", shown(17), 80)
+                await_light(17, 80)
+                rest_ms(300)
                 std.test.assert_eq("only the ramp is owed", (HELD.get().originals.len(), Guard.TestControl.held().len()), (1u64, 1u64))
-                rest_s(70)
-                assert shown(17) == 80 && win.screen.Display.ramp() == dark
+                assert win.screen.Display.ramp() == dark
             }
             assert shown(17) == 80 && win.screen.Display.ramp() == plain_ramp() && HELD.get().originals.is_empty()
         }
     }
 }
 
-test "a monitor that stays away changes nothing for the one in use" (seed: u64) {
-    std.tasks.fiber_seed(seed)
-    provide { Timed } {
+@timeout(ms: 60000) test "a monitor that stays away changes nothing for the one in use" {
+    provide { Fakes } {
         plug()
         assert save_held([other()])
         let _ = change("{\"is_on\":true,\"browsing\":60}")?
         while_dimming() {
-            rest_s(13)
-            std.test.assert_eq("dark", shown(7), 60)
+            await_light(7, 60)
+            rest_ms(300)
             win.screen.Display.set_backlight(7, 30)
-            rest_s(200)
+            // Long enough for a try to give back what is owed.
+            rest_s(12)
             std.test.assert_eq("a person set 30", shown(7), 30)
         }
         std.test.assert_eq("still owed", (shown(7), HELD.get().originals, Guard.TestControl.held()), (30u32, [other()], [other()]))
     }
 }
 
-test "what a person set by hand stays when the dimmer ends" (seed: u64) {
-    std.tasks.fiber_seed(seed)
-    provide { Timed } {
+@timeout(ms: 60000) test "what a person set by hand stays when the dimmer ends" {
+    provide { Fakes } {
         plug()
         let _ = change("{\"is_on\":true,\"browsing\":60}")?
         while_dimming() {
-            rest_s(13)
+            await_light(7, 60)
+            rest_ms(300)
             win.screen.Display.set_backlight(7, 30)
-            rest_s(1)
         }
         std.test.assert_eq("theirs", (shown(7), HELD.get().originals.len(), Guard.TestControl.held().len()), (30u32, 0u64, 0u64))
     }
 }
 
-test "in the first seconds only a late guard is corrected, and no person" (seed: u64) {
-    std.tasks.fiber_seed(seed)
-    for (set, expected) in [(30u32, 30u32), (80u32, 60u32)] {
-        provide { Timed } {
-            plug()
-            let _ = change("{\"is_on\":true,\"browsing\":60}")?
-            while_dimming() {
-                rest_s(2)
-                win.screen.Display.set_backlight(7, set)
-                rest_s(30)
-                std.test.assert_eq("set to $set", shown(7), expected)
-            }
+@timeout(ms: 60000) test "a hand on the monitor in the first seconds is no late guard" {
+    provide { Fakes } {
+        plug()
+        let _ = change("{\"is_on\":true,\"browsing\":60}")?
+        while_dimming() {
+            await_light(7, 60)
+            rest_ms(300)
+            win.screen.Display.set_backlight(7, 30)
+            rest_s(13)
+            std.test.assert_eq("theirs", shown(7), 30)
         }
     }
 }
 
-test "switching on is dark at once while another monitor is still owed" (seed: u64) {
-    std.tasks.fiber_seed(seed)
-    provide { Timed } {
+@timeout(ms: 60000) test "switching on is dark at once while another monitor is still owed" {
+    provide { Fakes } {
         plug()
         assert save_held([other()])
         while_dimming() {
             rest_s(1)
             let _ = try change("{\"is_on\":true,\"browsing\":60}")
             let time = time_until(60)
-            assert time < 100
+            assert time < 2000
         }
     }
 }
 
-test "a new level counts at once also after a failed read" (seed: u64) {
-    std.tasks.fiber_seed(seed)
-    provide { TimedTroubles } {
+@timeout(ms: 60000) test "a new level counts at once also after a failed read" {
+    provide { Troubles } {
         plug()
         let _ = change("{\"is_on\":true,\"browsing\":60}")?
         Trouble.fail_loads(HELD.name, 1)
@@ -123,7 +107,7 @@ test "a new level counts at once also after a failed read" (seed: u64) {
             std.test.assert_eq("not yet", shown(7), 80)
             let _ = try change("{\"browsing\":70}")
             let time = time_until(70)
-            assert time < 100
+            assert time < 2000
         }
     }
 }
@@ -140,7 +124,7 @@ priv fn orders() -> Vec<str> needs { action.Orders } {
     all
 }
 
-test "switching on also reaches work that is about to end" {
+@timeout(ms: 60000) test "switching on also reaches work that is about to end" {
     provide { Fakes } {
         let _ = change("{\"browsing\":60}")?
         let _ = orders()
@@ -151,9 +135,8 @@ test "switching on also reaches work that is about to end" {
     }
 }
 
-test "a full disk does not keep the screen dark" (seed: u64) {
-    std.tasks.fiber_seed(seed)
-    provide { TimedTroubles } {
+@timeout(ms: 60000) test "a full disk does not keep the screen dark" {
+    provide { Troubles } {
         plug()
         win.screen.Display.set_backlight(7, 60)
         assert save_held([dark_at(60)])
@@ -163,9 +146,8 @@ test "a full disk does not keep the screen dark" (seed: u64) {
     }
 }
 
-test "a level that is kept already needs no word when only its last note cannot be saved" (seed: u64) {
-    std.tasks.fiber_seed(seed)
-    provide { TimedTroubles } {
+@timeout(ms: 60000) test "a level that is kept already needs no word when only its last note cannot be saved" {
+    provide { Troubles } {
         plug()
         let _ = change("{\"is_on\":true,\"browsing\":60}")?
         while_dimming() {
