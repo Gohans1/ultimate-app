@@ -1,0 +1,87 @@
+/// Which notes somebody else changed. The app keeps the copy of each note it last reviewed, and text that no longer
+/// matches it has changes nobody has looked at yet.
+namespace notes.files
+
+/// Answers kept until the note or its state is written again, since a folder of long notes is slow to read on every visit.
+/// Each place holds one answer: a hash of the note and of both files' stamps, with the answer in its last bit.
+priv struct KnownChanges { priv places: Vec<std.sync.Atomic<u64>> }
+
+priv const PLACES: u64 = 8192
+
+priv fn new_known_changes() -> KnownChanges { KnownChanges { places: std.Vec.zeroed_atomic_u64(PLACES) } }
+
+/// A note with saved state, and both files as they are now.
+priv struct Reviewed { address: str, note_path: Vec<u16>, note: Stamp, state_path: Vec<u16>, state: Stamp }
+
+priv fn hash_of(it: Reviewed) -> u64 {
+    std.hash.xxh64("${it.state.written} ${it.state.size} ${it.note.written} ${it.note.size} ${it.address}", 0)
+}
+
+/// Those of the notes that changed since they were reviewed, by their addresses.
+priv fn changed_among(files: NoteFiles, notes: [Reviewed]) -> Vec<str> needs { Windows, std.tasks.Tasks } {
+    let changed: Vec<str> = []
+    let unknown: Vec<Reviewed> = []
+    for it in notes {
+        match known_answer(files, it) {
+            .Some(true) => changed.push(it.address.clone())
+            .Some(false) => {}
+            .None => unknown.push(it.clone())
+        }
+    }
+    // Windows is slow to open a file for the first time after it was written, so these are not read one after another.
+    let answers = std.tasks.par_map(unknown) { it => compare_with_review(it) }
+    let places = files.known.places.view_of()
+    for i in 0..unknown.len() {
+        // It is only a hint, so anything unreadable counts as no changes, and is asked again the next time.
+        let .Some(answer) = answers[i] else { continue }
+        let hash = hash_of(unknown[i])
+        places[hash % PLACES].store((hash | 1) - (if answer { 0 } else { 1 }), .Relaxed)
+        if answer { changed.push(unknown[i].address.clone()) }
+    }
+    changed
+}
+
+priv fn known_answer(files: NoteFiles, it: Reviewed) -> Option<bool> {
+    let hash = hash_of(it)
+    let places = files.known.places.view_of()
+    let known = places[hash % PLACES].load(.Relaxed)
+    if known | 1 == hash | 1 { .Some(known & 1 == 1) } else { .None }
+}
+
+priv fn compare_with_review(it: Reviewed) -> Option<bool> needs { Windows } {
+    let .Ok(state) = try { json_of(read_file(it.state_path, MAX_STATE)?)? } else { return .None }
+    if state is .Null { return .None }
+    let .Some(.String(reviewed)) = state.get("reviewed") else { return .Some(false) }
+    let .Ok(bytes) = try read_file(it.note_path, MAX_NOTE) else { return .None }
+    let .Ok(text) = try std.text.from_utf8_slice(bytes) else { return .None }
+    // The app reads "\r\n" as "\n", and its copy was made from what it read.
+    .Some(js.to_lf(js.units(text)) != reviewed)
+}
+
+/// Which of the notes changed since they were reviewed, by their addresses.
+pub fn NoteFiles.changed(files: NoteFiles, notes: [str]) -> Vec<str> needs { Disk, std.tasks.Tasks } {
+    // A pin can outlive its folder in roots.json, and it must not hide the others' answers.
+    let found: Vec<Reviewed> = []
+    for note in notes { if reviewed_note(files, note) is .Some(it) { found.push(it) } }
+    let changed = changed_among(files, found)
+    [note.clone() for note in notes if changed.contains(note)]
+}
+
+priv fn reviewed_note(files: NoteFiles, address: str) -> Option<Reviewed> needs { Windows, std.sys.Clock } {
+    if !is_note_address(files, address) { return .None }
+    let state_path = state_file(files.states, "note", address)
+    let .Ok(state) = try stat(state_path) else { return .None }
+    let names: Vec<Vec<u16>> = []
+    for part in std.text.split(address, "/") {
+        let .Ok(name) = try js.decode_uri_component(part) else { return .None }
+        names.push(js.units(name))
+    }
+    let inside: Vec<u16> = []
+    for i in 2..names.len() {
+        if i > 2 { inside.push('/') }
+        js.push(mut inside, names[i])
+    }
+    let .Ok(note_path) = try locate(files, names[1], inside) else { return .None }
+    let .Ok(note) = try stat(note_path) else { return .None }
+    .Some(Reviewed { address: address.clone(), note_path, note: note.stamp, state_path, state: state.stamp })
+}
