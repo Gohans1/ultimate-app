@@ -15,8 +15,28 @@ fn Building.new(base: u64) -> Building { Building { base, lines: [], frames: [],
 
 fn is_blank(unit: u16) -> bool { unit == ' ' || unit == '\t' }
 
-fn Building.push(mut b: Building, kind: Line.Kind, move fields: Vec<Field>, from: u32, to: u32) {
-    b.lines.push(Line { from: b.base, kind, frames: b.frames.clone(), opens: b.opens, fields, block_from: from, block_to: to })
+/// Adds a line of the block `block_from..block_to`, each `.None` where the line is not the first or last one of it.
+fn Building.push(mut b: Building, kind: Line.Kind, move fields: Vec<Field>, block_from: Option<u32>, block_to: Option<u32>) {
+    let frames = b.frames.clone()
+    let from = std.num.min(fields[0].from, block_from ?? fields[0].from)
+    let first = frames.len() - b.opens
+    for frame in frames.view_of()[first..frames.len()] { if frame is .Item(marker) { from = std.num.min(from, marker.from) } }
+    for i in 0..frames.len() {
+        let .Item(marker) = frames[i] else { continue }
+        marker.from = if i < first { 0 } else { marker.from - from }
+        frames[i] = .Item(marker)
+    }
+    for i in 0..fields.len() {
+        fields[i].from = fields[i].from - from
+        fields[i].to = fields[i].to - from
+        for k in 0..fields[i].runs.len() {
+            fields[i].runs[k].from = fields[i].runs[k].from - from
+            fields[i].runs[k].to = fields[i].runs[k].to - from
+        }
+    }
+    let start: Option<u32> = if block_from is .Some(place) { .Some(place - from) } else { .None }
+    let end: Option<u32> = if block_to is .Some(place) { .Some(place - from) } else { .None }
+    b.lines.push(Line { from: b.base + from.to_u64(), kind, frames, opens: b.opens, fields, block_from: start, block_to: end })
     b.opens = 0
 }
 
@@ -51,7 +71,7 @@ fn Building.push_block(mut b: Building, text: [u16], block: markdown.Block) {
         .Quote => b.push_inside(text, block, .Quote, true)
         .Callout(callout) => b.push_inside(text, block, .Callout(callout.kind), true)
         .Footnote(label) => b.push_inside(text, block, .Footnote(label.clone()), false)
-        .Details(_) => b.push_inside(text, block, .Details, false)
+        .Details(_) => b.push_details(text, block)
         .List(list) => b.push_list(text, block, list)
         .Item(_) | .Row | .Cell(_) | .Definition | .Comment => {}
     }
@@ -63,7 +83,7 @@ priv fn Building.push_inside(mut b: Building, text: [u16], block: markdown.Block
     b.opens += 1
     let count = b.lines.len()
     let last = b.base + block.from.to_u64()
-    if block.kind is .Callout(callout) { last = line_end(text, b.base + callout.to.to_u64()) + 1 }
+    if block.kind is .Callout(callout) { last = std.num.min(line_end(text, b.base + callout.to.to_u64()) + 1, text.len()) }
     if has_room && !block.blocks.is_empty() && b.base + block.blocks[0].from.to_u64() > last { b.push_gap(text, last, b.base + block.blocks[0].from.to_u64(), .Before) }
     for i in 0..block.blocks.len() {
         let inner = block.blocks[i]
@@ -73,8 +93,39 @@ priv fn Building.push_inside(mut b: Building, text: [u16], block: markdown.Block
     }
     let end = b.base + block.to.to_u64()
     if has_room && !block.blocks.is_empty() { b.push_gap(text, last, end, .Behind) }
-    if b.lines.len() == count { b.push_empty(text, end) }
+    if b.lines.len() == count {
+        if block.kind is .Callout(_) && line_start(text, end) <= b.base + block.from.to_u64() { b.push_below_sign(end) } else { b.push_empty(text, end) }
+    }
     let _ = b.frames.try_pop()
+}
+
+/// The last row of `<details>` is its closing tag, and only blank lines above that are paragraphs in it.
+priv fn Building.push_details(mut b: Building, text: [u16], block: markdown.Block) {
+    b.frames.push(.Details)
+    b.opens += 1
+    let count = b.lines.len()
+    let last = b.base + block.from.to_u64()
+    for i in 0..block.blocks.len() {
+        let inner = block.blocks[i]
+        if i > 0 { b.push_gap(text, last, b.base + inner.from.to_u64(), .Between) }
+        b.push_block(text, inner)
+        last = b.base + inner.to.to_u64()
+    }
+    if b.lines.len() > count {
+        b.push_gap(text, last, b.base + block.to.to_u64(), .Between)
+    } else {
+        let row = line_end(text, last)
+        let place = (row - b.base).to_u32()
+        let tail = if row + 1 < text.len() && text[row + 1] != '\n' { "\n" } else { "" }
+        b.push(.Empty, [Field { from: place, to: place, runs: [], room: room_of("\n\n", tail) }], .Some(block.from), .Some(block.to))
+    }
+    let _ = b.frames.try_pop()
+}
+
+/// The empty paragraph of a callout that has only its sign, which has a line of its own.
+priv fn Building.push_below_sign(mut b: Building, end: u64) {
+    let place = (end - b.base).to_u32()
+    b.push(.Empty, [Field { from: place, to: place, runs: [], room: room_of("\n${prefix_of(b.frames)}", "") }], .Some(place), .Some(place))
 }
 
 priv fn Building.push_list(mut b: Building, text: [u16], block: markdown.Block, list: markdown.List) {
@@ -88,14 +139,18 @@ priv fn Building.push_list(mut b: Building, text: [u16], block: markdown.Block, 
         let behind = b.base + about.text_from.to_u64()
         // A lone `-` may become `-5` or `->`, so it is text until there is a space behind it.
         if item.blocks.is_empty() && !is_blank(text[behind - 1]) {
-            b.push(.Paragraph, [b.plain_field(item.from, item.to)], item.from, item.to)
+            b.push(.Paragraph, [b.plain_field(item.from, item.to)], .Some(item.from), .Some(item.to))
             continue
         }
-        let width = about.text_from - item.from
+        // The blanks can be tabs.
+        let width = columns_of(text, from, behind)
         if width <= sign || width > sign + 4 { width = sign + 1 }
+        // The marker itself can stand further in than the blocks around it ask for.
+        let row = behind_signs(b.frames, text, from).0
+        if !text[row..from].any({ unit => !is_blank(unit) }) { width += columns_of(text, row, from) }
         let number: Option<u32> = .None
         if list.start is .Some(first) { number = .Some(first + i.to_u32()) }
-        b.frames.push(.Item(Marker { from: item.from, width, number, is_done: about.is_done, is_tight: list.is_tight }))
+        b.frames.push(.Item(Marker { from: item.from, width, number, is_done: about.is_done, is_tight: list.is_tight, is_first: i == 0 }))
         b.opens += 1
         let count = b.lines.len()
         // An item whose first words are gone goes on below its marker, and new words go behind that.
@@ -137,23 +192,38 @@ fn Building.push_gap(mut b: Building, text: [u16], from: u64, to: u64, gap: Gap)
     }
 }
 
-/// Where the signs of the blocks around end on the blank line that ends at `end`, and which of them are missing there.
-priv fn Building.behind_signs(b: Building, text: [u16], end: u64) -> (u64, str) {
-    let at = line_start(text, end)
+/// Where the signs of `frames` end on the row that ends at `end`, and which of them are missing on a blank one.
+fn behind_signs(frames: [Frame], text: [u16], end: u64) -> (u64, str) {
+    let row = line_start(text, end)
+    let at = row
     let missing = ""
-    for frame in b.frames {
+    for frame in frames {
         if frame is .Quote | .Callout(_) {
             while at < end && is_blank(text[at]) { at += 1 }
-            if at < end { at += 1 } else { missing.push(">") }
+            if at < end { if text[at] == '>' { at += 1 } } else { missing.push(">") }
             // `>>` needs no blank between.
             if at == end { missing.push(" ") } else if is_blank(text[at]) { at += 1 }
             continue
         }
         let sign = ""
         push_sign(mut sign, frame)
-        for _ in 0..sign.len() { if at < end && is_blank(text[at]) { at += 1 } else { missing.push(" ") } }
+        for _ in 0..sign.len() {
+            // A tab can stand for several blanks.
+            if at < end && is_blank(text[at]) { at += 1 } else if at == end { missing.push(" ") }
+        }
     }
     (at, missing)
+}
+
+/// How many columns the blanks from `from` to `to` take.
+priv fn columns_of(text: [u16], from: u64, to: u64) -> u32 {
+    let start: u32 = 0
+    let column: u32 = 0
+    for i in line_start(text, from)..to {
+        if i == from { start = column }
+        column += if text[i] == '\t' { 4 - column % 4 } else { 1 }
+    }
+    if from < to { column - start } else { 0 }
 }
 
 /// An empty paragraph on the blank line that ends at `end`.
@@ -162,12 +232,12 @@ fn Building.push_empty(mut b: Building, text: [u16], end: u64) {
     let lead = ""
     if b.opens == 0 {
         // Further blanks would make code of the first words.
-        let (behind, missing) = b.behind_signs(text, end)
+        let (behind, missing) = behind_signs(b.frames, text, end)
         at = behind
         lead = missing
     } else if end > line_start(text, end) && text[end - 1] == '>' { lead = " " }
     let place = (at - b.base).to_u32()
-    b.push(.Empty, [Field { from: place, to: place, runs: [], lead }], place, place)
+    b.push(.Empty, [Field { from: place, to: place, runs: [], room: room_of(lead, "") }], .Some(place), .Some(place))
 }
 
 priv fn Building.plain_field(b: Building, from: u32, to: u32) -> Field {
@@ -176,7 +246,7 @@ priv fn Building.plain_field(b: Building, from: u32, to: u32) -> Field {
 
 priv fn Building.push_thing(mut b: Building, block: markdown.Block, kind: Line.Kind) {
     let run = Run { from: block.from, to: block.to, kind: .Thing, style: Style {} }
-    b.push(kind, [Field { from: block.from, to: block.to, runs: [run] }], block.from, block.to)
+    b.push(kind, [Field { from: block.from, to: block.to, runs: [run] }], .Some(block.from), .Some(block.to))
 }
 
 priv fn Building.push_heading(mut b: Building, text: [u16], block: markdown.Block, heading: markdown.Heading) {
@@ -184,9 +254,12 @@ priv fn Building.push_heading(mut b: Building, text: [u16], block: markdown.Bloc
         let from = block.from + heading.level.to_u32()
         if from == block.to {
             // A lone `#` may become `#tag`.
-            b.push(.Paragraph, [b.plain_field(block.from, block.to)], block.from, block.to)
+            b.push(.Paragraph, [b.plain_field(block.from, block.to)], .Some(block.from), .Some(block.to))
         } else {
-            b.push(.Heading(heading.level), [b.plain_field(from + 1, from + 1)], block.from, block.to)
+            let field = b.plain_field(from + 1, from + 1)
+            // Signs that close the heading need a blank before them.
+            if from + 1 < block.to { field.room = room_of("", " ") }
+            b.push(.Heading(heading.level), [field], .Some(block.from), .Some(block.to))
         }
         return
     }
@@ -194,7 +267,7 @@ priv fn Building.push_heading(mut b: Building, text: [u16], block: markdown.Bloc
 }
 
 priv fn Building.push_words(mut b: Building, text: [u16], block: markdown.Block, kind: Line.Kind) {
-    let field = Field { from: block.from, to: block.from, runs: runs_of(block.pieces) }
+    let field = Field { from: block.from, to: block.from, runs: runs_of(text, b.base, block.pieces) }
     if !block.pieces.is_empty() {
         field.from = block.pieces[0].from
         field.to = block.pieces[block.pieces.len() - 1].to
@@ -202,7 +275,7 @@ priv fn Building.push_words(mut b: Building, text: [u16], block: markdown.Block,
             // The box is drawn as the item's marker, and one space belongs to it.
             field.from = block.pieces[0].to
             let at = b.base + field.from.to_u64()
-            if at < text.len() && is_blank(text[at]) { field.from += 1 } else { field.lead = " " }
+            if at < text.len() && is_blank(text[at]) { field.from += 1 } else { field.room = room_of(" ", "") }
             field.to = std.num.max(field.to, field.from)
             cut_front(mut field.runs, field.from)
         }
@@ -212,7 +285,9 @@ priv fn Building.push_words(mut b: Building, text: [u16], block: markdown.Block,
     while to < text.len() && is_blank(text[to]) { to += 1 }
     if to == text.len() || text[to] == '\n' { b.push_blanks(mut field, to - end) }
     let last = std.num.max(block.to, field.to)
-    b.push(kind, [field], block.from, last)
+    // A task without words is an empty item like any other.
+    let is_empty_task = kind is .Paragraph && field.is_empty() && !block.pieces.is_empty()
+    b.push(if is_empty_task { .Empty } else { kind }, [field], .Some(block.from), .Some(last))
 }
 
 /// Blanks typed at the end of a line, which the Markdown rules leave out.
@@ -229,15 +304,19 @@ priv fn cut_front(mut runs: Vec<Run>, from: u32) {
 }
 
 /// Pieces of the tree as runs, each with the marks around it.
-fn runs_of(pieces: [markdown.Piece]) -> Vec<Run> {
+fn runs_of(text: [u16], base: u64, pieces: [markdown.Piece]) -> Vec<Run> {
     let out = Vec.with_capacity<Run>(pieces.len())
     let styles: Vec<Style> = [Style {}]
-    let colours: Vec<str> = [""]
+    let colours: Vec<Option<std.Box<str>>> = [.None]
     for piece in pieces {
         let style = styles[styles.len() - 1]
+        let colour = colours[colours.len() - 1].clone()
         let kind: Run.Kind = match piece.kind {
             .Text => .Text
-            .Swapped(shown) => .Swapped(shown.clone())
+            .Swapped(shown) => {
+                push_swapped(mut out, Run { from: piece.from, to: piece.to, kind: .Text, style, colour }, text[base + piece.from.to_u64()..base + piece.to.to_u64()], shown)
+                continue
+            }
             .Hidden => .Sign
             .SoftBreak => .SoftBreak
             .HardBreak => .HardBreak
@@ -246,11 +325,11 @@ fn runs_of(pieces: [markdown.Piece]) -> Vec<Run> {
             .Open(mark) => .Open(mark.kind())
             .Close(mark) => .Close(mark)
         }
-        out.push(Run { from: piece.from, to: piece.to, kind, style, colour: colours[colours.len() - 1].clone() })
+        out.push(Run { from: piece.from, to: piece.to, kind, style, colour })
         match piece.kind {
             .Open(mark) => {
                 styles.push(style.with(bit_of(mark.kind())))
-                colours.push(if mark is .Colour(colour) { colour.clone() } else { colours[colours.len() - 1].clone() })
+                colours.push(if mark is .Colour(colour) { .Some(std.Box.new(colour.clone())) } else { colours[colours.len() - 1].clone() })
             }
             .Close(_) => {
                 let _ = styles.try_pop()
@@ -262,6 +341,49 @@ fn runs_of(pieces: [markdown.Piece]) -> Vec<Run> {
     out
 }
 
+/// A stretch that shows as another text. An address with `%` signs shows its letters, and becomes a run for each of
+/// them, so that the caret can go between them. `whole` has the places and the look.
+priv fn push_swapped(mut out: Vec<Run>, whole: Run, source: [u16], shown: [u16]) {
+    let count = out.len()
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < source.len() && k < shown.len() {
+        let to = i
+        if source[i] == '%' && shown[k] != '%' {
+            let bytes: Vec<u8> = []
+            let count: u64 = 1
+            while to + 2 < source.len() && source[to] == '%' && bytes.len() < count {
+                let .Some(byte) = byte_of(source[to + 1], source[to + 2]) else { break }
+                if bytes.is_empty() { count = if byte < 0x80 { 1 } else if byte < 0xE0 { 2 } else if byte < 0xF0 { 3 } else { 4 } }
+                bytes.push(byte)
+                to += 3
+            }
+            let letter = js.from_utf8(bytes)
+            if to == i || !js.starts_with(shown[k..shown.len()], letter) { break }
+            out.push(Run { from: whole.from + i.to_u32(), to: whole.from + to.to_u32(), kind: .Swapped(std.Box.new(letter.clone())), ..whole.clone() })
+            k += letter.len()
+        } else {
+            while to < source.len() && k + to - i < shown.len() && source[to] == shown[k + to - i] { to += 1 }
+            if to == i { break }
+            out.push(Run { from: whole.from + i.to_u32(), to: whole.from + to.to_u32(), kind: .Text, ..whole.clone() })
+            k += to - i
+        }
+        i = to
+    }
+    if i == source.len() && k == shown.len() { return }
+    out.truncate(count)
+    out.push(Run { kind: .Swapped(std.Box.new(shown.to_vec())), ..whole.clone() })
+}
+
+priv fn byte_of(high: u16, low: u16) -> Option<u8> {
+    let value: u16 = 0
+    for unit in [high, low] {
+        let digit = if unit >= '0' && unit <= '9' { unit - '0' } else if unit >= 'A' && unit <= 'F' { unit - 'A' + 10 } else if unit >= 'a' && unit <= 'f' { unit - 'a' + 10 } else { return .None }
+        value = value * 16 + digit
+    }
+    .Some(value.to_u8())
+}
+
 /// One line for each line of code, without the fences.
 priv fn Building.push_code(mut b: Building, text: [u16], block: markdown.Block) {
     let style = Style { bits: CODE }
@@ -269,20 +391,22 @@ priv fn Building.push_code(mut b: Building, text: [u16], block: markdown.Block) 
         let from = b.base + block.from.to_u64()
         let end = js.index_of_unit(text[0..b.base + block.to.to_u64()], '\n', from) ?? b.base + block.to.to_u64()
         let at = (end - b.base).to_u32()
-        b.push(.Code, [Field { from: at, to: at, runs: [], lead: "\n${prefix_of(b.frames)}" }], block.from, block.to)
+        b.push(.Code, [Field { from: at, to: at, runs: [], room: room_of("\n${prefix_of(b.frames)}", "") }], .Some(block.from), .Some(block.to))
         return
     }
     let runs: Vec<Run> = []
     let is_fenced = block.kind is .Code(code) && code.is_fenced
     let start = block.pieces[0].from
     let is_open = false
+    let above: Option<u32> = .Some(block.from)
+    let count = b.lines.len()
     for piece in block.pieces {
         if piece.kind is .Hidden {
             if runs.is_empty() { start = piece.to } else { runs.push(Run { from: piece.from, to: piece.to, kind: .Sign, style }) }
             continue
         }
         if piece.kind is .Swapped(shown) {
-            runs.push(Run { from: piece.from, to: piece.to, kind: .Swapped(shown.clone()), style })
+            runs.push(Run { from: piece.from, to: piece.to, kind: .Swapped(std.Box.new(shown.clone())), style })
             is_open = true
             continue
         }
@@ -295,7 +419,8 @@ priv fn Building.push_code(mut b: Building, text: [u16], block: markdown.Block) 
             if is_open { break }
             let lead = ""
             if runs.is_empty() { lead = b.lead_of_code(text, b.base + start.to_u64(), is_fenced) }
-            b.push(.Code, [Field { from: start, to: end, runs: std.mem.take(mut runs), lead }], block.from, block.to)
+            b.push(.Code, [Field { from: start, to: end, runs: std.mem.take(mut runs), room: room_of(lead, "") }], above, .None)
+            above = .None
             from = end + 1
             start = from
         }
@@ -306,13 +431,17 @@ priv fn Building.push_code(mut b: Building, text: [u16], block: markdown.Block) 
         let to = if runs.is_empty() { start } else { runs[runs.len() - 1].to }
         let lead = ""
         if runs.is_empty() { lead = b.lead_of_code(text, b.base + start.to_u64(), is_fenced) }
-        b.push(.Code, [Field { from: start, to, runs, lead }], block.from, std.num.max(block.to, to))
+        b.push(.Code, [Field { from: start, to, runs, room: room_of(lead, "") }], above, .None)
     }
+    if b.lines.len() == count { return }
+    let last = b.lines.len() - 1
+    let end = b.base + block.to.to_u64()
+    b.lines[last].block_to = .Some((std.num.max(end, b.lines[last].end()) - b.lines[last].from).to_u32())
 }
 
 /// What a blank line of code needs before its first words, as it may have less signs and blanks than the others.
 priv fn Building.lead_of_code(b: Building, text: [u16], end: u64, is_fenced: bool) -> str {
-    let (at, lead) = b.behind_signs(text, end)
+    let (at, lead) = behind_signs(b.frames, text, end)
     if !is_fenced { for _ in (end - at)..std.num.max(end - at, 4) { lead.push(" ") } }
     lead
 }
@@ -324,13 +453,24 @@ priv fn Building.push_table(mut b: Building, text: [u16], block: markdown.Block)
         let fields: Vec<Field> = []
         let missing: u64 = 0
         for cell in row.blocks {
-            let field = Field { from: cell.from, to: cell.to, runs: runs_of(cell.pieces) }
+            let from = cell.from
+            let start = b.base + from.to_u64()
+            // The `\` before a bar that is a letter is in no piece, not even in the first one.
+            if start > 0 && from < cell.to && text[start] == '|' && text[start - 1] == '\\' { from -= 1 }
+            let runs: Vec<Run> = []
+            let last = from
+            for run in runs_of(text, b.base, cell.pieces) {
+                if run.from > last { runs.push(Run { from: last, to: run.from, kind: .Sign, style: run.style }) }
+                last = run.to
+                runs.push(run.clone())
+            }
+            let field = Field { from, to: cell.to, runs }
             if cell.kind is .Cell(about) { field.align = about.align }
             let at = b.base + cell.to.to_u64()
             if cell.from == row.to && !(missing == 0 && is_behind_bar(text, at)) {
-                field.lead = if text[at - 1] == '|' { " " } else { " | " }
-                for _ in 0..missing { field.lead = "${field.lead}| " }
-                field.tail = " |"
+                let lead = if text[at - 1] == '|' { " " } else { " | " }
+                for _ in 0..missing { lead.push("| ") }
+                field.room = room_of(lead, " |")
                 missing += 1
             } else {
                 let to = at
@@ -340,7 +480,7 @@ priv fn Building.push_table(mut b: Building, text: [u16], block: markdown.Block)
             }
             fields.push(field)
         }
-        b.push(.Row { is_head: i == 0 }, fields, block.from, block.to)
+        b.push(.Row { is_head: i == 0 }, fields, if i == 0 { .Some(block.from) } else { .None }, if i + 1 == block.blocks.len() { .Some(block.to) } else { .None })
     }
 }
 

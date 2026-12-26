@@ -12,7 +12,7 @@ fn Editor.join(e: Editor, text: [u16], a: u64, b: u64, from: u64, to: u64, words
     let w = Rewrite.new(start)
     let ends = above.halves(0, text, start, above.end())
     let starts = below.halves(0, text, below.start(), end)
-    if above.fields[0].is_empty() && !words.is_empty() { w.write_str(above.fields[0].lead) }
+    if above.fields[0].is_empty() && !words.is_empty() { w.write_str(above.fields[0].lead()) }
     w.write(words)
     w.set_caret()
     w.write(ends.closing)
@@ -22,7 +22,7 @@ fn Editor.join(e: Editor, text: [u16], a: u64, b: u64, from: u64, to: u64, words
     let has_rest = e.shared_depth(a, b) < below.frames.len() && e.continues(b, e.shared_depth(a, b) + 1)
     let is_hole = is_whole_first && end == below.end() && above.is_item()
     let is_underlined = below.kind is .Heading(_) && e.block_end(b) > below.end()
-    if prefix == prefix_of(below.frames) && !is_underlined && !(is_hole && has_rest) { return e.guard(text, a, w.end()) }
+    if prefix == prefix_of(below.frames) && !is_underlined && !(is_hole && has_rest) { return w.end() }
     for run in below.fields[0].runs {
         if !(run.kind is .SoftBreak | .HardBreak) { continue }
         let stop = below.from + run.to.to_u64()
@@ -36,11 +36,11 @@ fn Editor.join(e: Editor, text: [u16], a: u64, b: u64, from: u64, to: u64, words
     if is_underlined { w.skip(e.block_end(b)) }
     if has_rest {
         e.keep_rest(text, mut w, b, e.shared_depth(a, b), below.frames.len(), prefix, is_hole)
-    } else if w.at < text.len() && text[w.at] == '\n' && !is_blank_line_from(text, w.at + 1) {
+    } else if w.at < text.len() && text[w.at] == '\n' {
         // What follows was in another block and must not run on into this one.
-        w.write_str("\n${std.text.trim_end(prefix)}")
+        w.write_str(blank_below(text, w.at, above.frames))
     }
-    e.guard(text, a, w.end())
+    w.end()
 }
 
 /// In front of the signs that open right before `at`.
@@ -62,8 +62,7 @@ priv fn Line.behind_closes(line: Line, at: u64) -> u64 {
 }
 
 /// How many blocks around the line `a` are around all lines up to `b`.
-priv fn Editor.shared_depth(e: Editor, a: u64, b: u64) -> u64 {
-    if e.lines[a].from != e.lines[b].from { return 0 }
+fn Editor.shared_depth(e: Editor, a: u64, b: u64) -> u64 {
     let depth = e.lines[a].frames.len()
     for i in a + 1..b + 1 { depth = std.num.min(depth, e.lines[i].frames.len() - e.lines[i].opens) }
     depth
@@ -73,7 +72,7 @@ priv fn Editor.shared_depth(e: Editor, a: u64, b: u64) -> u64 {
 fn Editor.continues(e: Editor, at: u64, depth: u64) -> bool {
     if at + 1 >= e.lines.len() { return false }
     let next = e.lines[at + 1]
-    next.from == e.lines[at].from && next.frames.len() - next.opens >= depth
+    next.frames.len() - next.opens >= depth
 }
 
 /// Keeps what comes below the line `b` in blocks that start behind `a`, when those lose their start: of the outermost
@@ -87,7 +86,7 @@ priv fn Editor.keep_rest(e: Editor, text: [u16], mut w: Rewrite, b: u64, shared:
         line += 1
         let next = e.lines[line]
         left = std.num.min(left, next.frames.len() - next.opens)
-        let end = e.end_of(line)
+        let end = e.block_end(line)
         w.keep(text, std.num.min(line_end(text, w.at), end))
         while w.at < end {
             let is_blank_row = is_blank_line_from(text, w.at + 1)
@@ -115,15 +114,11 @@ priv fn Editor.move_row(e: Editor, text: [u16], mut w: Rewrite, columns: u64, pr
     w.keep(text, stop)
 }
 
-/// Keeps the result of an edit at the start of the paragraph `line` from turning it into something else.
-priv fn Editor.guard(e: Editor, text: [u16], line: u64, move put: Put) -> Put {
-    let is_start = e.lines[line].start() == put.from && put.caret == put.from && e.lines[line].kind is .Paragraph | .Empty
-    if is_start { keep_as_words(text, put) } else { put }
-}
-
 /// Over blocks that cannot be joined, such as from a paragraph into code. Blocks that are selected whole go; of the
 /// first and the last one the rest stays what it is.
 fn Editor.put_over_blocks(e: Editor, text: [u16], a: u64, b: u64, from: u64, to: u64, words: [u16]) -> Put {
+    let tags = e.loose_tags(text, from, to)
+    if !tags.is_empty() { return e.put_without_tags(text, tags, from, to, words) }
     let above = e.lines[a]
     let below = e.lines[b]
     let is_first_gone = from <= e.lines[e.first_of_block(a)].start()
@@ -148,7 +143,7 @@ fn Editor.put_over_blocks(e: Editor, text: [u16], a: u64, b: u64, from: u64, to:
         w.keep(text, e.block_end(a))
     }
     if is_last_gone {
-        w.skip(e.end_of(b))
+        w.skip(e.block_end(b))
         e.keep_rest(text, mut w, b, shared, below.frames.len(), prefix_of(above.frames), is_first_gone && words.is_empty() && above.is_item())
         return w.end()
     }
@@ -176,7 +171,28 @@ fn Editor.put_over_blocks(e: Editor, text: [u16], a: u64, b: u64, from: u64, to:
         w.skip(end)
     }
     w.keep(text, line_end(text, w.at))
-    while w.at < e.end_of(b) { e.move_row(text, mut w, columns, prefix) }
+    while w.at < e.block_end(b) { e.move_row(text, mut w, columns, prefix) }
     e.keep_rest(text, mut w, b, shared, depth, prefix, false)
     w.end()
+}
+
+/// Takes the words of `from..to` out of its lines, and leaves the blocks as they are.
+fn Editor.empty_lines(e: Editor, text: [u16], from: u64, to: u64) -> Put {
+    let middle = text.to_vec()
+    let first = e.line_at(from)
+    let count = e.line_at(to) - first + 1
+    // From the last line up, as an edit there moves nothing above it.
+    for i in 0..count {
+        let line = e.lines[first + count - 1 - i]
+        if line.kind.is_thing() {
+            let start = e.block_start(first + count - 1 - i)
+            let end = e.block_end(first + count - 1 - i)
+            if from <= start && end <= to { middle = edits.replace_range(middle, start, end, []) }
+            continue
+        }
+        let w = Rewrite.new(std.num.max(from, line.start()))
+        e.empty_cells(middle, mut w, first + count - 1 - i, first + count - 1 - i, w.from, std.num.min(to, line.end()))
+        middle = w.end().on(middle)
+    }
+    both(text, middle, go(from))
 }

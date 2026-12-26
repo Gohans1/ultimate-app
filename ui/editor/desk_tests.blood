@@ -16,6 +16,8 @@ enum Press {
     WordAway
     Tab
     BackTab
+    /// The phone's keyboard put `words` in the place of `back` shown units before the caret and `ahead` behind it.
+    Take { back: u64, ahead: u64, words: str }
 }
 
 struct Desk { history: edits.History, editor: Editor, now: i64 }
@@ -29,7 +31,7 @@ fn Desk.new(marked: str, view: View) -> Desk {
     desk
 }
 
-fn Desk.press(mut desk: Desk, key: Press) {
+fn Desk.press(mut desk: Desk, key: Press) -> Put {
     let e = desk.editor
     let text = desk.history.text.view_of()
     let put = match key {
@@ -43,30 +45,41 @@ fn Desk.press(mut desk: Desk, key: Press) {
         .WordAway => e.delete(text, true)
         .Tab => e.tab(text)
         .BackTab => e.tab(text, true)
+        .Take { back, ahead, words } => e.take_around(text, back, ahead, js.units(words))
     }
     desk.take(put)
+    put
+}
+
+priv fn Editor.take_around(e: Editor, text: [u16], back: u64, ahead: u64, words: [u16]) -> Put {
+    let (_, caret) = e.ends()
+    let at = e.line_at(caret)
+    let line = e.lines[at]
+    let field = line.field_at(caret)
+    let shown = line.shown(field, text)
+    let place = std.num.min(line.fields[field].to_shown((caret - line.from).to_u32()), shown.len())
+    let from = place.saturating_sub(back)
+    e.take_words(text, at, field, edits.replace_range(shown, from, place + ahead, words), from + words.len())
 }
 
 fn Desk.take(mut desk: Desk, put: Put) {
-    let next = edits.replace_range(desk.history.text, put.from, put.to, put.text)
+    let (next, _) = desk.editor.apply(desk.history.text, put)
     desk.now += 5000
     desk.history.record(next, desk.now, .Typed)
-    let _ = desk.editor.follow(next, put.from, put.to - put.from, put.text.len())
-    desk.editor.select(desk.history.text, put.caret, put.caret)
 }
 
 fn Desk.undo(mut desk: Desk) -> bool {
     let .Some(change) = desk.history.undo() else { return false }
-    let _ = desk.editor.follow(desk.history.text, change.start, change.end - change.start, change.text.len())
-    desk.editor.select(desk.history.text, change.caret, change.caret)
+    let _ = desk.editor.turn_back(desk.history.text, change)
     true
 }
 
-/// The text with the caret in it.
+/// The text with the caret in it, or both ends of the selection.
 fn Desk.marked(desk: Desk) -> str {
-    let text = desk.history.text
-    let at = desk.editor.caret
-    js.to_utf8(edits.replace_range(text, at, at, [CARET]))
+    let (from, to) = desk.editor.selection()
+    let out = edits.replace_range(desk.history.text, to, to, [CARET])
+    if from < to { out = edits.replace_range(out, from, from, [CARET]) }
+    js.to_utf8(out)
 }
 
 /// What a reader sees: a sign for each frame and kind, and the words.
@@ -112,12 +125,18 @@ fn Editor.seen(e: Editor, text: [u16]) -> Vec<str> {
 fn Desk.seen(desk: Desk) -> str { std.text.join(desk.editor.seen(desk.history.text), "\n") }
 
 /// Presses `key` in `before`. What comes out other than `after` is added to `log`, so that one run shows all of it.
-fn check(mut log: str, view: View, before: str, key: Press, after: str) {
+fn check(mut log: str, view: View, before: str, key: Press, after: str) { check_keys(mut log, view, before, [key.clone()], after) }
+
+/// The same for several keys one after another.
+fn check_keys(mut log: str, view: View, before: str, keys: [Press], after: str) {
     let desk = Desk.new(before, view)
     let start = desk.history.text.clone()
-    desk.press(key)
+    let ends = desk.editor.ends()
+    for key in keys { let _ = desk.press(key) }
     if desk.marked() != after { log.push("\n== in:\n$before\n-- got:\n${desk.marked()}\n-- not:\n$after\n") }
-    if desk.undo() && desk.history.text != start { log.push("\n== undo is wrong in:\n$before\n") }
+    if !desk.undo() { return }
+    while desk.undo() {}
+    if desk.history.text != start || desk.editor.ends() != ends { log.push("\n== undo is wrong in:\n$before\n-- gives:\n${desk.marked()}\n") }
 }
 
 /// Random numbers that are the same in each run.

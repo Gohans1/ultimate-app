@@ -3,25 +3,112 @@ namespace editor
 
 pub fn Editor.paste(e: Editor, text: [u16], pasted: [u16]) -> Put {
     let words = js.to_lf(pasted)
-    let (from, to) = e.selection()
-    if words.is_empty() { return go(e.caret) }
+    let (from, to) = e.place_for_words()
+    if words.is_empty() { return e.stay() }
     if e.view == .Source { return e.put_words(text, from, to, words) }
+    let line = e.lines[e.line_at(from)]
+    if from == to && line.kind is .Code { return e.paste_at(text, from, to, words) }
+    if from == to && line.kind is .Row { .. } && words.contains('\t') { return e.paste_cells(text, words) }
+    if from < to && is_address(js.trim(words)) && e.link_words(text, from, to, js.trim(words)) is .Some(put) { return put }
+    let p = Promise { from, to, words: [], check: .Around }
+    let put = e.sure(text, p, { e, text, from, to => e.paste_at(text, from, to, words) })
+    if !put.is_refused { return put }
+    // Below the paragraph the blocks have nothing beside them that they could change.
+    e.sure(text, p, { e, text, from, to => e.and_then(text, e.put_words(text, from, to, []), { next, middle =>
+        let below = next.paragraph_below(middle, next.line_at(next.caret))
+        next.and_then(middle, below, { last, text => last.paste_at(text, last.caret, last.caret, words) })
+    }) })
+}
+
+priv fn Editor.paste_at(e: Editor, text: [u16], from: u64, to: u64, words: [u16]) -> Put {
     let at = e.line_at(from)
     let line = e.lines[at]
-    if line.kind is .Row { .. } { return e.put_words(text, from, to, cell_words(js.trim(words))) }
+    if line.kind is .Row { .. } { return e.put_words(text, from, to, cell_words(js.trim(words), to < text.len() && text[to] == '|')) }
     let has_break = js.index_of_unit(words, '\n').is_some()
-    if !has_break && !line.kind.is_thing() { return e.put_words(text, from, to, words) }
-    if from < to { return e.and_then(text, e.put_words(text, from, to, []), { next, middle => next.paste(middle, words) }) }
+    if !has_break && !line.kind.is_thing() && !e.is_block(line, from, words) { return e.put_words(text, from, to, words) }
+    if from < to { return e.and_then(text, e.take_away(text, from, to), { next, middle => next.paste_at(middle, next.caret, next.caret, words) }) }
     if line.kind is .Code {
         let prefix = prefix_of(line.frames)
-        return e.put_words(text, from, to, with_prefix(words, if e.is_fenced(at) { prefix } else { "$prefix    " }, true))
+        return e.put_words(text, from, to, with_prefix(code_in(words), if e.is_fenced(at) { prefix } else { "$prefix    " }, true))
     }
     let first: u64 = 0
     while first < words.len() && is_blank_line_from(words, first) && line_end(words, first) < words.len() { first = line_end(words, first) + 1 }
-    let all = js.trim_end(words[first..words.len()])
+    let all = trimmed(words[first..words.len()])
     if all.is_empty() { return go(from) }
     if line.kind is .Heading(_) | .Summary { return e.put_words(text, from, to, js.replace_all(js.trim(all), ['\n'], [' '])) }
     e.paste_blocks(text, at, from, all)
+}
+
+/// `words` without blanks and line breaks at their end. The last blank behind a marker makes an item of it.
+priv fn trimmed(words: [u16]) -> [u16] {
+    let end = js.trim_end(words).len()
+    let row = line_start(words, end)
+    let is_marker = end < words.len() && is_blank(words[end]) && marker_of(words[0..end + 1], row) is .Some(marker) && marker.text_from == end + 1
+    words[0..if is_marker { end + 1 } else { end }]
+}
+
+/// Whether one pasted line is an item, heading or the like, and has a place of its own here.
+priv fn Editor.is_block(e: Editor, line: Line, from: u64, words: [u16]) -> bool {
+    if !line.kind.is_prose() || from < line.end() { return false }
+    let doc = markdown.Document.new(words)
+    doc.parts.len() == 1 && doc.parts[0].block.kind is .List(_) && (line.kind is .Empty || line.is_item())
+}
+
+/// The code of a single pasted block of it, as its fences mean nothing inside other code. All else stays as it is.
+priv fn code_in(words: [u16]) -> Vec<u16> {
+    let e = Editor.new(words, .Visual)
+    let last = e.lines.len() - 1
+    if !(e.lines[0].kind is .Code) || !e.is_fenced(0) || e.last_of_block(0) != last || e.lines[last].whole_end() == e.lines[last].end() { return words.to_vec() }
+    words[e.lines[0].start()..e.lines[last].end()].to_vec()
+}
+
+priv fn is_address(words: [u16]) -> bool {
+    (js.starts_with(words, js.units("https://")) || js.starts_with(words, js.units("http://"))) && !words.any({ unit => js.is_space(unit) || unit == '(' || unit == ')' || unit == '<' || unit == '>' })
+}
+
+/// An address over selected words makes a link of them.
+priv fn Editor.link_words(e: Editor, text: [u16], from: u64, to: u64, address: [u16]) -> Option<Put> {
+    let line = e.lines[e.line_at(from)]
+    if e.line_at(from) != e.line_at(to) || !(line.kind.is_prose() || line.kind is .Row { .. }) || line.field_at(from) != line.field_at(to) { return .None }
+    let field = line.fields[line.field_at(from)]
+    for run in field.runs { if (line.from + run.to.to_u64() > from && line.from + run.from.to_u64() < to) && (run.kind != .Text || run.style.has(LINK | CODE)) { return .None } }
+    let words: Vec<u16> = ['[']
+    js.push(mut words, text[from..to])
+    js.push_str(mut words, "](")
+    js.push(mut words, address)
+    words.push(')')
+    let put = Put { from, to, text: words, caret: from + words.len() }
+    if e.keeps(text, put, Promise { from, to, words: text[from..to].to_vec(), check: .Line }) { .Some(put) } else { .None }
+}
+
+/// Cells from a spreadsheet: into those from the caret on, to the right and down. What has no cell here joins the last one.
+priv fn Editor.paste_cells(e: Editor, text: [u16], words: [u16]) -> Put {
+    let row = e.line_at(e.caret)
+    let column = e.lines[row].field_at(e.caret)
+    let now = Editor.new(text, .Visual)
+    let middle = text.to_vec()
+    let caret = e.caret
+    for line in js.split(js.trim_end(words), '\n') {
+        let cells = js.split(line, '\t')
+        for i in 0..cells.len() {
+            let field = std.num.min(column + i, now.lines[row].fields.len() - 1)
+            let entered = now.enter_cell(middle, row, field)
+            let is_joined = column + i > field
+            let next = now.and_then(middle, entered, { next, text =>
+                let l = next.lines[row]
+                let from = if is_joined { next.caret } else { l.from + l.fields[field].from.to_u64() }
+                let new = cell_words(js.trim(cells[i]), true)
+                if is_joined { new = js.units(" ${js.to_utf8(new)}") }
+                next.put_words(text, from, next.caret, new)
+            })
+            caret = next.caret
+            middle = next.on(middle)
+            now = Editor.new(middle, .Visual)
+        }
+        if now.lines[row].block_to is .Some(_) { break }
+        row += 1
+    }
+    both(text, middle, go(caret))
 }
 
 /// `words` with `prefix` at the start of each line but the first. Blank lines get no blanks at their end, but in code.
@@ -45,38 +132,60 @@ priv fn Editor.paste_blocks(e: Editor, text: [u16], at: u64, from: u64, words: [
     if count == 0 { return go(from) }
     let is_first_plain = doc.parts[0].block.kind is .Paragraph
     let is_last_plain = doc.parts[count - 1].block.kind is .Paragraph
-    // Lines copied from elsewhere, which Markdown would run together into one paragraph.
-    let lines = if count == 1 && is_first_plain { js.replace_all(words, ['\n'], ['\n', '\n']) } else { words.to_vec() }
+    // Short lines are one each, though Markdown would run them together. Long ones are a paragraph that was wrapped.
+    let lines = if count == 1 && is_first_plain && !is_wrapped(words) { parted(words) } else { words.to_vec() }
     let blocks = with_prefix(lines, prefix_of(line.frames), false)
     let gap = gap_of(line.frames)
-    if line.kind.is_thing() {
-        let end = e.end_of(at)
-        let has_more = end + 1 < text.len() && !is_blank_line_from(text, end + 1)
-        let put = "$gap${js.to_utf8(blocks)}"
-        let caret = end + js.units(put).len()
-        return Put { from: end, to: end, text: js.units(if has_more { "$put\n" } else { put }), caret }
-    }
-    if line.kind is .Empty {
-        if e.paste_items(text, at, doc, words) is .Some(put) { return put }
-        return e.put_words(text, from, from, blocks)
-    }
+    if line.kind.is_thing() { return e.put_beside_thing(text, at, from, from, blocks) }
     let is_at_start = line.fields[0].to_shown((from - line.from).to_u32()) == 0
+    if (line.kind is .Empty || is_at_start || from == line.end()) && e.paste_items(text, at, is_at_start, doc, words) is .Some(put) { return put }
+    if line.kind is .Empty { return e.put_words(text, from, from, blocks) }
     let out: Vec<u16> = []
     if !is_at_start && !is_first_plain { js.push_str(mut out, gap) }
     js.push(mut out, blocks)
     if from < line.end() && !is_last_plain { js.push_str(mut out, gap) }
-    if is_at_start { return Put { from, to: from, text: out, caret: from + out.len() } }
+    if is_at_start { return Put { from: line.start(), to: line.start(), text: out, caret: line.start() + out.len() } }
     e.split(text, at, from, js.to_utf8(out))
 }
 
-/// A list pasted into an empty item takes the place of that item instead of going inside it.
-priv fn Editor.paste_items(e: Editor, text: [u16], at: u64, doc: markdown.Document, words: [u16]) -> Option<Put> {
+/// The lines of one paragraph as one each, but where a line break is written out.
+priv fn parted(words: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for i in 0..words.len() {
+        out.push(words[i])
+        if words[i] != '\n' || i == 0 { continue }
+        let is_hard = words[i - 1] == '\\' || (i > 1 && words[i - 1] == ' ' && words[i - 2] == ' ')
+        if !is_hard { out.push('\n') }
+    }
+    out
+}
+
+/// Whether the lines are those of one paragraph that a program broke at some width.
+priv fn is_wrapped(words: [u16]) -> bool {
+    let lines = js.split(words, '\n')
+    lines.len() > 1 && !lines.view_of()[0..lines.len() - 1].any({ line => line.len() < WRAPPED_FROM })
+}
+
+priv const WRAPPED_FROM: u64 = 50
+
+/// A list pasted into an item becomes its neighbours instead of going inside it: in the place of one without words, above
+/// it at the start of its words, else below.
+priv fn Editor.paste_items(e: Editor, text: [u16], at: u64, is_at_start: bool, doc: markdown.Document, words: [u16]) -> Option<Put> {
     let line = e.lines[at]
-    let depth = line.frames.len()
-    if depth == 0 || line.opens == 0 || !(doc.parts[0].block.kind is .List(_)) { return .None }
-    let .Item(marker) = line.frames[depth - 1] else { return .None }
+    if !line.is_item() || !(doc.parts[0].block.kind is .List(_)) { return .None }
+    let .Item(marker) = line.frames[line.frames.len() - 1] else { return .None }
+    let outer = line.frames.view_of()[0..line.frames.len() - 1]
     let start = line.from + marker.from.to_u64()
-    let out = with_prefix(words, prefix_of(line.frames.view_of()[0..depth - 1]), false)
-    let caret = start + out.len()
-    .Some(Put { from: start, to: line.end(), text: out, caret })
+    let out = with_prefix(words, prefix_of(outer), false)
+    let count = out.len()
+    if line.kind is .Empty { return .Some(Put { from: start, to: line.end(), text: out, caret: start + count }) }
+    let between = js.units("\n${prefix_of(outer)}")
+    if is_at_start {
+        js.push(mut out, between)
+        return .Some(Put { from: start, to: start, text: out, caret: start + count })
+    }
+    let end = line.end()
+    let all = between.clone()
+    js.push(mut all, out)
+    .Some(Put { from: end, to: end, text: all, caret: end + all.len() })
 }

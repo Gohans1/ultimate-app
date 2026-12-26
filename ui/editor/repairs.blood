@@ -1,0 +1,168 @@
+/// Other ways to write an edit that would change more than it should.
+namespace editor
+
+/// `put` with a `\` before a sign, or with a blank line above or below the row of the caret, or without the one below.
+fn Editor.repairs(e: Editor, text: [u16], put: Put) -> Vec<Put> {
+    let next = put.on(text)
+    let caret = put.caret
+    let row = line_start(next, caret)
+    let end = line_end(next, caret)
+    let signs = behind_quotes(next, row)
+    let quote = js.trim_end(next.view_of()[row..signs]).to_vec()
+    // The words of the row start behind its markers.
+    let line = e.lines[e.line_at(put.from)]
+    if line_start(text, line.start()) == row && line.start() <= put.from { signs = std.num.max(signs, line.start()) }
+    let above: Vec<Swap> = []
+    if row > 0 && !(row > 1 && next[row - 2] == '\n') {
+        let gap = quote.clone()
+        gap.push('\n')
+        above.push(Swap { from: row, to: row, text: gap })
+    }
+    let below: Vec<Swap> = []
+    if end + 1 < next.len() && next[end + 1] != '\n' {
+        let gap: Vec<u16> = ['\n']
+        js.push(mut gap, quote)
+        below.push(Swap { from: end, to: end, text: gap })
+    }
+    let ways: Vec<(Vec<Swap>, u64)> = []
+    // Behind a selection that is gone the next words can start a row.
+    let rest = end
+    if e.anchor != e.caret { while rest < next.len() && (next[rest] == '\n' || is_blank(next[rest]) || next[rest] == '>') { rest += 1 } }
+    for escape in escapes(next, [behind_quotes(next, line_start(next, put.from)), before_same(next, put.from), signs, caret, rest]) {
+        for has_above in [false, true] {
+            for has_below in [false, true] {
+                if (has_above && above.is_empty()) || (has_below && below.is_empty()) { continue }
+                let way = if has_above { above.clone() } else { [] }
+                let place = caret
+                for swap in way { place += swap.text.len() }
+                for swap in escape { if swap.to < caret { place += 1 } }
+                way.append_move(escape.clone())
+                if has_below { way.append_move(below.clone()) }
+                way.sort_by({ a, b => std.Ord.cmp(a.from, b.from) })
+                if !way.is_empty() { ways.push((way, place)) }
+            }
+        }
+    }
+    let stop = if end < next.len() { line_end(next, end + 1) } else { end }
+    if end + 1 < next.len() && is_blank_line_from(next, end + 1) {
+        // What else is in an item without words follows its marker without a blank line.
+        ways.push(([Swap { from: end, to: stop, text: [] }], caret))
+        // Blanks at the start of the next words can put them into another item.
+        let words = stop + 1
+        while words < next.len() && is_blank(next[words]) { words += 1 }
+        if words > stop + 1 { ways.push(([Swap { from: stop + 1, to: words, text: [] }], caret)) }
+    }
+    let out: Vec<Put> = []
+    for (way, place) in ways {
+        let more = swapped(next, way, caret)
+        more.caret = place
+        if put.anchor is .Some(anchor) { more.anchor = .Some(if anchor == caret { more.caret } else { placed(way, anchor) }) }
+        out.push(both(text, next, more))
+    }
+    let targets = e.targets_in(text, put.from, put.to)
+    if !targets.is_empty() {
+        let end = js.trim_end(next).len()
+        out.push(both(text, next, Put { from: end, to: end, text: targets, caret }))
+    }
+    out
+}
+
+/// The first of the equal signs right before `at`.
+priv fn before_same(text: [u16], at: u64) -> u64 {
+    let first = at
+    while first > 0 && is_sign(text[first - 1]) && text[first - 1] == text[at - 1] { first -= 1 }
+    first
+}
+
+/// Ways to put a `\` before the signs at `places`: before one, before all of the same there, and at all these places.
+priv fn escapes(next: [u16], places: [u64]) -> Vec<Vec<Swap>> {
+    let out: Vec<Vec<Swap>> = [[]]
+    let firsts: Vec<u64> = []
+    for place in places {
+        let at = place
+        while at < next.len() && next[at] >= '0' && next[at] <= '9' { at += 1 }
+        if at >= next.len() || !is_sign(next[at]) || firsts.contains(at) { continue }
+        firsts.push(at)
+        let end = at
+        while end < next.len() && next[end] == next[at] { end += 1 }
+        out.push([escape(at)])
+        if end > at + 1 {
+            out.push([escape(end - 1)])
+            let all: Vec<Swap> = []
+            for i in at..end { all.push(escape(i)) }
+            out.push(all)
+        }
+    }
+    firsts.sort_by({ a, b => std.Ord.cmp(a, b) })
+    if firsts.len() > 1 {
+        let all: Vec<Swap> = []
+        for at in firsts { all.push(escape(at)) }
+        out.push(all)
+    }
+    out
+}
+
+priv fn escape(at: u64) -> Swap { Swap { from: at, to: at, text: ['\\'] } }
+
+/// Behind the signs of quotes and the blanks at the start of a row.
+priv fn behind_quotes(text: [u16], row: u64) -> u64 {
+    let at = row
+    while at < text.len() && (is_blank(text[at]) || text[at] == '>') { at += 1 }
+    at
+}
+
+/// The targets of links that are taken away with `from..to`, each below a blank line. Nobody sees a
+/// target, and a link that uses it may stand elsewhere.
+priv fn Editor.targets_in(e: Editor, text: [u16], from: u64, to: u64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for part in e.doc.parts.view_of()[e.part_behind(from).saturating_sub(1)..e.part_behind(to)] {
+        let end = part.from + part.block.to.to_u64()
+        if !(part.block.kind is .Definition) || part.from < from || end > to { continue }
+        js.push_str(mut out, "\n\n")
+        js.push(mut out, js.trim_end(text[part.from..end]))
+    }
+    out
+}
+
+priv fn is_sign(unit: u16) -> bool { unit > ' ' && unit < 0x7F && sort_of(unit) == .Sign || unit == '_' }
+
+/// `text` in the place of `from..to`.
+@derive(Eq)
+struct Swap { from: u64, to: u64, text: Vec<u16> }
+
+/// All `swaps`, which stand in their order, as one change of `text`. The caret keeps its place in the words.
+fn swapped(text: [u16], swaps: [Swap], caret: u64) -> Put {
+    let w = Rewrite.new(swaps[0].from)
+    let place = caret
+    for swap in swaps {
+        w.keep(text, swap.from)
+        w.write(swap.text)
+        w.skip(swap.to)
+        // A place before a new sign stays before it.
+        let is_before = swap.to < caret || (swap.to == caret && swap.from < swap.to)
+        if is_before { place = place + swap.text.len() - (swap.to - swap.from) }
+    }
+    w.caret = place
+    w.end()
+}
+
+/// Where the place `at` is after all `swaps`; one inside a swap is behind it.
+fn placed(swaps: [Swap], at: u64) -> u64 {
+    let place = at
+    for swap in swaps {
+        if swap.to <= at { place = place + swap.text.len() - (swap.to - swap.from) } else if swap.from < at { place = place + swap.text.len() - (at - swap.from) }
+    }
+    place
+}
+
+/// All `swaps` as one change, after which the same words are selected.
+fn Editor.change(e: Editor, text: [u16], swaps: [Swap]) -> Put {
+    if swaps.is_empty() { return e.stay() }
+    let put = swapped(text, swaps, e.caret)
+    put.caret = placed(swaps, e.caret)
+    put.anchor = .Some(placed(swaps, e.anchor))
+    put
+}
+
+/// A key that does nothing here.
+fn Editor.stay(e: Editor) -> Put { Put { from: e.caret, to: e.caret, text: [], caret: e.caret, anchor: .Some(e.anchor) } }

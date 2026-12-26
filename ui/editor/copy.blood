@@ -1,0 +1,253 @@
+/// What the clipboard gets: Markdown that stands by itself, and the plain words.
+namespace editor
+
+/// `markdown` has the marks closed, the markers and signs of its blocks, a table with its head, and links with their
+/// address. Pasting it gives the same thing back.
+@derive(Eq)
+pub struct Copied { pub markdown: Vec<u16>, pub plain: Vec<u16> }
+
+pub fn Editor.copied(e: Editor, text: [u16]) -> Copied {
+    let (from, to) = e.selection()
+    if from == to { return Copied { markdown: [], plain: [] } }
+    if e.view == .Source { return Copied { markdown: text[from..to].to_vec(), plain: text[from..to].to_vec() } }
+    // A line of which only the end or the start is selected gives no words.
+    while from < to {
+        let a = e.line_at(from)
+        let b = e.line_at(to)
+        if a == b || e.first_of_block(b) <= a { break }
+        if !e.lines[a].fields[0].is_empty() && from == e.lines[a].end() { from = e.lines[a + 1].start() } else if !e.lines[b].fields[0].is_empty() && to == e.lines[b].start() { to = e.lines[b - 1].end() } else { break }
+    }
+    if from >= to { return Copied { markdown: [], plain: [] } }
+    let tags = e.loose_tags(text, from, to)
+    if tags.is_empty() { return e.copy_blocks(text, from, to) }
+    let middle = swapped(text, tags, 0).on(text)
+    Editor.new(middle, .Visual).copy_blocks(middle, placed(tags, from), placed(tags, to))
+}
+
+/// `from..to` without a tag of details whose other tag is not in it.
+priv fn Editor.copy_blocks(e: Editor, text: [u16], from: u64, to: u64) -> Copied {
+    let a = e.line_at(from)
+    let b = e.line_at(to)
+    let plain = e.plain_words(text, a, b, from, to)
+    let line = e.lines[a]
+    let field = line.field_at(from)
+    if a < b || field != e.lines[b].field_at(to) { return Copied { markdown: e.blocks_of(text, a, b, from, to), plain } }
+    if line.kind.is_thing() { return Copied { markdown: text[e.block_start(a)..e.block_end(a)].to_vec(), plain } }
+    if line.kind is .Code { return Copied { markdown: text[from..to].to_vec(), plain } }
+    let words: Vec<u16> = []
+    e.push_piece(mut words, text, line, field, from, to, "")
+    Copied { markdown: words, plain }
+}
+
+/// The clipboard's part, and what takes the selection away.
+pub fn Editor.cut(e: Editor, text: [u16]) -> (Copied, Put) {
+    let (from, to) = e.selection()
+    (e.copied(text), if from < to { e.take_away(text, from, to) } else { e.stay() })
+}
+
+/// Cells are parted by tabs, as spreadsheets want them.
+priv fn Editor.plain_words(e: Editor, text: [u16], a: u64, b: u64, from: u64, to: u64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for i in a..b + 1 {
+        let line = e.lines[i]
+        if i > a { out.push('\n') }
+        for k in 0..line.fields.len() {
+            if k > 0 { out.push('\t') }
+            let field = line.fields[k]
+            let words = line.shown(k, text)
+            let start = if line.from + field.from.to_u64() < from { std.num.min(field.to_shown((from - line.from).to_u32()), words.len()) } else { 0 }
+            let end = if to <= line.from { 0 } else { std.num.min(field.to_shown((to - line.from).to_u32()), words.len()) }
+            for unit in words.view_of()[std.num.min(start, end)..end] { if unit != THING { out.push(unit) } }
+        }
+    }
+    out
+}
+
+/// The words of `a..b` in a field, with the signs of the marks around them. `prefix` goes to the start of each new row.
+priv fn Editor.push_piece(e: Editor, mut out: Vec<u16>, text: [u16], line: Line, field: u64, a: u64, b: u64, prefix: str) {
+    let runs = line.fields[field].runs.view_of()
+    let from = std.num.max(a, line.from + line.fields[field].from.to_u64())
+    let to = std.num.min(b, line.from + line.fields[field].to.to_u64())
+    // A mark of which no words are selected stays out, and so does a line break at an end of the selection.
+    for run in runs { if (run.kind is .Close(_) || is_break(run) && a >= from) && line.from + run.from.to_u64() == from { from = line.from + run.to.to_u64() } }
+    for i in 0..runs.len() {
+        let run = runs[runs.len() - 1 - i]
+        if (run.kind is .Open(_) || is_break(run) && b <= to) && line.from + run.to.to_u64() == to { to = line.from + run.from.to_u64() }
+    }
+    if from >= to { return }
+    let mates = mates_of(runs)
+    // Which marks are open, and whether each of them is there whole.
+    let open: Vec<(u64, bool)> = []
+    let has_begun = false
+    for i in 0..runs.len() {
+        let run = runs[i]
+        let start = line.from + run.from.to_u64()
+        let end = line.from + run.to.to_u64()
+        if start >= to && !(start == end && run.kind is .Close(_)) { break }
+        if start >= from && !has_begun {
+            has_begun = true
+            for mark in open { e.push_open(mut out, text, line, runs[mark.0], false) }
+        }
+        if !has_begun && end > from {
+            has_begun = true
+            for mark in open { e.push_open(mut out, text, line, runs[mark.0], false) }
+        }
+        match run.kind {
+            .Open(_) => {
+                let is_whole = start >= from && mates[i] is .Some(mate) && line.from + runs[mate].to.to_u64() <= to
+                open.push((i, is_whole))
+                if has_begun { e.push_open(mut out, text, line, run, is_whole) }
+            }
+            .Close(_) => {
+                let .Some(mark) = open.try_pop() else { continue }
+                if has_begun { e.push_close(mut out, text, line, runs, mark.0, i, mark.1) }
+            }
+            _ => {
+                if end <= from { continue }
+                let words = text[std.num.max(start, from)..std.num.min(end, to)]
+                // Only a whole address shows letters for its `%`.
+                let is_part = open.any({ mark => !mark.1 && runs[mark.0].kind == .Open(.Link) })
+                if run.kind is .Swapped(shown) && is_part && words[0] == '%' {
+                    js.push(mut out, shown.view().view_of())
+                    continue
+                }
+                if run.kind is .SoftBreak | .HardBreak && js.index_of_unit(words, '\n') is .Some(found) {
+                    js.push(mut out, words[0..found + 1])
+                    js.push_str(mut out, prefix)
+                } else { js.push(mut out, words) }
+            }
+        }
+    }
+    for k in 0..open.len() {
+        let mark = open[open.len() - 1 - k]
+        if mates[mark.0] is .Some(mate) { e.push_close(mut out, text, line, runs, mark.0, mate, false) }
+    }
+}
+
+priv fn is_break(run: Run) -> bool { run.kind is .SoftBreak | .HardBreak }
+
+priv fn Editor.push_open(e: Editor, mut out: Vec<u16>, text: [u16], line: Line, run: Run, is_whole: bool) {
+    let sign = text[line.from + run.from.to_u64()..line.from + run.to.to_u64()]
+    // Part of a bare address is a link only with its whole target.
+    if run.kind == .Open(.Link) && !is_whole && !js.is(sign, "[") { out.push('[') } else { js.push(mut out, sign) }
+}
+
+priv fn Editor.push_close(e: Editor, mut out: Vec<u16>, text: [u16], line: Line, runs: [Run], open: u64, close: u64, is_whole: bool) {
+    let sign = text[line.from + runs[close].from.to_u64()..line.from + runs[close].to.to_u64()]
+    let is_bare = !js.starts_with(sign, [']'])
+    if runs[close].kind != .Close(.Link) || (is_whole && is_bare) || js.starts_with(sign, [']', '(']) {
+        js.push(mut out, sign)
+        return
+    }
+    // The target stands elsewhere in the note, or is the address of which only a part is here.
+    let .Some(link) = e.link_at(line.from + runs[open].to.to_u64()) else {
+        js.push(mut out, sign)
+        return
+    }
+    js.push_str(mut out, "](${link.href})")
+}
+
+/// The blocks from the line `a` to `b`, without the blocks around all of them.
+priv fn Editor.blocks_of(e: Editor, text: [u16], a: u64, b: u64, from: u64, to: u64) -> Vec<u16> {
+    let first = e.lines[a]
+    let shared = e.shared_depth(a, b)
+    // How many of the blocks around the first line start above it: their signs stay out.
+    let left = std.num.max(shared, first.frames.len() - first.opens)
+    let out: Vec<u16> = []
+    let at = e.start_of_copy(text, a, left)
+    let row = line_start(text, at)
+    at = std.num.max(at, behind_signs(first.frames.view_of()[0..left], text, line_end(text, row)).0)
+    for i in a..b + 1 {
+        let line = e.lines[i]
+        if i > a { left = std.num.min(left, line.frames.len() - line.opens) }
+        let outer = line.frames.view_of()[0..std.num.min(left, line.frames.len())]
+        let prefix = prefix_of(line.frames.view_of()[outer.len()..line.frames.len()])
+        let is_new_block = i == a || line.block_from is .Some(_)
+        if line.kind is .Row { .. } {
+            let head = e.first_of_block(i)
+            if is_new_block {
+                push_rows(mut out, text, at, line_row(text, e.lines[head]), outer)
+                if head < i {
+                    e.push_row(mut out, text, e.lines[head], 0, std.u64.MAX, prefix)
+                    js.push_str(mut out, "\n$prefix")
+                }
+            } else { js.push_str(mut out, "\n$prefix") }
+            e.push_row(mut out, text, line, from, to, prefix)
+        } else if line.kind.is_thing() {
+            push_rows(mut out, text, at, line.whole_end(), outer)
+        } else if line.kind is .Summary && outer.len() == line.frames.len() {
+            // Its details stay behind.
+            e.push_piece(mut out, text, line, 0, from, to, prefix)
+            at = line.whole_end()
+            if i < b { out.push('\n') }
+            continue
+        } else {
+            if i == a && line.kind is .Code && e.is_fenced(i) && line.block_from is .None {
+                // Of the rows above the selected ones only the fence.
+                push_rows(mut out, text, at, line_end(text, at), outer)
+                js.push_str(mut out, "\n$prefix")
+            } else { push_rows(mut out, text, at, line.start(), outer) }
+            if line.kind is .Code { js.push(mut out, text[std.num.max(from, line.start())..std.num.max(std.num.min(to, line.end()), std.num.max(from, line.start()))]) } else {
+                e.push_piece(mut out, text, line, 0, from, to, prefix)
+            }
+        }
+        at = std.num.max(line.end(), at)
+        if i == b && line.kind is .Code && e.is_fenced(i) {
+            let fence = e.block_start(i)
+            let end = fence
+            while end < text.len() && text[end] == text[fence] { end += 1 }
+            js.push_str(mut out, "\n$prefix")
+            js.push(mut out, text[fence..end])
+        } else if line.block_to is .Some(_) && !(line.kind is .Row { .. }) && (i < b || line.kind is .Heading(_)) {
+            push_rows(mut out, text, at, line.whole_end(), outer)
+            at = line.whole_end()
+        } else if line.block_to is .Some(_) { at = std.num.max(at, line.whole_end()) }
+    }
+    out
+}
+
+/// Where the text of the first line starts: with its marker, fence or sign, and with that of a callout above it.
+priv fn Editor.start_of_copy(e: Editor, text: [u16], line: u64, left: u64) -> u64 {
+    let l = e.lines[line]
+    for frame in l.frames.view_of()[left..l.frames.len()] {
+        if !(frame is .Callout(_)) { continue }
+        let row = line_start(text, l.start())
+        while row > 0 && js.index_of(text[row..line_end(text, row)], js.units("[!")).is_none() { row = line_start(text, row - 1) }
+        return row
+    }
+    line_start(text, if l.kind is .Row { .. } || (l.kind is .Code && e.is_fenced(line)) { e.block_start(line) } else { l.start() })
+}
+
+/// Where the row of a table starts, behind the signs of the blocks around it.
+priv fn line_row(text: [u16], line: Line) -> u64 {
+    let at = line.start()
+    while at > 0 && is_blank(text[at - 1]) { at -= 1 }
+    if at > 0 && text[at - 1] == '|' { at - 1 } else { line.start() }
+}
+
+/// `text[from..to]` without the signs of the blocks `outer` at the start of each new row.
+priv fn push_rows(mut out: Vec<u16>, text: [u16], from: u64, to: u64, outer: [Frame]) {
+    let at = from
+    while at < to {
+        let stop = std.num.min(line_end(text, at), to)
+        js.push(mut out, text[at..stop])
+        if stop == to { return }
+        out.push('\n')
+        at = std.num.max(stop + 1, behind_signs(outer, text, line_end(text, stop + 1)).0)
+    }
+}
+
+/// A row with its selected words, and below the head the line that makes a table of it.
+priv fn Editor.push_row(e: Editor, mut out: Vec<u16>, text: [u16], line: Line, from: u64, to: u64, prefix: str) {
+    out.push('|')
+    for i in 0..line.fields.len() {
+        out.push(' ')
+        e.push_piece(mut out, text, line, i, from, to, prefix)
+        js.push_str(mut out, " |")
+    }
+    if !(line.kind == .Row { is_head: true }) { return }
+    js.push_str(mut out, "\n$prefix|")
+    for field in line.fields {
+        js.push_str(mut out, match field.align { .Unset => " --- |", .Left => " :-- |", .Center => " :-: |", .Right => " --: |" })
+    }
+}

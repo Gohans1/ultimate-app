@@ -1,68 +1,6 @@
-/// Keeps marks and paragraphs what they are when words change beside their signs.
+/// The signs of marks such as bold. Some count only beside certain letters: `_a_b` is no mark and `==a==b` neither. So
+/// a mark beside an edit may need others, and an HTML tag works anywhere.
 namespace editor
-
-/// `put`, or something else to the same effect if with `put` the signs beside the edit would stop to count: `_a_b` is
-/// no mark and `==a==b` neither. An HTML tag works anywhere. Signs that were typed are meant as Markdown.
-fn Editor.mend(e: Editor, text: [u16], at: u64, field: u64, from: u64, to: u64, words: [u16], move put: Put) -> Put {
-    if words.any({ unit => sort_of(unit) == .Sign }) { return put }
-    let line = e.lines[at]
-    let runs = line.fields[field].runs.view_of()
-    let near_from = from
-    let near_to = to
-    for i in 0..runs.len() {
-        let run = runs[runs.len() - 1 - i]
-        if run.kind is .Open(_) | .Close(_) && line.from + run.to.to_u64() == near_from { near_from = line.from + run.from.to_u64() }
-    }
-    for run in runs {
-        if run.kind is .Open(_) | .Close(_) && line.from + run.from.to_u64() == near_to { near_to = line.from + run.to.to_u64() }
-    }
-    if near_from == from && near_to == to { return put }
-    let shown = line.shown(field, text)
-    let a = line.fields[field].to_shown((from - line.from).to_u32())
-    let b = line.fields[field].to_shown((to - line.from).to_u32())
-    let expected = edits.replace_range(shown, a, b, words)
-    if e.shows(text, put, at, field, expected) { return put }
-    let tags: Vec<str> = []
-    let mates = mates_of(runs)
-    for i in 0..runs.len() {
-        tags.push("")
-        let start = line.from + runs[i].from.to_u64()
-        let .Close(kind) = runs[i].kind else { continue }
-        let .Some(first) = mates[i] else { continue }
-        let is_near = start >= near_from && line.from + runs[i].to.to_u64() <= near_to
-        let is_first_near = line.from + runs[first].from.to_u64() >= near_from && line.from + runs[first].to.to_u64() <= near_to
-        if !(is_near || is_first_near) || !(is_tight(kind) || kind is .Code) || text[start] == '<' { continue }
-        let name = match kind { .Strong => "strong", .Emphasis => "em", .Strike => "del", .Code => "code", _ => "mark" }
-        tags[first] = "<$name>"
-        tags[i] = "</$name>"
-    }
-    let w = Rewrite.new(line.from + line.fields[field].from.to_u64())
-    let is_done = false
-    for i in 0..runs.len() {
-        let start = line.from + runs[i].from.to_u64()
-        if start >= to && !is_done {
-            w.keep(text, from)
-            w.write(words)
-            w.set_caret()
-            w.skip(to)
-            is_done = true
-        }
-        if tags[i].is_empty() { continue }
-        // The edit takes half of a mark away.
-        if start >= from && start < to { return put }
-        w.keep(text, start)
-        w.write_str(tags[i])
-        w.skip(line.from + runs[i].to.to_u64())
-    }
-    if !is_done {
-        w.keep(text, from)
-        w.write(words)
-        w.set_caret()
-        w.skip(to)
-    }
-    let other = w.end()
-    if e.shows(text, other, at, field, expected) { other } else { put }
-}
 
 /// For each run that opens or closes a mark, the run at its other end.
 fn mates_of(runs: [Run]) -> Vec<Option<u64>> {
@@ -81,46 +19,186 @@ fn mates_of(runs: [Run]) -> Vec<Option<u64>> {
     mates
 }
 
-/// Whether a field reads as `expected` after `put`.
-priv fn Editor.shows(e: Editor, text: [u16], put: Put, at: u64, field: u64, expected: [u16]) -> bool {
-    let base = e.lines[at].from
-    let first = at
-    while first > 0 && e.lines[first - 1].from == base { first -= 1 }
-    let last = at
-    while last + 1 < e.lines.len() && e.lines[last + 1].from == base { last += 1 }
-    let end = if last + 1 < e.lines.len() { e.lines[last + 1].from } else { text.len() }
-    if put.from < base || put.to > end { return true }
-    let part = edits.replace_range(text[base..end], put.from - base, put.to - base, put.text)
-    let after = Editor.new(part, .Visual)
-    let i = at - first
-    if i >= after.lines.len() || field >= after.lines[i].fields.len() { return false }
-    js.trim(after.lines[i].shown(field, part)) == js.trim(expected)
+enum Signs {
+    /// `*` in the place of `_`, an emoji itself in the place of its name, and the letters of an address for its `%`.
+    Star
+    Tag
+    /// Fences around code that is only indented, whose first and last line cannot be empty.
+    Fence
 }
 
-/// A row of only `-` or `=` below other words of a paragraph would make a heading of them and vanish itself.
-fn Editor.keep_row(e: Editor, text: [u16], at: u64, move put: Put) -> Put {
-    let first = line_start(text, put.from)
-    if first <= e.lines[at].start() { return put }
-    let row = text[first..put.from].to_vec()
-    js.push(mut row, put.text)
-    js.push(mut row, text[put.to..line_end(text, put.to)])
-    let from: u64 = 0
-    while from < row.len() && (is_blank(row[from]) || row[from] == '>') { from += 1 }
-    let signs = js.trim_end(row[from..row.len()])
-    if signs.is_empty() || (signs[0] != '-' && signs[0] != '=') || signs.any({ unit => unit != signs[0] }) { return put }
-    let caret = if put.caret > first + from { put.caret + 1 } else { put.caret }
-    let out = row[0..from].to_vec()
-    out.push('\\')
-    js.push(mut out, signs)
-    Put { from: first, to: line_end(text, put.to), text: out, caret }
+/// The same words with other signs, and where `from..to` is then.
+struct OtherSigns { put: Put, from: u64, to: u64 }
+
+/// Writes the marks that touch `from` or `to` with other signs, if there are any.
+fn Editor.other_signs(e: Editor, text: [u16], from: u64, to: u64, look: Signs) -> Option<OtherSigns> {
+    let swaps: Vec<Swap> = []
+    if look is .Fence { swaps = e.fence_swaps(text, e.line_at(from)) } else {
+        for place in [from, to] {
+            let line = e.lines[e.line_at(place)]
+            let field = line.fields[line.field_at(place)]
+            let a = std.num.max(from, line.from + field.from.to_u64())
+            let b = std.num.min(to, line.from + field.to.to_u64())
+            for swap in line.sign_swaps(line.field_at(place), text, a, b, look) { if !swaps.contains(swap) { swaps.push(swap.clone()) } }
+        }
+    }
+    if swaps.is_empty() { return .None }
+    swaps.sort_by({ a, b => std.Ord.cmp(a.from, b.from) })
+    // The last fence stands behind all words.
+    let count = if look is .Fence { swaps.len() - 1 } else { swaps.len() }
+    .Some(OtherSigns { put: swapped(text, swaps, 0), from: placed(swaps.view_of()[0..count], from), to: placed(swaps.view_of()[0..count], to) })
 }
 
-/// Whether the line `at` is an item of a `-` list right below words. With nothing in it, its sign would be read as the
-/// underline of a heading, so it needs a blank line above.
-fn Editor.is_underline(e: Editor, text: [u16], at: u64) -> bool {
-    let line = e.lines[at]
-    if at == 0 || line.opens == 0 || e.lines[at - 1].from != line.from || !(e.lines[at - 1].kind is .Paragraph) { return false }
-    let .Item(marker) = line.frames[line.frames.len() - line.opens] else { return false }
-    let start = line.from + marker.from.to_u64()
-    text[start] == '-' && e.lines[at - 1].frames.len() <= line.frames.len() - line.opens && line_start(text, start) == e.lines[at - 1].end() + 1
+priv fn Line.sign_swaps(line: Line, field: u64, text: [u16], a: u64, b: u64, look: Signs) -> Vec<Swap> {
+    let runs = line.fields[field].runs.view_of()
+    let near_from = a
+    let near_to = b
+    let out: Vec<Swap> = []
+    for i in 0..runs.len() {
+        let run = runs[runs.len() - 1 - i]
+        let is_between = run.kind is .Open(_) | .Close(_) | .SoftBreak | .HardBreak
+        if is_between && line.from + run.to.to_u64() == near_from { near_from = line.from + run.from.to_u64() }
+    }
+    for run in runs {
+        let (start, end) = (line.from + run.from.to_u64(), line.from + run.to.to_u64())
+        if run.kind is .Open(_) | .Close(_) | .SoftBreak | .HardBreak && start == near_to { near_to = end }
+        let touches = start == a || end == a || start == b || end == b
+        if look is .Star && touches && run.kind is .Swapped(shown) && text[start] == ':' { out.push(Swap { from: start, to: end, text: shown.view().view_of().to_vec() }) }
+    }
+    let mates = mates_of(runs)
+    for i in 0..runs.len() {
+        let .Close(kind) = runs[i].kind else { continue }
+        let .Some(first) = mates[i] else { continue }
+        // An address that is no longer one shows its letters only if it has them.
+        let is_address = kind is .Link && line.from + runs[first].from.to_u64() <= b && a <= line.from + runs[i].to.to_u64()
+        if look is .Star && is_address {
+            for run in runs[first..i] {
+                let start = line.from + run.from.to_u64()
+                if run.kind is .Swapped(shown) && text[start] == '%' { out.push(Swap { from: start, to: line.from + run.to.to_u64(), text: shown.view().view_of().to_vec() }) }
+            }
+        }
+        let open = (line.from + runs[first].from.to_u64(), line.from + runs[first].to.to_u64())
+        let close = (line.from + runs[i].from.to_u64(), line.from + runs[i].to.to_u64())
+        // The signs of `<https://a.b>` would show, and those of a bare address are none.
+        if look is .Star && is_address && open.1 == open.0 + 1 && text[open.0] == '<' {
+            out.push(Swap { from: open.0, to: open.1, text: [] })
+            out.push(Swap { from: close.0, to: close.1, text: [] })
+            continue
+        }
+        // The words of `[label]` are the name of its target as well.
+        let sign = text[close.0..close.1]
+        if look is .Star && is_address && kind is .Link && (js.is(sign, "]") || js.is(sign, "][]")) {
+            let name = js.units("][")
+            js.push(mut name, text[open.1..close.0])
+            name.push(']')
+            out.push(Swap { from: close.0, to: close.1, text: name })
+            continue
+        }
+        let is_near = (close.0 >= near_from && close.1 <= near_to) || (open.0 >= near_from && open.1 <= near_to) || (open.1 <= a && b <= close.0)
+        if !is_near || open.0 == open.1 { continue }
+        match look {
+            .Fence => {}
+            .Star => {
+                if text[open.0] != '_' { continue }
+                let sign: Vec<u16> = Vec.filled(open.1 - open.0, '*')
+                out.push(Swap { from: open.0, to: open.1, text: sign.clone() })
+                out.push(Swap { from: close.0, to: close.1, text: sign })
+            }
+            .Tag => {
+                if text[open.0] == '<' { continue }
+                let name = match kind { .Strong => "strong", .Emphasis => "em", .Strike => "del", .Code => "code", .Highlight => "mark", _ => { continue } }
+                out.push(Swap { from: open.0, to: open.1, text: js.units("<$name>") })
+                out.push(Swap { from: close.0, to: close.1, text: js.units("</$name>") })
+            }
+        }
+    }
+    out
+}
+
+/// Fences for the code around `line` in the place of its blanks.
+priv fn Editor.fence_swaps(e: Editor, text: [u16], line: u64) -> Vec<Swap> {
+    if !(e.lines[line].kind is .Code) || e.is_fenced(line) { return [] }
+    let first = e.lines[e.first_of_block(line)]
+    if first.opens > 0 { return [] }
+    let prefix = prefix_of(first.frames)
+    let end = e.block_end(line)
+    let swaps = e.move_rows(text, first.frames, line_start(text, first.start()), end, 4, 0)
+    if swaps.is_empty() { return [] }
+    swaps[0].text = js.units("```\n$prefix")
+    swaps.push(Swap { from: end, to: end, text: js.units("\n$prefix```") })
+    swaps
+}
+
+priv const PLAIN_SIGNS: [(str, str); 5] = [("strong", "**"), ("em", "*"), ("del", "~~"), ("code", "`"), ("mark", "==")]
+
+/// `put`, or the same with Markdown's own signs for a tag right beside the caret, if those count again.
+fn Editor.with_plain_signs(e: Editor, text: [u16], move put: Put, p: Promise) -> Put {
+    let next = put.on(text)
+    let row = line_start(next, put.caret)
+    let end = line_end(next, put.caret)
+    if js.index_of_unit(next.view_of()[std.num.max(row, put.caret.saturating_sub(10))..std.num.min(end, put.caret + 10)], '<').is_none() { return put }
+    for (name, sign) in PLAIN_SIGNS {
+        let open = js.units("<$name>")
+        let close = js.units("</$name>")
+        let at = row
+        while js.index_of(next.view_of()[0..end], open, at) is .Some(first) {
+            let .Some(last) = js.index_of(next.view_of()[0..end], close, first + open.len()) else { break }
+            at = last + close.len()
+            let is_near = [first, first + open.len(), last, at].any({ place => place <= put.caret + 1 && put.caret <= place + 1 })
+            if !is_near { continue }
+            let other = swapped(next, [Swap { from: first, to: first + open.len(), text: js.units(sign) }, Swap { from: last, to: at, text: js.units(sign) }], put.caret)
+            let plain = both(text, next, other)
+            if e.keeps(text, plain, p) { return plain }
+        }
+    }
+    put
+}
+
+/// Without the signs of two marks that come to stand right behind one another, as in `**a****b**`.
+fn Editor.merged_marks(e: Editor, text: [u16], put: Put, p: Promise) -> Option<Put> {
+    if !p.words.is_empty() { return .None }
+    let next = put.on(text)
+    let from = put.caret
+    let to = put.caret
+    while from > 0 && is_mark_sign(next[from - 1]) { from -= 1 }
+    while to < next.len() && is_mark_sign(next[to]) { to += 1 }
+    let is_even = from < to && (to - from) % 2 == 0
+    for i in from..to { is_even = is_even && next[i] == next[to - 1 - (i - from)] }
+    if is_even { return .Some(both(text, next, Put { from, to, text: [], caret: from })) }
+    for (name, _) in PLAIN_SIGNS {
+        let pair = js.units("</$name><$name>")
+        let .Some(found) = js.index_of(next, pair, put.caret.saturating_sub(pair.len())) else { continue }
+        if found <= put.caret { return .Some(both(text, next, Put { from: found, to: found + pair.len(), text: [], caret: found })) }
+    }
+    .None
+}
+
+priv fn is_mark_sign(unit: u16) -> bool { unit == '*' || unit == '_' || unit == '~' || unit == '=' || unit == '`' }
+
+/// The words of `[label]` are the name of its target as well. When they change, the old name goes behind them, so that
+/// the link keeps its target.
+fn Editor.keep_target(e: Editor, text: [u16], line: u64, field: u64, move put: Put) -> Put {
+    let l = e.lines[line]
+    let runs = l.fields[field].runs.view_of()
+    let mates = mates_of(runs)
+    for i in 0..runs.len() {
+        let .Some(first) = mates[i] else { continue }
+        if !(runs[i].kind == .Close(.Link)) { continue }
+        let from = l.from + runs[first].to.to_u64()
+        let to = l.from + runs[i].from.to_u64()
+        let end = l.from + runs[i].to.to_u64()
+        let sign = text[to..end]
+        if !(js.is(sign, "]") || js.is(sign, "][]")) || put.from < from || put.to > to || put.is_still(text) { continue }
+        let w = Rewrite.new(put.from)
+        w.write(put.text)
+        w.skip(put.to)
+        w.keep(text, to)
+        w.write_str("][")
+        w.write(text[from..to])
+        w.write_str("]")
+        w.skip(end)
+        w.caret = put.caret
+        return w.end()
+    }
+    put
 }
