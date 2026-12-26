@@ -1,31 +1,25 @@
 /// Moving items of lists and quotes one step out or in.
 namespace editor
 
-/// Tab: every item from the line `first` to `last` goes one step in, or out.
+/// Items that move: the changes, and the first and the last line of all of them.
+priv struct Moves { swaps: Vec<Swap>, first: u64, last: u64 }
+
+priv fn Moves.new() -> Moves { Moves { swaps: [], first: std.u64.MAX, last: 0 } }
+
+priv fn Moves.add(mut moves: Moves, first: u64, last: u64) {
+    moves.first = std.num.min(moves.first, first)
+    moves.last = last
+}
+
+/// Tab: every item from the line `first` to `last` goes one step in, or out, with all that is in it. All of them are one
+/// edit, which is read and checked once, as a list can have thousands.
 fn Editor.move_items(e: Editor, text: [u16], first: u64, last: u64, is_back: bool) -> Put {
-    let put = e.stay()
-    let at = first
-    // An item moves with all that is in it. The next one is looked for in the new text, as the moves before it count.
-    let now = Editor.new(text, .Visual)
-    let middle = text.to_vec()
-    now.select(middle, e.anchor, e.caret)
-    let is_done = false
-    while at <= last && at < now.lines.len() {
-        let end = now.last_in_frame(at)
-        let step = if is_back { now.lift_item(middle, at) } else { now.nest(middle, at) }
-        if step.is_refused { return e.refuse() }
-        if !step.is_still(middle) {
-            is_done = true
-            let next = step.on(middle)
-            now = Editor.new(next, .Visual)
-            now.select(next, step.anchor ?? step.caret, step.caret)
-            middle = next
-        }
-        at = std.num.max(end, at) + 1
-    }
-    if !is_done { return put }
-    let (anchor, caret) = now.ends()
-    both(text, middle, Put { from: 0, to: 0, text: [], caret, anchor: .Some(anchor) })
+    let moves = if is_back { e.lifted(text, first, last) } else { e.nested(text, first, last) }
+    if moves.swaps.is_empty() { return e.stay() }
+    // A move changes no words, and the caret stays among them.
+    e.sure(text, Promise { from: e.caret, to: e.caret, words: [], check: .Words, first: moves.first, last: moves.last }, { e, text, _, _ =>
+        e.change(text, if is_back { e.lifted(text, first, last).swaps } else { e.nested(text, first, last).swaps })
+    })
 }
 
 /// Takes the innermost block away from around a line: an item goes one step out, a quote loses its signs.
@@ -33,39 +27,68 @@ fn Editor.lift(e: Editor, text: [u16], at: u64) -> Put {
     let depth = e.lines[at].frames.len()
     if depth == 0 { return e.stay() }
     match e.lines[at].frames[depth - 1] {
-        .Item(_) => e.lift_item(text, at)
+        .Item(_) => e.move_items(text, at, at, true)
         .Quote | .Callout(_) => e.sure_move(text, at, { e, text, at => e.unquote(text, at) })
         .Details | .Footnote(_) => e.stay()
     }
 }
 
-fn Editor.lift_item(e: Editor, text: [u16], at: u64) -> Put {
-    let line = e.lines[at]
-    if !line.is_item() { return e.stay() }
-    let is_inner = line.opens == 1 && line.frames.len() > 1 && line.frames[line.frames.len() - 2] is .Item(_)
-    if is_inner { e.sure_move(text, at, { e, text, at => e.outdent(text, at) }) } else { e.sure_move(text, at, { e, text, at => e.unmark(text, at) }) }
+/// An item that went one step out right before the next one beside it.
+@derive(Copy)
+priv struct Lifted {
+    depth: u64
+    /// The line of the item it went out of, or `.None` if it became ordinary blocks.
+    parent: Option<u64>
+    /// How many went out of that item one after another.
+    count: u64
 }
 
-/// A move of the line `at` with all in its block changes no words, and the caret stays among them.
+priv fn Editor.lifted(e: Editor, text: [u16], first: u64, last: u64) -> Moves {
+    let moves = Moves.new()
+    let before: Option<Lifted> = .None
+    let at = first
+    while at <= last && at < e.lines.len() {
+        let line = e.lines[at]
+        if !line.is_item() {
+            if !(line.kind is .Empty) { before = .None }
+            at += 1
+            continue
+        }
+        let depth = line.frames.len()
+        let end = e.last_in_frame(at)
+        if line.opens == 1 && depth > 1 && line.frames[depth - 2] is .Item(_) {
+            let same = if before is .Some(it) && it.depth == depth && it.parent.is_some() { it } else { Lifted { depth, parent: .Some(e.opener(at, depth - 2)), count: 0 } }
+            e.outdent(mut moves.swaps, text, at, same, last)
+            before = .Some(Lifted { count: same.count + 1, ..same })
+        } else {
+            e.unmark(mut moves.swaps, text, at, before is .Some(it) && it.parent.is_none())
+            before = .Some(Lifted { depth, parent: .None, count: 0 })
+        }
+        moves.add(at, end)
+        at = end + 1
+    }
+    moves
+}
+
 priv fn Editor.sure_move(e: Editor, text: [u16], at: u64, raw: |Editor, [u16], u64| -> Put) -> Put {
     e.sure(text, Promise { from: e.caret, to: e.caret, words: [], check: .Words, first: at, last: e.last_in_frame(at) }, { e, text, _, _ => raw(e, text, at) })
 }
 
 /// Out of the item around it: it becomes the next one there, with a marker of that kind and as far to the left. Those
-/// behind it become its own.
-priv fn Editor.outdent(e: Editor, text: [u16], at: u64) -> Put {
+/// behind the line `last`, up to which all move, become its own.
+priv fn Editor.outdent(e: Editor, mut swaps: Vec<Swap>, text: [u16], at: u64, same: Lifted, last: u64) {
     let line = e.lines[at]
     let depth = line.frames.len()
     let outer = line.frames.view_of()[0..depth - 2]
-    let first = e.lines[e.opener(at, depth - 2)]
-    let .Item(parent) = first.frames[depth - 2] else { return e.stay() }
-    let .Item(marker) = line.frames[depth - 1] else { return e.stay() }
+    let first = e.lines[same.parent ?? at]
+    let .Item(parent) = first.frames[depth - 2] else { return }
+    let .Item(marker) = line.frames[depth - 1] else { return }
     let start = first.from + parent.from.to_u64()
     let here = line.from + marker.from.to_u64()
-    let .Some(like) = marker_at(text, start) else { return e.stay() }
-    let .Some(own) = marker_at(text, here) else { return e.stay() }
+    let .Some(like) = marker_at(text, start) else { return }
+    let .Some(own) = marker_at(text, here) else { return }
     let sign: Vec<u16> = []
-    push_next_marker(mut sign, text, SourceMarker { is_task: false, ..like })
+    push_next_marker(mut sign, text, SourceMarker { is_task: false, ..like }, same.count + 1)
     let blanks = js.trim_end(sign).len()
     // More than four are the start of code.
     if sign.len() == blanks || sign.len() > blanks + 4 {
@@ -77,19 +100,17 @@ priv fn Editor.outdent(e: Editor, text: [u16], at: u64) -> Put {
     let lead = e.lead_of(text, start, outer)
     let row = line_start(text, line.from)
     let new_row = joined(lead, sign, [])
-    let swaps: Vec<Swap> = [Swap { from: row, to: words, text: new_row.clone() }]
-    let last = e.last_in_frame(at)
-    let end = e.lines[last].whole_end()
+    swaps.push(Swap { from: row, to: words, text: new_row.clone() })
+    let last_own = e.last_in_frame(at)
+    let end = e.lines[last_own].whole_end()
     let more = columns_of(new_row, 0, new_row.len()).to_u64() - columns_of(new_row, 0, behind_signs(outer, new_row, new_row.len()).0).to_u64()
     let stop = line_end(text, row)
     if stop < end { swaps.append_move(e.move_rows(text, outer, stop + 1, end, (parent.width + marker.width).to_u64(), more)) }
-    if last + 1 < e.lines.len() && e.lines[last + 1].opens == 1 && e.lines[last + 1].frames.len() == depth {
-        let next = e.lines[last + 1]
+    if last_own >= last && last_own + 1 < e.lines.len() && e.lines[last_own + 1].opens == 1 && e.lines[last_own + 1].frames.len() == depth {
+        let next = e.lines[last_own + 1]
         // A list right below words has to start with 1.
         if next.frames[depth - 1] is .Item(other) && other.number.is_some() { swaps.push(renumbered(text, next.from + other.from.to_u64(), 1)) }
     }
-    sort_swaps(mut swaps)
-    e.change(text, swaps)
 }
 
 /// The line that starts the frame `depth` around the line `at`.
@@ -105,48 +126,95 @@ fn Editor.lead_of(e: Editor, text: [u16], at: u64, outer: [Frame]) -> Vec<u16> {
     if lead.any({ unit => !is_blank(unit) && unit != '>' }) { js.units(prefix_of(outer)) } else { lead.to_vec() }
 }
 
-/// One step in: the item goes under the one above it.
-fn Editor.nest(e: Editor, text: [u16], at: u64) -> Put { if e.lines[at].opens == 1 && e.lines[at].is_item() { e.sure_move(text, at, { e, text, at => e.indent(text, at) }) } else { e.stay() } }
+/// Where the next item goes that moves one step in.
+@derive(Copy)
+priv struct Nest {
+    depth: u64
+    /// How far the words of the item above stand behind its marker.
+    width: u64
+    /// Where the markers of the items stand that are in there already, and the number of the last one.
+    column: Option<u64> = .None
+    number: Option<u32> = .None
+    has_tabs: bool = false
+}
 
-priv fn Editor.indent(e: Editor, text: [u16], at: u64) -> Put {
-    let line = e.lines[at]
-    let depth = line.frames.len()
-    let .Item(marker) = line.frames[depth - 1] else { return e.stay() }
-    if marker.is_first { return e.stay() }
+/// One step in: every item goes under the one above it.
+priv fn Editor.nested(e: Editor, text: [u16], first: u64, last: u64) -> Moves {
+    let moves = Moves.new()
+    let before: Option<Nest> = .None
+    let at = first
+    while at <= last && at < e.lines.len() {
+        let line = e.lines[at]
+        if !line.is_item() {
+            if !(line.kind is .Empty) { before = .None }
+            at += 1
+            continue
+        }
+        let depth = line.frames.len()
+        let end = e.last_in_frame(at)
+        let nest = if before is .Some(it) && it.depth == depth { before } else { e.nest_above(text, at) }
+        let is_first = line.frames[depth - 1] is .Item(marker) && marker.is_first
+        before = .None
+        if line.opens == 1 && !is_first && nest is .Some(place) {
+            before = .Some(e.indent(mut moves.swaps, text, at, place))
+            moves.add(at, end)
+        }
+        at = end + 1
+    }
+    moves
+}
+
+/// The place under the item above the line `at`.
+priv fn Editor.nest_above(e: Editor, text: [u16], at: u64) -> Option<Nest> {
+    let depth = e.lines[at].frames.len()
+    if at == 0 { return .None }
     // Between two items there can be an empty paragraph.
     let before = at - 1
     while before > 0 && e.lines[before].frames.len() < depth { before -= 1 }
     let above = e.lines[before]
-    if above.frames.len() < depth { return e.stay() }
-    let .Item(over) = above.frames[depth - 1] else { return e.stay() }
-    let row = line_start(text, line.from)
-    let more = over.width.to_u64()
-    let has_tabs = false
-    if above.frames.len() > depth {
-        // As far as those that are there already, such as by a tab.
-        let next = e.lines[e.opener(before, depth)]
-        if next.opens == 1 && next.frames[depth] is .Item(sibling) {
-            let place = next.from + sibling.from.to_u64()
-            let columns = columns_of(text, line_start(text, place), place).to_u64()
-            let own = columns_of(text, row, line.from + marker.from.to_u64()).to_u64()
-            if columns >= own + more && columns < own + more + 4 {
-                more = columns - own
-                has_tabs = text[place - 1] == '\t'
-            }
-        }
+    if above.frames.len() < depth { return .None }
+    let .Item(over) = above.frames[depth - 1] else { return .None }
+    let nest = Nest { depth, width: over.width.to_u64() }
+    if above.frames.len() == depth { return .Some(nest) }
+    if above.frames[depth] is .Item(sibling) { nest.number = sibling.number }
+    let next = e.lines[e.opener(before, depth)]
+    if next.opens == 1 && next.frames[depth] is .Item(sibling) {
+        let place = next.from + sibling.from.to_u64()
+        nest.column = .Some(columns_of(text, line_start(text, place), place).to_u64())
+        nest.has_tabs = text[place - 1] == '\t'
     }
-    let swaps = e.move_rows(text, line.frames.view_of()[0..depth - 1], row, e.lines[e.last_in_frame(at)].whole_end(), 0, more, has_tabs)
-    if marker.number.is_some() {
-        // It goes on with the list that is there, or starts one, which has to be with 1 right below words.
-        let number: u32 = 1
-        if above.frames.len() > depth && above.frames[depth] is .Item(sibling) { number = (sibling.number ?? 0) + 1 }
-        swaps.push(renumbered(text, line.from + marker.from.to_u64(), number))
-    }
-    sort_swaps(mut swaps)
-    e.change(text, swaps)
+    .Some(nest)
 }
 
-priv fn sort_swaps(mut swaps: Vec<Swap>) { swaps.sort_by({ a, b => std.Ord.cmp(a.from, b.from) }) }
+/// Moves the item at `at` in, and gives the place for the next one beside it.
+priv fn Editor.indent(e: Editor, mut swaps: Vec<Swap>, text: [u16], at: u64, nest: Nest) -> Nest {
+    let line = e.lines[at]
+    let outer = line.frames.view_of()[0..nest.depth - 1]
+    let .Item(marker) = line.frames[nest.depth - 1] else { return nest }
+    let row = line_start(text, line.from)
+    let place = line.from + marker.from.to_u64()
+    let own = columns_of(text, row, place).to_u64()
+    let more = nest.width
+    let has_tabs = false
+    // As far as those that are there already, such as by a tab.
+    if nest.column is .Some(column) && column >= own + more && column < own + more + 4 {
+        more = column - own
+        has_tabs = nest.has_tabs
+    }
+    // An item without words does not start a list right below words.
+    if line.kind is .Empty && nest.column is .None && row > 0 && !is_blank_line(text, row - 1) { swaps.push(Swap { from: row - 1, to: row - 1, text: js.units("\n${std.text.trim_end(prefix_of(outer))}") }) }
+    // It goes on with the numbers that are there, or starts with 1, as it has to right below words.
+    let number: Option<u32> = if marker.number.is_some() { .Some((nest.number ?? 0) + 1) } else { .None }
+    for swap in e.move_rows(text, outer, row, e.lines[e.last_in_frame(at)].whole_end(), 0, more, has_tabs) {
+        if swap.from > place && number is .Some(count) {
+            swaps.push(renumbered(text, place, count))
+            number = .None
+        }
+        swaps.push(swap.clone())
+    }
+    if number is .Some(count) { swaps.push(renumbered(text, place, count)) }
+    Nest { column: .Some(own + more), number: if marker.number.is_some() { .Some((nest.number ?? 0) + 1) } else { .None }, has_tabs, ..nest }
+}
 
 /// Another number for the marker at `at`.
 priv fn renumbered(text: [u16], at: u64, number: u32) -> Swap {
@@ -183,31 +251,30 @@ fn Editor.move_rows(e: Editor, text: [u16], outer: [Frame], from: u64, to: u64, 
 }
 
 /// The last line in the innermost frame that starts with the line `at`.
-priv fn Editor.last_in_frame(e: Editor, at: u64) -> u64 {
+fn Editor.last_in_frame(e: Editor, at: u64) -> u64 {
     let depth = e.lines[at].frames.len()
     let last = at
     while e.continues(last, depth) && depth > 0 { last += 1 }
     last
 }
 
-/// The item becomes ordinary blocks between the items around it, which stay lists.
-priv fn Editor.unmark(e: Editor, text: [u16], at: u64) -> Put {
+/// The item becomes ordinary blocks between the items around it, which stay lists. `is_apart` says that what is above
+/// did so too, and has a blank line below.
+priv fn Editor.unmark(e: Editor, mut swaps: Vec<Swap>, text: [u16], at: u64, is_apart: bool) {
     let line = e.lines[at]
     let depth = line.frames.len()
-    let .Item(marker) = line.frames[depth - 1] else { return e.stay() }
+    let .Item(marker) = line.frames[depth - 1] else { return }
     let outer = line.frames.view_of()[0..depth - 1]
     let start = line.from + marker.from.to_u64()
     let blank = std.text.trim_end(prefix_of(outer))
     let end = e.lines[e.last_in_frame(at)].whole_end()
     let row = line_start(text, start)
-    let swaps: Vec<Swap> = []
-    if row > 0 && line.opens == 1 && !is_blank_line(text, row - 1) { swaps.push(Swap { from: row, to: row, text: js.units("$blank\n") }) }
+    if row > 0 && line.opens == 1 && !is_apart && !is_blank_line(text, row - 1) { swaps.push(Swap { from: row, to: row, text: js.units("$blank\n") }) }
     swaps.push(Swap { from: start, to: line.start(), text: [] })
     let stop = line_end(text, line.start())
     if stop < end { swaps.append_move(e.move_rows(text, outer, stop + 1, end, marker.width.to_u64(), 0)) }
     let below = blank_below(text, end, outer)
     if below != "" { swaps.push(Swap { from: end, to: end, text: js.units(below) }) }
-    e.change(text, swaps)
 }
 
 /// Takes the `> ` of a quote away from all its lines, and with it the sign of a callout.
