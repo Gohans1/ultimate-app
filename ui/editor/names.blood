@@ -1,0 +1,135 @@
+/// The names of link targets and footnotes, `[name]: address` and `[^name]: words`. The first one of a name counts, so a
+/// second would lead old links elsewhere.
+namespace editor
+
+struct Name {
+    /// Equal for names that Markdown takes as the same; with a `^` for a footnote.
+    key: Vec<u16>
+    /// The address of a link target with its title.
+    target: Vec<u16>
+    /// The words between `[` or `[^` and `]`.
+    from: u64
+    to: u64
+}
+
+/// `is_taken` says that something in the note had it before, with another target.
+@derive(Copy)
+struct NewName { is_taken: bool }
+
+fn key_of(words: [u16]) -> Vec<u16> { js.to_lower_case(plain(words)) }
+
+fn names_of(doc: markdown.Document, text: [u16]) -> Vec<Name> {
+    let out: Vec<Name> = []
+    for part in doc.parts { push_names(mut out, text, part.from, part.block) }
+    out
+}
+
+priv fn push_names(mut out: Vec<Name>, text: [u16], base: u64, block: markdown.Block) {
+    let start = base + block.from.to_u64()
+    let end = base + block.to.to_u64()
+    if block.kind is .Definition {
+        let stop = js.index_of(text[0..end], [']', ':'], start) ?? return
+        out.push(Name { key: key_of(text[start + 1..stop]), target: plain(text[stop + 2..end]), from: start + 1, to: stop })
+    }
+    if block.kind is .Footnote(_) {
+        let stop = js.index_of_unit(text[0..end], ']', start) ?? return
+        out.push(Name { key: key_of(text[start + 1..stop]), target: [], from: start + 2, to: stop })
+    }
+    for inner in block.blocks { push_names(mut out, text, base, inner) }
+}
+
+/// The names that `new` has more often than `old`.
+fn Editor.new_names(new: Editor, text: [u16], old: Editor, old_text: [u16]) -> Vec<NewName> {
+    if js.index_of(text, [']', ':']).is_none() { return [] }
+    let names = names_of(new.doc, text)
+    if names.is_empty() { return [] }
+    let before = names_of(old.doc, old_text)
+    let left: Vec<bool> = Vec.filled(before.len(), true)
+    let out: Vec<NewName> = []
+    for name in names {
+        let same = Option.None<u64>
+        for i in 0..before.len() { if left[i] && before[i].key == name.key && before[i].target == name.target { same = .Some(i) } }
+        if same is .Some(i) {
+            left[i] = false
+            continue
+        }
+        out.push(NewName { is_taken: before.any({ other => other.key == name.key && !(other.target == name.target && name.key[0] != '^') }) })
+    }
+    out
+}
+
+/// `words` from elsewhere, with other names where theirs mean something here already. Their own links go with them.
+fn Editor.with_own_names(e: Editor, text: [u16], words: [u16]) -> Vec<u16> {
+    if js.index_of(words, [']', ':']).is_none() { return words.to_vec() }
+    let doc = markdown.Document.new(words)
+    let own = names_of(doc, words)
+    if own.is_empty() { return words.to_vec() }
+    let there = names_of(e.doc, text)
+    let all = js.to_lower_case(text)
+    let pairs: Vec<(Vec<u16>, Vec<u16>)> = []
+    let swaps: Vec<Swap> = []
+    for name in own {
+        let is_note = name.key[0] == '^'
+        let has_same = !is_note && there.any({ other => other.key == name.key && other.target == name.target })
+        let has_other = there.any({ other => other.key == name.key }) || js.index_of(all, joined(['['], name.key, [']'])).is_some()
+        if has_same || !has_other { continue }
+        if new_name_for(pairs, name.key) is .None {
+            pairs.push((name.key.clone(), free_name(words[name.from..name.to], is_note, all, js.to_lower_case(words), pairs)))
+        }
+        let .Some(new) = new_name_for(pairs, name.key) else { continue }
+        swaps.push(Swap { from: name.from, to: name.to, text: new })
+    }
+    if swaps.is_empty() { return words.to_vec() }
+    for part in doc.parts { push_uses(mut swaps, words, part.from, part.block, pairs) }
+    swaps.sort_by({ a, b => std.Ord.cmp(a.from, b.from) })
+    swapped(words, swaps, 0).on(words)
+}
+
+priv fn new_name_for(pairs: Vec<(Vec<u16>, Vec<u16>)>, key: Vec<u16>) -> Option<Vec<u16>> {
+    for pair in pairs { if pair.0 == key { return .Some(pair.1.clone()) } }
+    .None
+}
+
+/// The next number that nobody uses, or the name with a number behind it.
+priv fn free_name(name: [u16], is_note: bool, here: [u16], there: [u16], pairs: Vec<(Vec<u16>, Vec<u16>)>) -> Vec<u16> {
+    let is_number = !name.any({ unit => unit < '0' || unit > '9' })
+    let number: u64 = if is_number { 1 } else { 2 }
+    // Each round tries a further number, of which the texts hold only so many.
+    loop {
+        let new = if is_number { js.units("$number") } else { joined(name, js.units("-$number"), []) }
+        let sign = joined(js.units(if is_note { "[^" } else { "[" }), js.to_lower_case(new), [']'])
+        let is_free = js.index_of(here, sign).is_none() && js.index_of(there, sign).is_none() && !pairs.any({ pair => pair.1 == new })
+        if is_free { return new }
+        number += 1
+    }
+}
+
+/// The names in links, pictures and the numbers of footnotes.
+priv fn push_uses(mut swaps: Vec<Swap>, text: [u16], base: u64, block: markdown.Block, pairs: Vec<(Vec<u16>, Vec<u16>)>) {
+    let opens: Vec<u64> = []
+    for piece in block.pieces {
+        let from = base + piece.from.to_u64()
+        let to = base + piece.to.to_u64()
+        match piece.kind {
+            .FootnoteMark(_) => { if new_name_for(pairs, key_of(text[from + 1..to - 1])) is .Some(new) { swaps.push(Swap { from: from + 2, to: to - 1, text: new }) } }
+            .Open(mark) => { if mark is .Link(_) { opens.push(to) } }
+            .Close(kind) => { if kind == .Link && opens.try_pop() is .Some(start) { push_use(mut swaps, text, start, from, to, pairs) } }
+            .Image(_) => {
+                let stop = js.last_index_of(text[0..to], [']', '['])
+                push_use(mut swaps, text, from + 2, if stop is .Some(at) && at > from { at } else { to - 1 }, to, pairs)
+            }
+            _ => {}
+        }
+    }
+    for inner in block.blocks { push_uses(mut swaps, text, base, inner, pairs) }
+}
+
+/// Of a link whose words are `start..stop`, up to `to`: `[words][name]`, or `[name]` with nothing or `[]` behind it.
+priv fn push_use(mut swaps: Vec<Swap>, text: [u16], start: u64, stop: u64, to: u64, pairs: Vec<(Vec<u16>, Vec<u16>)>) {
+    let sign = text[stop..to]
+    let is_short = js.is(sign, "]") || js.is(sign, "][]")
+    if !is_short && !(js.starts_with(sign, [']', '[']) && sign.len() > 3) { return }
+    if new_name_for(pairs, key_of(if is_short { text[start..stop] } else { sign[2..sign.len() - 1] })) is .Some(new) {
+        swaps.push(Swap { from: stop, to, text: joined([']', '['], new, [']']) })
+    }
+}

@@ -7,14 +7,22 @@ pub fn Editor.paste(e: Editor, text: [u16], pasted: [u16]) -> Put {
     if words.is_empty() { return e.stay() }
     if e.view == .Source { return e.put_words(text, from, to, words) }
     let line = e.lines[e.line_at(from)]
-    if from == to && line.kind is .Code { return e.paste_at(text, from, to, words) }
+    if from == to && line.kind is .Code && e.is_fenced(e.line_at(from)) {
+        let put = e.paste_at(text, from, to, words)
+        if e.stays_code(text, put) { return put }
+    }
     if from == to && line.kind is .Row { .. } && words.contains('\t') { return e.paste_cells(text, words) }
     if from < to && is_address(js.trim(words)) && e.link_words(text, from, to, js.trim(words)) is .Some(put) { return put }
     let p = Promise { from, to, words: [], check: .Around }
+    words = e.with_own_names(text, words)
     let put = e.sure(text, p, { e, text, from, to => e.paste_at(text, from, to, words) })
     if !put.is_refused { return put }
+    // Words that would hide what is around them are only words.
+    words = without_far_tags(words)
     // Below the paragraph the blocks have nothing beside them that they could change.
-    e.sure(text, p, { e, text, from, to => e.and_then(text, e.put_words(text, from, to, []), { next, middle =>
+    if line.kind is .Code { return put }
+    let place = if from == to && line.kind.is_prose() { line.end() } else { to }
+    e.sure(text, Promise { from: if from == to { place } else { from }, to: place, ..p.clone() }, { e, text, from, to => e.and_then(text, e.put_words(text, from, to, []), { next, middle =>
         let below = next.paragraph_below(middle, next.line_at(next.caret))
         next.and_then(middle, below, { last, text => last.paste_at(text, last.caret, last.caret, words) })
     }) })
@@ -36,7 +44,27 @@ priv fn Editor.paste_at(e: Editor, text: [u16], from: u64, to: u64, words: [u16]
     let all = trimmed(words[first..words.len()])
     if all.is_empty() { return go(from) }
     if line.kind is .Heading(_) | .Summary { return e.put_words(text, from, to, js.replace_all(js.trim(all), ['\n'], [' '])) }
-    e.paste_blocks(text, at, from, all)
+    let blanks = words.len()
+    while blanks > 0 && is_blank(words[blanks - 1]) { blanks -= 1 }
+    e.paste_blocks(text, at, from, all, words[blanks..words.len()])
+}
+
+/// `words` with a `\` in all signs that have their other half elsewhere, such as `<!--`.
+priv fn without_far_tags(words: [u16]) -> Vec<u16> {
+    let e = Editor.new(words, .Visual)
+    let swaps: Vec<Swap> = []
+    for line in e.lines {
+        if line.kind is .Code || line.kind.is_thing() { continue }
+        for field in line.fields { for run in field.runs {
+            if run.kind != .Text { continue }
+            for i in line.from + run.from.to_u64()..line.from + run.to.to_u64() {
+                let is_end = js.starts_with(words[i..words.len()], ['-', '-', '>'])
+                let at = if is_end { i + 2 } else { i }
+                if is_end || (words[i] == '<' && is_far_tag(words[i + 1..words.len()])) { swaps.push(Swap { from: at, to: at, text: ['\\'] }) }
+            }
+        } }
+    }
+    if swaps.is_empty() { words.to_vec() } else { swapped(words, swaps, 0).on(words) }
 }
 
 /// `words` without blanks and line breaks at their end. The last blank behind a marker makes an item of it.
@@ -124,28 +152,40 @@ priv fn with_prefix(words: [u16], prefix: str, is_code: bool) -> Vec<u16> {
 }
 
 /// Puts blocks into or between the prose of a line. The first and the last join the words around the caret if both
-/// are paragraphs; other blocks stay apart from them.
-priv fn Editor.paste_blocks(e: Editor, text: [u16], at: u64, from: u64, words: [u16]) -> Put {
+/// are paragraphs; other blocks stay apart from them. `blanks` stood behind the last word.
+priv fn Editor.paste_blocks(e: Editor, text: [u16], at: u64, from: u64, words: [u16], blanks: [u16]) -> Put {
     let line = e.lines[at]
     let doc = markdown.Document.new(words)
     let count = doc.parts.len()
     if count == 0 { return go(from) }
     let is_first_plain = doc.parts[0].block.kind is .Paragraph
     let is_last_plain = doc.parts[count - 1].block.kind is .Paragraph
+    let is_at_start = line.fields[0].to_shown((from - line.from).to_u32()) == 0
     // Short lines are one each, though Markdown would run them together. Long ones are a paragraph that was wrapped.
     let lines = if count == 1 && is_first_plain && !is_wrapped(words) { parted(words) } else { words.to_vec() }
+    js.push(mut lines, missing_fence(words))
     let blocks = with_prefix(lines, prefix_of(line.frames), false)
     let gap = gap_of(line.frames)
     if line.kind.is_thing() { return e.put_beside_thing(text, at, from, from, blocks) }
-    let is_at_start = line.fields[0].to_shown((from - line.from).to_u32()) == 0
     if (line.kind is .Empty || is_at_start || from == line.end()) && e.paste_items(text, at, is_at_start, doc, words) is .Some(put) { return put }
     if line.kind is .Empty { return e.put_words(text, from, from, blocks) }
     let out: Vec<u16> = []
     if !is_at_start && !is_first_plain { js.push_str(mut out, gap) }
     js.push(mut out, blocks)
-    if from < line.end() && !is_last_plain { js.push_str(mut out, gap) }
+    if from < line.end() { if is_last_plain { js.push(mut out, blanks) } else { js.push_str(mut out, gap) } }
     if is_at_start { return Put { from: line.start(), to: line.start(), text: out, caret: line.start() + out.len() } }
-    e.split(text, at, from, js.to_utf8(out))
+    e.split(text, at, from, js.to_utf8(out), Joins { above: is_first_plain, below: is_last_plain })
+}
+
+/// The closing fence that code at the end of `words` lacks. Without it the rest of the note would become code.
+priv fn missing_fence(words: [u16]) -> Vec<u16> {
+    let e = Editor.new(words, .Visual)
+    let last = e.lines.len() - 1
+    if !e.ends_open() || !e.lines[last].frames.is_empty() { return [] }
+    let from = e.block_start(last)
+    let to = from
+    while to < words.len() && words[to] == words[from] { to += 1 }
+    joined(['\n'], words[from..to], [])
 }
 
 /// The lines of one paragraph as one each, but where a line break is written out.
@@ -176,10 +216,11 @@ priv fn Editor.paste_items(e: Editor, text: [u16], at: u64, is_at_start: bool, d
     let .Item(marker) = line.frames[line.frames.len() - 1] else { return .None }
     let outer = line.frames.view_of()[0..line.frames.len() - 1]
     let start = line.from + marker.from.to_u64()
-    let out = with_prefix(words, prefix_of(outer), false)
+    let lead = js.to_utf8(e.lead_of(text, start, outer))
+    let out = with_prefix(words, lead, false)
     let count = out.len()
     if line.kind is .Empty { return .Some(Put { from: start, to: line.end(), text: out, caret: start + count }) }
-    let between = js.units("\n${prefix_of(outer)}")
+    let between = js.units("\n$lead")
     if is_at_start {
         js.push(mut out, between)
         return .Some(Put { from: start, to: start, text: out, caret: start + count })

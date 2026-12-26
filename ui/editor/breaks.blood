@@ -74,7 +74,10 @@ pub fn Editor.line_break(e: Editor, text: [u16], kind: Break) -> Put {
     let line = e.lines[at]
     if e.view == .Source { return source_break(text, from, kind, line.kind) }
     if line.kind is .Row { .. } && kind == .Paragraph { return e.next_row(text, at, line.field_at(from)) }
-    if line.kind is .Code && e.is_fenced(at) { return e.break_at(text, from, kind) }
+    if line.kind is .Code && e.is_fenced(at) {
+        let put = e.break_at(text, from, kind)
+        if e.stays_code(text, put) { return put }
+    }
     if line.kind is .Empty && line.opens > 0 { return e.end_block(text, at) }
     if line.kind is .Summary { from = line.end() }
     // A comment behind the last word stays with that.
@@ -117,7 +120,9 @@ priv fn Editor.break_at(e: Editor, text: [u16], from: u64, kind: Break) -> Put {
         let words = line.shown(0, text)
         let end = line.end()
         if js.trim(words.view_of()[std.num.min(shown, words.len())..words.len()]).is_empty() { return Put { from: end, to: end, text: js.units("<br>"), caret: end + 4 } }
-        return e.split(text, at, from, "${line.break_sign(from)}${prefix_of(line.frames)}")
+        let end_of_word = from
+        while end_of_word > line.start() && is_blank(text[end_of_word - 1]) { end_of_word -= 1 }
+        return e.split(text, at, from, "${line.break_sign(end_of_word)}${prefix_of(line.frames)}")
     }
     e.paragraph_break(text, at, from)
 }
@@ -217,9 +222,13 @@ priv fn Editor.language_put(e: Editor, text: [u16], at: u64, from: u64) -> Optio
     .Some(Put { from: fence_end, to: from, caret: fence_end + out.len(), text: out })
 }
 
+/// Which of the two ends that `split` makes get words beside them, and so keep their blanks.
+@derive(Copy)
+struct Joins { above: bool = false, below: bool = false }
+
 /// Splits the words of a line at `at`. Marks that go over that place are closed before `between` and open again
 /// behind it, and blanks at the two new ends go.
-fn Editor.split(e: Editor, text: [u16], line: u64, at: u64, between: str) -> Put {
+fn Editor.split(e: Editor, text: [u16], line: u64, at: u64, between: str, joins: Joins = Joins {}) -> Put {
     let l = e.lines[line]
     let field = l.fields[0]
     let from = at
@@ -244,14 +253,18 @@ fn Editor.split(e: Editor, text: [u16], line: u64, at: u64, between: str) -> Put
     }
     let ends = l.halves(0, text, from, l.end())
     let starts = l.halves(0, text, l.start(), to)
-    for i in 0..field.runs.len() {
-        let run = field.runs[field.runs.len() - 1 - i]
-        if run.kind is .SoftBreak | .HardBreak && l.from + run.to.to_u64() == from { from = l.from + run.from.to_u64() }
+    if !joins.above {
+        for i in 0..field.runs.len() {
+            let run = field.runs[field.runs.len() - 1 - i]
+            if run.kind is .SoftBreak | .HardBreak && l.from + run.to.to_u64() == from { from = l.from + run.from.to_u64() }
+        }
+        while from > l.start() && (is_blank(text[from - 1]) || text[from - 1] == '\n') { from -= 1 }
     }
-    while from > l.start() && (is_blank(text[from - 1]) || text[from - 1] == '\n') { from -= 1 }
-    while to < l.end() && (is_blank(text[to]) || text[to] == '\n') { to += 1 }
-    // The signs of a quote behind a line break.
-    for run in field.runs { if run.kind is .SoftBreak | .HardBreak && l.from + run.from.to_u64() < to && to < l.from + run.to.to_u64() { to = l.from + run.to.to_u64() } }
+    if !joins.below {
+        while to < l.end() && (is_blank(text[to]) || text[to] == '\n') { to += 1 }
+        // The signs of a quote behind a line break.
+        for run in field.runs { if run.kind is .SoftBreak | .HardBreak && l.from + run.from.to_u64() < to && to < l.from + run.to.to_u64() { to = l.from + run.to.to_u64() } }
+    }
     let w = Rewrite.new(from)
     w.write(ends.closing)
     w.write_str(between)
@@ -295,7 +308,9 @@ priv fn Editor.item_break(e: Editor, text: [u16], at: u64, from: u64, is_at_star
     let start = line.from + marker.from.to_u64()
     let .Some(found) = marker_at(text, start) else { return e.stay() }
     let outer = line.frames.view_of()[0..depth - 1]
-    let between = if marker.is_tight { "\n${prefix_of(outer)}" } else { gap_of(outer) }
+    // With the tabs of the item itself.
+    let lead = js.to_utf8(e.lead_of(text, start, outer))
+    let between = if marker.is_tight { "\n$lead" } else { "\n${std.text.trim_end(lead)}\n$lead" }
     let next: Vec<u16> = []
     push_next_marker(mut next, text, found)
     if !is_at_start { return e.split(text, at, from, "$between${js.to_utf8(next)}") }
