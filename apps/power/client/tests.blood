@@ -5,11 +5,11 @@ priv const NOW: i64 = 1350 * power.MINUTE_MS
 priv const HERE: i64 = NOW - 5 * power.MINUTE_MS
 
 priv fn news(plan: Option<power.Plan>, ended: Option<power.Ended>) -> power.State {
-    power.State { plan: plan.clone(), ended: ended.clone(), is_going: false, has_lost: false, can_sleep: true, zone: power.Zone {}, now: NOW }
+    power.State { plan: plan.clone(), ended: ended.clone(), is_going: false, held: .None, is_unsaved: false, has_lost: false, can_sleep: true, zone: power.Zone {}, now: NOW }
 }
 
 priv fn shutdown_at(minute: i64) -> power.Plan {
-    power.Plan { what: .ShutDown, at: minute * power.MINUTE_MS, kind: .Clock, since: NOW, by: "" }
+    power.Plan { what: .ShutDown, at: minute * power.MINUTE_MS, kind: .Clock, since: NOW }
 }
 
 priv fn started(plan: Option<power.Plan>) -> State {
@@ -20,12 +20,18 @@ priv fn started(plan: Option<power.Plan>) -> State {
 
 priv fn need<T>(move value: Option<T>) -> T fails { std.NotFound } { value ?? fail std.NotFound {} }
 
+/// The program refuses the last order.
+priv fn refuse(mut s: State, error: action.Error) {
+    if s.sent is .Some(order) { let _ = update(mut s, .Failed { ask: order.ask.clone(), error }) }
+}
+
 /// Name and input of the call that is sent.
 priv fn sent(send: Option<Send>) -> (str, str) {
     match (send ?? return ("", "")).ask {
         .Plan { call } => (call.action.clone(), call.input.clone()),
         .Cancel { call } => (call.action.clone(), call.input.clone()),
         .RunNow { call } => (call.action.clone(), call.input.clone()),
+        .PutAway { call } => (call.action.clone(), call.input.clone()),
         .Set { call } => (call.action.clone(), call.input.clone()),
         .Watch { call } => (call.action.clone(), call.input.clone()),
         .Follow { call } => (call.action.clone(), call.input.clone()),
@@ -88,7 +94,7 @@ test "a near plan goes the way that asks, and the question carries its code" {
     let first = update(mut s, .Submit { clock: HERE })
     std.test.assert_eq("name", sent(first).0, "power.shut_down_soon")
     let doubt = action.Error { reason: .Unconfirmed, message: "sure?", confirm: "c1" }
-    let _ = update(mut s, .Failed { error: doubt })
+    refuse(mut s, doubt)
     assert s.error is .None && s.sent is .None
     std.test.assert_eq("title", need(s.question_words())?.vi.starts_with("Tắt máy trong chưa đầy hai phút nữa?"), true)
     let again = need(update(mut s, .Agree { clock: HERE }))?
@@ -100,8 +106,9 @@ test "a near plan goes the way that asks, and the question carries its code" {
 test "now asks in its own words, and no is no" {
     let s = started(.None)
     let _ = update(mut s, .RunNow { what: .ShutDown, clock: HERE })
-    let _ = update(mut s, .Failed { error: action.Error { reason: .Unconfirmed, message: "sure?", confirm: "c2" } })
-    std.test.assert_eq("title", need(s.question_words())?.en.starts_with("Shut down now?"), true)
+    refuse(mut s, action.Error { reason: .Unconfirmed, message: "sure?", confirm: "c2", subject: "1 (23:42)" })
+    let title = need(s.question_words())?
+    assert title.en.starts_with("Shut down now?") && title.en.ends_with("Plans that stay: 1 (23:42).") && title.vi.ends_with("Số hẹn vẫn giữ: 1 (23:42).")
     assert update(mut s, .Refuse) is .None && s.question is .None && s.sent is .None
     assert update(mut s, .Agree { clock: HERE }) is .None
 }
@@ -117,7 +124,7 @@ test "nothing counts as cancelled before the program says so, and undo brings it
     std.test.assert_eq("words", need(s.undo_words())?.en, "Cancelled. The PC stays on.")
     let (name, input) = sent(update(mut s, .Undo { clock: HERE }))
     std.test.assert_eq("name", name, "power.plan")
-    std.test.assert_eq("order", std.json.decode<power.Order>(input)?, power.Order { what: .ShutDown, at: .Some(plan.at) })
+    std.test.assert_eq("order", std.json.decode<power.Order>(input)?, power.Order { what: .ShutDown, at: .Some(plan.at), kind: .Some(.Clock) })
 }
 
 test "a new plan empties the form and offers the old one" {
@@ -125,7 +132,7 @@ test "a new plan empties the form and offers the old one" {
     let _ = update(mut s, .Preset { minutes: 180 })
     let _ = update(mut s, .Submit { clock: HERE })
     let next = shutdown_at(1530)
-    let planned = power.Planned { plan: next.clone(), text: "tomorrow 01:30", before: .Some(shutdown_at(1422)), readings: [] }
+    let planned = power.Planned { plan: next.clone(), text: "tomorrow 01:30", before: .Some(shutdown_at(1422)), readings: [], is_unsaved: false }
     let _ = update(mut s, .Planned { planned })
     let _ = update(mut s, .News { news: news(.Some(next), .None), clock: HERE })
     assert s.preset is .None && s.sent is .None
@@ -144,9 +151,64 @@ test "without an answer nobody claims that the plan holds" {
 test "an error stays until something else happens" {
     let s = started(.None)
     let _ = update(mut s, .Later { clock: HERE })
-    let _ = update(mut s, .Failed { error: action.Error { reason: .Conflict, message: "nothing is planned", code: "power.none" } })
+    refuse(mut s, action.Error { reason: .Conflict, message: "nothing is planned", code: "power.none" })
     std.test.assert_eq("words", error_words(need(s.error.clone())?).en, "Nothing is planned any more.")
     let _ = update(mut s, .Choose { what: .Sleep })
     assert s.error is .None
     std.test.assert_eq("set", sent(update(mut s, .SetClosesUnsaved { is_on: true, clock: HERE })), ("power.set", r#"{"closes_unsaved":true}"#))
+}
+
+test "a watch that fails lets no second order out" {
+    let s = started(.None)
+    let _ = update(mut s, .Preset { minutes: 60 })
+    assert update(mut s, .Submit { clock: HERE }) is .Some(_)
+    let _ = update(mut s, .Failed { ask: open()[0], error: action.Error { reason: .Unavailable, message: "held", code: "store.disk" } })
+    assert s.error is .Some(_) && update(mut s, .Submit { clock: HERE }) is .None
+}
+
+test "a press means the plan that was shown, and undo is only for what it took away" {
+    let s = started(.Some(shutdown_at(1422)))
+    let (_, input) = sent(update(mut s, .Cancel { clock: HERE }))
+    std.test.assert_eq("cancel", std.json.decode<power.Shown>(input)?.at, .Some(shutdown_at(1422).at))
+    let _ = update(mut s, .Cancelled { state: news(.None, .Some(power.Ended { plan: shutdown_at(10), how: .Cancelled })), clock: HERE })
+    assert s.undo is .None
+}
+
+test "delaying leaves alone what is typed, and says so" {
+    let s = started(.Some(shutdown_at(1422)))
+    let _ = update(mut s, .Type { text: "7h sáng" })
+    let (name, input) = sent(update(mut s, .Later { clock: HERE }))
+    assert name == "power.later" && std.json.decode<power.Shown>(input)?.at == .Some(shutdown_at(1422).at)
+    let _ = update(mut s, .Planned { planned: power.Planned { plan: shutdown_at(1452), text: "", before: .Some(shutdown_at(1422)), readings: [], is_unsaved: false } })
+    std.test.assert_eq("typed", s.typed, "7h sáng")
+    std.test.assert_eq("words", need(s.undo_words())?.en, "The plan for 23:42 was delayed.")
+}
+
+test "nobody promises that the PC stays on while it may go down" {
+    for (held, is_unsaved) in [(Option<power.Plan>.None, true), (.Some(shutdown_at(1300)), false)] {
+        let s = started(.Some(shutdown_at(1422)))
+        let _ = update(mut s, .Cancel { clock: HERE })
+        let state = power.State { held: held.clone(), is_unsaved, ..news(.None, .Some(power.Ended { plan: shutdown_at(1422), how: .Cancelled })) }
+        let _ = update(mut s, .Cancelled { state, clock: HERE })
+        std.test.assert_eq("cancelled", need(s.undo_words())?.en, "The plan for 23:42 was cancelled.")
+        assert (s.held_words() is .Some(_)) == (held is .Some(_)) && (s.unsaved_words() is .Some(_)) == is_unsaved
+    }
+}
+
+test "what stays on the page can be put away" {
+    let s = started(.None)
+    std.test.assert_eq("dismiss", sent(update(mut s, .Dismiss { clock: HERE })).0, "power.dismiss")
+    let _ = update(mut s, .PutAway { state: news(.None, .None), clock: HERE })
+    std.test.assert_eq("settle", sent(update(mut s, .Settle { clock: HERE })).0, "power.settle")
+}
+
+test "each order goes to its own action" {
+    for (what, now, soon) in [(power.What.ShutDown, "power.shut_down_now", "power.shut_down_soon"), (.Restart, "power.restart_now", "power.restart_soon"), (.Sleep, "power.sleep_now", "power.sleep_soon")] {
+        let s = started(.None)
+        std.test.assert_eq(now, sent(update(mut s, .RunNow { what, clock: HERE })).0, now)
+        let s = started(.None)
+        let _ = update(mut s, .Choose { what })
+        let _ = update(mut s, .Type { text: "1 min" })
+        std.test.assert_eq(soon, sent(update(mut s, .Submit { clock: HERE })).0, soon)
+    }
 }
