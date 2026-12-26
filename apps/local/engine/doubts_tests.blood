@@ -1,0 +1,164 @@
+/// What nobody can know is said once, and what a row says is true.
+namespace local.engine
+
+test "a doubt is never said on a row" {
+    provide { Around } { provide { Live } {
+        std.test.assert_eq("data", told("{}", "frpc -c frpc.toml"), TUNNEL)
+        for s in local.Actions.servers().servers {
+            for r in s.reach {
+                std.test.assert_eq("en", r.words().en, "Listens only on this PC")
+                std.test.assert_eq("vi", r.words().vi, "Chỉ nghe trên máy này")
+            }
+        }
+    } }
+}
+
+test "rules that cloudflared finds by itself win over the address" {
+    for (path, reach) in [
+        (r"C:\Users\someone\.cloudflared\config.yml", TUNNEL.clone()), (r"C:\Users\someone\.cloudflare-warp\config.yaml", TUNNEL.clone()), (r"C:\Users\someone\cloudflare-warp\config.yml", TUNNEL.clone()),
+        (r"C:\Users\someone\.cloudflared\cert.pem", ALONE.clone()),
+    ] {
+        provide { Around } { provide { Live } {
+            Machine.Control.put_file(path)
+            std.test.assert_eq(path, told("{}", "cloudflared tunnel --url http://localhost:8080"), reach)
+        } }
+    }
+}
+
+test "an address says when the server gave no answer at the last check" {
+    let l = look(listens(2, 3000, ["127.0.0.1"]), tail(.On, [win.tailscale.pretended(3000, 3000)]))
+    l.checks.push(Check { which: SHOP, answer: .NoAnswer })
+    std.test.assert_eq("state", std.json.encode(overview_of(l).servers[0].shares[0].state), "\"no_answer\"")
+}
+
+test "an address and the reach beside it speak with one voice" {
+    for (state, address, reach) in [
+        (win.tailscale.State.On, "works", DEVICES.clone()), (.Off, "tailscale_off", ALONE.clone()), (.SignedOut, "tailscale_off", ALONE.clone()), (.Unapproved, "tailscale_off", ALONE.clone()),
+        (.Starting, "unconfirmed", TAILSCALE.clone()), (.OtherUser, "unconfirmed", TAILSCALE.clone()),
+    ] {
+        let s = overview_of(look(listens(2, 3000, ["127.0.0.1"]), tail(state, [win.tailscale.pretended(3000, 3000)]))).servers[0].clone()
+        std.test.assert_eq("$state address", std.json.encode(s.shares[0].state), "\"$address\"")
+        std.test.assert_eq("$state reach", reach_of(s), reach)
+    }
+}
+
+test "the head says that a Tailscale address leads somewhere that is not understood" {
+    let shop_test = win.tailscale.Mapping { port: 443, path: "/", url: "https://my-pc.example.ts.net/", target: .Proxy { url: "http://shop.test:3000" }, public: true }
+    let o = overview_of(look(listens(2, 3000, ["127.0.0.1"]), tail(.On, [shop_test.clone()])))
+    std.test.assert_eq("data", reach_of(o.servers[0]), TAILSCALE)
+    std.test.assert_eq("head", [d.en.clone() for d in o.doubts()], ["One Tailscale address leads somewhere that cannot be seen from here. It may open a server on this PC."])
+    let two = overview_of(look([], tail(.On, [shop_test.clone(), win.tailscale.Mapping { port: 8443, ..shop_test.clone() }])))
+    assert two.doubts().len() == 1 && two.doubts()[0].en.starts_with("2 Tailscale addresses lead")
+}
+
+test "a tunnel stays one when its own page was checked" {
+    let all = listens(2, 3000, ["127.0.0.1"])
+    all.append_move(listens(7, 4040, ["127.0.0.1"]))
+    let l = look(all, tail(.On, []))
+    l.known.push(known(7, "ngrok.exe", "ngrok http 3000"))
+    l.checks.push(Check { which: local.Which { port: 4040, process: 7, started: 7000 }, answer: .WebPage { title: "ngrok", code: 200 } })
+    let s = overview_of(l).servers[1].clone()
+    std.test.assert_eq("title", s.title().en, "Tunnel to shop, server.js, port 3000")
+    assert s.who() is .None && s.checked is .Some(_)
+}
+
+/// Nothing listens at its port.
+priv fn asleep(port: u32) -> Forward { Forward { own: "0.0.0.0", port, to_own: "shop.test", to_port: 3000 } }
+
+priv fn reach_at(o: local.Overview, port: u32) -> str {
+    for s in o.servers { if s.which.port == port { return reach_of(s) } }
+    "not there"
+}
+
+test "forwarded ports are followed to the end, and a name is not understood" {
+    for (what, forwards, reach, doubts) in [
+        ("one after the other", [Forward { own: "0.0.0.0", port: 80, to_own: "127.0.0.1", to_port: 81 }, Forward { own: "127.0.0.1", port: 81, to_own: "127.0.0.1", to_port: 3000 }], "home_network", 0u64),
+        ("in a circle", [Forward { own: "0.0.0.0", port: 80, to_own: "127.0.0.1", to_port: 81 }, Forward { own: "127.0.0.1", port: 81, to_own: "127.0.0.1", to_port: 80 }], "this_pc", 0),
+        ("to a name", [Forward { own: "0.0.0.0", port: 80, to_own: "shop.test", to_port: 3000 }, asleep(82)], "this_pc_or_tunnel", 1),
+        ("to another computer", [Forward { own: "0.0.0.0", port: 80, to_own: "192.168.1.9", to_port: 3000 }, asleep(82)], "this_pc", 0),
+        ("while its service sleeps", [asleep(82), asleep(83)], "this_pc", 0),
+    ] {
+        let all = listens(2, 3000, ["127.0.0.1"])
+        all.append_move(listens(3, 80, ["0.0.0.0"]))
+        all.append_move(listens(3, 81, ["127.0.0.1"]))
+        let l = look(all, tail(.Off, []))
+        for f in forwards { l.forwards.push(f.clone()) }
+        let o = overview_of(l)
+        std.test.assert_eq(what, reach_at(o, 3000), reach)
+        std.test.assert_eq("$what: doubts", o.doubts().len(), doubts)
+    }
+}
+
+test "stopping does not hide that the record is damaged" {
+    provide { Around } { provide { Shelved } { provide { Live } {
+        shop(2, 3000)
+        let _ = shared(3000)
+        Shelf.damage()
+        std.test.assert_eq("stop", stopped(3000), "local.records_lost")
+        let o = local.Actions.servers()
+        std.test.assert_eq("said", o.doubts().any({ d => d.en.contains("is damaged") }), true)
+        std.test.assert_eq("again", stopped(3000), "local.records_lost")
+        assert is_there(3000)
+    } } }
+}
+
+test "an old name is told while Tailscale is off too, and no more than is known" {
+    provide { Around } { provide { Live } {
+        shop(2, 3000)
+        let _ = shared(3000)
+        win.tailscale.Program.Control.rename("new-pc.example.ts.net")
+        win.tailscale.Program.Control.become(.Off)
+        std.test.assert_eq("off", [a.words().en.clone() for a in all_addresses(local.Actions.servers())], ["Belongs to an old name of this PC"])
+    } }
+    assert !local.END_OLD_NAME.en.contains("nobody") && !local.END_OLD_NAME.vi.contains("không ai")
+}
+
+test "one server asked for alone tells as much as the list" {
+    provide { Around } { provide { Live } {
+        let _ = told("{}", "frpc -c frpc.toml")
+        let alone = std.json.encode(local.Actions.server(SHOP)?)
+        for part in ["\"records\":\"read\"", "\"hidden_tunnels\":[{\"name\":\"frpc\"", "\"tailscale\":", "\"shop, server.js\""] { std.test.assert_eq(part, alone.contains(part), true) }
+        std.test.assert_eq("the others stay out", alone.contains("20241"), false)
+    } }
+}
+
+/// The next news that holds `part`.
+priv fn news_with(items: std.sync.Channel<action.Message>, part: str) -> str {
+    for _ in 0u32..8 {
+        if items.recv_timeout(12_000_000_000) is .Ok(.Item { item, .. }) { if item.contains(part) { return item.clone() } } else { break }
+    }
+    "nothing with $part"
+}
+
+priv fn change_while_asking(items: std.sync.Channel<action.Message>, stop: std.tasks.CancelSource) -> Vec<str> needs { Machine.Control } {
+    defer stop.cancel()
+    let first = news_with(items, "servers")
+    other(3, 4000)
+    let second = news_with(items, "4000")
+    [first, second, news_with(items, "\"state\":\"on\"")]
+}
+
+@timeout(ms: 60000) test "the ports do not wait for Tailscale" {
+    let items = std.sync.Channel.new<action.Message>(16)
+    defer std.sync.Channel.release(move items)
+    let lines = std.sync.Channel.new<action.Line>(1)
+    defer std.sync.Channel.close_drain(move lines) { move l => l.close() }
+    let stops = std.sync.Channel.new<std.tasks.CancelSource>(1)
+    defer std.sync.Channel.close_drain(move stops) { move s => s.close() }
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let never = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move never)
+    match move lines.try_send(action.Line.new(1, items.sink(), stop.share())) { .Ok(_) => {}, .Err(.Full { item } | .Closed { item }) => item.close() }
+    match move stops.try_send(never.share()) { .Ok(_) => {}, .Err(.Full { item } | .Closed { item }) => item.close() }
+    provide { Around } { provide { Live } {
+        shop(2, 3000)
+        // Two questions, so its first answer takes six seconds.
+        win.tailscale.Program.Control.take(std.time.seconds(3))
+        let (_, _, heard) = all { watch(lines), work(stops), change_while_asking(items, stop) }
+        let asking = "\"state\":\"asking\""
+        std.test.assert_eq("first", heard[0].contains(asking) && heard[0].contains("shop, server.js"), true)
+        std.test.assert_eq("a new server", heard[1].contains(asking), true)
+        std.test.assert_eq("the whole", heard[2].contains("4000") && heard[2].contains("shop, server.js"), true)
+    } }
+}

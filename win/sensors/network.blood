@@ -1,0 +1,189 @@
+namespace win.sensors
+
+/// One network connection of this computer, with running totals in bytes.
+@derive(Eq, Show)
+pub struct Wire {
+    /// Stays the same until Windows starts again.
+    pub index: u32
+    pub name: str
+    pub device: str
+    pub kind: WireKind
+    /// A card in this computer, and not one that a program made up, such as a VPN.
+    pub is_real: bool
+    pub is_up: bool
+    /// Bits a second. None while nothing is connected.
+    pub receive_speed: Option<u64>
+    pub send_speed: Option<u64>
+    pub received: u64
+    pub sent: u64
+    pub errors: u64
+    pub dropped: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum WireKind { Cable, Wireless, Mobile, Bluetooth, Other }
+
+priv const ROW: u64 = 1352
+
+/// Rows of `MIB_IF_ROW2`. Filters that Windows puts in front of a card, and the loopback, are left out.
+pub fn parse_wires(d: [u8]) -> Vec<Wire> {
+    let list: Vec<Wire> = []
+    for i in 0..d.len / ROW {
+        let at = i * ROW
+        let flags = d[at + 1152]
+        let kind = u32_at(d, at + 1128)
+        if flags & 2 != 0 || kind == 24 { continue }
+        list.push(Wire {
+            index: u32_at(d, at + 8), name: without_addresses(text_at(d, at + 28, 257)), device: without_addresses(text_at(d, at + 542, 257))
+            kind: match (kind, u32_at(d, at + 1140)) {
+                (71, _) | (_, 9) => .Wireless
+                (243 | 244, _) => .Mobile
+                (_, 10) => .Bluetooth
+                (6, _) => .Cable
+                _ => .Other
+            }
+            is_real: flags & 1 != 0, is_up: u32_at(d, at + 1156) == 1
+            receive_speed: line_speed(u64_at(d, at + 1200)), send_speed: line_speed(u64_at(d, at + 1192))
+            received: u64_at(d, at + 1208), sent: u64_at(d, at + 1280)
+            dropped: plus(u64_at(d, at + 1232), u64_at(d, at + 1304)), errors: plus(u64_at(d, at + 1240), u64_at(d, at + 1312))
+        })
+    }
+    list
+}
+
+priv fn line_speed(bits: u64) -> Option<u64> { if bits == 0 || bits == std.u64.MAX { .None } else { .Some(bits) } }
+
+pub fn wires() -> Option<Vec<Wire>> needs { Raw } { .Some(parse_wires(Raw.interfaces() ?? return .None)) }
+
+/// Addresses of one connection, as text. Private: only for who asks for them.
+@derive(Eq, Show)
+pub struct Addresses { pub index: u32, pub own: Vec<str>, pub routers: Vec<str>, pub name_servers: Vec<str> }
+
+/// The chain of `IP_ADAPTER_ADDRESSES`.
+pub fn parse_addresses(a: Answer) -> Vec<Addresses> {
+    let list: Vec<Addresses> = []
+    let at: u64 = 0
+    for _ in 0..1024 { // a broken chain can point back at itself
+        if !holds(a.data, at, 216) { break }
+        list.push(Addresses {
+            index: u32_at(a.data, at + 4), own: address_chain(a, u64_at(a.data, at + 24))
+            name_servers: address_chain(a, u64_at(a.data, at + 48)), routers: address_chain(a, u64_at(a.data, at + 208))
+        })
+        at = a.place(u64_at(a.data, at + 8)) ?? break
+    }
+    list
+}
+
+/// The three chains of a connection all have the next piece at 8 and the address at 16.
+priv fn address_chain(a: Answer, first: u64) -> Vec<str> {
+    let list: Vec<str> = []
+    let next = first
+    for _ in 0..64 {
+        let at = a.place(next) ?? break
+        if a.place(u64_at(a.data, at + 16)) is .Some(socket) {
+            let text = match u16_at(a.data, socket) { 2 => ip4_text(a.data, socket + 4), 23 => ip6_text(a.data, socket + 8), _ => "" }
+            if text != "" { list.push(text) }
+        }
+        next = u64_at(a.data, at + 8)
+    }
+    list
+}
+
+pub fn addresses() -> Vec<Addresses> needs { Raw } { parse_addresses(Raw.addresses() ?? return []) }
+
+/// Empty when it lies outside the answer.
+priv fn ip4_text(d: [u8], at: u64) -> str {
+    if !holds(d, at, 4) { return "" }
+    "${d[at]}.${d[at + 1]}.${d[at + 2]}.${d[at + 3]}"
+}
+
+/// With the longest run of zeros written as `::`, as RFC 5952 wants it.
+priv fn ip6_text(d: [u8], at: u64) -> str {
+    if !holds(d, at, 16) { return "" }
+    let groups: Vec<u16> = [std.bytes.load_u16_be(d, at + i * 2) for i in 0..8u64]
+    let gap: u64 = 8
+    let gap_length: u64 = 1
+    let i: u64 = 0
+    while i < 8 {
+        let end = i
+        while end < 8 && groups[end] == 0 { end += 1 }
+        if end - i > gap_length {
+            gap = i
+            gap_length = end - i
+        }
+        i = end + 1
+    }
+    let out = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < 8 {
+        if k == gap {
+            out.push_str("::")
+            k += gap_length
+            continue
+        }
+        if k > 0 && k != gap + gap_length { out.push_byte(':') }
+        out.push_hex(groups[k].to_u64(), 1, .Lower)
+        k += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// One open connection or open port of a program.
+@derive(Eq, Show)
+pub struct Connection {
+    pub process: u32
+    pub is_tcp: bool
+    /// The own address it uses: `127.0.0.1` and `::1` for this computer alone, `0.0.0.0` and `::` for every
+    /// network.
+    pub own: str
+    pub port: u16
+    /// The other side. None for a port that only listens.
+    pub far: Option<Far>
+    pub state: ConnectionState
+}
+
+@derive(Eq, Show)
+pub struct Far { pub address: str, pub port: u16 }
+
+@derive(Copy, Eq, Show)
+pub enum ConnectionState { Listening, Opening, Open, Closing }
+
+/// A table with a count in front.
+pub fn parse_connections(d: [u8], protocol: Protocol) -> Vec<Connection> {
+    let size: u64 = match protocol { .Tcp4 => 24, .Tcp6 => 56, .Udp4 => 12, .Udp6 => 28 }
+    let list: Vec<Connection> = []
+    let at: u64 = 4
+    for _ in 0..u32_at(d, 0) {
+        if !holds(d, at, size) { break }
+        list.push(match protocol {
+            .Tcp4 => tcp_row(u32_at(d, at + 20), ip4_text(d, at + 4), port_at(d, at + 8), u32_at(d, at), Far { address: ip4_text(d, at + 12), port: port_at(d, at + 16) })
+            .Tcp6 => tcp_row(u32_at(d, at + 52), ip6_text(d, at), port_at(d, at + 20), u32_at(d, at + 48), Far { address: ip6_text(d, at + 24), port: port_at(d, at + 44) })
+            .Udp4 => udp_row(u32_at(d, at + 8), ip4_text(d, at), port_at(d, at + 4))
+            .Udp6 => udp_row(u32_at(d, at + 24), ip6_text(d, at), port_at(d, at + 20))
+        })
+        at += size
+    }
+    list
+}
+
+/// Ports lie the way the network sends them.
+priv fn port_at(d: [u8], at: u64) -> u16 { if holds(d, at, 2) { std.bytes.load_u16_be(d, at) } else { 0 } }
+
+priv fn tcp_row(process: u32, move own: str, port: u16, state: u32, move far: Far) -> Connection {
+    let kind: ConnectionState = match state { 2 => .Listening, 3 | 4 => .Opening, 5 => .Open, _ => .Closing }
+    Connection { process, is_tcp: true, own, port, far: if kind == .Listening { .None } else { .Some(far) }, state: kind }
+}
+
+priv fn udp_row(process: u32, move own: str, port: u16) -> Connection { Connection { process, is_tcp: false, own, port, far: .None, state: .Listening } }
+
+/// None when Windows answers for no protocol. A computer can go without one of them.
+pub fn connections() -> Option<Vec<Connection>> needs { Raw } {
+    let all: Option<Vec<Connection>> = .None
+    for protocol in [Protocol.Tcp4, .Tcp6, .Udp4, .Udp6] {
+        let d = Raw.connections(protocol) ?? continue
+        let list = all ?? []
+        for c in parse_connections(d, protocol) { list.push(c.clone()) }
+        all = .Some(list)
+    }
+    all
+}

@@ -1,0 +1,430 @@
+namespace win.sensors
+
+priv fn thread_row(idle: u64, kernel: u64, user: u64) -> Vec<u8> {
+    let d = blank(48)
+    put64(mut d, 0, idle)
+    put64(mut d, 8, kernel)
+    put64(mut d, 16, user)
+    d
+}
+
+test "processor load is time not idle, and the kernel's time holds the idle time" {
+    let load = load_between(
+        [ThreadTimes { idle: 100, kernel: 200, user: 0 }, ThreadTimes { idle: 0, kernel: 0, user: 0 }]
+        [ThreadTimes { idle: 150, kernel: 275, user: 25 }, ThreadTimes { idle: 100, kernel: 100, user: 0 }]
+    )
+    std.test.assert_eq("load", load, .Some(Load { total: 25.0, kernel: 12.5, threads: [50.0, 0.0] }))
+}
+
+test "readings that do not belong together give no load" {
+    let one = [ThreadTimes { idle: 9, kernel: 9, user: 9 }]
+    let back = [ThreadTimes { idle: 1, kernel: 1, user: 1 }]
+    let two = [ThreadTimes { idle: 9, kernel: 9, user: 9 }, ThreadTimes { idle: 9, kernel: 9, user: 9 }]
+    let none: Vec<ThreadTimes> = []
+    assert load_between(one, back) is .None
+    assert load_between(one, two) is .None
+    assert load_between(one, one) is .None
+    assert load_between(none, none) is .None
+}
+
+test "more than 64 processors are one long list" {
+    let d: Vec<u8> = []
+    for i in 0..192u64 { d.push_bytes(thread_row(i, i * 2, 0)) }
+    let times = parse_thread_times(d)
+    assert times.len() == 192 && times[191] == (ThreadTimes { idle: 191, kernel: 382, user: 0 })
+    assert parse_thread_times(d[..100]).len() == 2
+}
+
+priv fn performance_answer() -> Vec<u8> {
+    let d = blank(104)
+    for (at, x) in [(0u64, 104u64), (8, 50), (16, 200), (32, 100), (40, 30), (48, 20), (64, 5), (72, 6), (80, 4096)] { put64(mut d, at, x) }
+    for (at, x) in [(88u64, 7u32), (92, 8), (96, 9)] { put32(mut d, at, x) }
+    d
+}
+
+test "memory in bytes and what runs" {
+    let .Some((memory, counts)) = parse_performance(performance_answer()) else { assert false; return }
+    std.test.assert_eq("memory", memory, Memory {
+        total: 409600, available: 122880, committed: 204800, commit_limit: 819200, cached: 81920, paged_pool: 20480, nonpaged_pool: 24576
+    })
+    std.test.assert_eq("counts", counts, Counts { handles: 7, processes: 8, threads: 9 })
+    let nonsense = performance_answer()
+    put64(mut nonsense, 40, 101)
+    assert parse_performance(nonsense) is .None
+    torture(performance_answer()) { d => let _ = parse_performance(d) }
+}
+
+test "page lists, hard faults and page files" {
+    let d = blank(176)
+    for i in 0..13u64 { put64(mut d, i * 8, i + 1) }
+    std.test.assert_eq("lists", parse_page_lists(d), .Some(PageLists { free: 3 * 4096, modified: 7 * 4096, standby: 76 * 4096 }))
+    assert parse_page_lists(d[..100]) is .None
+
+    let faults = blank(344)
+    put32(mut faults, 84, 77)
+    assert parse_hard_faults(faults) == .Some(77) && parse_hard_faults([]) is .None
+
+    let files = blank(64)
+    for (at, x) in [(0u64, 32u32), (4, 10), (8, 1), (36, 20), (40, 2)] { put32(mut files, at, x) }
+    std.test.assert_eq("files", parse_page_files(files), .Some(PageFile { used: 3 * 4096, total: 30 * 4096 }))
+    assert parse_page_files([]) is .None
+    torture(files) { x => let _ = parse_page_files(x) }
+}
+
+/// Two processes and the idle one, each 256 bytes with its name behind it.
+priv fn process_answer() -> Vec<u8> {
+    let d = blank(3 * 288)
+    for (i, id, name) in [(0u64, 0u64, ""), (1, 4, "System"), (2, 700, "calm.exe")] {
+        let at = i * 288
+        put32(mut d, at, if i == 2 { 0 } else { 288 })
+        put32(mut d, at + 4, 3)
+        put64(mut d, at + 8, 1000 * id)
+        for (offset, x) in [(32u64, 132_000u64), (40, 5), (48, 6), (80, id), (88, 4), (144, 20), (200, 30), (232, 40), (240, 50)] { put64(mut d, at + offset, x) }
+        put16(mut d, at + 56, (name.len() * 2).to_u16())
+        put64(mut d, at + 64, BASE + at + 256)
+        put_wide(mut d, at + 256, name)
+        put32(mut d, at + 96, 11)
+        put32(mut d, at + 100, 1)
+    }
+    d
+}
+
+test "processes come without the idle one" {
+    let list = parse_processes(Answer { base: BASE, data: process_answer() })
+    std.test.assert_eq("names", [p.name.clone() for p in list], ["System", "calm.exe"])
+    std.test.assert_eq("last", list[1], Process {
+        id: 700, started: 132_000, parent: 4, name: "calm.exe", session: 1, threads: 3, handles: 11, time: 11, memory: 700_000
+        working_set: 20, committed: 30, read: 40, written: 50, is_suspended: false
+    })
+    torture(process_answer()) { d => let _ = parse_processes(Answer { base: BASE, data: d.to_vec() }) }
+}
+
+test "a process sleeps when all its threads do" {
+    let d = blank(3 * 80)
+    for i in 0..3u64 {
+        put32(mut d, i * 80 + 68, 5)
+        put32(mut d, i * 80 + 72, 5)
+    }
+    assert all_suspended(d, 0, 3) && !all_suspended(d, 0, 0) && !all_suspended(d, 0, 4)
+    put32(mut d, 80 + 72, 6) // waits for something else
+    assert !all_suspended(d, 0, 3) && all_suspended(d, 0, 1)
+}
+
+test "processes by the account they run for" {
+    provide { Raw.Test } {
+        for (id, account) in [(1u32, 7u8), (2, 8), (3, 7), (4, 9)] {
+            let number: Vec<u8> = [1, account]
+            Recorded.put("account $id", number)
+        }
+        Recorded.put_text("name of 1,7", "Somebody")
+        Recorded.put_text("name of 1,8", "Else")
+        let first = parse_processes(Answer { base: BASE, data: process_answer() })[0].clone()
+        let list = [Process { id, ..first.clone() } for id in [1u32, 2, 3, 4, 5]]
+        std.test.assert_eq("users", process_users(list), [("Somebody", [1, 3]), ("Else", [2])])
+    }
+}
+
+@target(os: "windows")
+test "Windows itself: whom this test runs for, and what sleeps or hangs" {
+    provide { Live } {
+        let own = Raw.own_process()
+        let mine = [p.clone() for p in processes() ?? [] if p.id == own]
+        assert mine.len() == 1 && !mine[0].is_suspended && !Raw.hung_processes().contains(own)
+        let users = process_users(mine)
+        assert users.len() == 1 && users[0].0 != "" && Raw.process_saves_power(own) is .Some(_)
+    }
+}
+
+priv fn order_answer(counters: [(Counter, u32)]) -> Vec<u8> {
+    let d: Vec<u8> = []
+    for (counter, place) in counters {
+        d.push_bytes(counter.family.guid)
+        for x in [0u32, 40, counter.number, 0xFFFFFFFF, place, 0] { d.push_u32_le(x) }
+    }
+    d
+}
+
+/// One answer: a header of 48 bytes, then a block for each counter.
+priv fn counter_answer(blocks: [Vec<u8>]) -> Vec<u8> {
+    let d = blank(48)
+    put32(mut d, 4, blocks.len.to_u32())
+    for b in blocks { d.push_bytes(b) }
+    d
+}
+
+priv fn single(value: u64) -> Vec<u8> {
+    let d: Vec<u8> = []
+    for x in [0u32, 1, 32, 0, 8, 16] { d.push_u32_le(x) }
+    d.push_u64_le(value)
+    d
+}
+
+priv fn several(values: [(str, u64)]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for (name, value) in values {
+        let units = wide(name)
+        let size = (8 + units.len() * 2 + 7) / 8 * 8
+        let start = body.len()
+        body.push_u32_le(size.to_u32())
+        body.push_u32_le(0)
+        for unit in units { body.push_u16_le(unit) }
+        body.resize_u8(start + size, 0)
+        body.push_u32_le(8)
+        body.push_u32_le(16)
+        body.push_u64_le(value)
+    }
+    let d: Vec<u8> = []
+    for x in [0u32, 4, (24 + body.len()).to_u32(), 0, (8 + body.len()).to_u32(), values.len.to_u32()] { d.push_u32_le(x) }
+    d.push_bytes(body)
+    d
+}
+
+priv const SPEED: Counter = Counter { family: PROCESSOR, number: 33 }
+priv const SPEED_BASE: Counter = Counter { family: PROCESSOR, number: 34 }
+priv const METER: Counter = Counter { family: ENERGY, number: 3 }
+priv const METER_BASE: Counter = Counter { family: ENERGY, number: 4 }
+
+priv fn chip_answer(speed: u64, meter: u64, time: u64) -> Vec<u8> {
+    counter_answer([several([("RAPL_Package0_PKG", meter), ("RAPL_Package0_PP0", 0), ("Other_PKG", 5)]), single(speed), single(time), several([("RAPL_Package0_PKG", time), ("RAPL_Package0_PP0", time)])])
+}
+
+test "speed and power come from two answers in Windows' own order" {
+    let order = parse_order(order_answer([(SPEED, 1), (SPEED_BASE, 2), (METER_BASE, 3), (METER, 0)]))
+    let before = parse_counters(chip_answer(1000, 5000, 10), order)
+    let now = parse_counters(chip_answer(45000, 755_000, 20), order)
+    let chip = chip_between(before, now)
+    assert chip.speed_mhz == .Some(4400.0) && chip.power == .Some(75.0)
+    assert chip.cores_power is .None && chip.utility is .None
+    assert chip_between(now, now).speed_mhz is .None && chip_between([], now).power is .None
+}
+
+test "hostile counter answers" {
+    let good_order = order_answer([(SPEED, 1), (SPEED_BASE, 2), (METER_BASE, 3), (METER, 0)])
+    let order = parse_order(good_order)
+    torture(good_order) { d => let _ = parse_order(d) }
+    torture(chip_answer(1, 2, 3)) { d => let _ = parse_counters(d, order) }
+    assert parse_order([]).is_empty() && parse_counters([], order).is_empty()
+}
+
+test "a disk's load comes from two totals" {
+    let before = DiskTotals { read: 0, written: 1000, waited: 0, idle: 0, reads: std.u32.MAX, writes: 5, queue: 0, at: 10_000_000 }
+    let now = DiskTotals { read: 2000, written: 1000, waited: 40_000, idle: 7_500_000, reads: 1, writes: 7, queue: 3, at: 20_000_000 }
+    std.test.assert_eq("load", disk_load(before, now), .Some(DiskLoad { busy: 25.0, read: 2000.0, written: 0.0, reads: 2.0, writes: 2.0, answer_ms: .Some(1.0), queue: 3 }))
+    assert disk_load(now, before) is .None && disk_load(now, now) is .None
+}
+
+test "temperature, health and names of a disk" {
+    let heat = blank(32)
+    put16(mut heat, 12, 1)
+    put16(mut heat, 26, 41)
+    assert parse_disk_temperature(heat) == .Some(41.0)
+    put16(mut heat, 26, 0x8000)
+    assert parse_disk_temperature(heat) is .None && parse_disk_temperature([]) is .None
+
+    let health = blank(560)
+    health[53] = 104
+    put64(mut health, 96, 2)
+    put64(mut health, 176, 300)
+    std.test.assert_eq("health", parse_disk_health(health), .Some(DiskHealth { warns: false, worn: 104, written: 1_024_000, hours: 300 }))
+    assert parse_disk_health(blank(560)) is .None && parse_disk_health(health[..400]) is .None
+
+    let words = blank(80)
+    put32(mut words, 12, 40)
+    put32(mut words, 16, 50)
+    put32(mut words, 28, 17)
+    put_bytes(mut words, 40, std.bytes.of_str("ACME  "))
+    put_bytes(mut words, 50, std.bytes.of_str("Fast 1TB  "))
+    std.test.assert_eq("words", parse_disk_words(words), ("ACME Fast 1TB", "NVMe"))
+    torture(words) { d => let _ = parse_disk_words(d) }
+}
+
+/// How many there are, the number of the last, and whether they stay silent about what nobody recorded.
+priv fn look_at_disks() -> (u64, u32, bool) needs { Raw } {
+    let list = disks()
+    let last: u32 = 0
+    let silent = true
+    for i in 0..list.len() {
+        last = list[i].number()
+        silent = silent && list[i].totals() is .None && list[i].temperature() is .None
+    }
+    let count = list.len()
+    list.drain_with { move d => d.close() }
+    (count, last, silent)
+}
+
+test "disks and drives are opened and closed" {
+    provide { Raw.Test } {
+        Recorded.put("open \\\\.\\PhysicalDrive0", [])
+        Recorded.put("open \\\\.\\PhysicalDrive2", [])
+        assert look_at_disks() == (2, 2, true)
+
+        Recorded.put_number("drives", 0b1101)
+        Recorded.put_number("kind A:\\", 3)
+        Recorded.put_number("kind C:\\", 3)
+        Recorded.put_number("kind D:\\", 4)
+        let space: Vec<u8> = []
+        space.push_u64_le(10)
+        space.push_u64_le(100)
+        Recorded.put("space C:\\", space)
+        Recorded.put("open \\\\.\\C:", [])
+        let number = blank(12)
+        put32(mut number, 0, 7)
+        put32(mut number, 4, 2)
+        put32(mut number, 8, 1)
+        Recorded.put("ask \\\\.\\C: 2953344", number)
+        Recorded.put_text("name C:\\", "somebody@example.com - Cloud Drive")
+        std.test.assert_eq("drives", [drive_at(l) for l in drive_letters()], [.None, .Some(Drive { letter: "C", name: "Cloud Drive", format: "", free: 10, total: 100, disk: .Some(2) })])
+        // What a cloud drive answers: another kind of device, number 0 and no partition.
+        for (kind, partition) in [(8u32, 1u32), (7, std.u32.MAX)] {
+            put32(mut number, 0, kind)
+            put32(mut number, 8, partition)
+            Recorded.put("ask \\\\.\\C: 2953344", number)
+            assert drive_at("C") is .Some(d) && d.disk is .None
+        }
+        assert Recorded.open_handles() == 0
+    }
+}
+
+priv fn wire_row(index: u32, kind: u32, flags: u8) -> Vec<u8> {
+    let d = blank(1352)
+    put32(mut d, 8, index)
+    put_wide(mut d, 28, "Ethernet")
+    put_wide(mut d, 542, "ACME Card")
+    put32(mut d, 1128, kind)
+    d[1152] = flags
+    put32(mut d, 1156, 1)
+    for (at, x) in [(1192u64, 1_000_000_000u64), (1200, std.u64.MAX), (1208, 7), (1280, 8), (1232, 1), (1304, 2), (1240, 3), (1312, 4)] { put64(mut d, at, x) }
+    d
+}
+
+test "connections of the computer, without filters and loopback" {
+    let d = wire_row(1, 24, 0)
+    d.push_bytes(wire_row(2, 6, 3))
+    d.push_bytes(wire_row(3, 6, 1))
+    std.test.assert_eq("wires", parse_wires(d), [Wire {
+        index: 3, name: "Ethernet", device: "ACME Card", kind: .Cable, is_real: true, is_up: true, send_speed: .Some(1_000_000_000), receive_speed: .None
+        received: 7, sent: 8, dropped: 3, errors: 7
+    }])
+    torture(wire_row(3, 6, 1)) { x => let _ = parse_wires(x) }
+}
+
+/// One connection with one own address (IPv6) and one router (IPv4).
+priv fn address_blob() -> Vec<u8> {
+    let d = blank(400)
+    put32(mut d, 4, 9)
+    put64(mut d, 24, BASE + 240)
+    put64(mut d, 208, BASE + 280)
+    put64(mut d, 256, BASE + 320)
+    put64(mut d, 296, BASE + 360)
+    put16(mut d, 320, 23)
+    put_bytes(mut d, 328, [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+    put16(mut d, 360, 2)
+    put_bytes(mut d, 364, [192, 0, 2, 1])
+    d
+}
+
+test "addresses as text" {
+    std.test.assert_eq("addresses", parse_addresses(Answer { base: BASE, data: address_blob() }), [Addresses { index: 9, own: ["2001:db8::1"], routers: ["192.0.2.1"], name_servers: [] }])
+    let round = address_blob()
+    put64(mut round, 8, BASE) // the chain bites its own tail
+    put64(mut round, 248, BASE + 240)
+    assert parse_addresses(Answer { base: BASE, data: round })[0].own.len() == 64
+    torture(address_blob()) { d => let _ = parse_addresses(Answer { base: BASE, data: d.to_vec() }) }
+}
+
+test "short forms of IPv6" {
+    let zero = blank(16)
+    assert ip6_text(zero, 0) == "::"
+    zero[15] = 1
+    assert ip6_text(zero, 0) == "::1"
+    let all: Vec<u8> = [0xfe, 0x80, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert ip6_text(all, 0) == "fe80:0:1::"
+    let single: Vec<u8> = [0, 1, 0, 0, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7]
+    assert ip6_text(single, 0) == "1:0:2:3:4:5:6:7"
+    assert ip6_text(single, 1) == ""
+}
+
+test "open connections with their programs" {
+    let d = blank(4 + 24 * 2)
+    put32(mut d, 0, 2)
+    for (at, state, id) in [(4u64, 5u32, 70u32), (28, 2, 80)] {
+        put32(mut d, at, state)
+        put_bytes(mut d, at + 4, [127, 0, 0, 1])
+        put_bytes(mut d, at + 8, [0x1F, 0x90])
+        put_bytes(mut d, at + 12, [198, 51, 100, 7])
+        put_bytes(mut d, at + 16, [1, 187])
+        put32(mut d, at + 20, id)
+    }
+    std.test.assert_eq("tcp", parse_connections(d, .Tcp4), [
+        Connection { process: 70, is_tcp: true, own: "127.0.0.1", port: 8080, far: .Some(Far { address: "198.51.100.7", port: 443 }), state: .Open }
+        Connection { process: 80, is_tcp: true, own: "127.0.0.1", port: 8080, far: .None, state: .Listening }
+    ])
+    // Two IPv6 rows: one on this computer alone, one on every network.
+    let six = blank(4 + 56 * 2)
+    put32(mut six, 0, 2)
+    six[4 + 15] = 1
+    for at in [4u64, 60] {
+        put_bytes(mut six, at + 20, [0, 80])
+        put32(mut six, at + 48, 2)
+    }
+    std.test.assert_eq("tcp6", [c.own.clone() for c in parse_connections(six, .Tcp6)], ["::1", "::"])
+    std.test.assert_eq("tcp6 ports", [c.port for c in parse_connections(six, .Tcp6)], [80, 80])
+    let udp = blank(4 + 28)
+    put32(mut udp, 0, 1)
+    std.test.assert_eq("udp", [c.own.clone() for c in parse_connections(udp, .Udp4)], ["0.0.0.0"])
+    std.test.assert_eq("udp6", [c.own.clone() for c in parse_connections(udp, .Udp6)], ["::"])
+    put32(mut d, 0, std.u32.MAX)
+    for protocol in [Protocol.Tcp4, .Tcp6, .Udp4, .Udp6] {
+        assert parse_connections(d, protocol).len() <= 4
+        torture(d) { x => let _ = parse_connections(x, protocol) }
+    }
+}
+
+test "what a card does not know is no value" {
+    let d = blank(64)
+    assert parse_card_sensors(d) == .Some(CardSensors { temperature: .None, fan_rpm: .None, power: .None, memory_mhz: .None })
+    put64(mut d, 8, 7_500_000_000)
+    put32(mut d, 48, 1400)
+    put32(mut d, 52, 245)
+    put32(mut d, 56, 540)
+    assert parse_card_sensors(d) == .Some(CardSensors { temperature: .Some(54.0), fan_rpm: .Some(1400), power: .Some(24.5), memory_mhz: .Some(7500) })
+    assert parse_card_sensors(d[..40]) is .None
+}
+
+priv fn held(number: u32, value: u64) -> Reading {
+    Reading { counter: Counter { family: GRAPHICS_MEMORY, number }, instance: "pid_7_luid_0x00000000_0x0000F1E2_phys_0", value, wide: true }
+}
+
+test "work and memory on a card by program" {
+    let name = "pid_4294967295_luid_0x00000001_0x0000F1E2_phys_0_eng_12_engtype_Video Decode"
+    let engine = Reading { counter: Counter { family: GRAPHICS_ENGINE, number: 1 }, instance: name, value: 5, wide: true }
+    std.test.assert_eq("engine", engine_times([engine.clone()]), [EngineTime { process: std.u32.MAX, card: 0x1_0000F1E2, engine: 12, kind: "Video Decode", time: 5 }])
+    let broken = ["", "_", "pid_1", "pid_1_luid_0x_0x_phys_0", "pid_x_luid_0x00000001_0x0000F1E2_phys_0_eng_1_engtype_3D", "pid_1_luid_0x00000001_0x0000F1E2_phys_0_eng__engtype_"
+        "pid_99999999999999999999_luid_0x00000001_0x0000F1E2_phys_0_eng_1_engtype_3D", "pid_1_luid_0x0000000g_0x0000F1E2_phys_0_eng_1_engtype_3D"]
+    assert engine_times([Reading { counter: engine.counter, instance: b.clone(), value: 5, wide: true } for b in broken]).is_empty()
+
+    std.test.assert_eq("memory", program_memory([held(4, 100), held(4, 20), held(5, 3)]), [ProgramMemory { process: 7, own: 120, shared: 3 }])
+}
+
+priv fn look_at_cards() -> (u64, i64) needs { Raw, Recorded } {
+    let list = cards()
+    let found = (list.len(), Recorded.open_handles())
+    list.drain_with { move c => c.close() }
+    found
+}
+
+test "cards are closed, and those that cannot draw at once" {
+    provide { Raw.Test } {
+        let two = blank(40)
+        put32(mut two, 0, 1)
+        put32(mut two, 20, 2)
+        Recorded.put("cards", two)
+        let real: Vec<u8> = [1, 0, 0, 0]
+        Recorded.put("card 15", real)
+        assert look_at_cards() == (2, 2)
+        let software: Vec<u8> = [5, 0, 0, 0]
+        Recorded.put("card 15", software)
+        assert look_at_cards() == (0, 0)
+        assert Recorded.open_handles() == 0
+    }
+}

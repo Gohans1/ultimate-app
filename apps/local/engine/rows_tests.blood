@@ -1,0 +1,140 @@
+namespace local.engine
+
+priv fn known(id: u32, name: str, line: str) -> Known {
+    Known { process: Process { id, started: id.to_i64() * 1000, name: name.clone() }, facts: recognise(name, .Some(line.clone())) }
+}
+
+priv fn listens(process: u32, port: u32, own: [str]) -> Vec<Listener> { [Listener { port, own: o.clone(), process } for o in own] }
+
+priv fn tail(state: win.tailscale.State, move mappings: Vec<win.tailscale.Mapping>) -> Tail {
+    let me = win.tailscale.Me { name: "my-pc.example.ts.net", addresses: ["100.64.0.1", "fd7a:115c:a1e0::1"], https: state is .On }
+    Tail { status: win.tailscale.Status { state, me: .Some(me) }, mappings: .Some(mappings) }
+}
+
+/// Process 1 is this program, 2 a project in Node, 3 a part of Windows.
+priv fn look(move listeners: Vec<Listener>, move t: Tail) -> Look {
+    Look {
+        listeners: .Some(listeners)
+        known: [known(1, "ultimate.exe", "ultimate"), known(2, "node.exe", r"node C:\work\shop\server.js"), known(3, "svchost.exe", "svchost")]
+        own_process: 1, own: ["192.168.1.5"], tail: t, made: .Some([]), checks: []
+    }
+}
+
+priv fn public(port: u32, local_port: u32) -> win.tailscale.Mapping { win.tailscale.Mapping { public: true, ..win.tailscale.pretended(port, local_port) } }
+
+test "one program on one port is one row, however many addresses it listens at" {
+    let all = listens(3, 135, ["0.0.0.0", "::"])
+    all.append_move(listens(2, 3000, ["127.0.0.1", "::1", "127.0.0.1"]))
+    all.append_move(listens(3, 3000, ["192.168.1.5"]))
+    all.append_move(listens(9, 80, ["0.0.0.0"]))
+    let o = overview_of(look(all, tail(.Off, [])))
+    std.test.assert_eq("rows", ["${local.number(s.which.port)} ${s.which.process}" for s in o.servers], ["80 9", "135 3", "3000 2", "3000 3"])
+    assert o.servers[0].program is .None && o.servers[0].which.started == 0
+    assert o.servers[2].name == "shop, server.js" && o.servers[2].yours && !o.servers[3].yours
+    std.test.assert_eq("urls", [s.url.clone() for s in o.servers], ["http://localhost:80/", "http://localhost:135/", "http://127.0.0.1:3000/", "http://192.168.1.5:3000/"])
+    assert !o.unread
+}
+
+test "who can reach a server follows from where it listens" {
+    let cases: Vec<(str, Vec<local.Reach>, Vec<local.Reach>)> = [
+        ("127.0.0.1", [.ThisPc], [.ThisPc]),
+        ("::1", [.ThisPc], [.ThisPc]),
+        ("0.0.0.0", [.HomeNetwork], [.HomeNetwork, .Tailscale]),
+        ("::", [.HomeNetwork], [.HomeNetwork, .Tailscale]),
+        ("192.168.1.5", [.HomeNetwork], [.HomeNetwork]),
+        ("100.64.0.1", [.ThisPc], [.Tailscale]),
+    ]
+    for (own, off, on) in cases {
+        std.test.assert_eq("off $own", overview_of(look(listens(2, 3000, [own.clone()]), tail(.Off, []))).servers[0].reach, off)
+        std.test.assert_eq("on $own", overview_of(look(listens(2, 3000, [own.clone()]), tail(.On, []))).servers[0].reach, on)
+    }
+}
+
+test "an address and a tunnel widen the reach" {
+    let cases: Vec<(str, win.tailscale.State, win.tailscale.Mapping, Vec<local.Reach>)> = [
+        ("shared", .On, win.tailscale.pretended(3000, 3000), [.Tailscale]),
+        ("public", .On, public(443, 3000), [.Tailscale, .Internet]),
+        ("public and off", .Off, public(443, 3000), [.ThisPc]),
+    ]
+    for (what, state, mapping, reach) in cases { std.test.assert_eq(what, overview_of(look(listens(2, 3000, ["127.0.0.1"]), tail(state, [mapping.clone()]))).servers[0].reach, reach) }
+    let tunnel = look(listens(2, 3000, ["127.0.0.1"]), tail(.Off, []))
+    tunnel.known.push(known(7, "cloudflared.exe", "cloudflared tunnel --url http://127.0.0.1:3000"))
+    tunnel.known.push(known(8, "cloudflared.exe", "cloudflared tunnel --url http://localhost:3000"))
+    let opened = overview_of(tunnel).servers[0].clone()
+    std.test.assert_eq("tunnel", opened.reach, [local.Reach.Internet])
+    std.test.assert_eq("who", [by.process for by in opened.public_by], [7u32, 8])
+    std.test.assert_eq("funnel", overview_of(look(listens(2, 3000, ["127.0.0.1"]), tail(.On, [public(443, 3000)]))).servers[0].public_by, [local.Opener { name: "Tailscale Funnel", process: 0 }])
+    assert overview_of(look(listens(2, 3000, ["127.0.0.1"]), tail(.On, [win.tailscale.pretended(3000, 3000)]))).servers[0].public_by.is_empty()
+}
+
+test "every state of an address" {
+    let ours = Made { at: 3000, tail: "my-pc.example.ts.net", since: 5, to: 3000, program: "node.exe", name: "shop, server.js", folder: "work" }
+    let same = win.tailscale.pretended(3000, 3000)
+    let text = win.tailscale.Mapping { target: .Served { what: "a text" }, ..same.clone() }
+    let far = win.tailscale.Mapping { target: .Proxy { url: "http://192.168.1.9:80" }, ..same.clone() }
+    let cases: Vec<(str, win.tailscale.State, u32, win.tailscale.Mapping, Vec<Made>, local.AddressState, bool)> = [
+        ("works", .On, 2, same.clone(), [ours.clone()], .Works, true),
+        ("outside", .On, 2, same.clone(), [], .Works, false),
+        ("off", .Off, 2, same.clone(), [ours.clone()], .TailscaleOff, true),
+        ("nothing", .Off, 2, win.tailscale.pretended(3000, 9119), [], .NothingThere, false),
+        ("other", .On, 3, same.clone(), [ours.clone()], .OtherProgram, true),
+        ("other, outside", .On, 3, same.clone(), [], .Works, false),
+        ("text", .On, 2, text, [ours.clone()], .NoServer, false),
+        ("far", .On, 2, far, [ours.clone()], .NoServer, false),
+        ("public", .On, 2, public(3000, 3000), [ours.clone()], .Works, false),
+    ]
+    for (what, state, process, mapping, made, expected, is_ours) in cases {
+        let l = look(listens(process, 3000, ["127.0.0.1"]), tail(state, [mapping.clone()]))
+        l.made = .Some(made.clone())
+        let all = all_addresses(overview_of(l))
+        std.test.assert_eq("$what: one", all.len(), 1)
+        std.test.assert_eq(what, all[0].state, expected)
+        std.test.assert_eq("$what: ours", all[0].ours, is_ours)
+    }
+}
+
+test "why a server cannot be shared" {
+    for (process, own, answer, obstacle) in [
+        (2u32, "127.0.0.1", Option<local.Answer>.None, Option<local.Obstacle>.None),
+        (2, "0.0.0.0", .None, .None),
+        (2, "::1", .None, .None),
+        (2, "::", .None, .None),
+        (2, "192.168.1.5", .None, .Some(.OneAddressOnly)),
+        (1, "0.0.0.0", .None, .Some(.ThisProgram)),
+        (3, "127.0.0.1", .None, .Some(.Unchecked)),
+        (3, "127.0.0.1", .Some(.NoAnswer), .Some(.Unchecked)),
+        (3, "127.0.0.1", .Some(.WebPage { title: "", code: 200 }), .None),
+        (2, "127.0.0.1", .Some(.NoWebServer), .Some(.NoWebServer)),
+        (2, "127.0.0.1", .Some(.NeedsHttps), .Some(.WantsHttps)),
+    ] {
+        let l = look(listens(process, 3000, [own.clone()]), tail(.On, []))
+        if answer.clone() is .Some(a) { l.checks.push(Check { which: local.Which { port: 3000, process, started: process.to_i64() * 1000 }, answer: a.clone() }) }
+        let server = overview_of(l).servers[0].clone()
+        std.test.assert_eq("$process $own", server.obstacle, obstacle)
+        assert (server.offer is .None) == (obstacle is .Some(_))
+    }
+    // The other program gets the requests to 127.0.0.1.
+    let both = listens(2, 3000, ["0.0.0.0"])
+    both.append_move(listens(3, 3000, ["127.0.0.1"]))
+    assert overview_of(look(both, tail(.On, []))).servers[0].obstacle is .Some(.OneAddressOnly)
+}
+
+test "an offer is the own port, or the next free one, never one of the internet" {
+    let none: Vec<u32> = []
+    let on = look([], tail(.On, []))
+    for (offer, port) in [
+        (offer_of(on, 3000, none), 3000u32), (offer_of(on, 3000, [3000]), 10001), (offer_of(on, 443, none), 10001),
+        (offer_of(on, 8443, [10001, 10002]), 10003), (offer_of(on, 10000, none), 10001),
+    ] { assert offer is .Some(p) && p.port == port && p.url == "https://my-pc.example.ts.net:$port/" }
+    for state in [win.tailscale.State.Off, .Silent, .SignedOut, .Starting] { assert offer_of(look([], tail(state, [])), 3000, none) is .None }
+    let deaf = look([], tail(.On, []))
+    deaf.tail.mappings = .None
+    assert offer_of(deaf, 3000, none) is .None && tailscale_of(deaf).unread
+}
+
+test "without the list of ports nothing is claimed about them" {
+    let l = look([], tail(.On, [win.tailscale.pretended(3000, 3000)]))
+    l.listeners = .None
+    let o = overview_of(l)
+    assert o.unread && o.servers.is_empty() && o.loose[0].state is .Works
+}
