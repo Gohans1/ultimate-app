@@ -1,0 +1,158 @@
+/// The files themselves are tested in `notes.files`; here it is how requests reach them and how the answers look.
+namespace bench_notes
+
+/// A folder with `docs` as its root, and `NoteFiles` over it. The runner of the tests removes it.
+priv fn new_files() -> (str, notes.files.NoteFiles)
+    needs { notes.files.Disk, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, notes.files.BadRoots }
+{
+    let folder = std.r#test.TempDir.with_prefix("notes-")?.keep()
+    std.sys.Fs.create_dir("$folder/docs")?
+    let docs = std.text.replace("$folder/docs", "\\", "/")
+    std.sys.write_text("$folder/roots.json", "{\"docs\":\"$docs\"}")?
+    (folder.clone(), notes.files.NoteFiles.open(folder)?)
+}
+
+priv fn etag_of(answer: str) -> str {
+    let parts = std.text.split(answer, "ETag: ")
+    if parts.len() < 2 { return "" }
+    std.text.split(parts[1], "\r\n")[0].clone()
+}
+
+priv fn body_of(answer: str) -> str {
+    let parts = std.text.splitn(answer, "\r\n\r\n", 2)
+    if parts.len() < 2 { "" } else { parts[1].clone() }
+}
+
+test "opens and saves a note by its version" {
+    provide { std.sys.Host, notes.files.Calls, std.tasks.PoolTasks } {
+        let (folder, files) = new_files()?
+        std.sys.write_text("$folder/docs/a.md", "old")?
+        provide { NoteSite(files) } {
+            server.while_serving { port =>
+                let url = "/api/file?root=docs&path=a.md"
+                let opened = server.ask(port, "GET $url")
+                let version = etag_of(opened)
+                assert body_of(opened) == "old" && opened.contains("Content-Type: text/markdown; charset=utf-8")
+                assert opened.contains("Cache-Control: no-store")
+                assert server.code_of(server.ask(port, "GET $url", "If-None-Match: $version\r\n")) == "304"
+                assert server.code_of(server.ask_with(port, "PUT $url", "", b"new")) == "428"
+                let saved = server.ask_with(port, "PUT $url", "If-Match: $version\r\n", b"new")
+                assert server.code_of(saved) == "200" && etag_of(saved) != version
+                let packed = std.compress.gzip.compress(b"packed on the phone")
+                let headers = "If-Match: ${etag_of(saved)}\r\nContent-Encoding: gzip\r\n"
+                assert server.code_of(server.ask_with(port, "PUT $url", headers, packed)) == "200"
+                let stale = server.ask_with(port, "PUT $url", "If-Match: $version\r\n", b"stale")
+                let now = server.ask(port, "GET $url")
+                assert server.code_of(stale) == "412" && etag_of(stale) == etag_of(now)
+                assert body_of(now) == "packed on the phone"
+                assert server.code_of(server.ask_with(port, "PUT $url", headers, b"not gzip")) == "400"
+                assert server.code_of(server.ask_with(port, "POST $url", "If-Match: $version\r\n", b"x")) == "405"
+            }?
+        }
+    }
+}
+
+test "a slow upload is refused when somebody else wrote the note before it ended" {
+    provide { std.sys.Host, notes.files.Calls, std.tasks.PoolTasks } {
+        let (folder, files) = new_files()?
+        std.sys.write_text("$folder/docs/a.md", "old")?
+        provide { NoteSite(files) } {
+            server.while_serving { port =>
+                let version = etag_of(server.ask(port, "GET /api/file?root=docs&path=a.md"))
+                let head = "PUT /api/file?root=docs&path=a.md HTTP/1.1\r\nHost: localhost\r\nIf-Match: $version\r\nContent-Length: 14\r\nConnection: close\r\n\r\n"
+                let .Ok(answer) = try talk_in_two(port, "${head}from the ", "phone", "$folder/docs/a.md") else { assert false; return }
+                assert server.code_of(answer) == "412"
+                assert std.text.from_utf8_lossy(std.sys.Fs.read("$folder/docs/a.md") ?? []) == "written by the AI"
+            }?
+        }
+    }
+}
+
+/// Sends `first`, lets somebody else write the file, sends `rest`, and reads the answer.
+priv fn talk_in_two(port: u16, first: str, rest: str, file: str) -> str needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move socket)
+    let _ = std.sys.Net.send(socket, first)?
+    std.sys.write_text(file, "written by the AI")?
+    let _ = std.sys.Net.send(socket, rest)?
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(socket, mut got, 4096)? > 0 {}
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+test "lists, creates, renames, pins and tells what changed" {
+    provide { std.sys.Host, notes.files.Calls, std.tasks.PoolTasks } {
+        let (folder, files) = new_files()?
+        provide { NoteSite(files) } {
+            server.while_serving { port =>
+                let created = server.ask(port, "PUT /api/create?root=docs&path=&name=Ghi+ch%C3%BA")
+                assert server.code_of(created) == "201" && body_of(created) == "{\"name\":\"Ghi chú.md\"}"
+                let listed = server.ask(port, "GET /api/list?root=docs&path=")
+                assert body_of(listed) == "{\"dirs\":[],\"files\":[\"Ghi chú.md\"],\"changed\":[],\"others\":[]}"
+                assert listed.contains("Cache-Control: no-cache") && !listed.contains("no-store")
+                assert server.code_of(server.ask(port, "GET /api/list?root=docs&path=", "If-None-Match: ${etag_of(listed)}\r\n")) == "304"
+                let note = "%2Fdocs%2FGhi%2520ch%25C3%25BA.md"
+                assert server.code_of(server.ask(port, "PUT /api/pins?pin=$note")) == "204"
+                assert server.code_of(server.ask_with(port, "PUT /api/state?kind=note&note=$note", "If-None-Match: *\r\n", b"{\"reviewed\":\"other\"}")) == "200"
+                let renamed = server.ask(port, "PUT /api/rename?root=docs&path=Ghi%20ch%C3%BA.md&name=b")
+                assert body_of(renamed) == "{\"name\":\"b.md\"}"
+                assert body_of(server.ask(port, "GET /api/pins")) == "[\"/docs/b.md\"]"
+                assert body_of(server.ask(port, "GET /api/changed?note=%2Fdocs%2Fb.md&note=%2Fnone%2Fb.md")) == "[\"/docs/b.md\"]"
+                assert body_of(server.ask_with(port, "POST /api/changed", "", b"[\"/docs/b.md\",\"/docs/c.md\"]")) == "[\"/docs/b.md\"]"
+                assert server.code_of(server.ask_with(port, "POST /api/changed", "", b"nonsense")) == "400"
+                assert server.code_of(server.ask(port, "DELETE /api/pins?pin=%2Fdocs%2Fb.md")) == "204"
+                assert body_of(server.ask(port, "GET /api/pins")) == "[]"
+                assert body_of(server.ask(port, "GET /api/raw?root=docs&path=b.md")) == ""
+            }?
+        }
+        assert std.sys.Fs.read("$folder/docs/b.md")?.is_empty()
+    }
+}
+
+test "shares state between devices, and never replaces what a device has not seen" {
+    provide { std.sys.Host, notes.files.Calls, std.tasks.PoolTasks } {
+        let (_, files) = new_files()?
+        provide { NoteSite(files) } {
+            server.while_serving { port =>
+                let url = "/api/state?kind=note&note=%2Fdocs%2Fa.md"
+                assert server.code_of(server.ask(port, "GET $url")) == "404"
+                assert server.code_of(server.ask_with(port, "PUT $url", "", b"x")) == "428"
+                let first = etag_of(server.ask_with(port, "PUT $url", "If-None-Match: *\r\n", b"one"))
+                assert server.code_of(server.ask_with(port, "PUT $url", "If-None-Match: *\r\n", b"again")) == "412"
+                assert server.code_of(server.ask(port, "GET $url", "If-None-Match: $first\r\n")) == "304"
+                let second = etag_of(server.ask_with(port, "PUT $url", "If-Match: $first\r\n", b"two"))
+                let stale = server.ask_with(port, "PUT $url", "If-Match: $first\r\n", b"stale")
+                assert server.code_of(stale) == "412" && etag_of(stale) == second
+                assert body_of(server.ask(port, "GET $url", "If-None-Match: $first\r\n")) == "two"
+                for bad in ["kind=other&note=%2Fdocs%2Fa.md", "kind=note&note=%2Fother%2Fa.md", "kind=note"] {
+                    assert server.code_of(server.ask_with(port, "PUT /api/state?$bad", "If-None-Match: *\r\n", b"x")) == "400"
+                }
+                assert server.code_of(server.ask_with(port, "POST $url", "", b"x")) == "405"
+            }?
+        }
+    }
+}
+
+priv fn status_of(port: u16, line: str) -> str needs { std.sys.Net } { server.code_of(server.ask(port, line)) }
+
+test "says why with a status and a sentence" {
+    provide { std.sys.Host, notes.files.Calls, std.tasks.PoolTasks } {
+        let (folder, files) = new_files()?
+        std.sys.write_text("$folder/docs/a.txt", "text")?
+        std.sys.write_text("$folder/docs/b.md", "")?
+        provide { NoteSite(files) } {
+            server.while_serving { port =>
+                assert status_of(port, "GET /api/file?root=toString&path=a.md") == "404"
+                assert status_of(port, "GET /api/file?root=docs&path=..%2Froots.md") == "403"
+                assert status_of(port, "GET /api/file?root=docs&path=a.txt") == "403"
+                assert status_of(port, "GET /api/file?root=docs&path=none.md") == "404"
+                assert status_of(port, "PUT /api/create?root=docs&path=&name=con") == "400"
+                assert status_of(port, "PUT /api/create?root=docs&path=&name=b") == "409"
+                assert status_of(port, "POST /api/create?root=docs&path=&name=c") == "405"
+                assert status_of(port, "PUT /api/pins?pin=%2F%2Fevil%2Fa.md") == "400"
+                assert status_of(port, "GET /api/other") == "404"
+                assert body_of(server.ask(port, "GET /api/file?root=docs&path=none.md")) == "File not found."
+            }?
+        }
+    }
+}

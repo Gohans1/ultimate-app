@@ -1,0 +1,85 @@
+/// The answers as clients read them.
+namespace bench_notes
+
+/// The parameters of a request's address, decoded.
+priv struct Query { pairs: Vec<(str, str)> }
+
+/// The first one called `name`, or nothing.
+priv fn value_of(query: Query, name: str) -> str {
+    for (key, value) in query.pairs { if key == name { return value.clone() } }
+    ""
+}
+
+priv fn values_of(query: Query, name: str) -> Vec<str> { [value.clone() for (key, value) in query.pairs if key == name] }
+
+@derive(std.Json)
+priv struct RootAnswer { name: str, path: str }
+
+@derive(std.Json)
+priv struct NameAnswer { name: str }
+
+@derive(std.Json)
+priv struct ListAnswer { dirs: Vec<str>, files: Vec<str>, changed: Vec<str>, others: Vec<str> }
+
+/// A folder open on screen is asked again every few seconds, and usually nothing in it changed.
+priv fn answer_list(move listing: notes.files.Listing) -> http.Response {
+    let notes.files.Listing { folders, notes, changed, others } = move listing
+    let answer = http.Response.json(200, ListAnswer { dirs: folders, files: notes, changed, others })
+    server.tagged(answer)
+}
+
+/// The version is the ETag, which the next save sends back in If-Match.
+priv fn with_version(move opened: notes.files.Opened, content_type: str) -> http.Response {
+    let notes.files.Opened { bytes, version } = move opened
+    http.Response.bytes(200, bytes).with_content_type(content_type).with_header("ETag", "\"$version\"")
+}
+
+priv fn saved(version: str) -> http.Response { http.Response.empty(200).with_header("ETag", "\"$version\"") }
+
+priv fn answer_changed(files: notes.files.NoteFiles, body: [u8]) -> http.Response needs { notes.files.Disk, std.tasks.Tasks } {
+    let .Ok(notes) = try std.json.decode<Vec<str>>(std.text.from_utf8_lossy(body)) else {
+        return server.plain(400, "A list of notes is required.")
+    }
+    http.Response.json(200, files.changed(notes))
+}
+
+priv fn kind_of(query: Query) -> notes.files.StateKind fails { notes.files.NoteError } {
+    notes.files.StateKind.named(value_of(query, "kind")) ?? fail .BadState
+}
+
+priv fn answer_state(files: notes.files.NoteFiles, query: Query) -> http.Response
+    needs { notes.files.Disk } fails { notes.files.NoteError }
+{
+    match files.open_state(value_of(query, "note"), kind_of(query)?)? {
+        .Some(opened) => with_version(opened, "application/json")
+        .None => http.Response.empty(404)
+    }
+}
+
+priv fn save_state(files: notes.files.NoteFiles, query: Query, request: http.Request, body: [u8]) -> http.Response
+    needs { notes.files.Disk } fails { notes.files.NoteError }
+{
+    let seen: notes.files.Seen = if request.header("If-None-Match") == .Some("*") { .NoneYet } else {
+        match request.header("If-Match") { .Some(version) => .Version(std.text.replace(version, "\"", "")), .None => .Nothing }
+    }
+    saved(files.save_state(value_of(query, "note"), kind_of(query)?, seen, body)?)
+}
+
+priv fn refused(error: notes.files.NoteError) -> http.Response {
+    if error is .Changed { now } {
+        let answer = http.Response.empty(412)
+        return if now is .Some(version) { answer.with_header("ETag", "\"$version\"") } else { answer }
+    }
+    let status: u16 = match error {
+        .UnknownRoot | .Missing => 404
+        .Outside | .NotNote => 403
+        .BadName | .LongName | .BadPin | .BadState | .BadText => 400
+        .NameTaken | .InUse | .IsUtf8 | .NewNameLeft => 409
+        .NotUtf8 | .Utf16 | .NotText => 415
+        .TooBig { .. } => 413
+        .Changed { .. } => 412
+        .NeedsVersion => 428
+        .Failed { .. } | .StateFailed { .. } => 500
+    }
+    server.plain(status, error.text())
+}

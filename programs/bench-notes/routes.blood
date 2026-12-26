@@ -1,0 +1,73 @@
+/// The addresses of the notes, and which call each one is.
+namespace bench_notes
+
+priv const ROOTS: u32 = 1
+priv const LIST: u32 = 2
+priv const OPEN: u32 = 3
+priv const SAVE: u32 = 4
+priv const CREATE: u32 = 5
+priv const RENAME: u32 = 6
+priv const RAW: u32 = 7
+priv const CHANGED: u32 = 8
+priv const CHANGED_LONG: u32 = 9
+priv const PINS: u32 = 10
+priv const PIN: u32 = 11
+priv const UNPIN: u32 = 12
+priv const OPEN_STATE: u32 = 13
+priv const SAVE_STATE: u32 = 14
+
+/// A note with its undo steps and the reviewed copy can grow, but not without end.
+priv const MAX_UPLOAD: u64 = 32 << 20
+priv const MAX_QUESTION: u64 = 1 << 20
+
+/// Adds everything [[answer_note]] answers. What changes something is PUT or DELETE, not POST: browsers must ask before
+/// sending those cross-site, and this server never agrees.
+pub fn add_note_routes(mut b: server.Routes, area: u32) {
+    add(mut b, area, ROOTS, .Get, "/api/roots")
+    add(mut b, area, LIST, .Get, "/api/list")
+    add(mut b, area, OPEN, .Get, "/api/file")
+    add(mut b, area, SAVE, .Put, "/api/file", MAX_UPLOAD)
+    add(mut b, area, CREATE, .Put, "/api/create")
+    add(mut b, area, RENAME, .Put, "/api/rename")
+    add(mut b, area, RAW, .Get, "/api/raw")
+    add(mut b, area, CHANGED, .Get, "/api/changed")
+    // The addresses of many pins don't fit in the head of a request, so they can be sent as its body.
+    add(mut b, area, CHANGED_LONG, .Post, "/api/changed", MAX_QUESTION)
+    add(mut b, area, PINS, .Get, "/api/pins")
+    add(mut b, area, PIN, .Put, "/api/pins")
+    add(mut b, area, UNPIN, .Delete, "/api/pins")
+    add(mut b, area, OPEN_STATE, .Get, "/api/state")
+    add(mut b, area, SAVE_STATE, .Put, "/api/state", MAX_UPLOAD)
+}
+
+priv fn add(mut b: server.Routes, area: u32, number: u32, method: http.Method, pattern: str, max_body: u64 = 0) requires max_body <= server.MAX_BODY {
+    server.add_route(mut b, server.Route { area, number }, method, pattern, max_body)
+}
+
+/// Answers one request to a route of [[add_note_routes]].
+pub fn answer_note(files: notes.files.NoteFiles, number: u32, request: http.Request, body: [u8]) -> http.Response
+    needs { notes.files.Disk, std.tasks.Tasks }
+{
+    let raw = std.text.from_utf8_lossy(request.query())
+    let .Ok(pairs) = try http.parse_query_pairs(raw) else { return server.plain(400, "The address could not be read.") }
+    let query = Query { pairs }
+    let (root, path) = (value_of(query, "root"), value_of(query, "path"))
+    try {
+        match number {
+            ROOTS => http.Response.json(200, [RootAnswer { name: root.name, path: root.path } for root in files.roots()])
+            LIST => answer_list(files.list(root, path)?)
+            OPEN => with_version(files.open_note(root, path)?, "text/markdown; charset=utf-8")
+            SAVE => saved(files.save_note(root, path, request.header("If-Match").map { move tag => std.text.replace(tag, "\"", "") }, body)?)
+            CREATE => http.Response.json(201, NameAnswer { name: files.create_note(root, path, value_of(query, "name"))? })
+            RENAME => http.Response.json(200, NameAnswer { name: files.rename_note(root, path, value_of(query, "name"))? })
+            RAW => http.Response.bytes(200, files.read_text(root, path)?).with_content_type("text/plain; charset=utf-8")
+            CHANGED => http.Response.json(200, files.changed(values_of(query, "note")))
+            CHANGED_LONG => answer_changed(files, body)
+            PINS => http.Response.json(200, files.pins()?)
+            PIN | UNPIN => { files.set_pin(value_of(query, "pin"), number == PIN)?; http.Response.no_content() }
+            OPEN_STATE => answer_state(files, query)?
+            SAVE_STATE => save_state(files, query, request, body)?
+            _ => server.plain(404, "Not found.")
+        }
+    } catch { error => refused(error) }
+}
