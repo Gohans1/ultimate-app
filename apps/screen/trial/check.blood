@@ -1,0 +1,166 @@
+namespace screen.trial
+
+priv const DARK: str = "{\"is_on\":true,\"browsing\":60}"
+
+priv bundle Checking = { ProcessApi, win.sys.Kernel, std.sys.Host }
+
+/// Says one result, and counts it when it is not as wanted.
+priv fn expect(mut wrong: u32, what: str, found: str, wanted: str) needs { std.sys.Stdio } {
+    let is_right = found == wanted
+    if !is_right { wrong += 1 }
+    let line = if is_right { "ok    $what: $found\n" } else { "WRONG $what: $found, not $wanted\n" }
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line))
+}
+
+/// Waits 10 seconds at most.
+priv fn await(is_so: || -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..1000 {
+        if is_so() { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn end_of(code: Option<u32>) -> str { match code { .Some(c) => "ended with $c", .None => "still runs" } }
+
+/// What the process with this id did to the screen.
+priv fn done_by(id: u32) -> str needs { std.sys.Fs, std.sys.Clock } {
+    match number_in("$CHANGED$id") { .Some(value) => "set $value", .None => "set nothing" }
+}
+
+priv fn light() -> str needs { std.sys.Fs, std.sys.Clock } { "${number_in(LIGHT) ?? 0}" }
+
+/// The dimmer has darkened the screen from 80 to 60, and its guard knows.
+priv linear struct Scene { priv dimmer: std.sys.IoChild, priv guard: Started }
+
+priv fn Scene.open() -> Option<Scene> needs { Checking } {
+    let _ = try std.sys.Fs.remove(AWAY)
+    put(LIGHT, "80")
+    let before = starts(screen.engine.GUARD_ROLE).len()
+    let command = std.sys.argv_command([std.sys.Process.self_path() ?? return .None, DIMMER_ROLE])
+    // Detached, or Windows would end the guard together with the dimmer.
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false, detached: true }
+    let dimmer = std.sys.spawn_io(command, options) ?? return .None
+    let _ = try dimmer.write_all(std.bytes.of_str("$DARK\n"))
+    let is_ready = await(|| light() == "60" && starts(screen.engine.GUARD_ROLE).len() == before + 1)
+    // The steps down and the word that 60 stays each reach the guard as a line of its own.
+    std.sys.Clock.sleep(std.time.seconds(1))
+    match move newest_guard() {
+        .Some(guard) => {
+            if is_ready { return .Some(Scene { dimmer, guard }) }
+            guard.close()
+        },
+        .None => {},
+    }
+    dimmer.abort()
+    .None
+}
+
+/// The one guard that runs now.
+priv fn newest_guard() -> Option<Started> needs { Checking } {
+    for id in starts(screen.engine.GUARD_ROLE) {
+        match move Started.open(id) {
+            .Some(guard) => {
+                if ProcessApi.wait(guard.handle, 0) != 0 { return .Some(guard) }
+                guard.close()
+            },
+            .None => {},
+        }
+    }
+    .None
+}
+
+/// Ends the dimmer from outside, as a crash or the Task Manager does.
+priv fn kill(mut dimmer: std.sys.IoChild) -> bool needs { std.sys.Process } {
+    let _ = try std.sys.Process.kill(dimmer.pid().to_u64(), 9)
+    ((try dimmer.wait_within(20_000_000_000)).ok() ?? .None) is .Some(_)
+}
+
+priv fn check_killed(mut wrong: u32) needs { Checking } {
+    let Scene { dimmer, guard } = move Scene.open() ?? {
+        expect(mut wrong, "killed", "no dimmer with a guard", "one")
+        return
+    }
+    expect(mut wrong, "killed: the dimmer is gone", "${kill(mut dimmer)}", "true")
+    expect(mut wrong, "killed: its guard", end_of(guard.wait()), "ended with 0")
+    expect(mut wrong, "killed: the guard", done_by(guard.id), "set 80")
+    expect(mut wrong, "killed: the screen", light(), "80")
+    guard.close()
+    dimmer.abort()
+}
+
+priv fn check_away(mut wrong: u32) needs { Checking } {
+    let Scene { dimmer, guard } = move Scene.open() ?? {
+        expect(mut wrong, "monitor away", "no dimmer with a guard", "one")
+        return
+    }
+    put(AWAY, "")
+    expect(mut wrong, "monitor away: the dimmer is gone", "${kill(mut dimmer)}", "true")
+    expect(mut wrong, "monitor away: its guard", end_of(guard.wait()), "ended with 1")
+    expect(mut wrong, "monitor away: the guard", done_by(guard.id), "set nothing")
+    guard.close()
+    dimmer.abort()
+}
+
+priv fn check_guard_killed(mut wrong: u32) needs { Checking } {
+    let Scene { dimmer, guard } = move Scene.open() ?? {
+        expect(mut wrong, "guard killed", "no dimmer with a guard", "one")
+        return
+    }
+    let before = starts(screen.engine.GUARD_ROLE).len()
+    guard.kill()
+    expect(mut wrong, "guard killed: it is gone", "${guard.wait() is .Some(_)}", "true")
+    expect(mut wrong, "guard killed: it", done_by(guard.id), "set nothing")
+    guard.close()
+    let _ = try dimmer.write_all(std.bytes.of_str("{\"browsing\":70}\n"))
+    let is_followed = await(|| light() == "70")
+    expect(mut wrong, "guard killed: the next level is taken", "$is_followed", "true")
+    std.sys.Clock.sleep(std.time.seconds(1))
+    expect(mut wrong, "guard killed: new guards", "${starts(screen.engine.GUARD_ROLE).len() - before}", "1")
+    match move newest_guard() {
+        .Some(next) => {
+            expect(mut wrong, "guard killed: then the dimmer is gone", "${kill(mut dimmer)}", "true")
+            expect(mut wrong, "guard killed: the new guard", end_of(next.wait()), "ended with 0")
+            expect(mut wrong, "guard killed: the new guard", done_by(next.id), "set 80")
+            expect(mut wrong, "guard killed: the screen", light(), "80")
+            next.close()
+        },
+        .None => expect(mut wrong, "guard killed: the new guard", "does not run", "runs"),
+    }
+    dimmer.abort()
+}
+
+priv fn check_normal_end(mut wrong: u32) needs { Checking } {
+    let Scene { dimmer, guard } = move Scene.open() ?? {
+        expect(mut wrong, "normal end", "no dimmer with a guard", "one")
+        return
+    }
+    let id = dimmer.pid()
+    dimmer.close_stdin()
+    let end = (try dimmer.wait_within(20_000_000_000)).ok() ?? .None
+    expect(mut wrong, "normal end: the dimmer ended well", "${end is .Some(.Code { code: 0 })}", "true")
+    expect(mut wrong, "normal end: the dimmer", done_by(id), "set 80")
+    expect(mut wrong, "normal end: its guard", end_of(guard.wait()), "ended with 0")
+    expect(mut wrong, "normal end: the guard", done_by(guard.id), "set nothing")
+    expect(mut wrong, "normal end: the screen", light(), "80")
+    guard.close()
+    dimmer.abort()
+}
+
+/// The exit code: 0 when everything was as wanted.
+priv fn check() -> i32 needs { Checking } {
+    let is_empty = match try std.sys.Fs.list(".") { .Ok(files) => files.is_empty(), .Err(_) => false }
+    if !is_empty {
+        std.sys.Stdio.eprintln("the folder is not empty")
+        return 2
+    }
+    let wrong: u32 = 0
+    check_killed(mut wrong)
+    check_away(mut wrong)
+    check_guard_killed(mut wrong)
+    check_normal_end(mut wrong)
+    expect(mut wrong, "processes left over", "${end_leftovers()}", "0")
+    let (dimmers, guards) = (starts(DIMMER_ROLE).len(), starts(screen.engine.GUARD_ROLE).len())
+    expect(mut wrong, "started", "$dimmers dimmers, $guards guards", "4 dimmers, 5 guards")
+    if wrong == 0 { 0 } else { 1 }
+}

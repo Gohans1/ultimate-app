@@ -4,8 +4,8 @@ namespace screen.engine
 priv const CHECK_EVERY_NS: u64 = 5_000_000_000
 /// Without anything to check.
 priv const IDLE_NS: u64 = 3_600_000_000_000
-/// So long after the start the screen is checked in any case: the guard of a program that was killed a moment
-/// ago may give it back late.
+/// So long after the start the screen is checked in any case, but only for the old brightness: the guard of a program
+/// that was killed a moment ago may give it back late. Anything else is the choice of a person.
 priv const FIRST_CHECKS_NS: u64 = 11_000_000_000
 /// On the way down, so that the dark does not come as a blow.
 priv const STEPS: [u32; 2] = [90, 70]
@@ -22,8 +22,8 @@ priv const REFUSED: action.Status = action.Status {
 priv const UNKEPT: action.Status = action.Status {
     name: "screen.unkept",
     text: action.Words {
-        en: "The brightness from before cannot be read or saved, so the screen is not darkened",
-        vi: "Không đọc hoặc lưu được độ sáng ban đầu, nên màn hình không bị làm tối",
+        en: "The brightness from before cannot be read or saved, so the screen is left as it is",
+        vi: "Không đọc hoặc lưu được độ sáng ban đầu, nên màn hình được giữ nguyên",
     },
     mood: .Alert,
     since: 0,
@@ -45,31 +45,48 @@ priv fn keep_dark(stop: action.Stop, wanted: std.sync.Mutex<Wanted>, seen: std.s
     }
 
     let (followed, shown, misses): (Followed, Option<u32>, u32) = (Followed {}, .None, 0)
+    let (check_at, owed_at) = (start + CHECK_EVERY_NS, start + CHECK_EVERY_NS)
     while stop.wait(std.time.seconds(0)) {
         let now = wanted.with { mut w => w }
         if now.settings.follows_matches {
             follow_match(wanted, seen.with { mut s => s }, mut followed, mut dimmer, mut told)
             now = wanted.with { mut w => w }
         } else { followed = Followed {} }
-        let preview_left = if now.preview is .Some(_) { std.u64.saturating_sub(now.until, std.sys.Clock.now()) } else { 0 }
+        let time = std.sys.Clock.now()
+        let preview_left = if now.preview is .Some(_) { std.u64.saturating_sub(now.until, time) } else { 0 }
         let level: u32 = if preview_left > 0 && now.preview is .Some(preview) { preview } else { now.settings.level() }
+        let is_early = time < start + FIRST_CHECKS_NS
+
+        if shown == .Some(level) && time >= check_at {
+            let is_miss = (now.settings.follows_matches || is_early && dimmer.is_undone()) && !dimmer.shows(level)
+            misses = if is_miss { misses + 1 } else { 0 }
+            check_at = time + CHECK_EVERY_NS
+        }
         if shown != .Some(level) || misses > MISSES_ALLOWED {
             let is_taken = darken(mut dimmer, mut told, level)
             // A monitor that sleeps refuses nothing.
             say(REFUSED, !is_taken && told == dimmer.originals() && dimmer.answers())
             shown = if is_taken { .Some(level) } else { .None }
             misses = 0
+            check_at = std.sys.Clock.now() + CHECK_EVERY_NS
         }
-        if shown == .Some(level) && preview_left == 0 {
-            dimmer.settle(level)
-            let _ = hold(dimmer.originals(), mut told)
-        }
-        let is_checked = now.settings.follows_matches || shown is .None || std.sys.Clock.now() - start < FIRST_CHECKS_NS
+        if shown == .Some(level) && preview_left == 0 { dimmer.settle(level) }
         let is_owed = dimmer.originals().len() > 1
-        let pause = if preview_left > 0 { preview_left } else if is_checked { CHECK_EVERY_NS } else if is_owed { OWED_NS } else { IDLE_NS }
-        let is_quiet = pokes.recv_timeout(pause) is .Err(_)
-        if is_quiet && is_checked { misses = if dimmer.shows(level) { 0 } else { misses + 1 } }
-        if is_quiet && is_owed && !is_checked { shown = .None }
+        if is_owed && time >= owed_at {
+            dimmer.retry_owed()
+            // A dark backlight and a dark ramp add up, so that is looked at as often as the level.
+            let is_double = dimmer.originals()[0] is .Ramp { .. }
+            owed_at = std.sys.Clock.now() + if is_double { CHECK_EVERY_NS } else { OWED_NS }
+        }
+        // What cannot be saved now is not dark without a record: `darken` sees to that.
+        let is_told = preview_left > 0 || shown is .None || hold(dimmer.originals(), mut told)
+
+        let until = std.sys.Clock.now() + IDLE_NS
+        if preview_left > 0 { until = std.num.min(until, now.until) }
+        if now.settings.follows_matches || is_early || shown is .None { until = std.num.min(until, check_at) }
+        if is_owed { until = std.num.min(until, owed_at) }
+        if !is_told { until = std.num.min(until, std.sys.Clock.now() + RETRY_NS) }
+        let _ = pokes.recv_timeout(std.u64.saturating_sub(until, std.sys.Clock.now()))
     }
 }
 
@@ -77,7 +94,6 @@ priv fn keep_dark(stop: action.Stop, wanted: std.sync.Mutex<Wanted>, seen: std.s
 priv fn hold(originals: Vec<win.screen.Original>, mut told: Vec<win.screen.Original>) -> bool needs { Around } {
     if originals == told { return true }
     let is_saved = save_held(originals)
-    say(UNKEPT, !is_saved)
     if is_saved {
         Guard.hold(originals)
         told = originals.clone()
@@ -88,7 +104,9 @@ priv fn hold(originals: Vec<win.screen.Original>, mut told: Vec<win.screen.Origi
 /// True when the screen has taken the level. Nothing gets darker before the file knows how it was.
 priv fn darken(mut dimmer: win.screen.Dimmer, mut told: Vec<win.screen.Original>, level: u32) -> bool needs { Around } {
     loop {
-        if !hold(dimmer.originals(), mut told) { return false }
+        let is_held = hold(dimmer.originals(), mut told)
+        say(UNKEPT, !is_held)
+        if !is_held { return false }
         if dimmer.set(level) { return true }
         if dimmer.originals() == told { return false }
         continue()

@@ -61,10 +61,12 @@ pub layer Live: screen.Actions needs { Around } {
     fn settings(out: action.Stream<screen.Settings>) fails { action.Error } { SETTINGS.watch(out)? }
     fn set(input: action.Patch<screen.Settings>) -> screen.Settings fails { action.Error } {
         wanted.with { mut w =>
+            let was_on = w.settings.is_on
             w = Wanted { settings: SETTINGS.change(input)? }
             let work = screen.Actions.Api.dim()
-            // Off starts it again too, for a screen that did not take its brightness back.
-            if !w.settings.is_on { action.Host.stop(work) }
+            // Off starts it again too, for a screen that did not take its brightness back. And `start` alone does not
+            // reach work that is about to end because the dimmer was off.
+            if !w.settings.is_on || !was_on { action.Host.stop(work) }
             action.Host.start(work)
             poke(pokes)
             w.settings
@@ -82,20 +84,13 @@ pub layer Live: screen.Actions needs { Around } {
     }
     fn dim(stop: action.Stop) {
         defer say(UNKEPT, false)
-        while true {
-            // `edit` is the reading that can fail.
-            let read = try SETTINGS.edit { mut _s => {} }
-            if read is .Ok(settings) {
-                wanted.with { mut w => w.settings = settings }
-                break
-            }
-            if !rest(stop, RETRY_NS) { return }
-        }
+        let is_read = false
         while stop.wait(std.time.seconds(0)) {
+            if !is_read { is_read = read_settings(wanted) }
             let known = load_held() catch { e => {
                 std.Log.log(.Warn, "screen", "cannot read the old brightness", [.Str("error", e.message)])
                 say(UNKEPT, is_on(wanted))
-                if !rest(stop, RETRY_NS) { return }
+                if !rest(stop, pokes, RETRY_NS) { return }
                 continue
             } }
             say(UNKEPT, false)
@@ -105,15 +100,32 @@ pub layer Live: screen.Actions needs { Around } {
                 let _ = std.sync.Mutex.into_inner(move seen)
                 return
             }
-            if known.is_empty() || keep_left(win.screen.give_back(known)) || !rest(stop, OWED_NS) { return }
+            let is_done = known.is_empty() || keep_left(win.screen.give_back(known))
+            if is_done && is_read || !rest(stop, pokes, if is_read { OWED_NS } else { RETRY_NS }) { return }
         }
     }
 }
 
 priv fn is_on(wanted: std.sync.Mutex<Wanted>) -> bool { wanted.with { mut w => w.settings.is_on } }
 
-/// False as soon as the work is to end, which [[screen.Actions.set]] asks for at every change while the dimmer is off.
-priv fn rest(stop: action.Stop, time: u64) -> bool needs { std.tasks.Tasks } { stop.wait(std.time.nanos(time)) }
+/// Only reads: a full disk must not keep the screen dark. False when it cannot be read now.
+priv fn read_settings(wanted: std.sync.Mutex<Wanted>) -> bool needs { store.Store, std.Log } {
+    wanted.with { mut w =>
+        let entry = store.Store.load(SETTINGS.name) catch { e => {
+            std.Log.log(.Warn, "screen", "cannot read the settings", [.Str("error", e.message)])
+            return false
+        } }
+        // `get` takes what fits from the file of another version.
+        if entry is .Some(kept) { w.settings = (try std.json.decode<screen.Settings>(kept.text)).ok() ?? SETTINGS.get() }
+        true
+    }
+}
+
+/// Until `time` is over or a setting changes. False when the work is to end.
+priv fn rest(stop: action.Stop, pokes: std.sync.Channel<()>, time: u64) -> bool needs { std.tasks.Tasks } {
+    let _ = race { stop.wait(std.time.nanos(time)), pokes.recv_timeout(time) is .Ok(_) }
+    stop.wait(std.time.seconds(0))
+}
 
 /// Keeps what the screen has not taken back. True when nothing is left.
 priv fn keep_left(left: Vec<win.screen.Original>) -> bool needs { store.Store, action.Host, Guard, std.Log } {
