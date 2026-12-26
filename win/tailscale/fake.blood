@@ -7,6 +7,10 @@ pub shareable service Program.Control {
     /// From now on it is in this state. It starts [[State.On]], as `my-pc.example.ts.net`.
     fn become(state: State)
     fn allow_https(allowed: bool)
+    /// Somebody signs in to the network in which this computer has this name. Each keeps its own addresses.
+    fn sign_in(name: str)
+    /// A later version writes this into every handler as well, as in `"Later":1`.
+    fn write_also(member: str)
     /// Another program adds this address, or changes what is at its port and path.
     fn put(mapping: Mapping)
     /// Another program removes everything at this port.
@@ -26,6 +30,10 @@ pub shareable service Program.Control {
 priv struct Pretended {
     pub state: State = .On
     pub https: bool = true
+    pub name: str = "my-pc.example.ts.net"
+    /// What the networks keep that nobody is signed in to now.
+    pub elsewhere: Vec<(str, Vec<Mapping>)> = []
+    pub also: str = ""
     pub stored: Vec<Mapping> = []
     pub sudden: Vec<Mapping> = []
     pub answers: Vec<(str, Printed)> = []
@@ -39,6 +47,8 @@ pub layer Program.Fake: Program, Program.Control needs { std.sys.Clock } {
 
     fn become(state: State) { m.with { mut p => p.state = state } }
     fn allow_https(allowed: bool) { m.with { mut p => p.https = allowed } }
+    fn sign_in(name: str) { m.with { mut p => p.sign_in(name) } }
+    fn write_also(member: str) { m.with { mut p => p.also = ",$member" } }
     fn put(mapping: Mapping) { m.with { mut p => p.store(mapping) } }
     fn remove(port: u32) { m.with { mut p => p.stored.retain { s => s.port != port } } }
     fn put_before_change(mapping: Mapping) { m.with { mut p => p.sudden.push(mapping.clone()) } }
@@ -73,6 +83,14 @@ priv fn Pretended.store(mut p: Pretended, mapping: Mapping) {
     p.stored.push(mapping.clone())
 }
 
+priv fn Pretended.sign_in(mut p: Pretended, name: str) {
+    p.elsewhere.push((p.name.clone(), p.stored.clone()))
+    let kept = p.elsewhere.find({ e => e.0 == name })
+    p.stored = match kept { .Some((_, stored)) => stored.clone(), .None => [] }
+    p.elsewhere.retain { e => e.0 != name }
+    p.name = name.clone()
+}
+
 priv fn Pretended.run(mut p: Pretended, args: Vec<str>) -> Option<Printed> {
     let line = std.text.join(args, " ")
     p.runs.push(line.clone())
@@ -82,11 +100,19 @@ priv fn Pretended.run(mut p: Pretended, args: Vec<str>) -> Option<Printed> {
     if p.state is .Missing { return .None }
     if p.state is .Silent { return .Some(refused("failed to connect to local tailscaled")) }
     if line == "status --json" { return .Some(said(p.status())) }
-    if line == "serve status --json" { return .Some(said(p.config())) }
+    // While nobody is signed in it shows none of what it keeps.
+    if line == "serve status --json" { return .Some(said(if p.state is .SignedOut { "{}\n" } else { p.config() })) }
     if line == "up" {
         if p.state is .SignedOut { return .Some(Printed { out: "", errors: "To authenticate, visit the address", code: .None, cut: false }) }
         p.state = .On
         return .Some(said(""))
+    }
+    match p.state {
+        .Off => return .Some(refused("Tailscale is stopped.")),
+        .SignedOut => return .Some(refused("Logged out.")),
+        .Unapproved => return .Some(refused("Machine is not yet approved by tailnet admin.")),
+        .OtherUser => return .Some(refused("unexpected state: InUseOtherUser")),
+        _ => {}
     }
     for sudden in p.sudden.clone() { p.store(sudden) }
     p.sudden = []
@@ -116,8 +142,8 @@ priv fn Pretended.status(p: Pretended) -> str {
         .OtherUser => "InUseOtherUser",
         .Missing | .Silent => "NoState",
     }
-    let domains = if p.https && p.state is .On { r#"["my-pc.example.ts.net"]"# } else { "null" }
-    "{\"Version\":\"1.106.6\",\"BackendState\":\"$word\",\"Self\":{\"DNSName\":\"my-pc.example.ts.net.\",\"TailscaleIPs\":[\"100.64.0.1\",\"fd7a:115c:a1e0::1\"]},\"CertDomains\":$domains}"
+    let domains = if p.https && p.state is .On { "[\"${p.name}\"]" } else { "null" }
+    "{\"Version\":\"1.106.6\",\"BackendState\":\"$word\",\"Self\":{\"DNSName\":\"${p.name}.\",\"TailscaleIPs\":[\"100.64.0.1\",\"fd7a:115c:a1e0::1\"]},\"CertDomains\":$domains}"
 }
 
 priv fn Pretended.config(p: Pretended) -> str {
@@ -133,13 +159,13 @@ priv fn Pretended.config(p: Pretended) -> str {
         for s in p.stored {
             if s.port != port { continue }
             let inner = match s.target {
-                .Proxy { url } => "{\"Proxy\":${std.json.encode(url)}}",
+                .Proxy { url } => "{\"Proxy\":${std.json.encode(url)}${p.also}}",
                 .Other { what } => "{\"Text\":${std.json.encode(what)}}",
             }
             handlers.push("${std.json.encode(s.path)}:$inner")
-            if s.public { funnel.push("\"my-pc.example.ts.net:$port\":true") }
+            if s.public { funnel.push("\"${p.name}:$port\":true") }
         }
-        web.push("\"my-pc.example.ts.net:$port\":{\"Handlers\":{${std.text.join(handlers, ",")}}}")
+        web.push("\"${p.name}:$port\":{\"Handlers\":{${std.text.join(handlers, ",")}}}")
     }
     if ports.is_empty() { return "{}\n" }
     "{\"TCP\":{${std.text.join(tcp, ",")}},\"Web\":{${std.text.join(web, ",")}},\"AllowFunnel\":{${std.text.join(funnel, ",")}}}\n"
