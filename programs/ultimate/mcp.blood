@@ -26,8 +26,7 @@ priv struct RunAction {
     /// The full name, such as `power.shutdown_in`.
     priv action: str,
     /// The fields of the action, as its input schema says.
-    @std.Json(raw)
-    priv input: str = "{}",
+    priv input: Option<std.json.Value> = .None,
     /// Only try the input and say who would have to agree.
     priv dry_run: bool = false,
 }
@@ -125,8 +124,11 @@ priv fn answer_agent(turns: Turns) needs { std.sys.Stdio, std.sys.Clock, std.sys
                     _ => {}
                 }
                 .Ok(.TooLong) => session.reject_oversized()
-                .Ok(.Answered { call, answer }) => { let _ = session.reply_tool(call, end_turn(turns, call, answer)) }
-                .Ok(.End) => { end = .Some(host.now_ms() + LAST_ANSWERS_MS) }
+                .Ok(.Answered { call, answer }) => match end_turn(turns, call, answer) {
+                    .Some(result) => { let _ = session.reply_tool(call, result) }
+                    .None => {}
+                }
+                .Ok(.End) => { end = .Some(host.now_ms() + wait_after_end(turns)) }
                 .Err(.Timeout) => end_late(turns)
                 .Err(.Closed) => break
             }
@@ -191,18 +193,42 @@ priv fn run_tools(home: str, turns: Turns)
     }
 }
 
-priv fn end_turn(turns: Turns, call: mcp.CallId, answer: Result<str, action.Error>) -> mcp.Tool.Result {
-    let is_late = turns.all.with { mut all =>
-        let at = for i in 0..all.len_linear() { if all[i].call == call { break i } } else { return false }
+/// How long the tools that still run have when the agent has gone: a look until its 30 seconds, others 2 seconds.
+priv fn wait_after_end(turns: Turns) -> i64 needs { std.sys.Clock } {
+    let now = host.now_ms()
+    let wait = LAST_ANSWERS_MS
+    turns.all.with { mut all => for i in 0..all.len_linear() {
+        if all[i].until is .Some(until) && !all[i].is_late { wait = std.num.max(wait, until - now) }
+    } }
+    std.num.max(wait, 0)
+}
+
+/// None when the call was cancelled: the agent is not answered for a call it cancelled.
+priv fn end_turn(turns: Turns, call: mcp.CallId, answer: Result<str, action.Error>) -> Option<mcp.Tool.Result> {
+    let state: Option<bool> = turns.all.with { mut all =>
+        let at = for i in 0..all.len_linear() { if all[i].call == call { break i } } else { return .None }
         let is_late = all[at].is_late
+        let is_cancelled = all[at].is_stopped && !is_late
         match move all.try_remove(at) { .Some(turn) => release_turn(move turn), .None => {} }
-        is_late
+        if is_cancelled { .None } else { .Some(is_late) }
     }
-    match answer {
+    let is_late = state ?? return .None
+    let result = match answer {
         .Ok(text) => mcp.Tool.Result.text(shorten_answer(text))
         .Err(_) if is_late => mcp.Tool.Result.error("Nothing came within ${LOOK_MS / 1000} seconds. Next: go on with something else, and look again later if it matters")
         .Err(e) => mcp.Tool.Result.error(if e.next == "" { e.message.clone() } else { "${e.message}. Next: ${e.next}" })
     }
+    .Some(result)
+}
+
+priv fn is_stopped(turns: Turns, call: mcp.CallId) -> bool {
+    turns.all.with { mut all =>
+        for i in 0..all.len_linear() { if all[i].call == call { break all[i].is_stopped } } else { false }
+    }
+}
+
+priv fn cancelled() -> action.Error {
+    action.Error { reason: .Cancelled, message: "the call was cancelled", next: "call again if it is still wanted" }
 }
 
 /// Lets the connection of this tool be ended from outside, also when that was wanted before it was there.
@@ -223,12 +249,14 @@ priv fn use_tool(home: str, turns: Turns, call: mcp.Tool.Call) -> str
         "find_actions" => found_text(all_apps(), read_arguments<Find>(call)?)
         "look" | "act" => {
             let wanted = read_arguments<RunAction>(call)?
-            let about = check_tool(wanted, call.name == "look")?
-            if wanted.dry_run { return std.json.encode(Trial { action: about.name.clone(), input: wanted.input.clone(), needs: agreement(about) }) }
+            let input = if wanted.input is .Some(v) { v.encode() } else { "{}".clone() }
+            let about = check_tool(wanted.action, input, call.name == "look")?
+            if wanted.dry_run { return std.json.encode(Trial { action: about.name.clone(), input: input.clone(), needs: agreement(about) }) }
+            if is_stopped(turns, call.id) { fail cancelled() }
             let line = connect(home, .Mcp, own_contract(), true)? ?? return "{}"
             defer line.close()
             note_closer(turns, call.id, line)
-            run_tool(mut line, about, wanted.input)?
+            run_tool(mut line, about, input)?
         }
         name => fail action.Error { reason: .NotFound, message: "there is no tool `$name`" }
     }
@@ -267,12 +295,12 @@ priv fn fits(about: action.About, words: Vec<str>) -> bool {
     true
 }
 
-priv fn check_tool(wanted: RunAction, only_look: bool) -> action.About fails { action.Error } {
-    let about = find_action(wanted.action, all_apps()) catch { e => fail action.Error { next: "use find_actions", ..e } }
+priv fn check_tool(action: str, input: str, only_look: bool) -> action.About fails { action.Error } {
+    let about = find_action(action, all_apps()) catch { e => fail action.Error { next: "use find_actions", ..e } }
     if only_look && !(about.danger is .Read) {
         fail action.Error { reason: .Denied, message: "`${about.name}` changes something", next: "use the tool act" }
     }
-    check_input(about.name, wanted.input) catch { e => fail action.Error { next: "its input schema is ${about.input}", ..e } }
+    check_input(about.name, input) catch { e => fail action.Error { next: "its input schema is ${about.input}", ..e } }
     about
 }
 
