@@ -15,7 +15,10 @@ pub fn Blocks.math_end(mut b: Blocks, text: [u16], line: u64, end: u64) -> Optio
     loop {
         b.look(next)
         if next >= end || b.is_blank(next) { break }
-        if ends_math(text, b.lines[next]) { return if b.holds(line, next) { Option.Some(next) } else { .None } }
+        if ends_math(text, b.lines[next]) {
+            b.no_math_before = std.num.max(b.no_math_before, next)
+            return if b.holds(line, next) { Option.Some(next) } else { .None }
+        }
         next += 1
     }
     b.no_math_before = std.num.max(b.no_math_before, next)
@@ -46,10 +49,9 @@ pub fn Blocks.read_math(mut b: Blocks, text: [u16], line: u64, end: u64) -> bool
     true
 }
 
-/// `$words$`, `$$words$$` or `` $`words`$ ``. A price is none: no space stands behind the first sign or before the
-/// last, and no digit follows.
+/// `$words$`, `$$words$$` or `` $`words`$ ``. Prices and names such as `$HOME` are none: no letter or digit stands directly
+/// before it, no letter, digit or `{` directly behind it, and no space behind its first sign or before its last.
 pub fn Inline.read_math(mut s: Inline, text: [u16], is_dry: bool) -> bool {
-    if s.at < s.no_math_before { return false }
     let from = skip_units(text[0..s.end], s.at, '$')
     let count = from - s.at
     if count > 2 {
@@ -58,13 +60,40 @@ pub fn Inline.read_math(mut s: Inline, text: [u16], is_dry: bool) -> bool {
         s.at = from
         return true
     }
-    if from >= s.end || js.is_space(text[from]) { return false }
+    if from >= s.end || js.is_space(text[from]) || (s.at > 0 && is_in_word(character_before(text, s.at))) { return false }
     let is_ticked = count == 1 && text[from] == '`'
-    if is_ticked { from += 1 }
+    let last = if is_ticked { ticked_math_end(text[0..s.end], from + 1) } else { s.math_end(text, from, count) }
+    let .Some(to) = last else { return false }
+    if !is_dry {
+        let signs = if is_ticked { 2 } else { count }
+        s.push_piece(.Open(.Math), s.at, s.at + signs)
+        s.push(.Literal, s.at + signs, to)
+        s.push_piece(.Close(.Math), to, to + signs)
+    }
+    s.at = to + if is_ticked { 2 } else { count }
+    true
+}
+
+/// Where the `` `$ `` is that ends the words from `from` on: the next backtick must be the one.
+priv fn ticked_math_end(text: [u16], from: u64) -> Option<u64> {
+    let .Some(to) = js.index_of_unit(text, '`', from) else { return .None }
+    let is_end = to > from && unit_at(text, to + 1) == '$' && unit_at(text, to + 2) != '$' && may_end_math(text, to + 2)
+    if is_end && js.index_of_unit(text[from..to], '\n').is_none() { .Some(to) } else { .None }
+}
+
+/// Where the `count` signs are that end the words from `from` on. Code goes first: a sign inside is none, and
+/// mathematics cannot reach over it.
+priv fn Inline.math_end(mut s: Inline, text: [u16], from: u64, count: u64) -> Option<u64> {
+    if s.at < s.no_math_before[count - 1] { return .None }
     let at = from
     while at < s.end && text[at] != '\n' {
         if text[at] == '\\' {
             at += 2
+            continue
+        }
+        if text[at] == '`' {
+            if s.code_end(text, at) is .Some(_) { break }
+            at = skip_units(text[0..s.end], at, '`')
             continue
         }
         if text[at] != '$' {
@@ -72,22 +101,19 @@ pub fn Inline.read_math(mut s: Inline, text: [u16], is_dry: bool) -> bool {
             continue
         }
         let to = skip_units(text[0..s.end], at, '$')
-        let last = if is_ticked { at - 1 } else { at }
-        let fits = to - at == count && last > from && if is_ticked { text[last] == '`' } else { !js.is_space(text[at - 1]) && !is_digit(unit_at(text, to)) }
-        if fits {
-            if !is_dry {
-                s.push_piece(.Open(.Math), s.at, from)
-                s.push(.Literal, from, last)
-                s.push_piece(.Close(.Math), last, to)
-            }
-            s.at = to
-            return true
-        }
+        if to - at == count && !js.is_space(text[at - 1]) && may_end_math(text, to) { return .Some(at) }
         at = to
     }
-    if count == 1 && !is_ticked { s.no_math_before = std.num.min(at, s.end) }
-    false
+    s.no_math_before[count - 1] = std.num.min(at, s.end)
+    .None
 }
+
+priv fn may_end_math(text: [u16], to: u64) -> bool {
+    to >= text.len() || (text[to] != '{' && !is_in_word(code_point_at(text, to)))
+}
+
+/// Letters of all scripts with their marks, and digits.
+priv fn is_in_word(c: u32) -> bool { c > 32 && !is_white_space(c) && !is_sign(c) }
 
 priv fn ends_math(text: [u16], line: Line) -> bool {
     let shown = js.trim_end(text[line.from..line.to])
