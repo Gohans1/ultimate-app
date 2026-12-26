@@ -1,0 +1,156 @@
+/// Follows the League client, once a second. Outside of Arena it only
+/// says what it sees; in an Arena champion select it sees to the ban and the pick.
+namespace league.engine
+
+/// Everything the watcher uses.
+pub bundle Watching = { Connection, win.http.LocalHttp, Switch, Feed, Outside, std.sys.Clock, std.Log }
+
+/// What the watcher remembers from round to round.
+pub struct Watch {
+    priv is_connected: Option<bool> = .None,
+    /// `.None` until the first look that succeeds.
+    priv in_game: Option<bool> = .None,
+    /// What was told about this champion select, each with the action it is about.
+    priv told: Vec<(u64, News)> = [],
+    priv owned: Option<Vec<league.Champion>> = .None,
+    priv owned_at: Option<u64> = .None,
+    /// The champion list was asked for since somebody needs it.
+    priv has_asked_list: bool = false,
+    priv arena: Arena = Arena {},
+}
+
+/// The Arena champion select that the automation is working on.
+priv struct Arena {
+    /// The run it works under, `.None` while there is nothing to work on.
+    run: Option<Run> = .None,
+    opened_at: u64 = 0,
+    ban: Ban = Ban {},
+    pick: Pick = Pick {},
+    /// Since when the board has not borne out that the player answered the alarm.
+    unanswered_since: Option<u64> = .None,
+}
+
+/// How long a list of owned champions counts as fresh, also when it could not be read.
+priv const OWNED_FRESH: std.time.Duration = std.time.seconds(10)
+
+/// Sees only whether a match is on.
+pub fn phase_round(mut w: Watch) needs { Watching } {
+    let phase = see_phase(mut w)
+    w.forget_ended_run()
+    tell_match(mut w, phase)
+}
+
+pub fn watch_round(mut w: Watch) needs { Watching } {
+    let phase = see_phase(mut w)
+    w.forget_ended_run()
+    if phase is .Some(now) && now != "ChampSelect" { Outside.calm() }
+
+    match phase {
+        .None => tell(.NoClient),
+        .Some("ChampSelect") => {},
+        .Some(now) => if w.arena.run is .Some(_) {
+            tell(if now == "GameStart" { .GameStarting } else { .LeftChampSelect { phase: now.clone() } })
+            if now == "InProgress" { tell_news(mut w, 0, .GameStarted) }
+        },
+    }
+
+    tell_match(mut w, phase)
+
+    // Between champion select and game the client says `GameStart` for a moment.
+    if phase == .Some("GameStart") { return }
+    if phase != .Some("ChampSelect") {
+        w.arena = Arena {}
+        return
+    }
+    arena_round(mut w)
+}
+
+priv fn see_phase(mut w: Watch) -> Option<str> needs { Watching } {
+    let phase = read_phase()
+    if w.is_connected != .Some(phase is .Some(_)) {
+        w.is_connected = .Some(phase is .Some(_))
+        Outside.connection(phase is .Some(_))
+    }
+    phase
+}
+
+priv fn tell_match(mut w: Watch, phase: Option<str>) needs { Connection, Outside } {
+    if w.in_game is .None && phase is .None && !Connection.is_closed() { return }
+    let in_game = phase == .Some("ChampSelect") || phase == .Some("InProgress")
+    if w.in_game == .Some(in_game) { return }
+    let is_first = w.in_game is .None
+    w.in_game = .Some(in_game)
+    Outside.moment(if in_game { .GameBegan } else if is_first { .NoGame } else { .GameEnded })
+}
+
+priv fn arena_round(mut w: Watch) needs { Watching } {
+    let mode = read_game_mode()
+    if mode != .Some(ARENA) { return tell(.OtherMode { mode }) }
+    let run = Switch.run() ?? {
+        w.arena = Arena {}
+        return tell(.NotStarted)
+    }
+    let board = read_board()
+    let .Some(board) = board else { return tell(.NoSession) }
+    if board.is_blank { return tell(.NoSession) }
+    if !Switch.is_on(run) { return }
+    mind_alarm(mut w, board)
+
+    let settings = (try Outside.settings()).ok() ?? return
+    let issues = league.setup_issues(settings, .None)
+    if !issues.is_empty() { return tell(.Blocked { issues }) }
+
+    w.forget_ended_run()
+    if w.arena.run is .None {
+        w.told = []
+        w.arena = Arena { run: .Some(run), opened_at: std.sys.Clock.now() }
+        tell_always(.ChampSelectOpened)
+        if !Switch.is_on(run) { return }
+    }
+    if settings.auto_ban { ban_round(mut w, run, settings.ban, board) }
+    // The ban may have taken seconds, and a changed setting counts at once.
+    if (try Outside.settings()) is .Ok(now) && now.auto_pick { pick_round(mut w, run, board) }
+}
+
+/// The client empties a field for a moment while it changes something, so the alarm comes back only when the
+/// answer to it stays away.
+priv fn mind_alarm(mut w: Watch, board: Board) needs { Watching } {
+    let alarm = Outside.standing() ?? return
+    if board.is_past(alarm) { return Outside.calm() }
+    if board.answers(alarm) {
+        w.arena.unanswered_since = .None
+        return Outside.answered(true)
+    }
+    let now = std.sys.Clock.now()
+    let since = w.arena.unanswered_since ?? now
+    w.arena.unanswered_since = .Some(since)
+    if now - since >= REFILL_WITHIN.ns.to_u64() { Outside.answered(false) }
+}
+
+/// STOP ends the work on a champion select. The next START begins it anew.
+priv fn Watch.forget_ended_run(mut w: Watch) needs { Switch } {
+    if w.arena.run is .Some(run) && !Switch.is_on(run) { w.arena = Arena {} }
+}
+
+/// The champions the player owns, `.None` when unknown.
+priv fn fresh_owned(mut w: Watch) -> Option<Vec<league.ChampionId>> needs { Watching } {
+    let now = std.sys.Clock.now()
+    let is_fresh = w.owned_at is .Some(at) && now - at < OWNED_FRESH.ns.to_u64()
+    if !is_fresh {
+        let question = Outside.question()
+        w.owned = read_owned()
+        w.owned_at = .Some(now)
+        if w.owned is .Some(champions) { Outside.roster(question, .Known, champions) }
+    }
+    let .Some(champions) = w.owned else { return .None }
+    .Some([champion.id for champion in champions])
+}
+
+priv fn name_of(w: Watch, id: league.ChampionId) -> str {
+    if w.owned is .Some(champions) {
+        for champion in champions {
+            if champion.id == id && champion.name != "" { return champion.name.clone() }
+        }
+    }
+    "#$id"
+}

@@ -1,0 +1,194 @@
+/// Pairs `*`, `_`, `~~` and `==` into marks.
+namespace markdown
+
+@derive(Copy)
+priv struct Sign {
+    unit: u16
+    /// How many stand together; 0 where that makes no difference.
+    run: u64
+    token: u64
+    /// The sign that closes this one.
+    end: Option<u64>
+    can_open: bool
+    can_close: bool
+}
+
+@derive(Copy)
+priv struct SignRun { len: u64, can_open: bool, can_close: bool }
+
+/// How the run of equal signs at `at` stands between the characters around it.
+priv fn Inline.sign_run(s: Inline, text: [u16], at: u64, splits_words: bool) -> SignRun {
+    let end = skip_units(text[0..s.end], at, text[at])
+    let before = if at == 0 { 32 } else { character_before(text, at) }
+    let after = if end < s.end { character_at(text, end) } else { 32 }
+    let is_space_before = is_white_space(before)
+    let is_space_after = is_white_space(after)
+    let is_sign_before = is_sign(before)
+    let is_sign_after = is_sign(after)
+    let is_left = !is_space_after && (!is_sign_after || is_space_before || is_sign_before)
+    let is_right = !is_space_before && (!is_sign_before || is_space_after || is_sign_after)
+    SignRun {
+        len: end - at
+        can_open: is_left && (splits_words || !is_right || is_sign_before)
+        can_close: is_right && (splits_words || !is_left || is_sign_after)
+    }
+}
+
+priv fn character_at(text: [u16], at: u64) -> u32 {
+    let c = code_point_at(text, at)
+    if c >= 0xD800 && c <= 0xDFFF { 0xFFFD } else { c }
+}
+
+priv fn character_before(text: [u16], at: u64) -> u32 {
+    if at >= 2 {
+        let c = code_point_at(text, at - 2)
+        if c >= 0x10000 { return c }
+    }
+    character_at(text[0..at], at - 1)
+}
+
+pub fn Inline.read_stars(mut s: Inline, text: [u16]) -> bool {
+    let run = s.sign_run(text, s.at, text[s.at] == '*')
+    for i in 0..run.len { s.push_sign(text[s.at], run, run.len, s.at + i, s.at + i + 1) }
+    s.at += run.len
+    true
+}
+
+pub fn Inline.read_tildes(mut s: Inline, text: [u16]) -> bool {
+    let run = s.sign_run(text, s.at, true)
+    if run.len < 2 { return false }
+    let from = s.at
+    let to = from + run.len
+    if run.len % 2 == 1 {
+        s.push(.Text, from, from + 1)
+        from += 1
+    }
+    while from < to {
+        s.push_sign('~', run, 0, from, from + 2)
+        from += 2
+    }
+    s.at = to
+    true
+}
+
+/// `==`, exactly two of them. Inside a word they are a comparison.
+pub fn Inline.read_equals(mut s: Inline, text: [u16]) -> bool {
+    let run = s.sign_run(text, s.at, false)
+    if run.len == 2 { s.push_sign('=', run, 0, s.at, s.at + 2) } else { s.wait(s.at + run.len) }
+    s.at += run.len
+    true
+}
+
+priv fn Inline.push_sign(mut s: Inline, unit: u16, run: SignRun, len: u64, from: u64, to: u64) {
+    s.push(.Text, from, to)
+    s.signs[s.current].push(Sign {
+        unit, run: len, token: s.tokens.len() - 1, end: .None, can_open: run.can_open, can_close: run.can_close,
+    })
+}
+
+/// The kind of a closing sign: its unit, whether it could open too, and its run's length by three.
+priv fn bottom_of(sign: Sign) -> u64 {
+    let unit: u64 = if sign.unit == '*' { 0 } else if sign.unit == '_' { 1 } else if sign.unit == '~' { 2 } else { 3 }
+    unit * 6 + if sign.can_open { 3 } else { 0 } + sign.run % 3
+}
+
+/// Finds for each closing sign the nearest one that opens. `skips` keeps this from going over the same signs again.
+pub fn Inline.pair_signs(mut s: Inline, list: u64) {
+    let count = s.signs[list].len()
+    if count == 0 { return }
+    // One more than the first sign to look at, so that 0 means all.
+    let bottoms = Vec.filled<u64>(24, 0)
+    let skips: Vec<u64> = []
+    let header: u64 = 0
+    let last_token: Option<u64> = .None
+    for i in 0..count {
+        skips.push(0)
+        let closer = s.signs[list][i]
+        if s.signs[list][header].unit != closer.unit || closer.token == 0 || last_token != .Some(closer.token - 1) { header = i }
+        last_token = .Some(closer.token)
+        if !closer.can_close { continue }
+        let bottom = bottom_of(closer)
+        let at = header.saturating_sub(skips[header])
+        let first = at
+        let is_paired = false
+        while at > bottoms[bottom] {
+            let opener = s.signs[list][at - 1]
+            if opener.unit == closer.unit && opener.can_open && opener.end.is_none() && !is_odd_match(opener, closer) {
+                let skip = if at > 1 && !s.signs[list][at - 2].can_open { skips[at - 2] + 1 } else { 0 }
+                skips[i] = i - (at - 1) + skip
+                skips[at - 1] = skip
+                s.signs[list][i].can_open = false
+                s.signs[list][at - 1].end = .Some(i)
+                s.signs[list][at - 1].can_close = false
+                last_token = .None
+                is_paired = true
+                break
+            }
+            at = at.saturating_sub(skips[at - 1] + 1)
+        }
+        if !is_paired && first > 0 { bottoms[bottom] = first }
+    }
+}
+
+/// `*foo**bar*`: a sign that could be either does not pair with a run that together makes a multiple of three.
+priv fn is_odd_match(opener: Sign, closer: Sign) -> bool {
+    (opener.can_close || closer.can_open) && (opener.run + closer.run) % 3 == 0 && (opener.run % 3 != 0 || closer.run % 3 != 0)
+}
+
+/// Makes marks of the pairs of `~~` and `==`.
+pub fn Inline.mark_pairs(mut s: Inline, text: [u16], list: u64) {
+    let alone: Vec<u64> = []
+    for i in 0..s.signs[list].len() {
+        let sign = s.signs[list][i]
+        if sign.unit != '~' && sign.unit != '=' { continue }
+        let .Some(end) = sign.end else { continue }
+        let closing = s.signs[list][end].token
+        if sign.unit == '=' {
+            s.tokens[sign.token].kind = .Piece(.Open(.Highlight))
+            s.tokens[closing].kind = .Piece(.Close(.Highlight))
+            continue
+        }
+        s.tokens[sign.token].kind = .Piece(.Open(.Strike))
+        s.tokens[closing].kind = .Piece(.Close(.Strike))
+        let before = if closing > 0 { closing - 1 } else { continue }
+        let is_text = s.tokens[before].kind == .Text
+        if is_text && js.is(text[s.tokens[before].from..s.tokens[before].to], "~") { alone.push(before) }
+    }
+    while alone.try_pop() is .Some(first) { s.move_tilde_behind(first) }
+}
+
+/// In `~~a~~~` the closing signs come first and the third tilde is text.
+priv fn Inline.move_tilde_behind(mut s: Inline, first: u64) {
+    let last = first
+    while last + 1 < s.tokens.len() && s.tokens[last + 1].kind == .Piece(.Close(.Strike)) { last += 1 }
+    if last == first { return }
+    let at = s.tokens[first].from
+    for i in first..last {
+        s.tokens[i] = Token { kind: .Piece(.Close(.Strike)), from: at, to: at + 2 }
+        at += 2
+    }
+    s.tokens[last] = Token { kind: .Text, from: at, to: at + 1 }
+}
+
+pub fn Inline.mark_emphasis(mut s: Inline, list: u64) {
+    let i = s.signs[list].len()
+    while i > 0 {
+        i -= 1
+        let sign = s.signs[list][i]
+        if sign.unit != '*' && sign.unit != '_' { continue }
+        let .Some(end) = sign.end else { continue }
+        let closing = s.signs[list][end].token
+        let is_strong = i > 0 && s.signs[list][i - 1].end == .Some(end + 1) && s.signs[list][i - 1].unit == sign.unit
+            && s.signs[list][i - 1].token + 1 == sign.token && s.signs[list][end + 1].token == closing + 1
+        s.tokens[sign.token].kind = .Piece(.Open(if is_strong { Mark.Strong } else { Mark.Emphasis }))
+        s.tokens[closing].kind = .Piece(.Close(if is_strong { MarkKind.Strong } else { MarkKind.Emphasis }))
+        if is_strong {
+            // Two tokens on each side become one; the outer ones stay behind empty.
+            s.tokens[sign.token].from -= 1
+            s.tokens[sign.token - 1].to = s.tokens[sign.token - 1].from
+            s.tokens[closing].to += 1
+            s.tokens[closing + 1].from = s.tokens[closing + 1].to
+            i -= 1
+        }
+    }
+}

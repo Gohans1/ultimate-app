@@ -1,0 +1,117 @@
+namespace markdown
+
+/// The text of `&name;`, `&#123;` or `&#x7B;` at `at`, and where it ends.
+priv fn entity_at(text: [u16], at: u64) -> Option<Taken> {
+    if unit_at(text, at + 1) == '#' { return number_entity_at(text, at) }
+    let to = at + 1
+    while to < text.len() && to - at <= MAX_NAME && is_ascii_alnum(text[to]) { to += 1 }
+    if unit_at(text, to) != ';' { return .None }
+    let .Some(shown) = named_entity(text[at + 1..to]) else { return .None }
+    .Some(Taken { text: shown, to: to + 1 })
+}
+
+priv const MAX_NAME: u64 = 32
+
+priv fn number_entity_at(text: [u16], at: u64) -> Option<Taken> {
+    let .Some(number) = entity_number(text, at + 2) else { return .None }
+    if number.digits > if number.is_hex { 6 } else { 7 } { return .None }
+    let shown: Vec<u16> = []
+    push_code_point(mut shown, if is_allowed(number.value) { number.value } else { 0xFFFD })
+    .Some(Taken { text: shown, to: number.to })
+}
+
+@derive(Copy)
+priv struct EntityNumber { value: u32, digits: u64, is_hex: bool, to: u64 }
+
+/// The number of `123;` or `x7B;` at `at`, at most `TOO_BIG`.
+priv fn entity_number(text: [u16], at: u64) -> Option<EntityNumber> {
+    let is_hex = unit_at(text, at) == 'x' || unit_at(text, at) == 'X'
+    let from = if is_hex { at + 1 } else { at }
+    let to = from
+    let value: u32 = 0
+    while to < text.len() {
+        let .Some(digit) = digit_of(text[to]) else { break }
+        if !is_hex && digit > 9 { break }
+        value = std.num.min(value * if is_hex { 16 } else { 10 } + digit, TOO_BIG)
+        to += 1
+    }
+    if to == from || unit_at(text, to) != ';' { return .None }
+    .Some(EntityNumber { value, digits: to - from, is_hex, to: to + 1 })
+}
+
+priv const TOO_BIG: u32 = 0x110000
+
+priv fn digit_of(unit: u16) -> Option<u32> {
+    if unit >= '0' && unit <= '9' { return .Some((unit - '0').to_u32()) }
+    if unit >= 'a' && unit <= 'f' { return .Some((unit - 'a').to_u32() + 10) }
+    if unit >= 'A' && unit <= 'F' { return .Some((unit - 'A').to_u32() + 10) }
+    .None
+}
+
+/// Whether a number may stand for its character: no control characters, surrogates or places without a character.
+priv fn is_allowed(c: u32) -> bool {
+    if c < 32 { return c == 9 || c == 10 || c == 12 || c == 13 }
+    if c >= 127 && c <= 159 { return false }
+    if (c >= 0xD800 && c <= 0xDFFF) || (c >= 0xFDD0 && c <= 0xFDEF) || c % 0x10000 >= 0xFFFE { return false }
+    c < TOO_BIG
+}
+
+priv fn named_entity(name: [u16]) -> Option<Vec<u16>> {
+    if name.is_empty() || name.len() > MAX_NAME || !is_ascii_letter(name[0]) { return .None }
+    let bytes: [u8; 32] = [0; 32]
+    for i in 0..name.len() { bytes[i] = name[i].to_u8() }
+    let out: [u8; 8] = [0; 8]
+    let len = html.named_entity_into(bytes[0..name.len()], mut out)
+    if len == 0 { .None } else { .Some(js.from_utf8(out[0..len])) }
+}
+
+/// A target, title or language with `\*` and `&amp;` replaced by what they stand for.
+priv fn resolved(text: [u16]) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        if text[at] == '\\' && is_ascii_sign(unit_at(text, at + 1)) {
+            out.push(text[at + 1])
+            at += 2
+            continue
+        }
+        if text[at] == '&' {
+            if lenient_entity_at(text, at) is .Some(entity) {
+                js.push(mut out, entity.text)
+                at = entity.to
+                continue
+            }
+        }
+        out.push(text[at])
+        at += 1
+    }
+    out
+}
+
+/// Like `entity_at`, but a number that may not stand for its character stays as it is, and long numbers go through
+/// the replacements that HTML has for them. That is how markdown-it reads the two places.
+priv fn lenient_entity_at(text: [u16], at: u64) -> Option<Taken> {
+    if unit_at(text, at + 1) != '#' { return entity_at(text, at) }
+    let .Some(number) = entity_number(text, at + 2) else { return .None }
+    if number.to - at > MAX_NAME + 2 { return .None }
+    let value = number.value
+    if number.digits <= 8 {
+        if !is_allowed(value) { return .None }
+    } else {
+        value = html_character(value)
+    }
+    let shown: Vec<u16> = []
+    push_code_point(mut shown, value)
+    .Some(Taken { text: shown, to: number.to })
+}
+
+/// What HTML reads for a number: some old ones mean characters of Windows-1252.
+priv fn html_character(c: u32) -> u32 {
+    if c >= 128 && c < 160 { return WINDOWS_1252[(c - 128).to_u64()].to_u32() }
+    if c == 0 || c >= TOO_BIG || (c >= 0xD800 && c <= 0xDFFF) { 0xFFFD } else { c }
+}
+
+priv const WINDOWS_1252: [u16; 32] = [
+    0x20AC, 0x81, 0x201A, 0x192, 0x201E, 0x2026, 0x2020, 0x2021, 0x2C6, 0x2030, 0x160, 0x2039, 0x152, 0x8D, 0x17D, 0x8F,
+    0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x2DC, 0x2122, 0x161, 0x203A, 0x153, 0x9D, 0x17E, 0x178,
+]

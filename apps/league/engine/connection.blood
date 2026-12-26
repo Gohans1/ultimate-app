@@ -1,0 +1,103 @@
+/// Finding the running League client. It writes the port and password of its local API into the file
+/// `lockfile` beside its program.
+namespace league.engine
+
+/// How to reach the running client.
+@derive(Eq)
+pub struct Link {
+    pub secure: bool,
+    pub port: u16,
+    /// The value of the `Authorization` header. Never logged.
+    pub authorization: str,
+    /// Counts the connections, so that a late failure of an old one does not end the present one.
+    priv number: u64,
+}
+
+pub shareable service Connection {
+    /// `.None` while no client runs. Looks for one at most every 5 seconds.
+    fn link() -> Option<Link>;
+    /// Whether the last look found no client. False before the first look, and while a client only fails to answer.
+    fn is_closed() -> bool;
+    /// Forgets `link` after a failure, unless another task has found a new one since.
+    fn lost(link: Link);
+    /// Nobody needs the client any more, so its password is not kept.
+    fn forget();
+    /// Whether to log a failed connection now: once per 30 seconds is enough.
+    fn may_complain() -> bool;
+}
+
+priv const LOOK_AGAIN: std.time.Duration = std.time.seconds(5)
+priv const COMPLAIN_AGAIN: std.time.Duration = std.time.seconds(30)
+
+priv struct ConnectionState {
+    link: Option<Link> = .None,
+    is_closed: bool = false,
+    count: u64 = 0,
+    look_at: u64 = 0,
+    complained_at: Option<u64> = .None,
+}
+
+priv fn new_connection_state() -> std.sync.Mutex<ConnectionState> { std.sync.Mutex.new(ConnectionState {}) }
+
+pub layer Connection.Live: Connection needs { win.process.Processes, std.sys.Fs, std.sys.Clock, std.Log } {
+    let state: std.sync.Mutex<ConnectionState> = new_connection_state()
+
+    fn link() -> Option<Link> {
+        state.with { mut s =>
+            if s.link is .Some(link) { return .Some(link.clone()) }
+            if std.sys.Clock.now() < s.look_at { return .None }
+            s.count += 1
+            let found = find_client(s.count)
+            match found {
+                .Some(link) => std.Log.info("LCU connected: ${link.address()}"),
+                .None => { s.look_at = std.sys.Clock.now() + LOOK_AGAIN.ns.to_u64() },
+            }
+            s.is_closed = found is .None
+            s.link = found.clone()
+            found
+        }
+    }
+    fn is_closed() -> bool { state.with { mut s => s.is_closed } }
+    fn lost(link: Link) {
+        state.with { mut s =>
+            if !(s.link is .Some(current) && current.number == link.number) { return }
+            s.link = .None
+            s.look_at = std.sys.Clock.now() + LOOK_AGAIN.ns.to_u64()
+        }
+    }
+    fn forget() { state.with { mut s => s.link = .None } }
+    fn may_complain() -> bool {
+        state.with { mut s =>
+            let now = std.sys.Clock.now()
+            let is_early = s.complained_at is .Some(at) && now - at <= COMPLAIN_AGAIN.ns.to_u64()
+            if is_early { return false }
+            s.complained_at = .Some(now)
+            true
+        }
+    }
+}
+
+pub fn Link.address(link: Link) -> str { "${if link.secure { "https" } else { "http" }}://127.0.0.1:${link.port}" }
+
+priv fn find_client(number: u64) -> Option<Link> needs { win.process.Processes, std.sys.Fs } {
+    for program in win.process.Processes.paths_of("LeagueClient.exe") {
+        let folder = std.path.parent_view_in(.Windows, program) ?? continue
+        let text = std.sys.Fs.read_text("$folder\\lockfile") catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+        if link_from_lockfile(text, number) is .Some(link) { return .Some(link) }
+    }
+    .None
+}
+
+/// Reads `name:process:port:password:protocol`.
+priv fn link_from_lockfile(text: str, number: u64) -> Option<Link> {
+    let parts = text.trim().split(":")
+    if parts.len() < 5 { return .None }
+    let secure = match parts[4] { "https" => true, "http" => false, _ => return .None }
+    for c in parts[2].chars() {
+        if c < '0' || c > '9' { return .None }
+    }
+    let port = std.text.parse_u64(parts[2]) ?? 0
+    if port < 1 || port > 65535 { return .None }
+    let token = std.enc.base64_str(std.bytes.of_str("riot:${parts[3]}").view_of(), .Standard)
+    .Some(Link { secure, port: port.to_u16(), authorization: "Basic $token", number })
+}
