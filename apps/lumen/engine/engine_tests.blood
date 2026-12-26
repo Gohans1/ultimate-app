@@ -1,0 +1,113 @@
+namespace lumen.engine
+
+/// The three bytes that a JPEG begins with, and one more.
+priv const JPEG: str = "/9j/4A=="
+
+priv fn plain() -> lumen.Setup {
+    lumen.Setup {
+        lights: [lumen.Light { fixture: .Softbox, colour: lumen.Colour.from_hex(0xffefdc), power: 100.0, size: 68.0, azimuth: -56.0, height: 2.11, distance: 1.14 }]
+        sweep: lumen.Colour.from_hex(0xb7bdc8), zoom: 120.0
+    }
+}
+
+priv fn reason_of(name: str, input: str, line: action.Line) -> str needs { lumen.Actions } {
+    try { "ran: ${lumen.Actions.ByName.run(name, input, line)?}" } catch { e => e.code.clone() }
+}
+
+test "a preset is kept with its picture and found again until it is removed" {
+    let items = std.sync.Channel.new<action.Message>(8)
+    defer std.sync.Channel.release(move items)
+    let line = action.Line.new(1, items.sink(), std.tasks.CancelSource.new())
+    defer action.Line.close(move line)
+    provide { Live, store.Store.Memory, action.Host.Live, std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let first = lumen.Actions.save(lumen.Save { name: " Window ", setup: plain(), thumb: .Some(lumen.Picture { jpeg: JPEG }) })?
+        let second = lumen.Actions.save(lumen.Save { name: "Window", setup: plain() })?
+        std.test.assert_eq("name", first.name, "Window")
+        assert first.id != second.id
+        std.test.assert_eq("newest first", [p.id.clone() for p in SHELF.get().presets], [second.id.clone(), first.id.clone()])
+        std.test.assert_eq("setup", lumen.Actions.setup(lumen.Which { id: first.id.clone() })?, plain())
+        std.test.assert_eq("thumb", lumen.Actions.thumb(lumen.Which { id: first.id.clone() })?.jpeg, JPEG)
+        std.test.assert_eq("none", reason_of("lumen.thumb", std.json.encode(lumen.Which { id: second.id.clone() }), line), "lumen.no_thumb")
+        lumen.Actions.remove(lumen.Which { id: first.id.clone() })?
+        std.test.assert_eq("left", SHELF.get().presets.len(), 1)
+        std.test.assert_eq("files", store.Store.names("lumen.")?, ["lumen.presets"])
+        std.test.assert_eq("gone", reason_of("lumen.remove", std.json.encode(lumen.Which { id: first.id.clone() }), line), "lumen.no_preset")
+    }
+}
+
+test "what cannot be kept is refused and leaves nothing behind" {
+    let items = std.sync.Channel.new<action.Message>(8)
+    defer std.sync.Channel.release(move items)
+    let line = action.Line.new(1, items.sink(), std.tasks.CancelSource.new())
+    defer action.Line.close(move line)
+    let setup = std.json.encode(plain())
+    provide { Live, store.Store.Memory, action.Host.Live, std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks } {
+        for (input, code) in [
+            ("{\"name\":\"  \",\"setup\":$setup}", "lumen.name"),
+            ("{\"name\":\"${std.text.repeat("ă", 81)}\",\"setup\":$setup}", "lumen.name"),
+            ("{\"name\":\"a\",\"setup\":${setup.replace("100", "201")}}", "lumen.out_of_range"),
+            ("{\"name\":\"a\",\"setup\":$setup,\"thumb\":{\"jpeg\":\"AAAA\"}}", "lumen.picture"),
+            ("{\"name\":\"a\",\"setup\":$setup,\"thumb\":{\"jpeg\":\"no\"}}", "lumen.picture"),
+        ] { std.test.assert_eq(input, reason_of("lumen.save", input, line), code) }
+        assert store.Store.names("lumen.")?.is_empty()
+    }
+    provide { Live, store.Store.Refusing, action.Host.Live, std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks } {
+        std.test.assert_eq("disk", reason_of("lumen.save", "{\"name\":\"a\",\"setup\":$setup}", line), "store.save")
+    }
+}
+
+test "agents see the looks and are told when no Lumen is open" {
+    let items = std.sync.Channel.new<action.Message>(8)
+    defer std.sync.Channel.release(move items)
+    let line = action.Line.new(1, items.sink(), std.tasks.CancelSource.new())
+    defer action.Line.close(move line)
+    provide { Live, store.Store.Memory, action.Host.Live, std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks } {
+        std.test.assert_eq("looks", lumen.Actions.looks().len(), 41)
+        std.test.assert_eq("lights", lumen.Actions.setup(lumen.Which { id: "rembrandt" })?.lights.len(), 2)
+        std.test.assert_eq("picture", reason_of("lumen.picture", "", line), "lumen.not_open")
+        std.test.assert_eq("show", reason_of("lumen.show", std.json.encode(plain()), line), "lumen.not_open")
+        std.test.assert_eq("late", reason_of("lumen.answer", "{\"number\":7,\"picture\":{\"jpeg\":\"$JPEG\"}}", line), "ran: {}")
+    }
+    let app = lumen.Actions.ByName.app()
+    for a in app.actions {
+        assert (a.who is .Person) == (a.name is "lumen.orders" | "lumen.answer")
+        assert (a.danger is .Dangerous) == (a.name == "lumen.remove")
+    }
+}
+
+priv fn listen(lines: std.sync.Channel<action.Line>) needs { lumen.Actions } fails { action.Error } {
+    let line = lines.recv() ?? return
+    defer action.Line.close(move line)
+    let _ = lumen.Actions.ByName.run("lumen.orders", "", line)?
+}
+
+priv fn draw(items: std.sync.Channel<action.Message>) needs { lumen.Actions } {
+    let soon: u64 = 5_000_000_000
+    let shown = std.json.encode(lumen.Order.Show { setup: plain() })
+    assert items.recv_timeout(soon) is .Ok(.Item { call: 7, item }) && item == shown
+    assert items.recv_timeout(soon) is .Ok(.Item { call: 7, item }) && item == r#"{"order":"draw","number":1}"#
+    let answer = lumen.Answer { number: 1, picture: lumen.Picture { jpeg: JPEG } }
+    try { lumen.Actions.answer(answer)? } catch { _ => assert false }
+}
+
+priv fn ask(stop: std.tasks.CancelSource) needs { lumen.Actions, action.Host, std.tasks.Tasks } fails { action.Error, std.tasks.Cancelled } {
+    defer stop.cancel()
+    while !action.Host.is_followed(lumen.ORDERS.name) { std.tasks.sleep(std.time.millis(1))? }
+    lumen.Actions.show(plain())?
+    assert lumen.Actions.picture()?.jpeg == JPEG
+}
+
+test "the open Lumen is given a setup and asked for a picture" {
+    let items = std.sync.Channel.new<action.Message>(8)
+    defer std.sync.Channel.release(move items)
+    let lines = std.sync.Channel.new<action.Line>(1)
+    defer std.sync.Channel.close_drain(move lines) { move l => l.close() }
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    match move lines.try_send(action.Line.new(7, items.sink(), stop.share())) { .Ok(_) => {}, .Err(.Full { item } | .Closed { item }) => item.close() }
+    provide { action.Host.Live, store.Store.Memory, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live } {
+        provide { Live } {
+            let _ = all { listen(lines)?, draw(items), ask(stop)? }
+        }
+    }
+}
