@@ -7,6 +7,9 @@ pub shareable service Greeter {
     /// Tells who called, once two calls are here.
     @action.read
     fn greet(input: Greeting, by: Option<action.Caller>) -> Greeted
+    /// The same for an input that lets unknown fields pass.
+    @action.read
+    fn greet_loosely(input: Loose, by: Option<action.Caller>) -> Greeted
     /// The same as a stream.
     @action.read
     @action.events
@@ -14,7 +17,11 @@ pub shareable service Greeter {
 }
 
 @derive(Eq, Show, std.Json, action.Schema)
+@std.Json(deny_unknown_fields)
 pub struct Greeting { pub word: str }
+
+@derive(Eq, Show, std.Json, action.Schema)
+pub struct Loose { pub word: str }
 
 @derive(Eq, Show, std.Json, action.Schema)
 pub struct Greeted { pub word: str, pub by: Option<action.Caller> }
@@ -27,6 +34,7 @@ layer Slow: Greeter needs { std.sys.Clock } {
         for _ in 0..1000 { if here.with({ mut n => n }) >= 2 { break }; std.time.sleep(std.time.millis(5)) }
         Greeted { word: input.word.clone(), by }
     }
+    fn greet_loosely(input: Loose, by: Option<action.Caller>) -> Greeted { Greeted { word: input.word.clone(), by } }
     fn greet_on(by: Option<action.Caller>, out: action.Stream<Greeted>) { let _ = out.send(Greeted { word: "on", by }) }
 }
 
@@ -55,8 +63,11 @@ priv fn call_as(callers: Vec<action.Caller>) needs { Crew, std.test.Asserts } {
     }
     // One that calls itself something else.
     Crew.call("host.greet", r#"{"word":"hello","by":"window"}"#, .Mcp, action.Line.new(8, out.sink(), stop.share()))
-    let spoofed = out.recv() ?? .Failed { call: 0, error: closing() }
-    std.test.assert_eq("spoofed", spoofed, .Done { call: 8, output: r#"{"word":"hello","by":"mcp"}"# })
+    let refused = out.recv() ?? .Item { call: 0, item: "nothing came" }
+    std.test.assert_eq("refused", if refused is .Failed { error, .. } { "${error.reason}" } else { "$refused" }, "Invalid")
+    Crew.call("host.greet_loosely", r#"{"word":"hello","by":"window"}"#, .Mcp, action.Line.new(8, out.sink(), stop.share()))
+    let ignored = out.recv() ?? .Item { call: 0, item: "nothing came" }
+    std.test.assert_eq("ignored", ignored, .Done { call: 8, output: r#"{"word":"hello","by":"mcp"}"# })
     Crew.call("host.greet_on", "", .CommandLine, action.Line.new(9, out.sink(), stop.share()))
     assert (try out.recv()) is .Ok(first) && first == .Item { call: 9, item: r#"{"word":"on","by":"command_line"}"# }
 }
@@ -64,7 +75,7 @@ priv fn call_as(callers: Vec<action.Caller>) needs { Crew, std.test.Asserts } {
 test "each call sees who made it, also when two run at the same time" {
     let actions = Greeter.ByName.app().actions
     std.test.assert_eq("input", actions[0].input, action.schema_of<Greeting>())
-    std.test.assert_eq("no input", actions[1].input, action.schema_of<action.Nothing>())
+    std.test.assert_eq("no input", actions[2].input, action.schema_of<action.Nothing>())
     for a in actions { assert !a.description.contains("Caller") && !a.input.contains("\"by\"") }
     provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, Slow, GreeterOnly, Crew.Live([Greeter.ByName.app()]), Switches.Live([Greeter.ByName.app()]) } {
         let _ = all { run_crew(), call_as([.Mcp, .Window]) }
