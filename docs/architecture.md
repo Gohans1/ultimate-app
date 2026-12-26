@@ -43,6 +43,7 @@ pub shareable service egg.Actions {
     fn cancel() -> Egg fails { action.Error }
     /// Throws every egg in the house away.
     @action.dangerous
+    @action.asks(en: "Throw every egg in the house away?", vi: "Vứt hết trứng trong nhà?")
     fn throw_away() -> Egg
     @action.background
     fn timer(stop: action.Stop)
@@ -79,6 +80,7 @@ pub shareable service egg.Actions {
 - **What the question is about**: when the input is a number, "End this program?" helps nobody. Write `{subject}` once in both texts, and beside the action an operation that tells it from the same input:
 
   ```blood
+  /// Gives the egg to a neighbour.
   @action.dangerous
   @action.asks(en: "Give the egg to {subject}?", vi: "Cho {subject} quả trứng?")
   fn give_away(input: GiveAway) -> Egg
@@ -86,7 +88,20 @@ pub shareable service egg.Actions {
   fn give_away_subject(input: GiveAway) -> Option<str>
   ```
 
-  Only the program calls it, for each new question, and waits two seconds at most. With none, or an error, nobody is asked, the action does not run, and the caller hears that the thing is gone. The name often comes from a stranger, so the program makes it one plain line of at most 80 characters and sends it as a field of its own (`subject`): show it set apart, for a program can call itself `Chrome? Safe to end`. The yes holds for the input, not for the name.
+  Only the program calls it, for each new question, and waits two seconds at most. `None` means that the thing is gone, and the caller hears that. An error reaches the caller as it is. Either way nobody is asked and the action does not run. The name often comes from a stranger, so the program makes it one plain line of at most 80 characters and sends it as a field of its own (`subject`): show it set apart, for a program can call itself `Chrome? Safe to end`. 
+
+  **The input names one thing for good.** The person sees a name and agrees to the input, and the call may come up to twenty minutes later. Windows gives the number of a program that has ended to the next one that starts. With the number alone, a yes to "End Notes?" would end Word. So the input holds what never belongs to two things, here the number and the time at which the program started, and the engine compares both before it acts:
+
+  ```blood
+  @derive(Copy, Eq, Show, std.Json, action.Schema)
+  @std.Json(deny_unknown_fields)
+  pub struct End {
+      /// The number of the program.
+      pub pid: u32,
+      /// When it started, in milliseconds since 1970, as the list of programs says.
+      pub started: i64,
+  }
+  ```
 - **Errors** are `action.Error`: `reason` (what kind), `message` (what is wrong), `next` (what to do now), `code`, a stable name by which an interface translates the message, and `confirm`, see "Access".
 - **Streams**: `out.send(item)` answers false once nobody wants more. A sampler is `while out.send(sample()) && out.wait(std.time.seconds(1)) {}`: it shows something at once, and nothing is measured while nobody looks. Whatever can take longer than a second should stream its progress.
 - **The first item.** A stream with `@action.read` begins with what is true now, and every later item is a change. So it is also the way to read once: take one item, as `ultimate egg.settings --first 1`, the MCP tool and a call over plain HTTP do. If the items only tell what happens (messages, the results of a search), say so with `@action.events`. The list tells the two apart (`now`), and so does the description that agents read.
@@ -110,7 +125,9 @@ pub shareable service egg.Actions {
 
   The egg has only the second kind: the egg that cooks. Its settings stay. A mini app where nothing runs outside its calls and background work writes neither operation, however much it stores.
 
-  The program keeps that in memory for a minute, while "Undo" is offered, writes it nowhere, and gives it to `restore` when the person takes the switching off back. Time has passed by then, so `restore` checks everything anew: an egg that got ready meanwhile does not cook again, the person is told. Switching on later, without Undo, calls neither. The order: calls in progress end, `off`, then the program ends the background work, takes away the statuses, alarms and kept news of the mini app, and does nothing for its `Host.start` any more. And back: `restore`, then calls come in and all background work starts. Only a person switches a mini app off or on, never an agent. While the list of what is off cannot be read, nothing starts and the person is told.
+  The program keeps that in memory for a minute, while "Undo" is offered, writes it nowhere, and gives it to `restore` when the person takes the switching off back. Time has passed by then, so `restore` checks everything anew: an egg that got ready meanwhile does not cook again, the person is told. Switching on later, without Undo, calls neither. The order: calls in progress end, `off`, then the program ends the background work, takes away the statuses, alarms and kept news of the mini app, and does nothing for its `Host.start` any more. `off` and `restore` have five seconds each. An `off` that takes longer, or fails, leaves the mini app on. And back: `restore`, then calls come in and all background work starts. Only a person switches a mini app off or on, never an agent. While the list of what is off cannot be read, nothing starts and the person is told. When it can be read and makes no sense, it is kept as `app.off.damaged`, every mini app is off, and the person is told.
+
+  **Whoever listens has to be told.** Another mini app that follows a topic with `keeps: true` hears nothing of the switching off by itself, and would go on believing the last thing it heard. So `off`, or the background work when it ends, publishes what is true then: no egg cooks, no match is on. This is the one reason to write an `off` although nothing is running.
 
 `@derive(action.Api)` writes for the program, under `egg.Actions.ByName`, the list (`.app`) and the way in by name (`.run`, `.work`, `.off`, `.restore`, and `.check`, which only tries the input). For clients it writes one function per action that makes a typed call: `egg.Actions.Api.boil(Boil { minutes: 5 })`.
 
@@ -147,7 +164,7 @@ What an engine asks of the program (`action.Host`, `store.Store`, `std.Log`):
   fn set(input: action.Patch<egg.Settings>) -> egg.Settings fails { action.Error } { SETTINGS.change(input)? }
   ```
 
-  The engine itself looks with `SETTINGS.get()` and changes with `SETTINGS.edit({ mut s => s.volume = egg.Percent(10) })?`, which reads, changes and saves as one step and fails when it cannot. What depends on the value is decided inside, with an error of your own, and then nothing is written: `LIST.edit({ mut l => if l.items.len() >= 100 { fail full() }; l.items.push(new.clone()) })?`. Never save what came from `get`.
+  The engine itself decides with `SETTINGS.get()?`, which fails while another program holds the file, and when the file is damaged, until the value is changed: `if SETTINGS.get()?.accepts { accept() }`. Do nothing then, for the defaults are not what the person has set. Only what is shown may take the defaults instead: `volume_text(SETTINGS.or_default().volume)`. It changes with `SETTINGS.edit({ mut s => s.volume = egg.Percent(10) })?`, which reads, changes and saves as one step and fails when it cannot. What depends on the value is decided inside, with an error of your own, and then nothing is written: `LIST.edit({ mut l => if l.items.len() >= 100 { fail full() }; l.items.push(new.clone()) })?`. Never save what came from `get`. A clock is read inside the lock under which its time is compared: read before, it can lie behind what another thread has stored meanwhile. And it can be set back at any time, so `now - stored` may be negative.
 
   Every change is written to the disk before it counts, about 13 ms. What changes many times a second does not belong in `Kept`: keep it in memory, and save it once it rests.
 
@@ -212,8 +229,8 @@ program  {"type":"done","id":1,"output":{}}
 It is not JSON-RPC: that has no answer in pieces, so half of the messages would be our own inside a wrapper. MCP clients never see it; the MCP role translates.
 
 - **Lost connection.** `wire.Link` is the client's end, without socket or clock. Calls that only look are asked again by themselves. A change whose answer is lost, also after a cancel, ends with the reason `unknown` and the code `wire.lost`: it may have been done. So there are three ends, done, failed and not known. After the third the client looks again at what is true now and shows that, and nobody repeats the change blindly. Changes made while there is no connection fail at once.
-- **One call without a connection**, over plain HTTP, for a page that is about to close. Nobody tells the program when the page has gone. So a look ends after ten seconds, and a change always runs to its end: the page sent it and left, and counts on it.
-- **A client that takes nothing** holds up only itself. Its actions wait for it, and stop waiting when their call is cancelled, the mini app is switched off or the client is sent away.
+- **One call without a connection**, over plain HTTP, for a page that is about to close. Nobody tells the program when the page has gone. So a look ends after ten seconds, and a change always runs to its end: the page sent it and left, and counts on it. After a minute the page is told that the change goes on, and from then on it no longer counts among the 48 calls of that client.
+- **A client that takes nothing** holds up only itself. Up to 256 items of each call wait for it, then the action that sends them waits too, until its call is cancelled, the mini app is switched off or the client is sent away. News cannot wait, so a call that follows some ends then with the code `action.behind`. Every call counts for itself, so a busy stream takes nothing from a quiet one beside it. A client that goes on calling and reads nothing is sent away once 1000 answers wait.
 - **Too long, or unreadable.** `Link.call` refuses a message over 32 MiB. When the program cannot read a message, it answers `refused` and closes the connection. All open calls of that client end with the code `wire.refused`, and nobody may send them again without a change: the next connection would go the same way.
 - **Other version.** `contract` is made from the list of all actions. When it differs, the phone page loads itself again, and a newer window or command line asks the older host to end and starts its own.
 
@@ -231,8 +248,8 @@ The program decides by **who calls**, and knows that from how the caller connect
 | `@action.local` | runs | refused | refused |
 
 - **Asks here**: the first call does nothing. It answers `unconfirmed`, and the client shows the action's `question` in the person's language. The answer also has `error.confirm`: a code for this action with exactly this input. After the person's tap the same call with the code runs, once. For something private that only looks, the code stays good for the page that has it, so a stream goes on after a break without another tap. It is gone with the page and when the program ends.
-- **A person allows it elsewhere**: an agent would confirm to itself, so it gets no code. It is told at once that the person has been asked, and may ask again with the same input. Each permission that is not for good holds for one call. The question stands ten minutes as a status in the window, tray and phone: allow once, always allow this action, or no. A yes holds for ten minutes more. Agents see that status too, so it holds only the action's `question`, with … in place of its subject. What the call holds is in `app.asks`, which only people can look at, and window, tray and phone show it next to the buttons. Permissions for good are given per action and kind of caller, none exists from the start, and all are seen and taken back in one place. Taking one back also ends the calls that it let in.
-- **A person allows it at the computer**: the same, but the caller may be a phone, and only the window on the computer may answer. It is for what opens the computer to others, such as sharing a folder. Phones see the question and have no buttons for it (`offers[].at_computer`): they say "waiting for a yes on the computer". The program refuses an answer from a phone, whatever that phone shows.
+- **A person allows it elsewhere**: an agent would confirm to itself, so it gets no code. It is told at once that the person has been asked, and may ask again with the same input. Spaces and the order of the fields do not matter. Each permission that is not for good holds for one call. The question stands ten minutes as a status in the window, tray and phone: allow once, always allow this action, or no. A yes holds for ten minutes more. Agents see that status too, so it holds only the action's `question`, with … in place of its subject. What the call holds, and the name of the phone that asks, is in `app.asks`, which only people can look at, and window, tray and phone show it next to the buttons. Permissions for good are given per action and kind of caller, none exists from the start, and all are seen and taken back in one place. While the file that holds them cannot be read, the call fails with "try again". Taking one back also ends the calls that it let in.
+- **A person allows it at the computer**: the same, but the caller may be a phone, and only the window on the computer may answer. It is for what opens the computer to others, such as sharing a folder. Phones see the question and have no buttons for it (`offers[].at_computer`): they say "waiting for a yes on the computer". The program refuses an answer from a phone, whatever that phone shows. An answer counts only for a question that is open at that moment, and nothing is kept of any other.
 - **A permission for good is given at the computer only**, for any action. It can cover phones too, so that something works while the person is away. A phone may take permissions back.
 - **Locked out**: when a phone is removed, its connections, open calls and codes end at once, also while it is just connecting or reads nothing.
 - **How the caller is known**: the program starts the window itself and hands it a secret that is written nowhere. A phone has the key it got when it was paired. Command line and MCP read a key from a file in the user's folder.

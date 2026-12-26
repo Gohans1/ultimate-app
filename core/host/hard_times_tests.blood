@@ -145,7 +145,7 @@ priv fn look_until_revoked(w: Wire) needs { Guard, egg.Actions } {
     let _ = hear(w)
     say(w, call(1, "egg.watch", "{}"))
     let _ = hear(w)
-    Guard.answer(app.Answer { ask: Guard.asks()[0].ask, verdict: .Always }) ?? ()
+    Guard.answer(app.Answer { ask: Guard.asks()[0].ask, verdict: .Always }, .Window) ?? ()
     say(w, call(2, "egg.watch", "{}"))
     assert hear(w) is .Item { id: 2, .. }
     Guard.revoke(app.Permission { action: "egg.watch", caller: .Mcp }) ?? ()
@@ -207,8 +207,8 @@ priv fn undo_first_of_two() needs { Crew, Switches } {
     assert (try Switches.on("pan", false)) is .Ok(.None)
     assert (try Switches.on("egg", true)) is .Ok(.None)
     assert answer_of("egg.now", "") == boiled
-    // Nothing is left for a second time.
-    assert (try Switches.on("egg", true)) is .Ok(.Some(e)) && e.code == "app.nothing_left"
+    // A second tap does nothing, and does not say that the first one failed.
+    assert (try Switches.on("egg", true)) is .Ok(.Some(e)) && e.code == "app.is_on"
 }
 
 test "Undo brings back each of two mini apps, and says so when nothing is left" {
@@ -320,12 +320,15 @@ test "an Undo after more than a minute says that nothing is left" {
     }
 }
 
-/// Questions about door 1 are never answered and the name on door 2 is hostile.
+/// Questions about door 1 are never answered, the name on door 2 is hostile, door 3 takes a moment, and the names
+/// behind door 4 cannot be read now.
 priv layer OddDoors(over: std.tasks.CancelSource): Apps, MiniApps needs { egg.Actions, std.sys.Clock } {
     fn check(name: str, input: str) fails { action.Error } { egg.Actions.ByName.check(name, input)? }
     fn run(name: str, input: str, line: action.Line) -> str fails { action.Error } { egg.Actions.ByName.run(name, input, line)? }
     fn subject(name: str, input: str) -> Option<str> fails { action.Error } {
         if input.contains("1") { while !over.is_cancelled() { std.time.sleep(std.time.millis(20)) } }
+        if input.contains("3") { std.time.sleep(std.time.millis(600)) }
+        if input.contains("4") { fail action.Error { reason: .Unavailable, message: "the names are held", next: "try again", code: "egg.held" } }
         if input.contains("2") { return .Some("\u{202E}Mrs\nLan?\u{200B} It is safe") }
         egg.Actions.ByName.subject(name, input)?
     }
@@ -370,5 +373,309 @@ test "a question about something that is gone, slow or badly named" {
     let apps: Vec<action.App> = [egg.Actions.ByName.app()]
     provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, OddDoors(over), Crew.Live(apps), Switches.Live(apps), Counting, Guard.Live, Guests.Live } {
         let _ = all { run_crew(), doors(over) }
+    }
+}
+
+/// Twenty changes come while another call of the same connection sends as fast as it can.
+priv fn look_beside_flood(w: Wire) needs { egg.Actions, std.sys.Clock } {
+    let _ = hear(w)
+    say(w, call(1, "egg.settings", "{}"))
+    let _ = hear(w)
+    say(w, call(2, "egg.flood", "{}"))
+    pause(100)
+    for i: u32 in 1..=20 {
+        let _ = try egg.Actions.set(action.Patch { fields: "{\"volume\":$i}" })
+        pause(5)
+    }
+    say(w, .Cancel { id: 2 })
+    let quiet: u64 = 0
+    loop {
+        match hear(w) {
+            .Item { id: 1, .. } => { quiet += 1 }
+            .Done { id: 2, .. } => break
+            .Item { .. } => {}
+            _ => { assert false }
+        }
+    }
+    assert quiet == 20
+}
+
+priv fn window_looks(said: std.sync.Channel<str>, heard: std.sync.Channel<str>) needs { egg.Actions, std.sys.Clock } {
+    look_beside_flood(Wire { said, heard })
+    said.close()
+}
+
+priv fn two_streams() needs { Crew, Apps, Guard, Guests, egg.Actions, std.sys.Clock, std.tasks.Tasks } {
+    defer Crew.close()
+    let said = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move said)
+    let heard = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move heard)
+    let _ = all { talk(window(), said, heard), window_looks(said, heard) }
+}
+
+test "a stream that never rests takes nothing from a quiet one beside it" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, EggAndPan, Crew.Live(egg_and_pan()), Switches.Live(egg_and_pan()), Counting, Guard.Live, Guests.Live } {
+        let _ = all { run_crew(), two_streams() }
+    }
+}
+
+priv fn call_without_reading(said: std.sync.Channel<str>, gate: std.sync.Channel<str>, over: std.sync.Atomic<bool>) needs { std.sys.Clock } {
+    let w = Wire { said, heard: gate }
+    for i: u64 in 1..=3000 { say(w, call(i, "egg.fry", "{}")) }
+    for _ in 0..500 { if over.load(.SeqCst) { break }; pause(20) }
+    assert over.load(.SeqCst)
+    gate.close()
+    said.close()
+}
+
+priv fn talk_until_sent_away(said: std.sync.Channel<str>, gate: std.sync.Channel<str>, over: std.sync.Atomic<bool>) needs { Crew, Apps, Guard, Guests, std.tasks.Tasks } {
+    converse("1", || .Ok(PHONE.clone()), || next_said(said), { id, _ =>
+        if id != 0 { let _ = try gate.recv() }
+        true
+    }, || { over.store(true, .SeqCst); said.close(); gate.close() })
+}
+
+priv fn never_read() needs { Crew, Apps, Guard, Guests, std.sys.Clock, std.tasks.Tasks } {
+    let over = std.sync.Atomic.new<bool>(false)
+    defer Crew.close()
+    let said = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move said)
+    let gate = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move gate)
+    let _ = all { talk_until_sent_away(said, gate, over), call_without_reading(said, gate, over) }
+}
+
+test "a client that goes on calling and reads nothing is sent away" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, EggAndPan, Crew.Live(egg_and_pan()), Switches.Live(egg_and_pan()), Counting, Guard.Live, Guests.Live } {
+        let _ = all { run_crew(), never_read() }
+    }
+}
+
+priv fn start_with(kept: str) needs { Crew, Switches, action.Host, store.Store, std.sys.Clock } {
+    defer Crew.close()
+    assert code_of(answer_of("egg.now", "")) == "app.is_off"
+    pause(300)
+    for listed in Switches.list() { assert !listed.is_on }
+    assert [s.name.clone() for s in action.Host.statuses()] == ["app.switches_lost"]
+    // A restart now finds a list that says so too.
+    assert (try store.Store.load("app.off")) is .Ok(.Some(entry)) && entry.text == r#"{"names":["egg","pan"]}"#
+    if kept != "" { assert (try store.Store.load("app.off.damaged")) is .Ok(.Some(entry)) && entry.text == kept }
+    assert (try Switches.on("egg", false)) is .Ok(.None)
+    assert answer_of("egg.now", "") is .Done { .. }
+    assert action.Host.statuses().len() == 0
+}
+
+test "a list of what is off that makes no sense switches nothing on" {
+    for text in [r#"{"names":7}"#, r#"{"names":["egg",7]}"#, r#"{"nams":["egg"]}"#, "[]", "null"] {
+        provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live } {
+            assert store.Store.save("app.off", text, 0)?
+            provide { EggAndPan, Crew.Live(egg_and_pan()), Switches.Live(egg_and_pan()) } {
+                let _ = all { run_crew(), start_with(text) }
+            }
+        }
+    }
+}
+
+/// The list was no JSON, and the disk is full for the first six tries.
+priv layer DamagedAndFull: store.Store needs { store.Store } {
+    let saves: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+    defer drop_count(move saves)
+    fn load(name: str) -> Option<store.Entry> fails { action.Error } {
+        if name == "app.off" && saves.with({ mut c => c }) <= 6 { fail action.Error { reason: .Broken, message: "damaged", code: store.DAMAGED } }
+        store.Store.load(name)?
+    }
+    fn save_then(name: str, text: str, seen: u64, then: || -> ()) -> bool fails { action.Error } {
+        if saves.with({ mut c => c += 1; c }) <= 6 { fail action.Error { reason: .Unavailable, message: "the disk is full" } }
+        store.Store.save_then(name, text, seen, then)?
+    }
+    fn remove(name: str) fails { action.Error } { store.Store.remove(name)? }
+    fn names(prefix: str) -> Vec<str> fails { action.Error } { store.Store.names(prefix)? }
+}
+
+priv fn start_after_damage() needs { Crew, Switches, action.Host, store.Store, std.sys.Clock } {
+    assert code_of(answer_of("egg.now", "")) == "app.starting"
+    pause(1500)
+    start_with("")
+}
+
+test "a list of what is off that was no JSON switches nothing on, also when the new one cannot be written at once" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live } {
+        provide { DamagedAndFull } {
+            provide { EggAndPan, Crew.Live(egg_and_pan()), Switches.Live(egg_and_pan()) } {
+                let _ = all { run_crew(), start_after_damage() }
+            }
+        }
+    }
+}
+
+priv fn cancel_before_question(w: Wire) needs { Guard, std.sys.Clock } {
+    let _ = hear(w)
+    say(w, call(1, "egg.give_away", r#"{"door":1}"#))
+    say(w, call(2, "egg.give_away", r#"{"door":2}"#))
+    say(w, .Cancel { id: 2 })
+    assert hear(w) is .Failed { id: 1, error } && error.code == "app.no_subject"
+    assert hear(w) is .Failed { id: 2, error } && error.reason is .Cancelled
+    // Also while its question is being worked out.
+    say(w, call(3, "egg.give_away", r#"{"door":3}"#))
+    pause(100)
+    say(w, .Cancel { id: 3 })
+    assert hear(w) is .Failed { id: 3, error } && error.reason is .Cancelled
+    assert Guard.asks().len() == 0
+}
+
+/// What cannot be told is passed on as what it is, and four late answers are the most.
+priv fn ask_in_vain(w: Wire) needs { Guard, std.sys.Clock } {
+    let _ = hear(w)
+    say(w, call(1, "egg.give_away", r#"{"door":4}"#))
+    assert hear(w) is .Failed { id: 1, error } && error.reason is .Unavailable && error.code == "egg.held" && error.message.contains("nobody was asked") && error.next == "try again"
+    for i: u64 in 1..=6 {
+        let before = now_ms()
+        say(w, call(i, "egg.give_away", r#"{"door":1}"#))
+        assert hear(w) is .Failed { id, error } && id == i && error.code == "app.no_subject"
+        assert i <= MAX_LATE || now_ms() - before < 1000
+    }
+    say(w, call(9, "egg.now", "{}"))
+    assert hear(w) is .Done { id: 9, .. }
+    assert Guard.asks().len() == 0
+}
+
+priv fn agent_waits(over: std.tasks.CancelSource, said: std.sync.Channel<str>, heard: std.sync.Channel<str>, is_cancelling: bool) needs { Guard, std.sys.Clock } {
+    let w = Wire { said, heard }
+    if is_cancelling { cancel_before_question(w) } else { ask_in_vain(w) }
+    over.cancel()
+    said.close()
+}
+
+priv fn questions_in_vain(over: std.tasks.CancelSource, is_cancelling: bool) needs { Crew, Apps, Guard, Guests, std.sys.Clock, std.tasks.Tasks } {
+    defer Crew.close()
+    let said = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move said)
+    let heard = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move heard)
+    let _ = all { talk(agent(), said, heard), agent_waits(over, said, heard, is_cancelling) }
+}
+
+test "a call that was cancelled asks nobody" {
+    let over = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move over)
+    let apps: Vec<action.App> = [egg.Actions.ByName.app()]
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, OddDoors(over), Crew.Live(apps), Switches.Live(apps), Counting, Guard.Live, Guests.Live } {
+        let _ = all { run_crew(), questions_in_vain(over, true) }
+    }
+}
+
+test "why a question cannot be told arrives as it is, and those that never come take no more than four places" {
+    let over = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move over)
+    let apps: Vec<action.App> = [egg.Actions.ByName.app()]
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, OddDoors(over), Crew.Live(apps), Switches.Live(apps), Counting, Guard.Live, Guests.Live } {
+        let _ = all { run_crew(), questions_in_vain(over, false) }
+    }
+}
+
+/// The egg, whose `off` does not come back before `over`.
+priv layer StuckOff(over: std.tasks.CancelSource): Apps, MiniApps needs { egg.Actions, std.sys.Clock } {
+    fn check(name: str, input: str) fails { action.Error } { egg.Actions.ByName.check(name, input)? }
+    fn run(name: str, input: str, line: action.Line) -> str fails { action.Error } { egg.Actions.ByName.run(name, input, line)? }
+    fn subject(name: str, input: str) -> Option<str> fails { action.Error } { egg.Actions.ByName.subject(name, input)? }
+    fn work(name: str, stop: action.Stop) { egg.Actions.ByName.work(name, stop) }
+    fn off(app: str) -> str fails { action.Error } {
+        if app == "egg" { while !over.is_cancelled() { std.time.sleep(std.time.millis(20)) } }
+        "{}"
+    }
+    fn restore(_app: str, _left: str) fails { action.Error } {}
+}
+
+priv fn switch_stuck(done: std.sync.Atomic<bool>) needs { Crew, Switches } {
+    assert (try Switches.off("egg")) is .Err(e) && e.code == "app.no_answer" && e.reason is .Unknown
+    done.store(true, .SeqCst)
+    // The first try still runs, so a second one is refused, and the egg is on as before.
+    assert (try Switches.off("egg")) is .Err(e) && e.code == "app.busy"
+    assert answer_of("egg.now", "") is .Done { .. }
+    assert (try Switches.off("pan")) is .Ok(_)
+}
+
+priv fn list_meanwhile(done: std.sync.Atomic<bool>) needs { Switches, std.sys.Clock } {
+    pause(300)
+    let listed = Switches.list()
+    assert !done.load(.SeqCst) && listed.len() == 2 && listed[0].is_on
+}
+
+priv fn off_that_hangs(over: std.tasks.CancelSource) needs { Crew, Switches, std.sys.Clock, std.tasks.Tasks } {
+    let done = std.sync.Atomic.new<bool>(false)
+    defer Crew.close()
+    let _ = all { switch_stuck(done), list_meanwhile(done) }
+    over.cancel()
+}
+
+test "a mini app that does not end holds up neither the list nor the others" {
+    let over = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move over)
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, StuckOff(over), Crew.Live(egg_and_pan()), Switches.Live(egg_and_pan()) } {
+        let _ = all { run_crew(), off_that_hangs(over) }
+    }
+}
+
+priv fn note_eggs(source: std.tasks.CancelSource, heard: std.sync.Mutex<Vec<bool>>) needs { action.Host, std.tasks.Tasks } {
+    egg.CHANGES.each(action.Stop.of(source)) { e => heard.with { mut h => h.push(e.ready is .Some(_)) } }
+}
+
+priv fn cook_and_switch_off(source: std.tasks.CancelSource) needs { Crew, Switches, std.sys.Clock } {
+    pause(200)
+    let _ = answer_of("egg.boil", "{}")
+    assert (try Switches.off("egg")) is .Ok(_)
+    pause(200)
+    source.cancel()
+    Crew.close()
+}
+
+test "whoever listens hears that nothing cooks any more when the egg timer is switched off" {
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    let heard = std.sync.Mutex.new<Vec<bool>>([])
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, EggAndPan, Crew.Live(egg_and_pan()), Switches.Live(egg_and_pan()) } {
+        let _ = all { run_crew(), note_eggs(source, heard), cook_and_switch_off(source) }
+    }
+    std.test.assert_eq("heard", std.sync.Mutex.into_inner(move heard), [true, false])
+}
+
+/// Next to the egg the program itself, whose answers the connection carries out.
+priv fn share_by_phone() needs { Crew, Apps, Guard, Guests } {
+    defer Crew.close()
+    let share = std.json.encode(call(1, "egg.give_away", r#"{"door":2}"#))
+    assert answer_one(PHONE, share) is .Failed { error, .. } && error.code == "app.asked"
+    let yes = std.json.encode(call(2, "app.answer", "{\"ask\":${Guard.asks()[0].ask},\"verdict\":\"once\"}"))
+    assert answer_one(PHONE, yes) is .Failed { error, .. } && error.code == "app.at_computer"
+    for client in [agent(), Client { kind: .CommandLine }] { assert answer_one(client, yes) is .Failed { error, .. } && error.code == "app.refused" }
+    assert answer_one(PHONE, share) is .Failed { error, .. } && error.code == "app.asked"
+    assert answer_one(window(), yes) is .Done { output: "{}", .. }
+    assert answer_one(window(), yes) is .Failed { error, .. } && error.code == "app.no_question"
+    assert answer_one(PHONE, share) is .Done { .. }
+}
+
+/// Only the egg runs: an answer that came this far would be one that nobody vouched for.
+priv layer EggAndProgram: Apps, MiniApps needs { egg.Actions } {
+    fn check(name: str, input: str) fails { action.Error } { if action.app_of(name) == "app" { app.Actions.ByName.check(name, input)? } else { egg.Actions.ByName.check(name, input)? } }
+    fn run(name: str, input: str, line: action.Line) -> str fails { action.Error } { egg.Actions.ByName.run(name, input, line)? }
+    fn subject(name: str, input: str) -> Option<str> fails { action.Error } { egg.Actions.ByName.subject(name, input)? }
+    fn work(name: str, stop: action.Stop) { if action.app_of(name) == "egg" { egg.Actions.ByName.work(name, stop) } }
+    fn off(_app: str) -> str fails { action.Error } { egg.Actions.ByName.off()? }
+    fn restore(_app: str, left: str) fails { action.Error } { egg.Actions.ByName.restore(left)? }
+}
+
+test "a phone asks for what the person at the computer allows, and cannot allow it" {
+    let apps: Vec<action.App> = [app.Actions.ByName.app(), egg.Actions.ByName.app()]
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, EggAndProgram, Crew.Live(apps), Switches.Live(apps), Counting, Guard.Live, Guests.Live } {
+        let _ = all { run_crew(), share_by_phone() }
+    }
+}
+
+test "a copy of a damaged list without the list itself switches nothing on" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live } {
+        assert store.Store.save("app.off.damaged", r#"{"names":7}"#, 0)?
+        provide { EggAndPan, Crew.Live(egg_and_pan()), Switches.Live(egg_and_pan()) } {
+            let _ = all { run_crew(), start_with(r#"{"names":7}"#) }
+        }
     }
 }

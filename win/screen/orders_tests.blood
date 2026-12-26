@@ -1,0 +1,123 @@
+/// Every order of everything that can go wrong. Whatever happens in between, once all is well again the screen
+/// ends as it began.
+namespace win.screen
+
+/// What the first monitor or the graphics card does wrong at the moment.
+@derive(Copy)
+priv enum Trouble {
+    Nothing,
+    /// The monitor sleeps.
+    Silent,
+    IgnoresWrites,
+    /// It takes what is written, and does not answer when it is asked.
+    TakesUnseen,
+    RefusesRamps,
+    /// It is not in the list of Windows any more. When it comes back it has another handle.
+    Gone,
+}
+
+priv const TROUBLES: [Trouble; 6] = [.Nothing, .Silent, .IgnoresWrites, .TakesUnseen, .RefusesRamps, .Gone]
+
+@derive(Copy, Eq, Show)
+priv struct World { first: u32, second: u32, last_entry: u16, open: i64 }
+
+/// The second monitor has the handle 2, and the first one an odd one.
+priv struct Broken { trouble: Trouble, monitors: u64 = 1, handle: u64 = 1, first: u32 = 80, second: u32 = 90, ramp: Vec<u16>, open: i64 = 0 }
+
+priv shareable service BrokenControl {
+    fn plug(monitors: u64);
+    fn happen(trouble: Trouble);
+    fn world() -> World;
+}
+
+priv layer BrokenScreen: Display, BrokenControl {
+    let state: std.sync.Mutex<Broken> = std.sync.Mutex.new(Broken { trouble: .Nothing, ramp: straight_ramp() })
+
+    fn ramp() -> Option<Vec<u16>> { state.with { mut s => .Some(s.ramp.clone()) } }
+    fn set_ramp(ramp: [u16]) -> bool {
+        state.with { mut s =>
+            if s.trouble is .RefusesRamps { return false }
+            s.ramp = ramp.to_vec()
+            true
+        }
+    }
+    fn monitors() -> Vec<PhysicalMonitor> {
+        state.with { mut s =>
+            let all: Vec<PhysicalMonitor> = []
+            if !(s.trouble is .Gone) { all.push(PhysicalMonitor { handle: s.handle, path: "one model, connection 1" }) }
+            if s.monitors == 2 { all.push(PhysicalMonitor { handle: 2, path: "one model, connection 2" }) }
+            s.open += all.len().to_i64()
+            all
+        }
+    }
+    fn release(_handle: u64) { state.with { mut s => s.open -= 1 } }
+    fn backlight(handle: u64) -> Option<Backlight> {
+        state.with { mut s =>
+            if handle == 2 { return .Some(Backlight { min: 0, current: s.second, max: 100 }) }
+            if handle != s.handle || s.trouble is .Silent || s.trouble is .TakesUnseen || s.trouble is .Gone { return .None }
+            .Some(Backlight { min: 0, current: s.first, max: 100 })
+        }
+    }
+    fn set_backlight(handle: u64, value: u32) {
+        state.with { mut s =>
+            if handle == 2 { s.second = value } else if handle == s.handle && !(s.trouble is .Silent || s.trouble is .IgnoresWrites || s.trouble is .Gone) { s.first = value }
+        }
+    }
+    fn plug(monitors: u64) { state.with { mut s => s.monitors = monitors } }
+    fn happen(trouble: Trouble) {
+        state.with { mut s =>
+            if s.trouble is .Gone && !(trouble is .Gone) { s.handle += 2 }
+            s.trouble = trouble
+        }
+    }
+    fn world() -> World { state.with { mut s => World { first: s.first, second: s.second, last_entry: s.ramp[767], open: s.open } } }
+}
+
+/// As if the program had died: the handles are gone, and nothing is given back.
+priv fn die(move dimmer: Dimmer) needs { Display } {
+    let Dimmer { original: _, owed: _, panel, failures: _ } = move dimmer
+    if panel is .Some(p) { Display.release(p.handle) }
+}
+
+/// Four troubles, numbered 0 to 1295, one before each `set`. After `dies_after` of them the program dies and
+/// starts again with what it kept.
+priv fn lost(monitors: u64, order: u32, dies_after: u32) -> Option<World> {
+    provide { BrokenScreen, std.sys.Clock.Test, std.Log.Null } {
+        BrokenControl.plug(monitors)
+        let before = BrokenControl.world()
+        let dimmer = Dimmer.open([])
+        let rest = order
+        for i in 0u32..4 {
+            BrokenControl.happen(TROUBLES[(rest % 6).to_u64()])
+            rest = rest / 6
+            let level = if i % 2 == 0 { 60u32 } else { 75u32 }
+            let kept = dimmer.originals()
+            let is_taken = dimmer.set(level)
+            if !is_taken && dimmer.originals() != kept {
+                kept = dimmer.originals()
+                is_taken = dimmer.set(level)
+            }
+            if is_taken && order % 2 == 0 {
+                dimmer.settle(level)
+                kept = dimmer.originals()
+            }
+            if i == dies_after {
+                die(move dimmer)
+                dimmer = Dimmer.open(kept)
+            }
+        }
+        let left = dimmer.close()
+        BrokenControl.happen(.Nothing)
+        let still = give_back(left)
+        let after = BrokenControl.world()
+        if after == before && still.is_empty() { .None } else { .Some(after) }
+    }
+}
+
+@timeout(ms: 60000) test "in every order of troubles the screen ends as it began, also after a crash" {
+    for monitors in 1u64..3 {
+        for order in 0u32..1296 {
+            for dies_after in 0u32..5 { std.test.assert_eq("$monitors monitors, order $order, died after $dies_after", lost(monitors, order, dies_after), .None) }
+        }
+    }
+}
