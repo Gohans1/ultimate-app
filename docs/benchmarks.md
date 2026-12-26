@@ -54,9 +54,9 @@ Most of that memory is there with an empty note too (97 MB): Direct3D, the drive
 
 ## Notes on disk, beside the old app
 
-The old app is a Node.js server by the same owner. Same requests, same notes, same PC; median / 99 %. Taken before the review; the list with state has been rewritten since and is not measured again yet.
+The old app is a server in TypeScript by the same owner that runs on Bun. Same requests, same notes, same PC; median / 99 %. Taken before the review; the list with state has been rewritten since and is not measured again yet.
 
-| What | Node.js | Blood |
+| What | Old app (Bun) | Blood |
 |---|---|---|
 | First answer after the start | 615 ms | 56 ms |
 | Working set | 53 MB | 9.6 MB |
