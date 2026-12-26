@@ -1,27 +1,27 @@
 /// The store on disk: one readable file for each name, `<folder>/<name>.json`.
 namespace store.disk
 
-/// Mini apps wait for each other's disk only when they share one of these.
-priv const SHARDS: u64 = 16
-
 /// Every write goes to a new file that then takes the old one's place, so a power cut leaves the old
 /// text or the new one. A file that holds no JSON, which only a hand or a broken disk can bring about, stays
 /// until something new is saved, and is then kept as `<name>.json.damaged`.
 ///
 /// One program at a time may write to a folder, since between two of them the look at the version and the write
 /// are not one step. `host.own_folder` sees to that.
-pub layer Live(move folder: str): store.Store needs { std.sys.Fs, std.Log } {
-    let shards: Vec<std.sync.Mutex<()>> = new_shards()
+///
+/// `apps` are the names of the mini apps. Each has a lock of its own, so that none waits for the files of another.
+pub layer Live(move folder: str, move apps: Vec<str>): store.Store needs { std.sys.Fs, std.Log } {
+    /// The last one is for names of no mini app. Each holds the names of the damaged files that the log has a line about.
+    let shards: Vec<std.sync.Mutex<Vec<str>>> = new_shards(apps)
     defer close_shards(move shards)
 
     fn load(name: str) -> Option<store.Entry> fails { action.Error } {
         store.check_name(name)?
-        shards[shard_of(name)].with { _ => load_file(folder, name)? }
+        shards[shard_of(apps, name)].with { mut told => load_file(folder, name) catch { e => { tell_damage(mut told, name, e); fail e } } }
     }
     fn save_then(name: str, text: str, seen: u64, then: || -> ()) -> bool fails { action.Error } {
         store.check_name(name)?
         store.check_text(name, text)?
-        shards[shard_of(name)].with { _ =>
+        shards[shard_of(apps, name)].with { _ =>
             let is_damaged = false
             let found = load_file(folder, name) catch { e => {
                 if e.code != store.DAMAGED { fail e }
@@ -38,7 +38,7 @@ pub layer Live(move folder: str): store.Store needs { std.sys.Fs, std.Log } {
     }
     fn remove(name: str) fails { action.Error } {
         store.check_name(name)?
-        shards[shard_of(name)].with { _ =>
+        shards[shard_of(apps, name)].with { _ =>
             try { std.sys.Fs.remove(path_of(folder, name))? } catch {
                 std.sys.IoError { kind, .. } => if !(kind is .NotFound) { fail failed("remove", name, kind) }
             }
@@ -60,18 +60,23 @@ pub layer Live(move folder: str): store.Store needs { std.sys.Fs, std.Log } {
     }
 }
 
-priv fn new_shards() -> Vec<std.sync.Mutex<()>> { [std.sync.Mutex.new<()>(()) for _ in 0..SHARDS] }
+priv fn new_shards(apps: Vec<str>) -> Vec<std.sync.Mutex<Vec<str>>> { [std.sync.Mutex.new<Vec<str>>([]) for _ in 0..apps.len() + 1] }
 
-priv fn close_shards(move shards: Vec<std.sync.Mutex<()>>) {
-    std.Vec.drain_with(move shards) { move m => std.sync.Mutex.into_inner(move m) }
+priv fn close_shards(move shards: Vec<std.sync.Mutex<Vec<str>>>) {
+    std.Vec.drain_with(move shards) { move m => { let _ = std.sync.Mutex.into_inner(move m) } }
 }
 
-/// By mini app, so that one never waits for another that shares no shard.
-priv fn shard_of(name: str) -> u64 {
-    let sum: u64 = 0
+priv fn shard_of(apps: Vec<str>, name: str) -> u64 {
     let app = action.app_of(name)
-    for i in 0..app.len() { sum = (sum * 31 + app.byte(i).to_u64()) % 65521 }
-    sum % SHARDS
+    for i in 0..apps.len() { if apps[i] == app { break i } } else { apps.len() }
+}
+
+/// Once for each file: it is read again and again, and stays damaged until something new is saved.
+priv fn tell_damage(mut told: Vec<str>, name: str, error: action.Error) needs { std.Log } {
+    if error.code != store.DAMAGED { return }
+    for t in told { if t == name { return } }
+    told.push(name.clone())
+    std.Log.log(.Error, "store", "a file is damaged", [.Str("name", name)])
 }
 
 priv fn path_of(folder: str, name: str) -> str { std.path.join(folder, "$name.json") }
@@ -93,7 +98,7 @@ priv fn load_file(folder: str, name: str) -> Option<store.Entry> needs { std.sys
 }
 
 priv fn damaged(name: str) -> action.Error {
-    action.Error { reason: .Broken, message: "`$name` is damaged and could not be read", next: "change or confirm it once in the settings of `${action.app_of(name)}`: then it begins anew, and the damaged file is kept beside it", code: store.DAMAGED }
+    action.Error { reason: .Broken, message: "`$name` is damaged and could not be read", next: "once something new is saved there it begins anew, and the damaged file is kept beside it", code: store.DAMAGED }
 }
 
 /// Copies the damaged file, never over an earlier copy. The file itself stays until the new one takes its place:
