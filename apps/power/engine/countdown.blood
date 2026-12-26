@@ -2,6 +2,8 @@ namespace power.engine
 
 /// Between two looks at the clocks: somebody may set one, and the computer may have slept.
 priv const LOOK_MS: i64 = 30_000
+/// In the last minute it looks more often, to notice when it could not.
+priv const ALARM_LOOK_MS: i64 = 10_000
 /// Later than this, something kept the program from running, and nobody expects the plan any more.
 priv const LATE_MS: i64 = 10_000
 /// So long Windows may take to do what it was told.
@@ -42,7 +44,11 @@ priv fn step(desk: std.sync.Mutex<Desk>) -> Option<std.time.Duration> needs { Ar
             .Run(going) => carry_out(desk, going) catch {
                 e => std.Log.log(.Warn, "power", "the plan was not carried out", [.Str("error", e.message)])
             },
-            .Wait(ms) => return .Some(std.time.millis(ms)),
+            .Wait(ms) => {
+                let now = std.sys.Clock.now()
+                desk.with { mut d => d.look_by = .Some(now + (ms * 1_000_000).to_u64()) }
+                return .Some(std.time.millis(ms))
+            },
             .Nothing => {},
         }
     }
@@ -67,9 +73,11 @@ priv fn decide(mut d: Desk, here: Here) -> Next needs { action.Host, win.power.P
         end_plan(mut d, .Passed, here)
         return .Nothing
     }
+    // The program stood still, so nobody could cancel through it.
+    if d.look_by is .Some(by) && ms_between(by, here.steady) > LATE_MS { stop_alarm(mut d) }
     if left > power.ALARM_MS {
         if d.alarm_from is .Some(_) {
-            d.alarm_from = .None
+            stop_alarm(mut d)
             tell(d, here)
         }
         return .Wait(std.num.min(LOOK_MS, left - power.ALARM_MS))
@@ -83,15 +91,14 @@ priv fn decide(mut d: Desk, here: Here) -> Next needs { action.Host, win.power.P
         plan.at = here.now + missing
         set_plan(mut d, plan, here)
         mark_changed(mut d, here)
-        return .Wait(std.num.min(LOOK_MS, missing))
+        return .Wait(std.num.min(ALARM_LOOK_MS, missing))
     }
     if left <= 0 {
         d.plan = .None
-        d.alarm_from = .None
         return .Run(give_order(mut d, plan, true, here))
     }
     if is_new { tell(d, here) }
-    .Wait(std.num.min(LOOK_MS, left))
+    .Wait(std.num.min(ALARM_LOOK_MS, left))
 }
 
 /// The program is about to tell Windows. Written down first, so that a new start of the program knows of it.
@@ -99,6 +106,7 @@ priv fn give_order(mut d: Desk, plan: power.Plan, is_planned: bool, here: Here) 
     let given = Given { plan: plan, at: here.now, up_ms: win.power.Power.up_ms(), slept_ms: here.slept_ms }
     let going = Going { given, since: here.steady, is_planned }
     d.going = .Some(going)
+    stop_alarm(mut d)
     mark_changed(mut d, here)
     going
 }
@@ -109,7 +117,9 @@ priv fn ms_between(from: u64, to: u64) -> i64 { (to.saturating_sub(from) / 1_000
 priv fn carry_out(desk: std.sync.Mutex<Desk>, going: Going) needs { Around } fails { action.Error } {
     let what = going.given.plan.what
     let zone = desk.with({ mut d => d.zone })
-    // Writing it down takes a moment, or many on a slow disk, and the computer may have slept in it.
+    // Without the setting nobody's unsaved work is closed.
+    let closes_unsaved = try { SETTINGS.get()?.closes_unsaved } catch { action.Error { .. } => false }
+    // The disk takes a moment, or many, and the computer may have slept in it. So nothing after this waits for it.
     let here = clocks(zone)
     if here.slept_ms - going.given.slept_ms > SLEPT_MS {
         finish(desk, going, zone, .Asleep)
@@ -121,8 +131,6 @@ priv fn carry_out(desk: std.sync.Mutex<Desk>, going: Going) needs { Around } fai
     }
     if going.is_planned { action.NOTICES.publish(action.Notice { app: "power", text: going.given.plan.going_words(zone), reaches: true }) }
     let order: win.power.Step = match what { .ShutDown => .ShutDown, .Restart => .Restart, .Sleep => .Sleep }
-    // Without the setting nobody's unsaved work is closed.
-    let closes_unsaved = try { SETTINGS.get()?.closes_unsaved } catch { action.Error { .. } => false }
     try { win.power.Power.run(order, closes_unsaved)? } catch {
         e => {
             finish(desk, going, zone, .Refused)
