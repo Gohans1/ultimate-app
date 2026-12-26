@@ -1,0 +1,379 @@
+/// Files as `node:fs` and `Bun.file` reach them on Windows.
+namespace notes.files
+
+/// What went wrong on the disk, as far as an answer depends on it.
+@derive(Copy, std.Eq, std.Show)
+priv enum DiskError {
+    /// ENOENT
+    Missing
+    /// EISDIR
+    IsFolder
+    /// ENAMETOOLONG
+    NameTooLong
+    /// EEXIST
+    Exists
+    /// ENOTEMPTY
+    NotEmpty
+    /// EBUSY, EPERM and EACCES: often another program that has the file open for a moment.
+    Busy { code: u32 }
+    /// Longer than whoever reads it can take.
+    TooBig { limit: u64 }
+    Other { code: u32 }
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv struct FileStat {
+    pub is_file: bool
+    pub is_folder: bool
+    pub is_read_only: bool
+    pub stamp: Stamp
+    /// Which file on which disk, the same for every name it has.
+    pub file_id: u64
+    pub volume: u32
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum EntryKind { File, Folder, Link }
+
+/// `stamp` is that of a link itself, not of what it leads to.
+priv struct Entry {
+    pub name: Vec<u16>
+    priv kind: EntryKind
+    priv stamp: Stamp
+}
+
+/// What changes whenever a file is written.
+@derive(Copy, std.Eq, std.Show)
+priv struct Stamp { size: u64, written: u64 }
+
+@derive(Copy)
+priv enum Access {
+    Look
+    Read
+    /// Nobody else can write, delete or rename the file meanwhile, and who already has it open for writing is waited for.
+    ReadAlone
+    /// Nobody else can write into the file meanwhile, but it can be replaced.
+    KeepStill
+    List
+    CreateNew
+    Delete
+}
+
+priv const NO_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+priv const SHARE_READING: u32 = 1
+priv const SHARE_READING_AND_DELETING: u32 = 5
+priv const SHARE_ALL: u32 = 7
+priv const OPEN_FOLDERS_TOO: u32 = 0x0200_0000
+priv const OPEN_LINK_ITSELF: u32 = 0x0020_0000
+priv const ATTRIBUTE_FOLDER: u32 = 0x10
+priv const ATTRIBUTE_LINK: u32 = 0x400
+priv const NO_MORE_FILES: u32 = 18
+priv const READ_STEP: u64 = 1 << 26
+
+/// The error libuv names for a Windows error code.
+priv fn DiskError.of(code: u32) -> DiskError {
+    match code {
+        // FILE_NOT_FOUND, PATH_NOT_FOUND, INVALID_DRIVE, INVALID_NAME, MOD_NOT_FOUND, BAD_PATHNAME, ENVVAR_NOT_FOUND,
+        // DIRECTORY, INVALID_REPARSE_DATA
+        2 | 3 | 15 | 123 | 126 | 161 | 203 | 267 | 4392 => .Missing
+        // INVALID_FUNCTION
+        1 => .IsFolder
+        // BUFFER_OVERFLOW, FILENAME_EXCED_RANGE
+        111 | 206 => .NameTooLong
+        // FILE_EXISTS, ALREADY_EXISTS
+        80 | 183 => .Exists
+        145 => .NotEmpty
+        // ACCESS_DENIED, SHARING_VIOLATION, LOCK_VIOLATION, PIPE_BUSY, ELEVATION_REQUIRED, PRIVILEGE_NOT_HELD, CANT_ACCESS_FILE
+        5 | 32 | 33 | 231 | 740 | 1314 | 1920 => .Busy { code }
+        _ => .Other { code }
+    }
+}
+
+/// `path` for a Windows call: with its final zero, and in the `\\?\` form that takes any length and treats device names
+/// and trailing dots as plain names, the way Bun passes paths on a drive. A zero inside would cut the path short for
+/// Windows, so such a path is refused.
+priv fn wide(path: [u16]) -> Vec<u16> fails { DiskError } {
+    if js.index_of_unit(path, 0).is_some() { fail .Other { code: 87 } }
+    let out: Vec<u16> = Vec.with_capacity<u16>(path.len() + 5)
+    if is_on_drive(path) { js.push_str(mut out, r"\\?\") }
+    js.push(mut out, path)
+    out.push(0)
+    out
+}
+
+priv fn open(path: [u16], access: Access, link_itself: bool = false) -> u64 needs { Windows } fails { DiskError } {
+    let rights: u32 = match access {
+        .Look => 0x80
+        .Read | .ReadAlone | .KeepStill => 0x8000_0000
+        .List => 0x0010_0001
+        .CreateNew => 0x4000_0000
+        .Delete => 0x0001_0080
+    }
+    // CREATE_NEW or OPEN_EXISTING
+    let disposition: u32 = if access is .CreateNew { 1 } else { 3 }
+    let share = match access { .ReadAlone => SHARE_READING, .KeepStill => SHARE_READING_AND_DELETING, _ => SHARE_ALL }
+    let flags = OPEN_FOLDERS_TOO | (if link_itself { OPEN_LINK_ITSELF } else { 0 })
+    let name = wide(path)?
+    let handle = Windows.create_file(name, rights, share, 0, disposition, flags, 0)
+    if handle == NO_HANDLE { fail DiskError.of(Windows.last_error()) }
+    handle
+}
+
+priv fn close(handle: u64) needs { Windows } { let _ = Windows.close_handle(handle) }
+
+priv fn stat_of(handle: u64) -> FileStat needs { Windows } fails { DiskError } {
+    let info = HandleInfo {}
+    if Windows.handle_info(handle, mut info) == 0 { fail DiskError.of(Windows.last_error()) }
+    let folder = info.attributes & ATTRIBUTE_FOLDER != 0
+    FileStat {
+        is_file: !folder
+        is_folder: folder
+        is_read_only: info.attributes & 1 != 0
+        stamp: Stamp { size: joined(info.size_high, info.size_low), written: joined(info.written[1], info.written[0]) }
+        file_id: joined(info.index_high, info.index_low)
+        volume: info.volume
+    }
+}
+
+priv fn joined(high: u32, low: u32) -> u64 { (high.to_u64() << 32) | low.to_u64() }
+
+/// `stat(path)`, which follows links.
+priv fn stat(path: [u16]) -> FileStat needs { Windows } fails { DiskError } {
+    let handle = open(path, .Look)?
+    defer close(handle)
+    stat_of(handle)?
+}
+
+/// `lstat(path)`: a symbolic link or junction is neither a file nor a folder.
+priv fn link_stat(path: [u16]) -> FileStat needs { Windows } fails { DiskError } {
+    let handle = open(path, .Look, true)?
+    defer close(handle)
+    let found = stat_of(handle)?
+    if is_link(handle) { FileStat { is_file: false, is_folder: false, ..found } } else { found }
+}
+
+priv fn is_link(handle: u64) -> bool needs { Windows } {
+    // FILE_ATTRIBUTE_TAG_INFO: the attributes, then the tag that says what kind of reparse point this is.
+    let info: [u8; 8] = [0; 8]
+    if Windows.handle_info_ex(handle, 9, mut info, 8) == 0 { return false }
+    let bytes: [u8] = info
+    let tag = std.bytes.load_u32_le(bytes, 4)
+    std.bytes.load_u32_le(bytes, 0) & ATTRIBUTE_LINK != 0 && (tag == 0xA000_000C || tag == 0xA000_0003)
+}
+
+/// `realpath(path)`: every link followed, in the letter case the disk has.
+priv fn real_path(path: [u16]) -> Vec<u16> needs { Windows } fails { DiskError } {
+    let handle = open(path, .Look)?
+    defer close(handle)
+    let found = loop (room: u32 = 600) {
+        let buffer: Vec<u16> = Vec.filled(room.to_u64(), 0)
+        let len = Windows.final_path(handle, mut buffer.view_of_mut(), room, 0)
+        if len == 0 { fail DiskError.of(Windows.last_error()) }
+        if len < room {
+            buffer.truncate(len.to_u64())
+            break buffer
+        }
+        continue(len + 1)
+    }
+    if js.starts_with(found, js.units(r"\\?\UNC\")) {
+        let out = js.units(r"\\")
+        js.push(mut out, found[8..])
+        return out
+    }
+    js.slice(found, 4).to_vec()
+}
+
+/// The whole file, if it has at most `limit` bytes. That is asked before any memory is.
+priv fn read_file(path: [u16], limit: u64) -> Vec<u8> needs { Windows } fails { DiskError } {
+    let handle = open(path, .Read)?
+    defer close(handle)
+    read_open(handle, limit)?
+}
+
+/// The same for a file that is open already.
+priv fn read_open(handle: u64, limit: u64) -> Vec<u8> needs { Windows } fails { DiskError } {
+    let found = stat_of(handle)?
+    if found.is_folder { fail .IsFolder }
+    if found.stamp.size > limit { fail .TooBig { limit } }
+    // One byte more than expected shows whether the file grew meanwhile.
+    let bytes = std.bytes.Bytes.zeroed(found.stamp.size + 1)
+    let filled = loop (at: u64 = 0) {
+        if at > limit { fail .TooBig { limit } }
+        if at == bytes.len() { bytes.resize(at + 65536, 0) }
+        let want = std.num.min(bytes.len() - at, READ_STEP)
+        let done: u32 = 0
+        if Windows.read_file(handle, mut bytes.slice_mut(at, at + want), want.to_u32(), mut done, 0) == 0 {
+            fail DiskError.of(Windows.last_error())
+        }
+        if done == 0 { break at }
+        continue(at + done.to_u64())
+    }
+    bytes.truncate(filled)
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+/// Writes a file that must not be there yet, and waits until the disk itself has it.
+priv fn write_new(path: [u16], bytes: [u8]) needs { Windows } fails { DiskError } {
+    let handle = open(path, .CreateNew)?
+    let written = try { write_all(handle, bytes)? }
+    close(handle)
+    if written is .Err(error) { remove_file(path) ?? (); fail error }
+}
+
+priv fn create_file(path: [u16]) needs { Windows } fails { DiskError } { close(open(path, .CreateNew)?) }
+
+priv fn write_all(handle: u64, bytes: [u8]) needs { Windows } fails { DiskError } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let want = std.num.min(bytes.len() - at, READ_STEP)
+        let done: u32 = 0
+        if Windows.write_file(handle, bytes[at..at + want], want.to_u32(), mut done, 0) == 0 {
+            fail DiskError.of(Windows.last_error())
+        }
+        at += done.to_u64()
+    }
+    if Windows.flush(handle) == 0 { fail DiskError.of(Windows.last_error()) }
+}
+
+/// Gives a file, or a link itself, the name `to`. Another file there is replaced only with `replaces`, and otherwise makes
+/// it fail with `.Exists`: Windows decides that in the same step, so nobody can come in between.
+///
+/// Who reads the replaced file goes on reading the old text, if it was opened with FILE_SHARE_DELETE.
+priv fn rename(from: [u16], to: [u16], replaces: bool = false) needs { Windows } fails { DiskError } {
+    let handle = open(from, .Delete, true)?
+    defer close(handle)
+    if !rename_open(handle, to, replaces)? { rename_by_name(from, to, replaces)? }
+}
+
+/// The same for a file that is open already. Answers `false`, with nothing done, on a disk that does not know this way: a
+/// network share or a stick. [[rename_by_name]] is left then.
+priv fn rename_open(handle: u64, to: [u16], replaces: bool) -> bool needs { Windows } fails { DiskError } {
+    let name = wide(to)?
+    let len = (name.len() - 1) * 2
+    // FILE_RENAME_INFO: the flags, a folder that is not used, the length of the name in bytes, the name.
+    let info: Vec<u8> = Vec.filled(20 + len + 2, 0)
+    // FILE_RENAME_FLAG_REPLACE_IF_EXISTS and FILE_RENAME_FLAG_POSIX_SEMANTICS
+    info[0] = if replaces { 3 } else { 2 }
+    for i in 0..4 { info[16 + i] = (len >> (8 * i) & 255).to_u8() }
+    for i in 0..name.len() - 1 {
+        info[20 + 2 * i] = (name[i] & 255).to_u8()
+        info[21 + 2 * i] = (name[i] >> 8).to_u8()
+    }
+    // FileRenameInfoEx
+    if Windows.set_handle_info(handle, 22, info, info.len().to_u32()) != 0 { return true }
+    let code = Windows.last_error()
+    // INVALID_FUNCTION, NOT_SUPPORTED, INVALID_PARAMETER
+    if code == 1 || code == 50 || code == 87 { false } else { fail DiskError.of(code) }
+}
+
+/// The older way of [[rename]], for every disk. It replaces no file that anybody has open, this program included.
+priv fn rename_by_name(from: [u16], to: [u16], replaces: bool) needs { Windows } fails { DiskError } {
+    if Windows.move_file(wide(from)?, wide(to)?, if replaces { 1 } else { 0 }) != 0 { return }
+    let error = DiskError.of(Windows.last_error())
+    fail match error { .Busy { code: 5 } if replaces => why_not_replaced(to), _ => error }
+}
+
+/// The older way says ACCESS_DENIED for a file that somebody has open as well as for one that may not be touched.
+priv fn why_not_replaced(path: [u16]) -> DiskError needs { Windows } {
+    let handle = open(path, .Delete) catch { DiskError.Missing => return .Busy { code: 5 }, error => return error }
+    defer close(handle)
+    let is_protected = match try stat_of(handle) { .Ok(found) => found.is_read_only || found.is_folder, .Err(_) => true }
+    // SHARING_VIOLATION
+    .Busy { code: if is_protected { 5 } else { 32 } }
+}
+
+/// `unlink(path)`: the name is gone at once, even while another program still reads the file.
+priv fn remove_file(path: [u16]) needs { Windows } fails { DiskError } {
+    let handle = open(path, .Delete, true)?
+    defer close(handle)
+    if stat_of(handle)?.is_folder && !is_link(handle) { fail .Busy { code: 5 } }
+    // FileDispositionInfoEx: DELETE, POSIX_SEMANTICS and IGNORE_READONLY_ATTRIBUTE.
+    let posix: [u8; 4] = [0x13, 0, 0, 0]
+    if Windows.set_handle_info(handle, 21, posix, 4) != 0 { return }
+    // A disk without those, such as a network share, knows the older form.
+    let plain: [u8; 1] = [1]
+    if Windows.set_handle_info(handle, 4, plain, 1) == 0 { fail DiskError.of(Windows.last_error()) }
+}
+
+priv fn remove_if_there(path: [u16]) needs { Windows } fails { DiskError } {
+    match try remove_file(path) { .Err(.Missing) => {}, removed => removed? }
+}
+
+/// `mkdir(path, { recursive: true })`
+priv fn make_folders(path: [u16]) needs { Windows } fails { DiskError } {
+    let missing: Vec<u64> = []
+    let end = path.len()
+    loop (at: u64 = end) {
+        match make_folder(path[..at]) {
+            .Ok(()) => break
+            .Err(.Missing) => {
+                let .Some(cut) = js.last_index_of(path[..at], js.units(r"\")) else { fail .Missing }
+                if cut == 0 { fail .Missing }
+                missing.push(at)
+                continue(cut)
+            }
+            .Err(error) => fail error
+        }
+    }
+    missing.reverse()
+    for at in missing { match make_folder(path[..at]) { .Ok(()) => {}, .Err(error) => fail error } }
+}
+
+priv fn make_folder(path: [u16]) -> Result<(), DiskError> needs { Windows } {
+    let name = wide(path) catch { error => return .Err(error) }
+    if Windows.create_directory(name, 0) != 0 { return .Ok(()) }
+    let error = DiskError.of(Windows.last_error())
+    if error != .Exists { return .Err(error) }
+    let found = stat(path) catch { _ => return .Err(error) }
+    if found.is_folder { .Ok(()) } else { .Err(error) }
+}
+
+/// `readdir(path, { withFileTypes: true })`, in the order the disk keeps.
+priv fn read_folder(path: [u16]) -> Vec<Entry> needs { Windows } fails { DiskError } {
+    let handle = open(path, .List)?
+    defer close(handle)
+    // ENOTDIR
+    if !stat_of(handle)?.is_folder { fail .Other { code: 267 } }
+    let entries: Vec<Entry> = []
+    let page: Vec<u8> = Vec.filled(65536, 0)
+    loop {
+        // FileFullDirectoryInfo
+        if Windows.handle_info_ex(handle, 14, mut page.view_of_mut(), 65536) == 0 {
+            let code = Windows.last_error()
+            if code == NO_MORE_FILES { return entries }
+            fail DiskError.of(code)
+        }
+        let bytes: [u8] = page
+        let at: u64 = 0
+        while true {
+            let row = bytes[at..]
+            let name_len = std.bytes.load_u32_le(row, 60).to_u64() / 2
+            let name = [std.bytes.load_u16_le(row, 68 + 2 * i) for i in 0..name_len]
+            if !js.is(name, ".") && !js.is(name, "..") {
+                let stamp = Stamp { size: std.bytes.load_u64_le(row, 40), written: std.bytes.load_u64_le(row, 24) }
+                entries.push(Entry { name, kind: kind_of(std.bytes.load_u32_le(row, 56)), stamp })
+            }
+            let next = std.bytes.load_u32_le(row, 0).to_u64()
+            if next == 0 { break }
+            at += next
+        }
+        continue
+    }
+}
+
+priv fn kind_of(attributes: u32) -> EntryKind {
+    if attributes & ATTRIBUTE_LINK != 0 { .Link } else { if attributes & ATTRIBUTE_FOLDER != 0 { .Folder } else { .File } }
+}
+
+/// The folder this program's own file is in.
+priv fn program_folder() -> Vec<u16> needs { Windows } {
+    let buffer: Vec<u16> = Vec.filled(32768, 0)
+    let len = Windows.module_file_name(0, mut buffer.view_of_mut(), 32768)
+    path_folder(buffer[..len.to_u64()]).to_vec()
+}
+
+priv fn current_folder() -> Vec<u16> needs { Windows } {
+    let buffer: Vec<u16> = Vec.filled(32768, 0)
+    let len = Windows.current_directory(32768, mut buffer.view_of_mut())
+    buffer[..std.num.min(len.to_u64(), 32767)].to_vec()
+}

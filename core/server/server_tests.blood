@@ -1,0 +1,307 @@
+namespace server
+
+/// A site of two areas. The first waits as long as [[Gate]] is shut.
+priv layer Demo(folder: str): Site needs { Gate, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn routes(mut b: Routes) {
+        add_route(mut b, Route { area: 77, number: 1 }, .Get, "/stuck")
+        add_route(mut b, Route { area: 1, number: 1 }, .Get, "/quick")
+        add_route(mut b, Route { area: 1, number: 2 }, .Put, "/echo", 1000)
+        add_route(mut b, Route { area: 1, number: 3 }, .Get, "/long")
+        add_route(mut b, Route { area: 1, number: 4 }, .Get, "/files/*path")
+        add_route(mut b, Route { area: 1, number: 5 }, .Get, "/huge")
+        add_socket(mut b, "/socket")
+    }
+
+    fn public_names() -> Vec<str> { ["my-pc.example.ts.net:8450"] }
+
+    fn refuse(request: http.Request) -> Option<http.Response> {
+        if request.header("X-Stranger").is_some() { .Some(plain(401, "Who are you?")) } else { .None }
+    }
+
+    /// Says the caller's name first, then answers in upper case. `leave` ends it from this side, and `much` gets much.
+    fn talk(end: socket.Socket, request: http.Request) {
+        let _ = end.send(0, request.header("X-Name") ?? "nobody")
+        while end.receive() is .Some(text) {
+            if text == "leave" { return }
+            if text == "much" {
+                // Text that does not pack to nothing.
+                let random = std.rand.seeded(1)
+                let long = std.text.from_utf8_lossy([(random.below(90) + 33).to_u8() for _ in 0u64..1_000_000])
+                for _ in 0..20 { if !end.send(1, long) { return } }
+            }
+            let _ = end.send(1, text.upper())
+        }
+    }
+
+    fn answer(route: Route, request: http.Request, body: [u8]) -> http.Response {
+        match (route.area, route.number) {
+            (77, _) => { Gate.wait(); plain(200, "at last") }
+            (_, 1) => plain(200, "quick")
+            (_, 2) => plain(200, std.text.from_utf8_lossy(body))
+            (_, 5) => plain(200, std.text.repeat("x", MAX_BODY + 1))
+            (_, 4) => file(folder, request.param(0) ?? "", request)
+            _ => tagged(plain(200, std.text.repeat("long ", 1000)))
+        }
+    }
+}
+
+priv shareable service Gate {
+    fn wait()
+    fn open()
+}
+
+priv layer GateLive: Gate {
+    let is_open: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let opened: std.sync.WaitFlag = std.sync.WaitFlag.new()
+
+    fn wait() { while !is_open.load(.Acquire) { let _ = opened.wait_timeout(50_000_000) } }
+    fn open() { is_open.store(true, .Release); opened.notify_all() }
+}
+
+priv const JUNK: [str; 4] = [
+    "\0\x01\x02\r\n\r\n"
+    "GET\r\n\r\n"
+    "PUT /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: -1\r\n\r\n"
+    "PUT /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n"
+]
+
+test "answers, and refuses what no route takes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, GateLive, Demo("") } {
+        while_serving { port =>
+            let answer = ask(port, "GET /quick")
+            assert answer.starts_with("HTTP/1.1 200")
+            assert answer.ends_with("\r\n\r\nquick")
+            for header in ["Cache-Control: no-store", "X-Content-Type-Options: nosniff", "X-Frame-Options: DENY"] { assert answer.contains(header) }
+            assert code_of(ask(port, "GET /none")) == "404"
+            assert code_of(ask(port, "POST /quick")) == "405"
+        }?
+    }
+}
+
+priv fn code_from(port: u16, origin: str) -> str needs { std.sys.Net } {
+    code_of(ask(port, "PUT /echo", "Host: my-pc.example.ts.net:8450\r\nOrigin: $origin\r\n"))
+}
+
+priv fn send_packed(port: u16, body: [u8]) -> str needs { std.sys.Net } { ask_with(port, "PUT /echo", "Content-Encoding: gzip\r\n", body) }
+
+test "answers only for this machine's own names, and no page of another address" {
+    provide { std.sys.Host, std.tasks.PoolTasks, GateLive, Demo("") } {
+        while_serving { port =>
+            for host in ["localhost:$port", "127.0.0.1:$port", "[::1]:$port", "My-PC.example.ts.net:8450", "LocalHost"] {
+                assert code_of(ask(port, "GET /quick", "Host: $host\r\n")) == "200"
+            }
+            for host in ["evil.example", "localhost.evil.example", "my-pc.example.ts.net", "my-pc.example.ts.net:8451", "other.example.ts.net:8450", "127.0.0.1.evil.example:$port"] {
+                assert code_of(ask(port, "GET /quick", "Host: $host\r\n")) == "403"
+                assert code_of(ask(port, "GET /none", "Host: $host\r\n")) == "403"
+            }
+            assert code_from(port, "https://my-pc.example.ts.net:8450") == "200"
+            for origin in ["https://evil.example", "http://localhost:3000", "null", "https://my-pc.example.ts.net", "http://my-pc.example.ts.net:8450"] {
+                assert code_from(port, origin) == "403"
+            }
+        }?
+    }
+}
+
+test "packs long text for a client that takes gzip, and says 304 for what it has" {
+    provide { std.sys.Host, std.tasks.PoolTasks, GateLive, Demo("") } {
+        while_serving { port =>
+            let plain = ask(port, "GET /long")
+            assert plain.ends_with("long long ")
+            assert plain.contains("Vary: Accept-Encoding")
+            // Else a browser keeps nothing, and never asks with the tag.
+            assert plain.contains("Cache-Control: no-cache") && !plain.contains("no-store")
+            assert !plain.contains("Content-Encoding")
+            let packed = ask(port, "GET /long", "Accept-Encoding: br, gzip;q=0.5\r\n")
+            assert packed.contains("Content-Encoding: gzip")
+            assert packed.len() < 1000
+            assert !ask(port, "GET /long", "Accept-Encoding: gzip;q=0\r\n").contains("Content-Encoding")
+            assert ask(port, "GET /huge").contains("too long")
+            assert !(ask(port, "GET /quick", "Accept-Encoding: gzip\r\n")).contains("Content-Encoding")
+            let tag = std.text.split(std.text.split(plain, "ETag: ")[1], "\r\n")[0]
+            assert packed.contains("ETag: $tag\r\n")
+            let known = ask(port, "GET /long", "If-None-Match: $tag\r\n")
+            assert code_of(known) == "304" && known.contains("ETag: $tag") && known.ends_with("\r\n\r\n")
+            assert code_of(ask(port, "GET /long", "If-None-Match: \"other\"\r\n")) == "200"
+        }?
+    }
+}
+
+test "unpacks a packed upload, and refuses a broken or too big one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, GateLive, Demo("") } {
+        while_serving { port =>
+            assert send_packed(port, std.compress.gzip.compress(b"from the phone")).ends_with("\r\n\r\nfrom the phone")
+            assert code_of(send_packed(port, b"not gzip")) == "400"
+            assert code_of(send_packed(port, std.compress.gzip.compress(std.text.repeat("x", 1000)))) == "200"
+            assert code_of(send_packed(port, std.compress.gzip.compress(std.text.repeat("x", 1001)))) == "413"
+            for packing in ["br", "x-gzip", "gzip, gzip"] {
+                assert code_of(ask_with(port, "PUT /echo", "Content-Encoding: $packing\r\n", b"packed")) == "415"
+            }
+            assert code_of(ask_with(port, "PUT /echo", "Content-Encoding: identity\r\n", b"plain")) == "200"
+            assert code_of(ask_with(port, "PUT /echo", "", std.text.repeat("x", 1001))) == "413"
+            assert code_of(ask_with(port, "PUT /echo", "", std.text.repeat("x", 1000))) == "200"
+            assert code_of(ask_with(port, "GET /quick", "", b"x")) == "413"
+        }?
+    }
+}
+
+test "a stuck area holds up nobody but itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks, GateLive, Demo("") } {
+        while_serving { port =>
+            scope {
+                // More requests than the area has threads.
+                let stuck = fork {
+                    std.tasks.par_map(Vec.filled(THREADS_PER_AREA + 4, port)) { port => ask(port, "GET /stuck").ends_with("at last") }
+                }
+                for _ in 0..20 { assert code_of(ask(port, "GET /quick")) == "200" }
+                Gate.open()
+                assert stuck.join_ok().all { answered => answered }
+            }
+        }?
+    }
+}
+
+test "a client that sends half a request holds up nobody" {
+    provide { std.sys.Host, std.tasks.PoolTasks, GateLive, Demo("") } {
+        while_serving { port =>
+            let half = Vec.new_linear<std.os.Fd>()
+            defer Vec.drain_with(move half) { move socket => std.sys.Net.close_quiet(move socket) }
+            for _ in 0..50 {
+                let .Ok(socket) = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) else { return }
+                let _ = try std.sys.Net.send(socket, "PUT /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nhal")
+                half.push_linear(move socket)
+            }
+            assert code_of(ask(port, "GET /quick")) == "200"
+        }?
+    }
+}
+
+test "keeps a connection for several requests, and closes it on nonsense" {
+    provide { std.sys.Host, std.tasks.PoolTasks, GateLive, Demo("") } {
+        while_serving { port =>
+            let request = "GET /quick HTTP/1.1\r\nHost: localhost\r\n"
+            let answers = exchange(port, "$request\r\n$request\r\n${request}Connection: close\r\n\r\n") ?? ""
+            assert std.text.split(answers, "HTTP/1.1 200").len() == 4
+            for sent in JUNK {
+                assert code_of(exchange(port, sent) ?? "") == "400"
+            }
+            let long = ask(port, "GET /quick?${std.text.repeat("x", 9000)}")
+            assert code_of(long) == "414"
+        }?
+    }
+}
+
+test "serves the files of a folder, and nothing beside it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, GateLive } {
+        let top = std.r#test.TempDir.with_prefix("server-")?.keep()
+        std.sys.Fs.create_dir("$top/site")?
+        std.sys.write_text("$top/site/page.html", std.text.repeat("<p>page</p>", 200))?
+        std.sys.write_text("$top/secret.txt", "secret")?
+        std.sys.write_text("$top/site/app.0123456789abcdef.css", "plain")?
+        std.sys.write_text("$top/site/app.0123456789abcdef.css.gz", "packed by the build")?
+        provide { Demo("$top/site") } {
+            while_serving { port =>
+                let page = ask(port, "GET /files/page.html")
+                assert code_of(page) == "200" && page.contains("Content-Type: text/html") && page.ends_with("<p>page</p>")
+                assert ask(port, "GET /files/page.html", "Accept-Encoding: gzip\r\n").contains("Content-Encoding: gzip")
+                let tag = std.text.split(std.text.split(page, "ETag: ")[1], "\r\n")[0]
+                assert code_of(ask(port, "GET /files/page.html", "If-None-Match: $tag\r\n")) == "304"
+                assert page.contains("Cache-Control: no-cache")
+                // A new build, of the same length and with the same time, as an archive may give it; and what an old one left.
+                assert (try std.sys.write_text("$top/site/page.html", std.text.repeat("<p>next</p>", 200))).is_ok()
+                assert (try std.sys.write_text("$top/site/page.html.gz", "an old page")).is_ok()
+                let time = std.text.split(std.text.split(page, "Last-Modified: ")[1], "\r\n")[0]
+                let next = ask(port, "GET /files/page.html", "If-None-Match: $tag\r\nIf-Modified-Since: $time\r\n")
+                assert code_of(next) == "200" && next.ends_with("<p>next</p>")
+                assert ask(port, "GET /files/page.html", "Accept-Encoding: gzip\r\n").contains("Content-Encoding: gzip")
+                assert !ask(port, "GET /files/page.html", "Accept-Encoding: gzip\r\n").contains("an old page")
+                let style = ask(port, "GET /files/app.0123456789abcdef.css")
+                assert style.ends_with("\r\n\r\nplain") && style.contains("immutable") && !style.contains("Content-Encoding")
+                let packed = ask(port, "GET /files/app.0123456789abcdef.css", "Accept-Encoding: gzip\r\n")
+                for header in ["Content-Encoding: gzip", "Content-Type: text/css; charset=utf-8", "immutable", "Vary: Accept-Encoding"] { assert packed.contains(header) }
+                let its_tag = std.text.split(std.text.split(packed, "ETag: ")[1], "\r\n")[0]
+                assert code_of(ask(port, "GET /files/app.0123456789abcdef.css", "Accept-Encoding: gzip\r\nIf-None-Match: $its_tag\r\n")) == "304"
+                for path in ["../secret.txt", "..%2Fsecret.txt", "..%5Csecret.txt", "%2E%2E/secret.txt", "none.html", "page.html:stream", "C:/Windows/win.ini"] {
+                    let answer = ask(port, "GET /files/$path")
+                    assert (code_of(answer) == "404" || code_of(answer) == "400" || code_of(answer) == "403") && !answer.contains("secret\r\n")
+                }
+            }?
+        }
+    }
+}
+
+test "a WebSocket opens, speaks both ways, and closes from either side" {
+    provide { std.sys.Host, std.tasks.PoolTasks, GateLive, Demo("") } {
+        while_serving { port =>
+            let end = socket.connect(port, "/socket", [("X-Name", "window")], MAX_BODY) catch { why => { assert why.why == ""; return } }
+            assert end.receive() == .Some("window")
+            let long = std.text.repeat("lang ", 1_000_000)
+            assert end.send(1, long)
+            assert end.receive() == .Some(long.upper())
+            assert end.send(1, "leave")
+            assert end.receive() == .None
+            assert !end.send(1, "anyone?")
+            end.close()
+        }?
+    }
+}
+
+priv fn status_of(port: u16, path: str, headers: [(str, str)]) -> u16 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let end = socket.connect(port, path, headers, MAX_BODY) catch { why => return why.status }
+    end.close()
+    101
+}
+
+test "strangers get no WebSocket, and no answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, GateLive, Demo("") } {
+        while_serving { port =>
+            assert status_of(port, "/socket", []) == 101
+            assert status_of(port, "/socket", [("Origin", "http://127.0.0.1:$port")]) == 101
+            assert status_of(port, "/socket", [("Origin", "https://evil.example")]) == 403
+            assert status_of(port, "/socket", [("X-Stranger", "1")]) == 401
+            assert status_of(port, "/quick", []) == 200
+            assert status_of(port, "/none", []) == 404
+            assert code_of(ask(port, "GET /quick", "X-Stranger: 1\r\n")) == "401"
+            assert code_of(ask(port, "GET /socket")) == "426"
+        }?
+    }
+}
+
+test "WebSockets come and go, no more than fit, and the server's end ends them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, GateLive, Demo("") } {
+        let left = Vec.new_linear<socket.Socket>()
+        defer Vec.drain_with(move left) { move end => end.close() }
+        while_serving { port =>
+            for _ in 0..MAX_SOCKETS + 20 { assert status_of(port, "/socket", []) == 101 }
+            while left.len_linear() < MAX_SOCKETS {
+                // The last ones may still be on their way out.
+                match move try socket.connect(port, "/socket", [], MAX_BODY) {
+                    .Ok(end) => { assert end.receive() == .Some("nobody"); left.push_linear(move end) }
+                    .Err(why) => assert why.status == 503
+                }
+            }
+            assert status_of(port, "/socket", []) == 503
+        }?
+        for i in 0..left.len_linear() { assert left[i].receive() == .None }
+    }
+}
+
+test "clients that ask for much and take nothing leave when they go, and keep nobody from ending the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, GateLive, Demo("") } {
+        let stays = Vec.new_linear<socket.Socket>()
+        defer Vec.drain_with(move stays) { move end => end.close() }
+        while_serving { port =>
+            for i in 0..2 * MAX_SOCKETS {
+                match move try socket.connect(port, "/socket", [], MAX_BODY) {
+                    .Ok(end) => {
+                        assert end.receive() == .Some("nobody")
+                        assert end.send(1, "much")
+                        // Some go, and the last ones stay and are silent.
+                        if i < 2 * MAX_SOCKETS - 3 { end.close() } else { stays.push_linear(move end) }
+                    }
+                    .Err(why) => { assert why.status == 503; let _ = std.sync.WaitFlag.new().wait_timeout(20_000_000) }
+                }
+            }
+            assert stays.len_linear() > 0
+        }?
+    }
+}

@@ -1,0 +1,306 @@
+namespace win.screen
+
+priv const RANGE: Backlight = Backlight { min: 0, current: 80, max: 200 }
+
+priv fn monitor(handle: u64) -> PhysicalMonitor { PhysicalMonitor { handle, path: "panel $handle" } }
+
+priv fn backlight(handle: u64, value: u32) -> Original { .Backlight { monitor: "panel $handle", value, set_to: .None } }
+
+priv fn darkened(handle: u64, value: u32, set_to: u32) -> Original {
+    .Backlight { monitor: "panel $handle", value, set_to: .Some(set_to) }
+}
+
+/// The value that monitor `handle` shows now.
+priv fn shown(handle: u64) -> u32 needs { Display } { match Display.backlight(handle) { .Some(b) => b.current, .None => 0 } }
+
+priv bundle Fakes = { Display.Test, std.sys.Clock.Test, std.Log.Null }
+
+test "the first monitor that answers is used and given back" {
+    provide { Fakes } {
+        Display.TestControl.plug(monitor(0), RANGE, true)
+        Display.TestControl.plug(monitor(5), RANGE, false)
+        Display.TestControl.plug(monitor(7), RANGE, true)
+        Display.TestControl.plug(monitor(9), RANGE, true)
+        let dimmer = Dimmer.open([])
+        std.test.assert_eq("original", dimmer.originals(), [backlight(7, 80)])
+        assert dimmer.set(60) && dimmer.shows(60) && !dimmer.shows(70)
+        assert dimmer.close().is_empty()
+        std.test.assert_eq("calls", Display.TestControl.calls(), ["release 5", "release 9", "backlight 7 = 120", "backlight 7 = 80", "release 7"])
+    }
+}
+
+test "without such a monitor the colour ramp is used, on top of the calibration" {
+    provide { Fakes } {
+        let calibrated = straight_ramp()
+        calibrated[767] = 60000
+        assert Display.set_ramp(calibrated)
+        let dimmer = Dimmer.open([])
+        assert dimmer.set(100) && Display.ramp() == .Some(calibrated.clone())
+        assert dimmer.set(70) && dimmer.shows(70) && !dimmer.shows(71)
+        std.test.assert_eq("last entry", (Display.ramp() ?? [])[767], 42000)
+        assert dimmer.set(50)
+        std.test.assert_eq("never below half", (Display.ramp() ?? [])[767], 32640)
+        assert dimmer.close().is_empty()
+        assert Display.ramp() == .Some(calibrated.clone())
+    }
+}
+
+test "after three failures the ramp takes over, and the backlight is not forgotten" {
+    provide { Fakes } {
+        Display.TestControl.plug(monitor(7), RANGE, true)
+        let dimmer = Dimmer.open([])
+        assert dimmer.set(60)
+        Display.TestControl.set_stuck(true)
+        assert !dimmer.set(70) && !dimmer.set(70) && !dimmer.set(70)
+        std.test.assert_eq("the ramp is told before it is dark", Display.ramp(), .Some(straight_ramp()))
+        std.test.assert_eq("both are kept", dimmer.originals(), [.Ramp { entries: straight_ramp() }, backlight(7, 80)])
+        assert Display.TestControl.calls().contains("release 7")
+        assert dimmer.set(70) && dimmer.shows(70)
+        Display.TestControl.set_stuck(false)
+        assert dimmer.set(65)
+        std.test.assert_eq("not dark twice", (dimmer.originals().len(), shown(7)), (1u64, 80u32))
+        assert dimmer.close().is_empty()
+        std.test.assert_eq("given back", (Display.ramp(), shown(7)), (.Some(straight_ramp()), 80u32))
+    }
+}
+
+test "a backlight that only refuses to be dark is given back at the change to the ramp" {
+    provide { Fakes } {
+        Display.TestControl.plug(monitor(7), Backlight { current: 100, ..RANGE }, true)
+        let dimmer = Dimmer.open([backlight(7, 101)])
+        Display.TestControl.set_stuck(true)
+        assert !dimmer.set(80) && !dimmer.set(80) && !dimmer.set(80) && dimmer.set(80)
+        std.test.assert_eq("nothing is owed", dimmer.originals(), [.Ramp { entries: straight_ramp() }])
+        assert dimmer.close().is_empty()
+    }
+}
+
+test "a monitor that takes nothing at the end is still owed its light" {
+    provide { Fakes } {
+        Display.TestControl.plug(monitor(7), RANGE, true)
+        let dimmer = Dimmer.open([])
+        assert dimmer.set(40) && dimmer.shows(50)
+        std.test.assert_eq("never below half", shown(7), 100)
+        Display.TestControl.set_stuck(true)
+        std.test.assert_eq("owed", dimmer.close(), [backlight(7, 80)])
+    }
+}
+
+test "what a crashed run left is not taken for the original" {
+    provide { Fakes } {
+        Display.TestControl.plug(monitor(7), Backlight { current: 100, ..RANGE }, true)
+        let dimmer = Dimmer.open([backlight(7, 180)])
+        std.test.assert_eq("kept", dimmer.originals(), [backlight(7, 180)])
+        assert dimmer.close().is_empty()
+        std.test.assert_eq("given back", shown(7), 180)
+        std.test.assert_eq("a monitor that is gone stays owed", give_back([backlight(7, 20), backlight(8, 30)]), [backlight(8, 30)])
+        std.test.assert_eq("the other one has it", shown(7), 20)
+    }
+}
+
+test "after a crash with a dark ramp a monitor answers" {
+    provide { Fakes } {
+        let dark = Dimmer.open([])
+        assert dark.set(50)
+        let left = dark.originals()
+        die(move dark)
+        Display.TestControl.plug(monitor(7), RANGE, true)
+        let dimmer = Dimmer.open(left)
+        assert Display.ramp() == .Some(straight_ramp())
+        std.test.assert_eq("now", dimmer.originals(), [backlight(7, 80)])
+        assert dimmer.close().is_empty()
+    }
+}
+
+test "after a crash with a dark backlight the monitor sleeps, and gets it back later" {
+    provide { Fakes } {
+        let dimmer = Dimmer.open([backlight(7, 180)])
+        std.test.assert_eq("still owed", dimmer.originals(), [.Ramp { entries: straight_ramp() }, backlight(7, 180)])
+        assert dimmer.set(60)
+        std.test.assert_eq("still not there", dimmer.close(), [backlight(7, 180)])
+        assert Display.ramp() == .Some(straight_ramp())
+        let again = Dimmer.open([backlight(7, 180)])
+        Display.TestControl.plug(monitor(7), RANGE, true)
+        assert again.close().is_empty()
+        std.test.assert_eq("given back", shown(7), 180)
+    }
+}
+
+test "after a crash another monitor answers first" {
+    provide { Fakes } {
+        Display.TestControl.plug(monitor(9), RANGE, true)
+        Display.TestControl.plug(monitor(7), Backlight { current: 100, ..RANGE }, true)
+        let dimmer = Dimmer.open([backlight(7, 180)])
+        std.test.assert_eq("the first has its own", (dimmer.originals(), shown(7)), ([backlight(9, 80)], 180u32))
+        assert dimmer.close().is_empty()
+    }
+}
+
+test "a screen that takes nothing is no trap" {
+    provide { Fakes } {
+        Display.TestControl.set_ramp_works(false)
+        let dimmer = Dimmer.open([.Ramp { entries: [1, 2] }])
+        assert !dimmer.set(70) && !dimmer.shows(70)
+        std.test.assert_eq("nothing is known, so nothing is owed", dimmer.close(), [])
+        assert give_back([.Ramp { entries: [] }]).is_empty()
+    }
+}
+
+test "a ramp counts as given back only when it is seen there" {
+    provide { Fakes } {
+        let dimmer = Dimmer.open([])
+        assert dimmer.set(70)
+        Display.TestControl.set_ramp_stuck(true)
+        let left = dimmer.close()
+        std.test.assert_eq("owed", left, [.Ramp { entries: straight_ramp() }])
+        Display.TestControl.set_ramp_stuck(false)
+        assert give_back(left).is_empty() && Display.ramp() == .Some(straight_ramp())
+    }
+}
+
+test "the real screen can be read" {
+    provide { win.sys.Kernel, Live } {
+        if Display.ramp() is .Some(ramp) { assert ramp.len() == 768 }
+        let (first, second) = (Display.monitors(), Display.monitors())
+        std.test.assert_eq("as many as before", first.len(), second.len())
+        for i in 0..first.len() {
+            // Without the paths in the message: they name the monitors of whoever runs this.
+            assert first[i].path == second[i].path
+            assert first[i].path == "" || first.count { m => m.path == first[i].path } == 1
+        }
+        for all in [first, second] { for monitor in all { if monitor.handle != 0 { Display.release(monitor.handle) } } }
+        assert !Display.set_ramp([])
+    }
+}
+
+test "a monitor that sleeps is waited for, and is darkened when it wakes" {
+    provide { Fakes } {
+        Display.TestControl.plug(monitor(7), RANGE, true)
+        let dimmer = Dimmer.open([])
+        assert dimmer.set(60) && dimmer.answers()
+        Display.TestControl.sleep(7)
+        for _ in 0..8 { assert !dimmer.set(60) }
+        assert !dimmer.answers()
+        std.test.assert_eq("nothing else is dark", (Display.ramp(), dimmer.originals()), (.Some(straight_ramp()), [backlight(7, 80)]))
+        Display.TestControl.wake(7, 17)
+        // The first call finds the new handle.
+        assert !dimmer.set(60) && dimmer.set(60)
+        assert Display.TestControl.calls().contains("release 7")
+        std.test.assert_eq("dark again", shown(17), 120)
+        Display.TestControl.sleep(17)
+        Display.TestControl.wake(17, 27)
+        assert dimmer.close().is_empty()
+        std.test.assert_eq("found by its name at the end", shown(27), 80)
+    }
+}
+
+test "the light of a monitor that is gone never goes to its twin" {
+    provide { Fakes } {
+        Display.TestControl.plug(monitor(7), RANGE, true)
+        Display.TestControl.plug(monitor(9), Backlight { current: 30, ..RANGE }, true)
+        let dimmer = Dimmer.open([])
+        assert dimmer.set(60)
+        Display.TestControl.leave(7)
+        for _ in 0..4 { assert !dimmer.set(60) }
+        std.test.assert_eq("the twin keeps its own", shown(9), 30)
+        let left = dimmer.close()
+        std.test.assert_eq("owed", (left.clone(), give_back(left), shown(9)), ([backlight(7, 80)], [backlight(7, 80)], 30u32))
+        // The next start, with only the twin there.
+        let next = Dimmer.open(left)
+        std.test.assert_eq("each has its own", next.originals(), [backlight(9, 30), backlight(7, 80)])
+        assert next.set(60)
+        Display.TestControl.wake(7, 17)
+        assert next.close().is_empty()
+        std.test.assert_eq("given back", (shown(17), shown(9)), (80u32, 30u32))
+    }
+}
+
+test "a monitor that cannot be told from another is never touched" {
+    let cases: Vec<Vec<str>> = [[""], ["the same", "the same"]]
+    for paths in cases {
+        provide { Fakes } {
+            for i in 0..paths.len() { Display.TestControl.plug(PhysicalMonitor { handle: i + 1, path: paths[i].clone() }, RANGE, true) }
+            let dimmer = Dimmer.open([.Backlight { monitor: paths[0].clone(), value: 90, set_to: .None }])
+            assert dimmer.set(60) && Display.ramp() != .Some(straight_ramp())
+            std.test.assert_eq("still owed", dimmer.close().len(), 1)
+            assert !std.text.join(Display.TestControl.calls(), " ").contains("backlight")
+        }
+    }
+}
+
+test "a ramp that cannot be read yet is not guessed" {
+    provide { Fakes } {
+        let calibrated = straight_ramp()
+        calibrated[767] = 60000
+        assert Display.set_ramp(calibrated)
+        Display.TestControl.set_ramp_works(false)
+        let dimmer = Dimmer.open([])
+        assert !dimmer.set(70) && dimmer.originals().is_empty()
+        Display.TestControl.set_ramp_works(true)
+        assert !dimmer.set(70)
+        std.test.assert_eq("told before it is dark", (dimmer.originals(), Display.ramp()), ([.Ramp { entries: calibrated.clone() }], .Some(calibrated.clone())))
+        assert dimmer.set(70)
+        assert dimmer.close().is_empty()
+        assert Display.ramp() == .Some(calibrated)
+    }
+}
+
+test "one nonsense answer after waking is no choice of a person" {
+    provide { Fakes } {
+        Display.TestControl.plug(monitor(7), Backlight { current: 100, ..RANGE }, true)
+        Display.TestControl.misread(7, [100, 37])
+        let dimmer = Dimmer.open([darkened(7, 180, 100)])
+        std.test.assert_eq("original", dimmer.originals(), [darkened(7, 180, 100)])
+        assert dimmer.close().is_empty()
+        std.test.assert_eq("given back", shown(7), 180)
+    }
+}
+
+test "failures far apart do not end the backlight" {
+    provide { Fakes } {
+        Display.TestControl.plug(monitor(7), RANGE, true)
+        let dimmer = Dimmer.open([])
+        for level in [60u32, 70, 80, 90] {
+            Display.TestControl.set_stuck(true)
+            assert !dimmer.set(level)
+            Display.TestControl.set_stuck(false)
+            assert dimmer.set(level)
+        }
+        std.test.assert_eq("still the backlight", dimmer.originals(), [backlight(7, 80)])
+        assert dimmer.close().is_empty()
+    }
+}
+
+test "what a person has set since is not changed by an old record" {
+    provide { Fakes } {
+        Display.TestControl.plug(monitor(7), RANGE, true)
+        let first = Dimmer.open([])
+        assert first.set(60)
+        first.settle(60)
+        let kept = first.originals()
+        std.test.assert_eq("settled", kept, [darkened(7, 80, 120)])
+        assert !first.set(70)
+        std.test.assert_eq("told before it changes", (first.originals(), shown(7)), ([backlight(7, 80)], 120u32))
+        assert first.set(70)
+        die(move first)
+        for (now, original) in [(120u32, darkened(7, 80, 120)), (121u32, darkened(7, 80, 120)), (30u32, backlight(7, 30))] {
+            Display.set_backlight(7, now)
+            let next = Dimmer.open(kept)
+            std.test.assert_eq("found at $now", next.originals(), [original.clone()])
+            die(move next)
+        }
+        Display.set_backlight(7, 30)
+        assert give_back(kept).is_empty()
+        std.test.assert_eq("left alone", shown(7), 30)
+        Display.set_backlight(7, 120)
+        assert give_back(kept).is_empty()
+        std.test.assert_eq("given back", shown(7), 80)
+        // The same at a normal end.
+        let last = Dimmer.open([])
+        assert last.set(60)
+        last.settle(60)
+        Display.set_backlight(7, 30)
+        assert last.close().is_empty()
+        std.test.assert_eq("left alone at the end", shown(7), 30)
+    }
+}

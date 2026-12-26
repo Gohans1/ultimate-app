@@ -1,0 +1,120 @@
+namespace js
+
+/// A value whose opening bracket is written, and which of its values comes next.
+@derive(Copy)
+priv struct Unclosed {
+    value: view Json
+    next: u64 = 0
+}
+
+/// `JSON.stringify(value)`.
+pub fn Json.stringify(value: Json) -> Vec<u16> {
+    let out: Vec<u16> = []
+    push_start(mut out, value)
+    // Not recursive, for the same reason as `parse`.
+    let open: Vec<Unclosed> = [Unclosed { value }]
+    while !open.is_empty() {
+        let last = open.len() - 1
+        let now = open[last]
+        open[last].next += 1
+        match now.value {
+            .Array(items) => {
+                if now.next == items.len() {
+                    out.push(']')
+                    open.truncate(last)
+                    continue
+                }
+                if now.next > 0 { out.push(',') }
+                push_start(mut out, items[now.next])
+                open.push(Unclosed { value: items[now.next] })
+            }
+            .Object(fields) => {
+                if now.next == fields.keys.len() {
+                    out.push('}')
+                    open.truncate(last)
+                    continue
+                }
+                if now.next > 0 { out.push(',') }
+                push_quoted(mut out, fields.keys[now.next])
+                out.push(':')
+                push_start(mut out, fields.values[now.next])
+                open.push(Unclosed { value: fields.values[now.next] })
+            }
+            _ => open.truncate(last)
+        }
+    }
+    out
+}
+
+/// Writes all of a value that holds no others, or the opening bracket of one that does.
+priv fn push_start(mut out: Vec<u16>, value: Json) {
+    match value {
+        .Null => push_str(mut out, "null")
+        .Bool(on) => push_str(mut out, if on { "true" } else { "false" })
+        .Number(x) => push_str(mut out, if x.is_finite() { number_to_str(x) } else { "null" })
+        .String(text) => push_quoted(mut out, text)
+        .Array(_) => out.push('[')
+        .Object(_) => out.push('{')
+    }
+}
+
+priv fn push_quoted(mut out: Vec<u16>, text: [u16]) {
+    out.push('"')
+    let from: u64 = 0
+    loop {
+        let end = unescaped_end(text, from)
+        push(mut out, text[from..end])
+        if end == text.len() { break }
+        let unit = text[end]
+        from = end + 1
+        if std.utf16.is_high_surrogate(unit) && from < text.len() && std.utf16.is_low_surrogate(text[from]) {
+            out.push(unit)
+            out.push(text[from])
+            from += 1
+        } else {
+            push_escape(mut out, unit)
+        }
+    }
+    out.push('"')
+}
+
+priv fn push_escape(mut out: Vec<u16>, unit: u16) {
+    out.push('\\')
+    match unit {
+        '"' | '\\' => out.push(unit)
+        8 => out.push('b')
+        12 => out.push('f')
+        '\n' => out.push('n')
+        '\r' => out.push('r')
+        '\t' => out.push('t')
+        _ => {
+            out.push('u')
+            out.push(std.enc.hex_digit_lower((unit >> 12).to_u64()).to_u16())
+            out.push(std.enc.hex_digit_lower(((unit >> 8) & 15).to_u64()).to_u16())
+            out.push(std.enc.hex_digit_lower(((unit >> 4) & 15).to_u64()).to_u16())
+            out.push(std.enc.hex_digit_lower((unit & 15).to_u64()).to_u16())
+        }
+    }
+}
+
+/// Where the units that need no second look, which is all but `"`, `\`, controls and surrogates, end.
+priv fn unescaped_end(text: [u16], from: u64) -> u64 {
+    let at = from
+    let quote = std.simd.u16x16.splat('"')
+    let backslash = std.simd.u16x16.splat('\\')
+    let blank = std.simd.u16x16.splat(' ')
+    let top_bits = std.simd.u16x16.splat(0xF800)
+    let surrogate = std.simd.u16x16.splat(0xD800)
+    while at + 16 <= text.len() {
+        let block = std.simd.u16x16.load_slice(text, at)
+        let hits = ((block == quote) | (block == backslash) | (block < blank) | ((block & top_bits) == surrogate)).bitmask()
+        if hits != 0 { return at + hits.trailing_zeros().to_u64() }
+        at += 16
+    }
+    while at < text.len() {
+        let unit = text[at]
+        if unit == '"' || unit == '\\' || unit < ' ' || (unit & 0xF800) == 0xD800 { return at }
+        at += 1
+    }
+    at
+}
