@@ -1,0 +1,291 @@
+/// Guesses from the command line of a program what it is, and which project it belongs to. Of the command line
+/// itself, which can hold passwords, only the names of folders and scripts come out of here.
+namespace local.engine
+
+@derive(Eq, Show)
+priv struct Facts {
+    /// The project and its script, as in "shop, server.js", or what of the two is known, or the program.
+    pub name: str
+    pub folder: Option<str> = .None
+    pub kind: local.Kind = .Other
+    pub yours: bool = false
+    pub tunnel: Option<Tunnel> = .None
+}
+
+/// They run somebody's script, and one that listens on a port mostly serves pages.
+priv const RUNTIMES: [str; 10] = ["node", "bun", "deno", "python", "python3", "pythonw", "py", "ruby", "php", "dotnet"]
+priv const WEB_SERVERS: [str; 7] = ["nginx", "caddy", "httpd", "hugo", "esbuild", "uvicorn", "traefik"]
+/// What developers run that is no web server.
+priv const TOOLS: [str; 13] = ["java", "javaw", "postgres", "mysqld", "mariadbd", "mongod", "redis-server", "memurai", "docker", "dockerd", "com.docker.backend", "wslrelay", "ollama"]
+
+priv fn is_among(word: str, list: [str]) -> bool { for one in list { if one == word { break true } } else { false } }
+
+priv fn recognise(program: str, line: Option<str>) -> Facts { read_line(program, line).0 }
+
+/// The facts, and the script whose folders on the disk can tell the project better. It never leaves this package.
+priv fn read_line(program: str, line: Option<str>) -> (Facts, Option<Script>) {
+    let stem = std.text.ascii_lower_str(program)
+    stem = stem.strip_suffix(".exe") ?? stem
+    let facts = Facts { name: short(program[0..stem.len]) }
+    let words = arguments(line.clone() ?? "")
+    let tunnel = tunnel_name(stem, words)
+    if tunnel != "" {
+        facts.name = tunnel.clone()
+        // One that Windows does not show can open anything.
+        facts.tunnel = if line is .Some(_) { tunnel_of(tunnel, words) } else if is_mostly_harmless(tunnel) { .None } else { .Some(Tunnel { is_hidden: true }) }
+        facts.yours = true
+        if facts.tunnel is .Some(_) { facts.kind = .Tunnel }
+        return (facts, .None)
+    }
+    if line is .None { return (facts, .None) }
+    if is_among(stem, WEB_SERVERS) {
+        facts.kind = .Web
+        facts.yours = true
+        return (facts, .None)
+    }
+    if is_among(stem, TOOLS) {
+        facts.yours = true
+        return (facts, .None)
+    }
+    if !is_among(stem, RUNTIMES) {
+        facts.yours = !words.is_empty() && is_built_here(words[0])
+        return (facts, .None)
+    }
+    facts.yours = true
+    let word = script_of(stem, words) ?? return (facts, .None)
+    let script = script_at(word)
+    if is_installed(script.place) {
+        facts.yours = false
+        return (facts, .None)
+    }
+    facts.kind = .Web
+    let (project, folder) = guess(script.place)
+    facts.name = short(if project == "" { script.name.clone() } else { "$project, ${script.name}" })
+    if folder != "" { facts.folder = .Some(short(folder)) }
+    (facts, .Some(script))
+}
+
+/// Splits a command line as programs made with Microsoft's compiler do.
+priv fn arguments(line: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let bytes = std.bytes.of_str(line)
+    let word = std.bytes.Bytes.new()
+    let is_quoted = false
+    let has_word = false
+    let i: u64 = 0
+    while i < bytes.len() {
+        let slashes: u64 = 0
+        while i < bytes.len() && bytes[i] == '\\' {
+            slashes += 1
+            i += 1
+        }
+        let is_quote = i < bytes.len() && bytes[i] == '"'
+        // In the name of the program itself, which comes first, a backslash is never more than that.
+        let is_first = words.is_empty()
+        for _ in 0u64..(if is_quote && !is_first { slashes / 2 } else { slashes }) { word.push_byte('\\') }
+        if slashes > 0 { has_word = true }
+        if i >= bytes.len() { break }
+        let b = bytes[i]
+        i += 1
+        if is_quote && (is_first || slashes % 2 == 0) {
+            is_quoted = !is_quoted
+            has_word = true
+        } else if !is_quoted && (b == ' ' || b == '\t') {
+            if has_word { words.push(std.text.from_utf8_lossy(word.view_of())) }
+            word.clear()
+            has_word = false
+        } else {
+            word.push_byte(b)
+            has_word = true
+        }
+    }
+    if has_word { words.push(std.text.from_utf8_lossy(word.view_of())) }
+    words
+}
+
+/// Options of the runtimes that are followed by a value.
+priv const WITH_VALUE: [str; 13] = ["-r", "--require", "--import", "--loader", "--experimental-loader", "--env-file", "-c", "--config", "--cwd", "-cp", "-W", "-X", "--project"]
+/// The code itself follows: it is no name, and can hold anything.
+priv const CODE: [str; 4] = ["-e", "--eval", "-p", "--print"]
+
+priv const SCRIPTS: [str; 14] = [".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx", ".py", ".pyw", ".rb", ".php", ".dll", ".pyz"]
+
+/// The script that a runtime was told to run, or the module of Python.
+priv fn script_of(stem: str, words: Vec<str>) -> Option<str> {
+    let is_python = stem.starts_with("py")
+    let i: u64 = 1
+    while i < words.len() {
+        let word = words[i]
+        if is_python && word == "-m" { return if i + 1 < words.len() { .Some(words[i + 1].clone()) } else { .None } }
+        if is_among(word, CODE) || (is_python && word == "-c") { return .None }
+        if is_among(word, WITH_VALUE) { i += 2; continue }
+        if is_script(word) { return .Some(word.clone()) }
+        i += 1
+    }
+    .None
+}
+
+/// Whether a word names a file. Any other can be the value of an option we do not know, such as a password.
+priv fn is_script(word: str) -> bool {
+    let path = lower_path(word.strip_prefix("file:///") ?? word)
+    if path.starts_with("-") || path.contains(":\\\\") { return false }
+    if path.contains(":\\") { return path.split(":\\")[0].len == 1 }
+    for end in SCRIPTS { if path.ends_with(end) { return true } }
+    false
+}
+
+priv fn lower_path(path: str) -> str { std.text.lower(std.text.join(path.split("/"), "\\")) }
+
+/// Part of an installed program, such as the Node inside a drawing program.
+priv fn is_installed(path: str) -> bool {
+    let p = lower_path(path)
+    for part in [":\\windows\\", ":\\program files\\", ":\\program files (x86)\\", ":\\programdata\\", "\\appdata\\local\\programs\\", "\\.vscode\\"] {
+        if p.contains(part) { return true }
+    }
+    false
+}
+
+/// A program that a compiler put into the folder of its project.
+priv fn is_built_here(path: str) -> bool {
+    let p = lower_path(path)
+    if is_installed(path) { return false }
+    for part in ["\\target\\debug\\", "\\target\\release\\", "\\bin\\debug\\", "\\bin\\release\\", "\\zig-out\\", "\\.blood\\"] { if p.contains(part) { return true } }
+    false
+}
+
+/// Folders in which people keep projects, and Windows keeps those of a person.
+priv const SHELVES: [str; 18] = ["desktop", "documents", "downloads", "source", "repos", "projects", "code", "dev", "git", "github", "appdata", "local", "locallow", "roaming", "temp", "npm", "pnpm", "global"]
+/// Folders inside a project that say nothing about it.
+priv const PARTS: [str; 17] = ["src", "dist", "build", "bin", "lib", "out", "server", "scripts", "public", ".next", ".output", "standalone", "node", "debug", "release", "main", "app"]
+
+priv struct Script {
+    /// The file, or the tool it belongs to: `vite` for `node_modules\vite\bin\vite.js`.
+    pub name: str
+    /// The folder it was started for, with `\` between its parts. Empty when it is not known: for a relative path,
+    /// and for a tool that belongs to no project.
+    pub place: str
+}
+
+priv fn script_at(word: str) -> Script {
+    let parts: Vec<str> = []
+    for p in lower_free(word).split("\\") {
+        if p == "" || p == "." { continue }
+        if p == ".." && !parts.is_empty() && parts[parts.len() - 1] != ".." { parts.truncate(parts.len() - 1) } else { parts.push(p.clone()) }
+    }
+    if parts.is_empty() { return Script { name: word.clone(), place: "" } }
+    let file = parts[parts.len() - 1].clone()
+    let low = [std.text.lower(p) for p in parts]
+    if low.find_index({ p => p == "node_modules" }) is .Some(outer) {
+        let inner = outer
+        for i in outer..low.len() { if low[i] == "node_modules" { inner = i } }
+        let name = if inner + 1 < parts.len() { parts[inner + 1].clone() } else { file }
+        if name.starts_with("@") && inner + 2 < parts.len() - 1 { name = "$name/${parts[inner + 2]}" }
+        let is_global = outer > 0 && is_among(low[outer - 1], ["npm", "nodejs"]) || low.contains("_npx")
+        return Script { name, place: if is_global { "" } else { above(parts, outer) } }
+    }
+    // A tool of Python: `python312\Scripts\uvicorn.exe`, `.venv\Scripts\uvicorn.exe`, `Lib\site-packages\flask\__main__.py`.
+    let site = low.find_index { p => p == "site-packages" }
+    let tools: Option<u64> = if low.len() > 1 && low[low.len() - 2] == "scripts" && file.ends_with(".exe") { .Some(low.len() - 2) } else { site }
+    if tools is .Some(i) {
+        let name = if site is .Some(_) && i + 1 < parts.len() { parts[i + 1].clone() } else { (file.strip_suffix(".exe") ?? file).clone() }
+        let home = if site is .Some(_) && i > 0 && low[i - 1] == "lib" { i - 1 } else { i }
+        let is_own = home > 0 && is_among(low[home - 1], [".venv", "venv", "env", ".env"])
+        let is_python = home == 0 || low[home - 1].starts_with("python") || low[home - 1].contains("conda")
+        return Script { name, place: if is_own { above(parts, home - 1) } else if is_python { "" } else { above(parts, home) } }
+    }
+    Script { name: file, place: above(parts, parts.len() - 1) }
+}
+
+/// The first `count` parts, if they begin at a drive.
+priv fn above(parts: Vec<str>, count: u64) -> str {
+    if parts[0].ends_with(":") { std.text.join(parts[0..count].to_vec(), "\\") } else { "" }
+}
+
+/// The path with `\` only, without `file:///`.
+priv fn lower_free(word: str) -> str { std.text.join((word.strip_prefix("file:///") ?? word).split("/"), "\\") }
+
+/// Project and folder as well as the path alone can tell them. Empty when unknown.
+priv fn guess(place: str) -> (str, str) {
+    if place == "" { return ("", "") }
+    let folders = place.split("\\")
+    let from = first_own(folders)
+    while from < folders.len() && is_shelf(folders[from]) { from += 1 }
+    let to = folders.len()
+    while to > from + 1 && is_among(std.text.lower(folders[to - 1]), PARTS) { to -= 1 }
+    if from < to { (folders[to - 1].clone(), folders[from].clone()) } else { ("", "") }
+}
+
+/// The first folder below the drive, or below that of a person: their name stays out of everything. That is
+/// `C:\Users\name`, and `C:\msys64\home\name` or `Z:\home\name` for what comes from Linux.
+priv fn first_own(folders: Vec<str>) -> u64 {
+    for (i, shelf) in [(1u64, "users"), (1, "home"), (2, "home")] { if folders.len() > i && std.text.lower(folders[i]) == shelf { return std.num.min(i + 2, folders.len()) } }
+    1
+}
+
+/// What stands in the folder of a project.
+priv const MARKS: [str; 10] = [".git", "package.json", "pyproject.toml", "workspace.blood", "Cargo.toml", "go.mod", "deno.json", "composer.json", "Gemfile", "requirements.txt"]
+
+/// The facts with the project that the disk shows: the nearest folder above the script that holds one. Its folder
+/// is that of the repository around it.
+priv fn settle(facts: Facts, script: Script) -> Facts needs { Machine } {
+    let better = facts.clone()
+    let folders = script.place.split("\\")
+    if script.place == "" || folders[0].len != 2 || !Machine.has_disk(folders[0]) { return better }
+    let project: Option<u64> = .None
+    let i = folders.len()
+    while i > first_own(folders) {
+        i -= 1
+        let here = std.text.join(folders[0..i + 1].to_vec(), "\\")
+        if project is .None && MARKS.any({ mark => Machine.exists("$here\\$mark") }) {
+            project = .Some(i)
+            better.name = short("${folders[i]}, ${script.name}")
+            better.folder = .None
+        }
+        if project is .Some(p) && Machine.exists("$here\\.git") {
+            if i < p { better.folder = .Some(short(folders[i])) }
+            break
+        }
+    }
+    better
+}
+
+priv fn is_shelf(folder: str) -> bool {
+    let f = std.text.lower(folder)
+    is_among(f, SHELVES) || f.starts_with("onedrive")
+}
+
+/// 0 when it is none.
+priv fn port_of(digits: str) -> u32 {
+    if digits.len == 0 || digits.len > 5 { return 0 }
+    let port: u32 = 0
+    for b in std.bytes.of_str(digits) {
+        if !std.text.is_ascii_digit(b) { return 0 }
+        port = port * 10 + (b - '0').to_u32()
+    }
+    if port <= 65535 { port } else { 0 }
+}
+
+/// A name that fits a list, however long a folder is called.
+priv fn short(name: str) -> str {
+    let shown = plain(name)
+    shown[0..shown.floor_char_boundary(std.num.min(shown.len, 80))].clone()
+}
+
+/// Signs that steer, are not seen, or turn the direction of the text: Unicode's control and format characters, fillers
+/// and variation selectors, from and to.
+priv const UNSEEN: [(u32, u32); 20] = [
+    (0, 0x1F), (0x7F, 0x9F), (0xAD, 0xAD), (0x34F, 0x34F), (0x61C, 0x61C), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F),
+    (0x200B, 0x200F), (0x2028, 0x202E), (0x2060, 0x206F), (0x2800, 0x2800), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0), (0xFFF0, 0xFFFB), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF),
+]
+
+/// Without the signs that steer a terminal, are not seen, or turn the direction of the text around them. A page or
+/// a folder can bring any, and its name stands in questions to the person.
+priv fn plain(text: str) -> str {
+    let shown = ""
+    for c: u32 in text.chars() {
+        let is_hidden = for (from, to) in UNSEEN { if from <= c && c <= to { break true } } else { false }
+        if !is_hidden { std.text.push_scalar(mut shown, c) }
+    }
+    shown
+}

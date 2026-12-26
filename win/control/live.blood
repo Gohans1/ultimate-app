@@ -1,0 +1,174 @@
+namespace win.control
+
+priv shareable extern service Calls {
+    fn last_error() -> u32 = "GetLastError";
+    /// Copies nothing when `bytes` is 0 and answers `to`: the address of a buffer.
+    fn address(@ptr mut to: [u8], @ptr from: [u8], bytes: u64) -> u64 = "memcpy";
+    fn address_of_text(@ptr mut to: [u16], @ptr from: [u16], bytes: u64) -> u64 = "memcpy";
+    fn open(access: u32, inherit: i32, id: u32) -> u64 = "OpenProcess";
+    fn close(handle: u64) -> i32 = "CloseHandle";
+    fn times(process: u64, @ptr mut started: [u64], @ptr mut ended: [u64], @ptr mut kernel: [u64], @ptr mut user: [u64]) -> i32 = "GetProcessTimes";
+    fn critical(process: u64, mut critical: i32) -> i32 = "IsProcessCritical";
+    fn facts(process: u64, class: u32, @ptr mut out: [u32], bytes: u32) -> i32 = "GetProcessInformation";
+    fn image(process: u64, form: u32, @ptr mut path: [u16], mut units: u32) -> i32 = "QueryFullProcessImageNameW";
+    fn end(process: u64, code: u32) -> i32 = "TerminateProcess";
+    fn wait(handle: u64, milliseconds: u32) -> u32 = "WaitForSingleObject";
+    fn result(process: u64, mut code: u32) -> i32 = "GetExitCodeProcess";
+    fn priority(process: u64) -> u32 = "GetPriorityClass";
+    fn set_priority(process: u64, class: u32) -> i32 = "SetPriorityClass";
+    fn top_window(parent: u64) -> u64 = "GetTopWindow";
+    fn window(from: u64, which: u32) -> u64 = "GetWindow";
+    fn window_process(window: u64, mut id: u32) -> u32 = "GetWindowThreadProcessId";
+    fn window_shows(window: u64) -> i32 = "IsWindowVisible";
+    fn post(window: u64, message: u32, w: u64, l: u64) -> i32 = "PostMessageW";
+    fn shell_window() -> u64 = "GetShellWindow";
+    fn key_create(root: u64, @ptr path: [u16], reserved: u32, class: u64, options: u32, access: u32, security: u64, mut key: u64, was_there: u64) -> u32 = "RegCreateKeyExW";
+    fn key_set(key: u64, @ptr name: [u16], reserved: u32, kind: u32, @ptr data: [u8], bytes: u32) -> u32 = "RegSetValueExW";
+    fn key_close(key: u64) -> u32 = "RegCloseKey";
+    fn manager(machine: u64, database: u64, access: u32) -> u64 = "OpenSCManagerW";
+    fn service(manager: u64, @ptr name: [u16], access: u32) -> u64 = "OpenServiceW";
+    fn service_start(service: u64, count: u32, arguments: u64) -> i32 = "StartServiceW";
+    fn service_control(service: u64, order: u32, @ptr mut status: [u32]) -> i32 = "ControlService";
+    fn service_status(service: u64, @ptr mut status: [u32]) -> i32 = "QueryServiceStatus";
+    fn service_dependents(service: u64, state: u32, @ptr mut out: [u8], bytes: u32, mut needed: u32, mut count: u32) -> i32 = "EnumDependentServicesW";
+    fn service_close(handle: u64) -> i32 = "CloseServiceHandle";
+    fn shell_execute(@ptr mut request: [u64]) -> i32 = "ShellExecuteExW";
+}
+
+/// UTF-16 with a closing zero.
+priv fn wide(text: str) -> Vec<u16> {
+    let units = std.utf16.utf8_to_utf16(text)
+    units.push(0)
+    units
+}
+
+priv fn check(done: i32) needs { Calls } fails { Refused } { if done == 0 { fail Refused { code: Calls.last_error() } } }
+
+pub layer Power.Live: Power needs { Calls } {
+    fn open(id: u32, access: u32) -> u64 fails { Refused } {
+        let process = Calls.open(access, 0, id)
+        if process == 0 { fail Refused { code: Calls.last_error() } }
+        process
+    }
+    fn close(process: u64) { let _ = Calls.close(process) }
+    fn started(process: u64) -> Option<u64> {
+        let started: Vec<u64> = [0]
+        let other: Vec<u64> = [0]
+        let kernel: Vec<u64> = [0]
+        let user: Vec<u64> = [0]
+        if Calls.times(process, mut started, mut other, mut kernel, mut user) == 0 { .None } else { .Some(started[0]) }
+    }
+    fn is_critical(process: u64) -> Option<bool> {
+        let critical: i32 = 0
+        if Calls.critical(process, mut critical) == 0 { .None } else { .Some(critical != 0) }
+    }
+    fn is_protected(process: u64) -> Option<bool> {
+        let level: Vec<u32> = [0]
+        if Calls.facts(process, 7, mut level, 4) == 0 { .None } else { .Some(level[0] != 0xFFFFFFFE) } // PROTECTION_LEVEL_NONE
+    }
+    fn path(process: u64) -> Option<str> {
+        let path = Vec.filled<u16>(32768, 0)
+        let units: u32 = 32768
+        if Calls.image(process, 0, mut path, mut units) == 0 { return .None }
+        .Some(std.utf16.utf16_to_utf8_lossy(path[..std.num.min(units, 32768).to_u64()]))
+    }
+    fn end(process: u64) fails { Refused } { check(Calls.end(process, 1))? }
+    fn has_ended(process: u64, milliseconds: u32) -> bool { Calls.wait(process, milliseconds) == 0 }
+    fn result(process: u64) -> u32 {
+        let code: u32 = 0
+        if Calls.result(process, mut code) == 0 { std.u32.MAX } else { code }
+    }
+    fn priority(process: u64) -> u32 { Calls.priority(process) }
+    fn set_priority(process: u64, class: u32) fails { Refused } { check(Calls.set_priority(process, class))? }
+    fn close_windows(id: u32) -> u32 {
+        let told: u32 = 0
+        let window = Calls.top_window(0)
+        for _ in 0..20_000 { // windows can change places while we go from one to the next
+            if window == 0 { break }
+            let owner: u32 = 0
+            let _ = Calls.window_process(window, mut owner)
+            // One that belongs to another window closes with it.
+            if owner == id && Calls.window_shows(window) != 0 && Calls.window(window, 4) == 0 && Calls.post(window, 0x10, 0, 0) != 0 { told += 1 }
+            window = Calls.window(window, 2)
+        }
+        told
+    }
+    fn shell() -> Option<u32> {
+        let window = Calls.shell_window()
+        if window == 0 { return .None }
+        let id: u32 = 0
+        let _ = Calls.window_process(window, mut id)
+        if id == 0 { .None } else { .Some(id) }
+    }
+
+    fn write_value(place: win.sensors.Place, path: str, name: str, kind: u32, data: [u8]) fails { Refused } {
+        let root: u64 = if place == .Person { 0xFFFFFFFF80000001 } else { 0xFFFFFFFF80000002 }
+        let key: u64 = 0
+        let opened = Calls.key_create(root, wide(path), 0, 0, 0, 0x102, 0, mut key, 0) // set values, 64-bit view
+        if opened != 0 { fail Refused { code: opened } }
+        let written = Calls.key_set(key, wide(name), 0, kind, data, data.len.to_u32())
+        let _ = Calls.key_close(key)
+        if written != 0 { fail Refused { code: written } }
+    }
+
+    fn start_service(name: str) fails { Refused } {
+        with_service(name, 0x10) { s => Calls.service_start(s, 0, 0) != 0 }?
+    }
+    fn stop_service(name: str) fails { Refused } {
+        let status = Vec.filled<u32>(7, 0)
+        with_service(name, 0x20) { s => Calls.service_control(s, 1, mut status) != 0 }?
+    }
+    fn service_state(name: str) -> win.sensors.ServiceState fails { Refused } {
+        let status = Vec.filled<u32>(7, 0)
+        with_service(name, 4) { s => Calls.service_status(s, mut status) != 0 }?
+        win.sensors.service_state(status[1])
+    }
+    fn dependents(name: str) -> (u32, win.sensors.Answer) fails { Refused } {
+        let data = Vec.filled<u8>(262144, 0) // four times the most Windows ever gives
+        let needed: u32 = 0
+        let count: u32 = 0
+        with_service(name, 8) { s => Calls.service_dependents(s, 1, mut data, 262144, mut needed, mut count) != 0 }?
+        let base = Calls.address(mut data, [], 0)
+        (count, win.sensors.Answer { base, data })
+    }
+
+    fn run_raised(path: str, arguments: str) -> u64 fails { Refused } { execute("runas", path, arguments)? }
+    fn run(path: str, arguments: str) fails { Refused } {
+        let process = execute("open", path, arguments)?
+        if process != 0 { let _ = Calls.close(process) }
+    }
+}
+
+priv fn with_service(name: str, access: u32, body: |u64| -> bool) needs { Calls } fails { Refused } {
+    let manager = Calls.manager(0, 0, 1)
+    if manager == 0 { fail Refused { code: Calls.last_error() } }
+    let service = Calls.service(manager, wide(name), access)
+    let code: u32 = if service == 0 { Calls.last_error() } else if body(service) { 0 } else { Calls.last_error() }
+    if service != 0 { let _ = Calls.service_close(service) }
+    let _ = Calls.service_close(manager)
+    if code != 0 { fail Refused { code } }
+}
+
+/// `SHELLEXECUTEINFOW`, 112 bytes: with the process as answer, and without a box when it fails.
+priv fn execute(verb: str, path: str, arguments: str) -> u64 needs { Calls } fails { Refused } {
+    let verb_text = wide(verb)
+    let path_text = wide(path)
+    let argument_text = wide(arguments)
+    let request = Vec.filled<u64>(14, 0)
+    request[0] = 112 | 0x440 << 32 // SEE_MASK_NOCLOSEPROCESS, SEE_MASK_FLAG_NO_UI
+    request[2] = Calls.address_of_text(mut verb_text, [], 0)
+    request[3] = Calls.address_of_text(mut path_text, [], 0)
+    request[4] = Calls.address_of_text(mut argument_text, [], 0)
+    let done = Calls.shell_execute(mut request)
+    let code = Calls.last_error()
+    keep(verb_text)
+    keep(path_text)
+    keep(argument_text)
+    if done == 0 { fail Refused { code } }
+    request[13]
+}
+
+/// Holds a buffer whose address Windows was given until here.
+priv fn keep<T>(_buffer: T) {}
+
+pub bundle Live = { Calls, Power.Live }

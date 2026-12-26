@@ -1,0 +1,128 @@
+/// What the maker wrote into the firmware: the SMBIOS table (DMTF DSP0134).
+namespace win.sensors
+
+@derive(Eq, Show, Default)
+pub struct Firmware {
+    pub bios_version: str = ""
+    pub bios_date: str = ""
+    pub computer_maker: str = ""
+    pub computer_model: str = ""
+    pub board_maker: str = ""
+    pub board_model: str = ""
+    pub modules: Vec<Module> = []
+    /// Places for memory modules, with and without one.
+    pub slots: u32 = 0
+    pub serials: Vec<Serial> = []
+}
+
+/// A memory module.
+@derive(Eq, Show)
+pub struct Module {
+    pub slot: str
+    pub size: u64
+    /// Such as `DDR5`, or empty.
+    pub kind: str
+    /// Million transfers a second that the module is made for, as far as the firmware knows, and that it runs at.
+    pub rated: Option<u32>
+    pub running: Option<u32>
+    pub maker: str
+    pub model: str
+}
+
+/// Private: names this one computer among all.
+@derive(Eq, Show)
+pub struct Serial { pub what: SerialOf, pub serial: str }
+
+@derive(Copy, Eq, Show)
+pub enum SerialOf { Computer, Board, Module }
+
+/// `RawSMBIOSData`: a head of 8 bytes, then the structures. Each has its size at 1 and its texts behind it.
+pub fn parse_firmware(d: [u8]) -> Firmware {
+    let f = Firmware {}
+    let at: u64 = 8
+    while holds(d, at, 4) {
+        let kind = d[at]
+        let size = d[at + 1].to_u64()
+        if size < 4 || !holds(d, at, size) || kind == 127 { break }
+        let texts = texts_behind(d, at + size)
+        let s = Structure { d: d[at..at + size], texts: texts.0 }
+        match kind {
+            0 if f.bios_version == "" => {
+                f.bios_version = s.text(5)
+                f.bios_date = s.text(8)
+            }
+            1 if f.computer_maker == "" => {
+                f.computer_maker = s.text(4)
+                f.computer_model = s.text(5)
+                push_serial(mut f, .Computer, s.text(7))
+            }
+            2 if f.board_maker == "" => {
+                f.board_maker = s.text(4)
+                f.board_model = s.text(5)
+                push_serial(mut f, .Board, s.text(7))
+            }
+            17 => {
+                f.slots += 1
+                if s.module() is .Some(m) {
+                    f.modules.push(m.clone())
+                    push_serial(mut f, .Module, s.text(24))
+                }
+            }
+            _ => {}
+        }
+        at = texts.1
+    }
+    f
+}
+
+pub fn firmware() -> Option<Firmware> needs { Raw } { .Some(parse_firmware(Raw.firmware() ?? return .None)) }
+
+priv fn push_serial(mut f: Firmware, what: SerialOf, serial: str) { if serial != "" { f.serials.push(Serial { what, serial: serial.clone() }) } }
+
+priv struct Structure { pub d: [u8], pub texts: Vec<str> }
+
+/// The text whose number stands at `at`, or empty when the maker wrote none or a placeholder.
+priv fn Structure.text(s: Structure, at: u64) -> str {
+    let number = u8_at(s.d, at).to_u64()
+    if number == 0 || number > s.texts.len() { return "" }
+    let text = s.texts[number - 1].trim()
+    let plain = std.text.lower(text)
+    let says_nothing = plain.contains("o.e.m") || plain.contains("default string") || plain.contains("not specified") || plain is "unknown" | "none" | "n/a" | "system manufacturer" | "system product name" | "system serial number"
+    if says_nothing { "" } else { text }
+}
+
+/// None for an empty slot.
+priv fn Structure.module(s: Structure) -> Option<Module> {
+    let short = u16_at(s.d, 12)
+    if short == 0 || short == 0xFFFF { return .None }
+    let size = if short == 0x7FFF {
+        (u32_at(s.d, 28) & 0x7FFFFFFF).to_u64() << 20
+    } else if short & 0x8000 != 0 {
+        (short & 0x7FFF).to_u64() << 10
+    } else {
+        short.to_u64() << 20
+    }
+    let kind = match u8_at(s.d, 18) { 24 => "DDR3", 26 => "DDR4", 27 => "LPDDR", 28 => "LPDDR2", 29 => "LPDDR3", 30 => "LPDDR4", 34 => "DDR5", 35 => "LPDDR5", _ => "" }
+    .Some(Module { slot: s.text(16), size, kind, rated: speed(s.d, 21, 84), running: speed(s.d, 32, 88), maker: s.text(23), model: s.text(26) })
+}
+
+/// Speeds above 65535 stand in a longer field.
+priv fn speed(d: [u8], at: u64, long: u64) -> Option<u32> {
+    let short = u16_at(d, at)
+    if short == 0xFFFF { return .Some(u32_at(d, long) & 0x7FFFFFFF) }
+    if short == 0 { .None } else { .Some(short.to_u32()) }
+}
+
+/// The texts from `from` on, each with a zero behind it and one more after the last, and where the next
+/// structure begins.
+priv fn texts_behind(d: [u8], from: u64) -> (Vec<str>, u64) {
+    let texts: Vec<str> = []
+    let at = from
+    while at < d.len && d[at] != 0 {
+        let end = at
+        while end < d.len && d[end] != 0 { end += 1 }
+        texts.push(std.text.from_utf8_lossy(d[at..end]))
+        at = end + 1
+    }
+    (texts, if texts.is_empty() { from + 2 } else { at + 1 })
+}
