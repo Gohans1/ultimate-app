@@ -6,7 +6,7 @@ priv enum Page { Buttons, Fields, Rows, Data, Alarms }
 
 struct State {
     page: Page = .Buttons
-    standing: Vec<kit.Alarm> = []
+    alarms: kit.Alarms
     look: kit.Look
     vietnamese: bool
     auto: bool = true
@@ -17,9 +17,11 @@ struct State {
     names: kit.Names
     words: kit.ComboWords
     typed: str = ""
-    menu: Option<kit.Menu> = .None
-    asked: bool = false
-    done: bool = false
+    menu: kit.Shown<kit.Menu>
+    /// The tabs that the open menu is about. Empty when it is the menu of a note.
+    hidden: Vec<u64> = []
+    question: kit.Shown<kit.Question>
+    notices: kit.Notices
 }
 
 enum Msg {
@@ -31,10 +33,11 @@ enum Msg {
     Brand(kit.Choosing)
     Typed(str)
     Open(kit.Menu)
+    More(kit.Menu, u64)
     InMenu(kit.InMenu)
-    Ask
+    Cancel
     Answer
-    Undo
+    Notice(kit.AtNotice)
 }
 
 /// The gallery has no table of words like the program, only both languages side by side.
@@ -47,7 +50,7 @@ priv fn State.kind(s: State, kind: kit.Kind) -> str {
         .Main => s.say("Save", "Lưu")
         .Plain => s.say("Choose…", "Chọn…")
         .Quiet => s.say("Later", "Để sau")
-        .Danger => s.say("End it", "Tắt")
+        .Danger => s.say("Force close", "Buộc dừng")
     }
 }
 
@@ -68,7 +71,10 @@ fn State.new(move look: kit.Look, vietnamese: bool) -> State {
         open: say(vietnamese, "Show all", "Hiện tất cả"), recent: say(vietnamese, "recent", "gần đây"), draft: say(vietnamese, "Typing. Brand stays until you press Enter.", "Đang gõ. Brand vẫn được giữ cho tới khi bạn nhấn Enter."),
         refused: say(vietnamese, "Not confirmed. Choose one or press Enter.", "Chưa xác nhận. Hãy chọn một tên hoặc nhấn Enter."), nothing: say(vietnamese, "Open League to search all champions. Empty the field to see recent ones.", "Mở League để tìm trong tất cả tướng. Xoá trống ô để xem các tướng gần đây."),
     }
-    State { look, vietnamese, brand: kit.Combo.new("Brand"), names, words }
+    State {
+        look, vietnamese, brand: kit.Combo.new("Brand"), names, words, alarms: kit.Alarms {}, menu: kit.Shown<kit.Menu> {}, question: kit.Shown<kit.Question> {},
+        notices: kit.Notices.new(),
+    }
 }
 
 fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
@@ -86,40 +92,72 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
             s.brand.update(move choosing, s.names)
         }
         .Typed(words) => { s.typed = move words }
-        .Open(menu) => { s.menu = .Some(menu) }
+        .Open(menu) => {
+            s.hidden = []
+            cmds.focus(kit.open_menu(mut s.menu, window().child("menu"), s.entries(), move menu))
+        }
+        .More(menu, fitting) => {
+            s.hidden = kit.tabs_hidden(s.tabs().len(), fitting, s.tab)
+            cmds.focus(kit.open_menu(mut s.menu, window().child("menu"), s.entries(), move menu))
+        }
         .InMenu(inside) => {
-            if s.menu is .Some(menu) {
-                let (next, chosen) = menu.update(s.entries(), inside)
-                s.menu = next
-                if next is .None { cmds.focus(menu.from) }
-                if chosen == .Some(3) {
-                    s.asked = true
-                    cmds.focus(s.question().first(window().child("question")))
+            let (chosen, focus) = kit.in_menu(mut s.menu, window().child("menu"), s.entries(), move inside)
+            cmds.focus(focus)
+            if chosen is .Some(key) {
+                if key == "delete" {
+                    let question = s.question(focus)
+                    cmds.focus(question.first(window().child("question")))
+                    s.question.show(move question)
                 }
+                for i in s.hidden { if key == "$i" { return on(mut s, .Tab(i), move cmds) } }
             }
         }
-        .Ask => { s.asked = !s.asked }
+        .Cancel => s.answered(mut cmds)
         .Answer => {
-            s.asked = false
-            s.done = true
+            s.answered(mut cmds)
+            s.notices.say(kit.Notice { says: s.say("Firefox was closed.", "Đã đóng Firefox."), button: s.say("Open it again", "Mở lại") })
         }
-        .Undo => { s.done = false }
+        .Notice(at) => s.notices.update(at)
     }
+    if s.notices.clock() is .Some(round) { cmds.after(std.time.millis(theme.NOTICE_STAYS.to_i64()), .Notice(.Over(round))) }
     move cmds
 }
 
-fn State.entries(s: State) -> Vec<kit.Entry> {
+priv fn State.answered(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.question.hide()
+    if s.question.what is .Some(asked) { cmds.focus(asked.from) }
+}
+
+fn State.tabs(s: State) -> [kit.Tab; 6] {
     [
-        kit.Entry { words: s.say("Open in a new tab", "Mở trong tab mới"), icon: .Some(.ExternalLink), key: "Ctrl Enter" },
-        kit.Entry { words: s.say("Rename…", "Đổi tên…"), icon: .Some(.Pencil), key: "F2" },
-        kit.Entry { words: s.say("History", "Lịch sử"), icon: .Some(.History), using: .Off(s.say("Nothing was changed yet.", "Chưa có gì thay đổi.")) },
-        kit.Entry { words: s.say("Delete…", "Xoá…"), icon: .Some(.Trash2), danger: true, parted: true },
+        kit.Tab { words: s.say("Overview", "Tổng quan") }, kit.Tab { words: s.say("Processes", "Tiến trình"), icon: .Some(.Activity) }, kit.Tab { words: s.say("Services", "Dịch vụ") },
+        kit.Tab { words: s.say("Startup", "Khởi động") }, kit.Tab { words: s.say("Disks and folders", "Ổ đĩa và thư mục") }, kit.Tab { words: s.say("Temperatures", "Nhiệt độ") },
     ]
 }
 
-fn State.question(s: State) -> kit.Question {
-    kit.Question { title: s.say("End League of Legends?", "Tắt League of Legends?"), says: s.say("The game closes at once. You may be banned from the queue for a while.", "Trò chơi đóng ngay. Bạn có thể bị cấm vào hàng chờ một thời gian."), deed: s.say("End it", "Tắt"), cancel: s.say("Cancel", "Huỷ"), danger: true }
+fn State.entries(s: State) -> Vec<kit.Entry> {
+    if !s.hidden.is_empty() {
+        let tabs = s.tabs()
+        let entries: Vec<kit.Entry> = []
+        for i in s.hidden { entries.push(kit.Entry { key: "$i", words: tabs[i].words.clone() }) }
+        return entries
+    }
+    [
+        kit.Entry { key: "tab", words: s.say("Open in a new tab", "Mở trong tab mới"), icon: .Some(.ExternalLink), hint: "Ctrl Enter" },
+        kit.Entry { key: "rename", words: s.say("Rename…", "Đổi tên…"), icon: .Some(.Pencil), hint: "F2" },
+        kit.Entry { key: "history", words: s.say("History", "Lịch sử"), icon: .Some(.History), using: .Off(s.say("Nothing was changed yet.", "Chưa có gì thay đổi.")) },
+        kit.Entry { key: "delete", words: s.say("Delete…", "Xoá…"), icon: .Some(.Trash2), danger: true, parted: true },
+    ]
 }
+
+fn State.question(s: State, from: ui.Id) -> kit.Question {
+    kit.Question {
+        title: s.say("Force Firefox to close?", "Buộc dừng Firefox?"), says: s.say("What is not saved in it is lost.", "Những gì chưa lưu trong đó sẽ mất."),
+        deed: s.say("Force close Firefox", "Buộc dừng Firefox"), cancel: s.say("Cancel", "Huỷ"), danger: true, from,
+    }
+}
+
+fn State.look(s: State, mut v: ui.View<Msg>) -> kit.Look { s.look.settled(mut v, s.menu.went + s.question.went + s.notices.dismissed + s.alarms.turns + s.brand.picked) }
 
 fn window() -> ui.Id { ui.Id.root().child("window") }
 
@@ -127,7 +165,7 @@ fn page() -> ui.Id { window().child("page") }
 
 /// `ui` lays out only what stands in its first node, so one stack holds all.
 fn draw(s: State, mut v: ui.View<Msg>) {
-    let look = s.look
+    let look = s.look(mut v)
     let ground = v.style(ui.Style { bg: .Some(look.of(if s.page is .Alarms { .Ground } else { .Sheet })) })
     v.stack("window", ui.Box { style: ground, h: .Fill }) { mut v =>
         v.col("page", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.all(24.0) }) { mut v =>
@@ -139,9 +177,9 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                 .Alarms => draw_alarms(s, mut v, look)
             }
         }
-        if s.menu is .Some(open) { kit.menu(mut v, "menu", open, s.entries(), look, { inside => .InMenu(inside) }) }
-        kit.dialog(mut v, "question", if s.asked { .Some(s.question()) } else { .None }, look, .Ready, .Answer, .Ask)
-        kit.notice(mut v, "notice", if s.done { .Some(kit.Notice { says: s.say("League of Legends was ended.", "Đã tắt League of Legends."), undo: s.say("Undo", "Hoàn tác") }) } else { .None }, look, .Undo)
+        kit.menu(mut v, "menu", s.menu, s.entries(), look, { move inside => .InMenu(move inside) })
+        kit.dialog(mut v, "question", s.question, look, .Ready, .Answer, .Cancel)
+        kit.notices(mut v, "notices", s.notices, s.say("Dismiss", "Ẩn đi"), look, { at => .Notice(at) })
     }
 }
 
@@ -158,20 +196,24 @@ fn State.three_alarms(s: State) -> Vec<kit.Alarm> {
 }
 
 priv fn draw_alarms(s: State, mut v: ui.View<Msg>, look: kit.Look) {
-    kit.alarms(mut v, "alarms", s.standing, look, { mut v, at, on =>
-        let (main, others): (str, Vec<str>) = match s.standing[at].call {
+    kit.alarms(mut v, "alarms", s.alarms, look, { mut v, at, on =>
+        let (main, others): (str, Vec<str>) = match s.alarms.standing[at].call {
             .Question => (s.say("Refuse", "Từ chối"), [s.say("Allow once", "Cho phép lần này"), s.say("Always allow", "Luôn cho phép")])
-            .Urgent => (s.say("Show League", "Mở League"), [s.say("Seen", "Đã thấy"), s.say("Stop", "Dừng")])
-            .Countdown => (s.say("Cancel", "Huỷ"), [s.say("30 min later", "Lùi 30 phút")])
+            .Urgent => (s.say("Show League", "Mở League"), [s.say("Dismiss", "Ẩn đi"), s.say("Stop", "Dừng")])
+            .Countdown => (s.say("Cancel", "Huỷ"), [s.say("Delay 30 min", "Lùi 30 phút")])
         }
         kit.button(mut v, "main", main, on, kit.Button { kind: .Main }, .Ready, .Nothing)
         for i in 0..others.len() { kit.button(mut v, "other $i", others[i], on, kit.Button {}, .Ready, .Nothing) }
-    })
-    kit.text(mut v, "below", s.say("The page", "Trang"), look)
+    }, { mut v => kit.text(mut v, "below", s.say("The page", "Trang"), look) })
 }
 
-/// The three ways a control can be used, below each other.
-priv fn State.uses(s: State) -> [(str, kit.Use); 3] { [("ready", .Ready), ("off", .Off(s.say("Start League first.", "Hãy mở League trước."))), ("unanswered", .Unanswered)] }
+/// The ways a control can be used, below each other.
+priv fn State.uses(s: State) -> [(str, kit.Use); 4] {
+    [
+        ("ready", .Ready), ("off", .Off(s.say("Start League first.", "Hãy mở League trước."))), ("waiting", .Waiting(s.say("Waiting for League…", "Đang chờ League…"))),
+        ("unanswered", .Unanswered),
+    ]
+}
 
 priv fn draw_buttons(s: State, mut v: ui.View<Msg>, look: kit.Look) {
     for (name, using) in s.uses() {
@@ -207,23 +249,24 @@ priv fn draw_buttons(s: State, mut v: ui.View<Msg>, look: kit.Look) {
 }
 
 priv fn draw_fields(s: State, mut v: ui.View<Msg>, look: kit.Look) {
-    kit.field(mut v, "empty", s.say("Search notes", "Tìm ghi chú"), s.typed, look, kit.Field { icon: .Some(.Search), example: s.say("Search notes", "Tìm ghi chú") }, .Calm, { move typed => .Typed(move typed) })
-    kit.field(mut v, "filled", s.say("Name", "Tên"), "Kế hoạch tháng một", look, kit.Field {}, .Calm, { move _typed => .Nothing })
-    kit.field(mut v, "wrong", s.say("Folder", "Thư mục"), "C:\\Notes", look, kit.Field {}, .Wrong(s.say("This folder is not there. Choose another one.", "Không có thư mục này. Hãy chọn thư mục khác.")), { move _typed => .Nothing })
-    kit.combo(mut v, "brand", s.say("Champion", "Tướng"), s.brand, s.names, look, s.words, { move choosing => .Brand(move choosing) })
+    kit.field(mut v, "empty", s.say("Search notes", "Tìm ghi chú"), s.typed, look, kit.Field { icon: .Some(.Search), example: s.say("Search notes", "Tìm ghi chú") }, .Ready, .Calm, { move typed => .Typed(move typed) }, { mut _v => })
+    kit.field(mut v, "filled", s.say("Name", "Tên"), "Kế hoạch tháng một", look, kit.Field {}, .Ready, .Calm, { move _typed => .Nothing }, { mut _v => })
+    kit.field(mut v, "off", s.say("Address", "Địa chỉ"), "http://127.0.0.1", look, kit.Field {}, .Off(s.say("The server is running.", "Server đang chạy.")), .Calm, { move _typed => .Nothing }, { mut _v => })
+    kit.field(mut v, "wrong", s.say("Folder", "Thư mục"), "C:\\Notes", look, kit.Field {}, .Ready, .Wrong(s.say("This folder is not there. Choose another one.", "Không có thư mục này. Hãy chọn thư mục khác.")), { move _typed => .Nothing }, { mut _v => })
+    kit.combo(mut v, "brand", s.say("Champion", "Tướng"), s.brand, s.names, look, .Ready, s.words, { move choosing => .Brand(move choosing) })
 }
 
 priv fn draw_rows(s: State, mut v: ui.View<Msg>, look: kit.Look) {
     kit.crumbs(mut v, "crumbs", [s.say("Notes", "Ghi chú"), "Garden", "Watering"], look, { _at => .Nothing })
     v.col("list", ui.Box {}) { mut v =>
         for (key, words, spec) in [
-            ("one", "Watering in summer", kit.Row { icon: .Some(.FileText), note: "22:18", changed: true }),
+            ("one", "Watering in summer", kit.Row { icon: .Some(.FileText), note: "22:18", changed: s.say("Changed since you read it", "Đã thay đổi từ lần bạn đọc") }),
             ("two", "Một ghi chú có tên rất dài để xem nó kết thúc ở đâu khi không còn chỗ trống nữa trong hàng này của danh sách", kit.Row { icon: .Some(.FileText), note: s.say("Yesterday", "Hôm qua") }),
             ("chosen", s.say("The chosen one", "Dòng đang chọn"), kit.Row { icon: .Some(.FileText), chosen: true }),
-            ("tall", "Photoshop", kit.Row { icon: .Some(.AppWindow), below: s.say("Processor 12 %, memory 1.4 GB", "Bộ xử lý 12 %, bộ nhớ 1.4 GB") }),
+            ("tall", "Photoshop", kit.Row { icon: .Some(.AppWindow), below: s.say("Processor 12 %, memory 1.4 GB", "Bộ xử lý 12 %, bộ nhớ 1,4 GB") }),
         ] {
-            kit.row(mut v, key, words, look, spec, .Ready, .Nothing, { mut v => kit.opens_menu(mut v, { move menu => .Open(menu) }) }, { mut v, _near =>
-                kit.menu_button(mut v, "more", .Ellipsis, s.say("More about $words", "Thêm về $words"), look, kit.Button { kind: .Quiet, small: true }, .Ready, { move menu => .Open(menu) })
+            kit.row(mut v, key, words, look, spec, .Ready, .Nothing, { mut v => kit.opens_menu(mut v, look, { move menu => .Open(move menu) }) }, { mut v, _near, look =>
+                kit.menu_button(mut v, "more", .Ellipsis, s.say("More about $words", "Thêm về $words"), look, kit.Button { kind: .Quiet, small: true }, .Ready, { move menu => .Open(move menu) })
             })
         }
     }
@@ -237,14 +280,10 @@ priv fn draw_rows(s: State, mut v: ui.View<Msg>, look: kit.Look) {
 }
 
 priv fn draw_data(s: State, mut v: ui.View<Msg>, look: kit.Look) {
-    let tabs = [
-        kit.Tab { words: s.say("Overview", "Tổng quan") }, kit.Tab { words: s.say("Processes", "Tiến trình"), icon: .Some(.Activity) }, kit.Tab { words: s.say("Services", "Dịch vụ") },
-        kit.Tab { words: s.say("Startup", "Khởi động") }, kit.Tab { words: s.say("Disks and folders", "Ổ đĩa và thư mục") }, kit.Tab { words: s.say("Temperatures", "Nhiệt độ") },
-    ]
-    kit.tabs(mut v, "tabs", tabs, s.tab, s.say("More", "Thêm"), 460.0, look, { at => .Tab(at) }, { move menu, _fitting => .Open(menu) })
-    kit.note(mut v, "plain", .Plain, .Info, s.say("Nothing is overwritten until you choose.", "Không có gì bị ghi đè cho tới khi bạn chọn."), look, { mut _v => })
-    kit.note(mut v, "warn", .Warn, .TriangleAlert, s.say("Everybody in your house can open this page. It asks nobody for a password.", "Mọi người trong nhà đều mở được trang này. Nó không hỏi mật khẩu ai cả."), look, { mut _v => })
-    kit.note(mut v, "bad", .Bad, .TriangleAlert, s.say("The disk is full, so the note was not saved. It is kept under Not sent.", "Ổ đĩa đầy nên ghi chú chưa được lưu. Nó nằm trong mục Chưa gửi."), look, { mut _v => })
+    kit.tabs(mut v, "tabs", s.tabs(), s.tab, s.say("More", "Thêm"), 460.0, look, { at => .Tab(at) }, { move menu, fitting => .More(move menu, fitting) })
+    kit.note(mut v, "plain", .Plain, .Info, s.say("Nothing is overwritten until you choose.", "Không có gì bị ghi đè cho tới khi bạn chọn."), look, { mut v, on => kit.button(mut v, "show", s.say("Show the difference", "Xem khác biệt"), on, kit.Button { small: true }, .Ready, .Nothing) })
+    kit.note(mut v, "warn", .Warn, .TriangleAlert, s.say("Everybody in your house can open this page. It asks nobody for a password.", "Mọi người trong nhà đều mở được trang này. Nó không hỏi mật khẩu ai cả."), look, { mut v, on => kit.button(mut v, "who", s.say("Who can open it", "Ai mở được"), on, kit.Button { small: true }, .Ready, .Nothing) })
+    kit.note(mut v, "bad", .Bad, .TriangleAlert, s.say("The disk is full, so the note was not saved. It is kept under Not sent.", "Ổ đĩa đầy nên ghi chú chưa được lưu. Nó nằm trong mục Chưa gửi."), look, { mut v, on => kit.button(mut v, "again", s.say("Try again", "Thử lại"), on, kit.Button { small: true }, .Ready, .Nothing) })
     kit.no_answer(mut v, "lost", s.say("The background part doesn't answer. This is from 22:18.", "Phần chạy nền không trả lời. Đây là thông tin lúc 22:18."), s.say("Start it again", "Chạy lại"), look, .Nothing)
     let wide = v.width() - 48.0
     let one = [kit.Line { values: wave(0.0) }]

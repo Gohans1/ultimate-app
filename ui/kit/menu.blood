@@ -2,9 +2,17 @@
 namespace kit
 
 /// The ground of what floats, always on a layer of its own so that no text of the page shows through.
-priv fn floating<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, look: Look, w: ui.Sizing, body: |mut ui.View<Msg>| -> ()) {
-    v.col(key, ui.Box { style: v.style(ui.Style { pad: ui.Insets.all(4.0), ..look.floating(.Over, theme.CORNER_BOX, theme.SHADOW_MENU) }), w }, body)
+priv fn floating<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, look: Look, w: ui.Sizing, coming: Coming, body: |mut ui.View<Msg>| -> ()) {
+    let ground = ui.Style {
+        pad: ui.Insets.all(theme.MENU_INSIDE.to_f32()), opacity: coming.opacity, scale: coming.scale, anchor_x: coming.x, anchor_y: coming.y,
+        ..look.floating(.Over, theme.CORNER_BOX, theme.SHADOW_MENU),
+    }
+    v.col(key, ui.Box { style: v.style(ground), w }, body)
 }
+
+/// How far a floating thing has come, and the point it grows from, from 0 to 1.
+@derive(Copy)
+priv struct Coming { opacity: f32 = 1.0, scale: f32 = 1.0, x: f32 = 0.5, y: f32 = 0.5 }
 
 @derive(Copy)
 priv struct Choice {
@@ -14,90 +22,141 @@ priv struct Choice {
 }
 
 /// One row of a menu or a list of names. `note` stands faint at its end: a key, "recent". `hook` hangs more on it.
-priv fn choice<Msg: std.Storable>(mut v: ui.View<Msg>, at: u64, words: str, spec: Choice, note: str, look: Look, using: Use, move msg: Msg, hook: |mut ui.View<Msg>| -> ()) {
-    let pale = v.style(ui.Style { opacity: using.opacity() })
-    v.stack_ix(at, ui.Box { style: pale, h: px(theme.PC.menu_row) }) { mut v =>
-        let ground = if spec.lit { look.of(.Selected) } else { ui.Color.clear() }
-        let paint = Paint { ground, hover: look.of(.Selected), pressed: look.of(.Line), ink: .Text }
-        press(mut v, words, paint, theme.corner_inside(theme.CORNER_BOX, 4), using, move msg)
-        if !(using is .Off(_)) {
-            v.describe(if spec.lit { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, note)
-            hook(mut v)
-        }
-        v.row("face", ui.Box { h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+priv fn choice<Msg: std.Storable>(
+    mut v: ui.View<Msg>, key: str, words: str, spec: Choice, note: str, look: Look, using: Use, move msg: Msg, hook: |mut ui.View<Msg>| -> (),
+) {
+    let s = theme.PC
+    v.stack(key, ui.Box { h: px(s.menu_row) }) { mut v =>
+        let id = v.scope_id().child("press")
+        let paint = Paint { ground: if spec.lit { look.of(.Selected) } else { ui.Color.clear() }, hover: look.of(.Selected), pressed: look.of(.Pressed), ink: .Text }
+        press(mut v, words, note, if spec.lit { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, paint, s.small_control, look, using, move msg, hook)
+        let face = v.style(ui.Style { opacity: using.opacity() })
+        v.row("face", ui.Box { style: face, h: .Fill, gap: round(theme.GAP_ICON_ROW), align: .Center, pad: ui.Insets.xy(theme.MENU_ROW_INSIDE.to_f32(), 0.0) }) { mut v =>
             v.decorative()
             if spec.icon is .Some(which) { icon(mut v, "icon", which, look, if spec.danger { .Bad } else { .Faint }) }
-            line(mut v, "words", words, look, Ink { size: theme.PC.small, colour: if spec.danger { .Bad } else { .Text } })
-            if note != "" { text(mut v, "note", note, look, Ink { size: theme.PC.tiny, colour: .Faint }) }
+            line(mut v, "words", words, look, Ink { colour: if spec.danger { .Bad } else { .Text } })
+            if note != "" { text(mut v, "note", note, look, Ink { size: s.tiny, colour: .Faint }) }
         }
+        tip(mut v, id, "", using.why(), s.menu_row, look)
     }
 }
 
 pub struct Entry {
+    /// Its name as long as the menu is open: the entries may come from data that changes meanwhile.
+    pub key: str
     pub words: str
     pub icon: Option<icons.Icon> = .None
     /// The key that does the same, "Ctrl K".
-    pub key: str = ""
+    pub hint: str = ""
     pub using: Use = .Ready
     pub danger: bool = false
     /// A line above it.
     pub parted: bool = false
 }
 
-/// An open menu. It takes the focus from the page; when it closes, give it back with `cmds.focus(menu.from)`.
-@derive(Copy, Eq)
+/// A menu that was opened. [[menu_button]] and [[opens_menu]] make it, [[open_menu]] takes it.
+@derive(Eq)
 pub struct Menu {
     /// Where it was opened: the button, or the point that was clicked.
     pub at: ui.Rect
     /// The control that opened it.
     pub from: ui.Id
-    pub lit: Option<u64> = .None
+    /// With the keyboard, so its first entry is lit at once.
+    pub keys: bool = false
+    /// The key of the entry that Enter does.
+    pub lit: str = ""
+    /// Used a few times a year, such as the size of the interface. It grows out of its button; every other one is there at once.
+    pub rare: bool = false
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum InMenu {
     Up
     Down
     First
     Last
-    /// Do entry number so and so.
-    Do(u64)
+    /// Do the entry with this key.
+    Do(str)
     Close
 }
 
-/// What the menu is after `inside`, where `.None` is closed, and the entry that is to be done.
-pub fn Menu.update(menu: Menu, entries: [Entry], inside: InMenu) -> (Option<Menu>, Option<u64>) {
-    let last = entries.len() - 1
-    match inside {
-        .Up => (.Some(menu.light(entries, menu.lit ?? 0, last)), .None)
-        .Down => (.Some(menu.light(entries, menu.lit ?? last, 1)), .None)
-        .First => (.Some(menu.light(entries, last, 1)), .None)
-        .Last => (.Some(menu.light(entries, 0, last)), .None)
-        .Do(at) => if entries[at].using is .Off(_) { (.Some(menu), .None) } else { (.None, .Some(at)) }
-        .Close => (.None, .None)
+priv fn Entry.is_free(entry: Entry) -> bool { entry.using is .Ready | .Unanswered }
+
+/// Where the entry `key` stands, if it is still there and can be used.
+priv fn place_of(entries: [Entry], key: str) -> Option<u64> {
+    for i in 0..entries.len() { if entries[i].key == key && entries[i].is_free() { return .Some(i) } }
+    .None
+}
+
+/// From the lit entry to the next that can be used, round and round.
+priv fn Menu.step(mut open: Menu, entries: [Entry], up: bool) {
+    let many = entries.len()
+    if many == 0 { return }
+    let by = if up { many - 1 } else { 1 }
+    let at = place_of(entries, open.lit) ?? if up { 0 } else { many - 1 }
+    for _i in 0..many {
+        at = (at + by) % many
+        if entries[at].is_free() {
+            open.lit = entries[at].key.clone()
+            return
+        }
     }
 }
 
-/// The next entry that can be used, `by` steps from `from` and round and round.
-priv fn Menu.light(menu: Menu, entries: [Entry], from: u64, by: u64) -> Menu {
-    let at = from
-    for _i in 0..entries.len() {
-        at = (at + by) % entries.len()
-        if !(entries[at].using is .Off(_)) { return Menu { lit: .Some(at), ..menu } }
-    }
-    menu
+/// What has the focus in the menu `at`: the lit entry, so that a screen reader tells it.
+priv fn Menu.focus(open: Menu, at: ui.Id, entries: [Entry]) -> ui.Id {
+    if place_of(entries, open.lit) is .None { return at.child("away") }
+    at.child("place").child("rows").child(open.lit).child("press")
 }
 
-/// An icon button that opens a menu under itself. Opened from the keyboard, the menu starts with its first entry.
+/// Opens it. `at` is where [[menu]] stands. Hand the answer to `cmds.focus`.
+pub fn open_menu(mut shown: Shown<Menu>, at: ui.Id, entries: [Entry], move open: Menu) -> ui.Id {
+    if open.keys { open.step(entries, false) }
+    let focus = open.focus(at, entries)
+    shown.show(move open)
+    focus
+}
+
+/// The key of the entry that is to be done, and what gets the focus.
+pub fn in_menu(mut shown: Shown<Menu>, at: ui.Id, entries: [Entry], move inside: InMenu) -> (Option<str>, ui.Id) {
+    let open = if shown.what is .Some(before) { before.clone() } else { return (.None, ui.Id.none()) }
+    if !shown.there { return (.None, open.from) }
+    match move inside {
+        .Up => open.step(entries, true)
+        .Down => open.step(entries, false)
+        .First => {
+            open.lit = ""
+            open.step(entries, false)
+        }
+        .Last => {
+            open.lit = ""
+            open.step(entries, true)
+        }
+        .Do(key) => if place_of(entries, key) is .Some(_) {
+            shown.hide()
+            return (.Some(move key), open.from)
+        }
+        .Close => {
+            shown.hide()
+            return (.None, open.from)
+        }
+    }
+    let focus = open.focus(at, entries)
+    shown.what = .Some(move open)
+    (.None, focus)
+}
+
+/// An icon button that opens a menu under itself.
 pub fn menu_button<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, which: icons.Icon, name: str, look: Look, spec: Button, using: Use, open: |move Menu| -> Msg) {
     let from = v.scope_id().child(key).child("press")
     // A screen reader presses without a place.
-    let anywhere = open(Menu { at: ui.Rect.zero(), from, lit: .Some(0) })
+    let anywhere = open(Menu { at: ui.Rect.zero(), from, keys: true })
     icon_press(mut v, key, which, name, look, spec, using, move anywhere, { mut v =>
         v.on_input { move ev =>
+            if look.takes(ev.kind) { return .Take }
             match ev.kind {
                 .Down { button: .Left, clicks: _ } => .Send(open(Menu { at: ev.rect, from }))
-                .Key { key: .Enter | .Space | .Down, repeat: _ } => .Send(open(Menu { at: ev.rect, from, lit: .Some(0) }))
+                .Key { key: .Enter | .Space | .Down, repeat: _ } => .Send(open(Menu { at: ev.rect, from, keys: true }))
                 _ => .Pass
             }
         }
@@ -105,12 +164,13 @@ pub fn menu_button<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, which: icon
 }
 
 /// For the hook of a [[row]]: the right button and Shift F10 open its menu. "…" stays the way that can be seen.
-pub fn opens_menu<Msg: std.Storable>(mut v: ui.View<Msg>, open: |move Menu| -> Msg) {
+pub fn opens_menu<Msg: std.Storable>(mut v: ui.View<Msg>, look: Look, open: |move Menu| -> Msg) {
     let from = v.scope_id().child("press")
     v.on_input { move ev =>
+        if look.takes(ev.kind) { return .Take }
         match ev.kind {
             .Down { button: .Right, clicks: _ } => .Send(open(Menu { at: ui.Rect.new(ev.rect.x + ev.x, ev.rect.y + ev.y, 0.0, 0.0), from }))
-            .Key { key: .F { n: 10u8 }, repeat: _ } => if ev.mods.shift { .Send(open(Menu { at: ev.rect, from, lit: .Some(0) })) } else { .Pass }
+            .Key { key: .F { n: 10u8 }, repeat: _ } => if ev.mods.shift { .Send(open(Menu { at: ev.rect, from, keys: true })) } else { .Pass }
             _ => .Pass
         }
     }
@@ -119,44 +179,71 @@ pub fn opens_menu<Msg: std.Storable>(mut v: ui.View<Msg>, open: |move Menu| -> M
 /// `ui` counts places of popups in 64ths.
 priv fn fine(points: f32) -> i64 { (points * 64.0).to_i64() }
 
-/// Draw it last in the stack that holds the whole window, because it lies over everything. It stays inside the window and opens
-/// upwards where there is no room below.
-pub fn menu<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, open: Menu, entries: [Entry], look: Look, send: |InMenu| -> Msg) {
-    let s = theme.PC
-    let wide = theme.MENU_LEAST.to_f32()
-    let high: f32 = 10.0
-    for entry in entries {
-        let sign: f32 = if entry.icon is .Some(_) { 26.0 } else { 0.0 }
-        let hint: f32 = if entry.key == "" { 0.0 } else { width_of(mut v, entry.key, Ink { size: s.tiny }) + 26.0 }
-        wide = std.num.max<f32>(wide, width_of(mut v, entry.words, Ink { size: s.small }) + sign + hint + 32.0)
-        high += s.menu_row.to_f32()
-        if entry.parted { high += 9.0 }
+/// Its left upper corner in the window, `wide` and `high` as it is. It stays inside the window and opens upwards where there is
+/// no room below.
+priv fn Menu.spot<Msg>(open: Menu, mut v: ui.View<Msg>, wide: f32, high: f32) -> (f32, f32) {
+    let away = if open.rare { theme.RARE_MENU_AWAY } else { theme.MENU_AWAY }
+    let spec = ui.AnchorSpec {
+        anchor: ui.PtRect.new(fine(open.at.x), fine(open.at.y), fine(open.at.w), fine(open.at.h)), offset_main: fine(away.to_f32()), offset_cross: 0,
+        margin: fine(theme.WINDOW_EDGE.to_f32()), placement: if open.at.w == 0.0 { .BottomStart } else { .BottomEnd }, flip: true, shift: true,
     }
-    let at = ui.PtRect.new(fine(open.at.x), fine(open.at.y), fine(open.at.w), fine(open.at.h))
-    let window = ui.PtRect.new(0, 0, fine(v.width()), fine(v.height()))
-    let spec = ui.AnchorSpec { anchor: at, offset_main: fine(4.0), offset_cross: 0, margin: fine(8.0), placement: .BottomEnd, flip: true, shift: true }
-    let spot = ui.resolve_anchor(spec, fine(wide), fine(high), window)
-    let cover = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) })
+    let spot = ui.resolve_anchor(spec, fine(wide), fine(high), ui.PtRect.new(0, 0, fine(v.width()), fine(v.height())))
+    (spot.x.to_f32() / 64.0, spot.y.to_f32() / 64.0)
+}
+
+priv fn menu_size<Msg: std.Storable>(mut v: ui.View<Msg>, entries: [Entry]) -> (f32, f32) {
+    let s = theme.PC
+    let wide: f32 = 0.0
+    let high = 2 * theme.MENU_INSIDE
+    for entry in entries {
+        let row = width_of(mut v, entry.words, Ink {})
+        if entry.icon is .Some(_) { row += (icons.Size.Window.px() + theme.GAP_ICON_ROW).to_f32() }
+        if entry.hint != "" { row += width_of(mut v, entry.hint, Ink { size: s.tiny }) + theme.GAP_ICON_ROW.to_f32() }
+        wide = std.num.max(wide, row)
+        high += s.menu_row
+        if entry.parted { high += theme.MENU_PART }
+    }
+    (std.num.max(theme.MENU_LEAST.to_f32(), wide + 2.0 * (theme.MENU_INSIDE + theme.MENU_ROW_INSIDE).to_f32()), high.to_f32())
+}
+
+/// Call it on every frame, last in the stack that holds the whole window, because it lies over everything.
+pub fn menu<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, shown: Shown<Menu>, entries: [Entry], look: Look, send: |move InMenu| -> Msg) {
+    let rare = if shown.what is .Some(open) { open.rare } else { false }
+    let there = come(mut v, "menu", shown.there, if rare { .RareMenu } else { .Menu })
+    // The second click on its button is not one beside it.
+    let fresh = look.guarded(settling(mut v, "opened", shown.came))
+    let .Some(open) = shown.what else { return }
+    if there <= 0.0 && !shown.there { return }
+    let (wide, high) = menu_size(mut v, entries)
+    let (left, top) = open.spot(mut v, wide, high)
+    let cover = v.style(ui.Style { overlay: true, blocks_input: shown.there, bg: .Some(ui.Color.clear()) })
+    let on = look.gone(!shown.there)
     v.stack(key, ui.Box { style: cover, h: .Fill }) { mut v =>
-        v.rect("away", ui.Box.fill())
-        v.on_click(send(.Close))
-        v.decorative()
-        v.key(.Escape, ui.Mods {}, send(.Close))
-        v.key(.Tab, ui.Mods {}, send(.Close))
-        v.key(.Up, ui.Mods {}, send(.Up))
-        v.key(.Down, ui.Mods {}, send(.Down))
-        v.key(.Home, ui.Mods {}, send(.First))
-        v.key(.End, ui.Mods {}, send(.Last))
-        if open.lit is .Some(lit) { v.key(.Enter, ui.Mods {}, send(.Do(lit))) }
-        v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: spot.x.to_f32() / 64.0, top: spot.y.to_f32() / 64.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-            floating(mut v, "rows", look, .Fixed { pt: wide }, { mut v =>
+        if shown.there {
+            v.rect("away", ui.Box.fill())
+            v.on_click(send(.Close))
+            v.decorative()
+            guard(mut v, fresh)
+            v.key(.Escape, ui.Mods {}, send(.Close))
+            v.key(.Tab, ui.Mods {}, send(.Close))
+            v.key(.Up, ui.Mods {}, send(.Up))
+            v.key(.Down, ui.Mods {}, send(.Down))
+            v.key(.Home, ui.Mods {}, send(.First))
+            v.key(.End, ui.Mods {}, send(.Last))
+        }
+        v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let coming = Coming {
+                opacity: there, scale: look.size_of(there, shown.there, if rare { theme.MENU_FROM } else { 1.0 }),
+                x: if open.at.w == 0.0 { 0.0 } else { 1.0 }, y: if top < open.at.y { 1.0 } else { 0.0 },
+            }
+            floating(mut v, "rows", look, .Fixed { pt: wide }, coming, { mut v =>
                 for i in 0..entries.len() {
                     let entry = entries[i]
                     if entry.parted {
-                        v.col_at("part", i, ui.Box { h: px(9), pad: ui.Insets.xy(8.0, 4.0) }) { mut v => hairline(mut v, "line", look) }
+                        v.col_at("part", i, ui.Box { h: px(theme.MENU_PART), pad: ui.Insets.xy(8.0, (theme.MENU_PART - 1).to_f32() / 2.0) }) { mut v => hairline(mut v, "line", look) }
                     }
-                    let spec = Choice { lit: open.lit == .Some(i), icon: entry.icon, danger: entry.danger }
-                    choice(mut v, i, entry.words, spec, entry.key, look, entry.using, send(.Do(i)), { mut _v => })
+                    let spec = Choice { lit: open.lit == entry.key && entry.is_free(), icon: entry.icon, danger: entry.danger }
+                    choice(mut v, entry.key, entry.words, spec, entry.hint, on, entry.using, send(.Do(entry.key.clone())), { mut _v => })
                 }
             })
         }
