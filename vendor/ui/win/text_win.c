@@ -38,7 +38,6 @@
 #define FACE_ID_CAP           UI_FACE_SLOTS
 _Static_assert(FACE_ID_CAP >= UI_FACE_SLOTS && FACE_ID_CAP <= 0x3FFFu, "face_cache must hold every slot with non-zero 14-bit IDs");
 #define SHAPE_CAP             4096u
-#define MAX_LINES             64u
 #define GLYPH_MAX_PX          256u
 #define FAMILY_CAP            128u
 #define PATH_CAP              1024u
@@ -1299,52 +1298,6 @@ static void emit_line(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf
     }
 }
 
-static void emit_wrapped(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf8, uint32_t utf8_len, float em_px, const TextRun *tr) {
-    const FaceSlot *slot = &t->slots[fslot];
-    float sc = t->scale;
-    float box_x = tr->rect[0] * sc, box_w = tr->rect[2] * sc;
-    float bottom = (tr->rect[1] + tr->rect[3]) * sc;
-    float asc = 0.0f, desc = 0.0f, line = 0.0f;
-    face_metrics_px(&slot->metrics, em_px, &asc, &desc, &line);
-    float pitch = line;
-    float base = tr->rect[1] * sc + pitch - desc;
-    uint32_t lines = 0u;
-    uint32_t p0 = 0u;
-    while (p0 <= utf8_len) {
-        uint32_t p1 = p0;
-        while (p1 < utf8_len && utf8[p1] != '\n') p1++;
-        float pw = 0.0f;
-        const ShapedGlyph *glyphs = NULL;
-        uint32_t n = p1 > p0 ? shape_cached(t, fslot, utf8 + p0, p1 - p0, em_px, &glyphs, &pw) : 0u;
-        uint32_t start = 0u;
-        do {
-            if (base + desc > bottom + 0.5f || lines >= MAX_LINES) return;
-            float w = 0.0f;
-            uint32_t i = start, brk = UINT32_MAX;
-            while (i < n) {
-                float a = glyphs[i].adv;
-                bool space = (glyphs[i].u16_cluster & UI_CLUSTER_SPACE) != 0u;
-                if (w + a > box_w && i > start) {
-                    // HostText.wrap consumes the first space if none in this run fit.
-                    if (space && brk != i - 1u) brk = i;
-                    break;
-                }
-                if (space) brk = i;
-                w += a;
-                i++;
-            }
-            uint32_t end = i, next = i;
-            if (i < n && brk != UINT32_MAX && brk > start) { end = brk; next = brk + 1u; }
-            emit_range(t, em, glyphs, start, end, box_x, base);
-            lines++;
-            base += pitch;
-            start = next;
-        } while (start < n);
-        if (p1 >= utf8_len) break;
-        p0 = p1 + 1u;
-    }
-}
-
 static uint32_t text_shape_impl(
     UiText *t,
     const TextRun *runs, uint32_t run_count,
@@ -1412,7 +1365,9 @@ static uint32_t text_shape_impl(
         bool banded = clip_indexed && (tr->align & UI_RUN_BANDED) != 0u;
         ClipRect ref_clip = { { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f } };
         bool has_ref = false;
-        float cx = tr->rect[0] + shift_x, cy = tr->rect[1] + shift_y, cw = tr->rect[2], ch = tr->rect[3];
+        // Marks of capitals like U+1EA4 stand above a tight line, as in a browser. Only the clip from outside cuts them.
+        float room = (float)tr->size_milli / 32.0f * ui_run_scale_y(tr, ui_run_scale(tr));
+        float cx = tr->rect[0] + shift_x, cy = tr->rect[1] + shift_y - room, cw = tr->rect[2], ch = tr->rect[3] + 2.0f * room;
         if (clip_indexed) {
             uint32_t ref_ix = 0u;
             memcpy(&ref_ix, &tr->clip, sizeof(ref_ix));
@@ -1489,11 +1444,7 @@ static uint32_t text_shape_impl(
         float em_px = size_pt * t->scale;
 
         const uint8_t *utf8 = text_bytes + tr->byte_off;
-        if ((tr->align & UI_RUN_TRIM_CAP) == 0u && tr->rect[3] > size_pt * 2.2f) {
-            emit_wrapped(t, &em, fslot, utf8, tr->byte_len, em_px, tr);
-        } else {
-            emit_line(t, &em, fslot, utf8, tr->byte_len, em_px, tr);
-        }
+        emit_line(t, &em, fslot, utf8, tr->byte_len, em_px, tr);
     }
     return em.n - start;
 }

@@ -353,7 +353,7 @@ typedef struct WinShell {
     float             min_w_pt;
     float             min_h_pt;
     float             scale;    // Monitor DPI scale (dpi / 96.0f)
-    float             ui_scale; // User logical UI scale (0.75..1.60)
+    float             ui_scale; // User logical UI scale (0.75..2.00)
     float             win_x;
     float             win_y;
     WINDOWPLACEMENT   saved_placement;
@@ -3573,9 +3573,9 @@ uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
     BORROW_SHELL(s, host);
     if (!s || scale_milli == 0uLL) return 0uLL;
     if (scale_milli < 750uLL) scale_milli = 750uLL;
-    if (scale_milli > 1600uLL) scale_milli = 1600uLL;
+    if (scale_milli > 2000uLL) scale_milli = 2000uLL;
     float next_ui = (float)scale_milli / 1000.0f;
-    if (fabsf(next_ui - ui_scale_of(s)) < 0.0005f) return 1uLL;
+    if (fabsf(next_ui - ui_scale_of(s)) < 0.0005f) return scale_milli;
     s->ui_scale = next_ui;
     AcquireSRWLockShared(&s->a11y_mu);
     if (s->a11y) ui_win_a11y_set_scale(s->a11y, s->scale, next_ui);
@@ -3583,7 +3583,7 @@ uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
     resize_hwnd_for_shell(s);
     if (!win_shell_alive(s)) return 0uLL;
     resize_gpu_for_shell(s);
-    return 1uLL;
+    return scale_milli;
 }
 
 // 22. blood_ui_ui_scale
