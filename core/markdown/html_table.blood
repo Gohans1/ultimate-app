@@ -1,5 +1,6 @@
 /// `<table>`, for reading: pasted tables have merged cells, which Markdown has no signs for. Cells are read like those
-/// of Markdown tables, with the tags of `mark_of`. A table with anything else between its cells stays text.
+/// of Markdown tables, with the tags of `mark_of`, and tags such as `<p>` break the line there. What a table has no place
+/// for is left out: words between the cells, and all of `<col>` and other tags but their words.
 namespace markdown
 
 priv const MAX_COLUMN_SPAN: u32 = 64
@@ -7,10 +8,15 @@ priv const MAX_ROW_SPAN: u32 = 256
 priv const MAX_COLUMNS: u64 = 1000
 
 priv struct HtmlTable {
+    caption: Option<HtmlCaption>
     rows: Vec<HtmlRow>
     /// Its last line.
     last: u64
 }
+
+/// From its first to behind its last tag, and the words between them.
+@derive(Copy)
+priv struct HtmlCaption { from: u64, to: u64, text_from: u64, text_to: u64 }
 
 priv struct HtmlRow { from: u64, to: u64, cells: Vec<HtmlCell> }
 
@@ -31,6 +37,8 @@ priv struct HtmlCell {
 
 /// What was read of a table so far.
 pub struct TableScan {
+    priv caption: Option<HtmlCaption>
+    priv is_in_caption: bool
     priv rows: Vec<HtmlRow>
     priv is_in_row: bool
     priv is_in_cell: bool
@@ -42,55 +50,162 @@ pub struct TableScan {
 /// The table that starts at `line` and ends with its line.
 pub fn Blocks.html_table(mut b: Blocks, text: [u16], line: u64, end: u64) -> Option<HtmlTable> {
     let start = b.start_of(line)
-    let .Some(first) = tag_at(text, start, text.len()) else { return .None }
-    if first.name != "table" || first.is_closing { return .None }
-    let s = TableScan { rows: [], is_in_row: false, is_in_cell: false, free_from: [], column: 0 }
-    let to = s.read(text, first.to)
-    let last = line
-    while b.lines[last].to < to.0 { last += 1 }
-    b.look(if to.1 { last } else { last + 1 })
-    if !to.1 || s.rows.is_empty() || last >= end || !js.trim(text[to.0..b.lines[last].to]).is_empty() || !b.holds(line, last) { return .None }
+    if !starts_table(text[start..b.lines[line].to]) { return .None }
+    let .Some(first) = tag_at(text, start, text.len()) else {
+        b.look_to(text, line, start + MAX_TAG)
+        return .None
+    }
+    let found = b.table_end(text, line, start)
+    b.look_to(text, line, found.looked)
+    let .Some(to) = found.to else { return .None }
+    let last = b.line_at(line, to)
+    if last >= end || !js.trim(text[to..b.lines[last].to]).is_empty() || !b.holds(line, last) { return .None }
+    let s = TableScan { caption: .None, is_in_caption: false, rows: [], is_in_row: false, is_in_cell: false, free_from: [], column: 0 }
+    s.read(text[0..to], first.to)
     let count = s.rows.len()
+    if count == 0 { return .None }
     for i in 0..count {
         for cell in mut s.rows[i].cells { cell.rows = std.num.min(cell.rows.to_u64(), count - i).to_u32() }
     }
-    .Some(HtmlTable { rows: std.mem.take(mut s.rows), last })
+    .Some(HtmlTable { caption: s.caption, rows: std.mem.take(mut s.rows), last })
 }
 
-/// Reads tags up to `</table>`: how far that went, and whether it came to a good end.
-pub fn TableScan.read(mut s: TableScan, text: [u16], from: u64) -> (u64, bool) {
-    let at = from
-    // Outside cells there may only be white space from here on.
-    let behind = from
-    loop {
-        let .Some(next) = js.index_of_unit(text, '<', at) else { return (text.len(), false) }
-        if !s.is_in_cell && !js.trim(text[behind..next]).is_empty() { return (next, false) }
-        at = next + 1
-        let .Some(tag) = tag_at(text, next, text.len()) else {
-            if s.is_in_cell { continue }
-            return (next, false)
+priv fn starts_table(line: [u16]) -> bool {
+    js.starts_with(js.to_lower_case(line[0..std.num.min(line.len(), 6)]), js.units("<table")) && !is_tag_name_unit(unit_at(line, 6))
+}
+
+/// Goes from tag to tag.
+@derive(Copy)
+priv struct TagSearch {
+    at: u64
+    /// How far the text had a say in what was found: a `<` that starts no tag can become one by what is typed behind it.
+    looked: u64
+    has_no_comment_end: bool
+}
+
+/// The next tag and where it starts. Comments are left out.
+priv fn next_tag(mut search: TagSearch, text: [u16]) -> Option<(HtmlTag, u64)> {
+    while js.index_of_unit(text, '<', search.at) is .Some(from) {
+        search.at = from + 1
+        if unit_at(text, search.at) == '!' {
+            if search.has_no_comment_end { continue }
+            match comment_end(text, from, text.len()) {
+                .Behind(to) => { search.at = to }
+                .Missing => {
+                    search.has_no_comment_end = true
+                    search.looked = text.len()
+                }
+                .NoComment => {}
+            }
+            continue
         }
-        match tag.name {
-            "table" => {
-                s.end_row(next)
-                return (tag.to, tag.is_closing)
-            }
-            "tr" | "thead" | "tbody" | "tfoot" => {
-                s.end_row(next)
-                if tag.name == "tr" && !tag.is_closing { s.start_row(next, tag.to) }
-            }
-            "td" | "th" => {
-                s.end_cell(next, if tag.is_closing { tag.to } else { next })
-                if !tag.is_closing && !s.start_cell(tag, next) { return (next, false) }
-            }
-            _ => {
-                if !s.is_in_cell { return (next, false) }
-                continue
-            }
+        let .Some(tag) = tag_at(text, from, text.len()) else {
+            let name = if unit_at(text, from + 1) == '/' { from + 2 } else { from + 1 }
+            if is_ascii_letter(unit_at(text, name)) { search.looked = std.num.max(search.looked, from + MAX_TAG) }
+            continue
         }
-        at = tag.to
-        behind = tag.to
+        search.at = tag.to
+        return .Some((tag, from))
     }
+    .None
+}
+
+/// Where the `<table>` at `start` in `line` ends. What is found for the tables behind it is kept: a search from any of
+/// them would find the same.
+pub fn Blocks.table_end(mut b: Blocks, text: [u16], line: u64, start: u64) -> FoundTable {
+    if b.tables.is_empty() { b.tables = Vec.filled<FoundTable>(b.lines.len(), FoundTable.new(std.u64.MAX, text)) }
+    if b.tables[line].from != start { b.find_tables(text, line, start) }
+    b.tables[line]
+}
+
+/// The first `<table>` in a line.
+@derive(Copy)
+priv struct FoundTable {
+    /// No place as long as nothing was looked up.
+    from: u64
+    /// Behind its `</table>`.
+    to: Option<u64>
+    /// See `TagSearch`.
+    looked: u64
+}
+
+/// Without an end, as far as is known.
+priv fn FoundTable.new(from: u64, text: [u16]) -> FoundTable { FoundTable { from, to: .None, looked: text.len() } }
+
+/// A table whose end is still to come. Only the first of a `line` is kept.
+@derive(Copy)
+priv struct OpenTable { line: Option<u64>, looked: u64 }
+
+priv fn Blocks.find_tables(mut b: Blocks, text: [u16], line: u64, start: u64) {
+    let open: Vec<OpenTable> = []
+    let search = TagSearch { at: start, looked: 0, has_no_comment_end: false }
+    let here = line
+    b.tables[line] = FoundTable.new(std.u64.MAX, text)
+    while next_tag(mut search, text) is .Some(found) {
+        if found.0.name != "table" { continue }
+        if !open.is_empty() { open[open.len() - 1].looked = std.num.max(open[open.len() - 1].looked, search.looked) }
+        search.looked = 0
+        if !found.0.is_closing {
+            here = b.line_at(here, found.1)
+            let is_first = b.tables[here].from == std.u64.MAX || b.tables[here].from == found.1
+            if is_first { b.tables[here] = FoundTable.new(found.1, text) }
+            open.push(OpenTable { line: if is_first { .Some(here) } else { .None }, looked: 0 })
+            continue
+        }
+        let table = open.try_pop() ?? return
+        let looked = std.num.max(table.looked, found.0.to)
+        if table.line is .Some(first) { b.tables[first] = FoundTable { to: .Some(found.0.to), looked, ..b.tables[first] } }
+        if open.is_empty() { return }
+        open[open.len() - 1].looked = std.num.max(open[open.len() - 1].looked, looked)
+    }
+}
+
+/// Reads the tags up to the end of the text, which is the end of the table.
+pub fn TableScan.read(mut s: TableScan, text: [u16], from: u64) {
+    let search = TagSearch { at: from, looked: 0, has_no_comment_end: false }
+    // Tables inside a cell. Their words belong to the cell.
+    let inner: u64 = 0
+    while next_tag(mut search, text) is .Some(found) {
+        if found.0.name != "table" {
+            if inner == 0 { s.take_tag(found.0, found.1) }
+        } else if !found.0.is_closing {
+            inner += 1
+        } else if inner > 0 {
+            inner -= 1
+        } else {
+            s.end_caption(found.1, found.1)
+            s.end_row(found.1)
+        }
+    }
+}
+
+/// Takes in a tag of this table that starts at `from`.
+priv fn TableScan.take_tag(mut s: TableScan, tag: HtmlTag, from: u64) {
+    match tag.name {
+        "tr" | "thead" | "tbody" | "tfoot" => {
+            s.end_caption(from, from)
+            s.end_row(from)
+            if tag.name == "tr" && !tag.is_closing { s.start_row(from, tag.to) }
+        }
+        "td" | "th" => {
+            s.end_caption(from, from)
+            s.end_cell(from, if tag.is_closing { tag.to } else { from })
+            if !tag.is_closing { s.start_cell(tag, from) }
+        }
+        "caption" => {
+            if tag.is_closing { s.end_caption(from, tag.to) } else if s.caption is .None && s.rows.is_empty() {
+                s.caption = .Some(HtmlCaption { from, to: tag.to, text_from: tag.to, text_to: tag.to })
+                s.is_in_caption = true
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn TableScan.end_caption(mut s: TableScan, text_to: u64, to: u64) {
+    if !s.is_in_caption { return }
+    if s.caption is .Some(caption) { s.caption = .Some(HtmlCaption { text_to, to, ..caption }) }
+    s.is_in_caption = false
 }
 
 priv fn TableScan.start_row(mut s: TableScan, from: u64, to: u64) {
@@ -104,11 +219,11 @@ priv fn TableScan.end_row(mut s: TableScan, at: u64) {
     s.is_in_row = false
 }
 
-priv fn TableScan.start_cell(mut s: TableScan, tag: HtmlTag, from: u64) -> bool {
+priv fn TableScan.start_cell(mut s: TableScan, tag: HtmlTag, from: u64) {
     if !s.is_in_row { s.start_row(from, from) }
     let row = s.rows.len() - 1
     while s.column < s.free_from.len() && s.free_from[s.column] > row { s.column += 1 }
-    if s.column >= MAX_COLUMNS { return false }
+    if s.column >= MAX_COLUMNS { return }
     let columns = std.num.min(std.num.max(tag.number("colspan") ?? 1, 1), MAX_COLUMN_SPAN)
     let rows = std.num.min(std.num.max(tag.number("rowspan") ?? 1, 1), MAX_ROW_SPAN)
     let column = s.column.to_u32()
@@ -121,7 +236,6 @@ priv fn TableScan.start_cell(mut s: TableScan, tag: HtmlTag, from: u64) -> bool 
         from, to: from, text_from: tag.to, text_to: tag.to, align: align_of(tag), is_head: tag.name == "th", column, columns, rows,
     })
     s.is_in_cell = true
-    true
 }
 
 /// Ends the open cell, if there is one: its text at `text_to`, and all of it at `to`.
@@ -150,16 +264,24 @@ pub fn Blocks.read_html_table(mut b: Blocks, text: [u16], line: u64, end: u64) -
     let .Some(table) = b.html_table(text, line, end) else { return false }
     b.enter(.Table, line, b.start_of(line))
     let at = line
+    if table.caption is .Some(caption) {
+        at = b.line_at(at, caption.from)
+        let last = b.line_at(at, caption.to)
+        b.keep(b.text_between(text, at, last, caption.text_from, caption.text_to))
+        b.enter(.Caption, at, caption.from)
+        b.close(last + 1, caption.to)
+    }
     for row in table.rows {
         at = b.line_at(at, row.from)
         b.enter(.Row, at, row.from)
         for cell in row.cells {
             at = b.line_at(at, cell.from)
             let last = b.line_at(at, cell.to)
-            let content = b.cell_content(text, at, last, cell)
+            let content = b.text_between(text, at, last, cell.text_from, cell.text_to)
             let size = cell_size(content.text.len())
             b.enter(.Cell(Cell {
-                align: cell.align, size, is_head: cell.is_head, column: cell.column, columns: cell.columns, rows: cell.rows,
+                align: cell.align, size, is_head: cell.is_head, is_html: true, column: cell.column, columns: cell.columns,
+                rows: cell.rows,
             }), at, cell.from)
             b.keep(content)
             b.close(last + 1, cell.to)
@@ -169,20 +291,4 @@ pub fn Blocks.read_html_table(mut b: Blocks, text: [u16], line: u64, end: u64) -
     b.close(table.last + 1, b.lines[table.last].to)
     b.line = table.last + 1
     true
-}
-
-/// The line that `at` stands in, looked for from `line` on.
-priv fn Blocks.line_at(b: Blocks, line: u64, at: u64) -> u64 {
-    let found = line
-    while b.lines[found].to < at { found += 1 }
-    found
-}
-
-priv fn Blocks.cell_content(b: Blocks, text: [u16], first: u64, last: u64, cell: HtmlCell) -> Content {
-    let content = Content.new(cell.text_from)
-    for i in first..last + 1 {
-        content.add(text, std.num.max(cell.text_from, b.start_of(i)), std.num.min(cell.text_to, b.lines[i].to + 1))
-    }
-    content.trim()
-    content
 }
