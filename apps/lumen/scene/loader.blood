@@ -1,7 +1,7 @@
 /// Brings everything onto the graphics card in small steps, so that the page stays alive meanwhile.
 namespace lumen.scene
 
-/// The portrait cannot be shown, because of a damaged file or a browser that cannot do it.
+/// Lumen cannot be shown, because of a damaged file or a card that cannot do it. `what` says which, for whoever helps.
 @derive(Eq, Show)
 pub struct Refused { pub what: str }
 
@@ -14,7 +14,9 @@ priv const TABLE: u64 = 48
 
 /// The pictures that the shaders read from.
 @derive(Copy)
-pub struct Grids { positions: Texture, normals: Texture, bounce: Texture, field: Texture, grain: Texture, display: Texture }
+pub struct Grids {
+    positions: Texture, normals: Texture, bounce: Texture, field: Texture, grain: Texture, display: Texture,
+}
 
 priv enum Job {
     Vertices { bust: lumen.model.Bust, band: lumen.model.Band, row: u64 }
@@ -35,42 +37,73 @@ pub struct Loader {
 /// Corners in one step.
 priv const SOME: u64 = 98_304
 
-pub fn Loader.open(files: Downloads) -> Loader needs { lumen.gl.Gl, lumen.model.Files } fails { Refused } {
-    if lumen.gl.Gl.get_extension("EXT_color_buffer_float") == 0 { fail Refused { what: "pictures of light" } }
-    let shaders = Shaders.compile()
-    lumen.gl.Gl.pixel_store_i(lumen.gl.UNPACK_ALIGNMENT, 1)
-    try {
-        let scan = lumen.model.Scan.open(files.scan)?
-        let rows = lumen.model.grid_rows(scan.model.vertices).to_u32()
-        let size = lumen.Size { width: lumen.model.GRID_WIDTH.to_u32(), height: rows }
-        let grids = Grids {
-            positions: flat(lumen.gl.RGBA32F, size, .Nothing)
-            normals: flat(lumen.gl.RGBA32F, size, .Nothing)
-            bounce: flat(lumen.gl.RGBA8, lumen.Size { width: size.width, height: rows * 2 }, .Nothing)
-            field: cube(
-                lumen.gl.R8, lumen.model.FIELD_WIDTH, lumen.model.FIELD_HEIGHT, lumen.model.FIELD_DEPTH, .Smooth,
-            )
-            grain: grain()
-            display: display_table(files.display)?
-        }
-        let bytes = lumen.model.VERTEX_BYTES
-        let bust = mesh(
-            bytes * scan.model.vertices, scan.model.corners
-            [floats(POSITION, 3, bytes, 0), floats(NORMAL, 3, bytes, 12), bytes_of(COLOUR, 3, bytes, 24)]
-        )
-        let job = Job.Vertices {
-            bust: lumen.model.Bust.open(files.scan, scan)?, band: lumen.model.Band.new(), row: 0
-        }
-        Loader { files, scan: move scan, shaders, grids, bust, job: move job }
-    } catch {
-        lumen.model.Broken { what } => fail Refused { what }
+/// WebGL promises only 256 dots for each side of a cube and 2048 for a flat picture.
+priv fn check_card() needs { lumen.gl.Gl } fails { Refused } {
+    if lumen.gl.Gl.get_extension("EXT_color_buffer_float") == 0 {
+        fail Refused { what: "the graphics card cannot draw into pictures of light" }
+    }
+    let (cube, flat) = (
+        lumen.gl.Gl.get_parameter(lumen.gl.MAX_3D_TEXTURE_SIZE), lumen.gl.Gl.get_parameter(lumen.gl.MAX_TEXTURE_SIZE),
+    )
+    if cube.to_u64() < lumen.model.FIELD_HEIGHT || flat.to_u64() < TILES_ACROSS * lumen.model.GRID_WIDTH {
+        fail Refused { what: "the graphics card takes only smaller pictures than Lumen needs" }
     }
 }
 
-/// One step. Says whether there is more to do.
+pub fn Loader.open(files: Downloads) -> Loader needs { lumen.gl.Gl, lumen.model.Files } fails { Refused } {
+    check_card()?
+    let shaders = Shaders.compile()
+    lumen.gl.Gl.pixel_store_i(lumen.gl.UNPACK_ALIGNMENT, 1)
+    let (scan, grids, bust, job) = try { begin(mut shaders.kept, files)? } catch {
+        lumen.model.Broken { what } => {
+            shaders.kept.release()
+            fail Refused { what }
+        }
+    }
+    Loader { files, scan: move scan, shaders: move shaders, grids, bust, job: move job }
+}
+
+/// Room for everything on the card, and the first piece of work.
+priv fn begin(
+    mut kept: Kept, files: Downloads,
+) -> (lumen.model.Scan, Grids, Mesh, Job) needs { lumen.gl.Gl, lumen.model.Files } fails { lumen.model.Broken } {
+    let scan = lumen.model.Scan.open(files.scan)?
+    let rows = lumen.model.grid_rows(scan.model.vertices).to_u32()
+    let size = lumen.Size { width: lumen.model.GRID_WIDTH.to_u32(), height: rows }
+    let grids = Grids {
+        positions: flat(mut kept, lumen.gl.RGBA32F, size, .Nothing)
+        normals: flat(mut kept, lumen.gl.RGBA32F, size, .Nothing)
+        bounce: flat(mut kept, lumen.gl.RGBA8, lumen.Size { width: size.width, height: rows * 2 }, .Nothing)
+        field: cube(
+            mut kept, lumen.gl.R8, lumen.model.FIELD_WIDTH, lumen.model.FIELD_HEIGHT, lumen.model.FIELD_DEPTH
+            .Smooth
+        )
+        grain: grain(mut kept)
+        display: display_table(mut kept, files.display)?
+    }
+    let bytes = lumen.model.VERTEX_BYTES
+    let bust = mesh(
+        mut kept, bytes * scan.model.vertices, scan.model.corners
+        [floats(POSITION, 3, bytes, 0), floats(NORMAL, 3, bytes, 12), bytes_of(COLOUR, 3, bytes, 24)]
+    )
+    let job = Job.Vertices {
+        bust: lumen.model.Bust.open(files.scan, scan)?, band: lumen.model.Band.new(), row: 0
+    }
+    (scan, grids, bust, move job)
+}
+
+/// Gives everything back, for whoever leaves before it is loaded.
+pub fn Loader.close(move l: Loader) needs { lumen.gl.Gl } { l.shaders.kept.release() }
+
+/// One step. Says whether there is more to do. After a failure nothing is left on the card.
 pub fn Loader.step(mut l: Loader) -> bool needs { lumen.gl.Gl, lumen.model.Files } fails { Refused } {
     let job = std.mem.replace(mut l.job, Job.Done)
-    let next = try { l.advance(move job)? } catch { lumen.model.Broken { what } => fail Refused { what } }
+    let next = try { l.advance(move job)? } catch {
+        lumen.model.Broken { what } => {
+            l.shaders.kept.release()
+            fail Refused { what }
+        }
+    }
     l.job = move next
     !(l.job is .Done)
 }
@@ -131,15 +164,17 @@ priv fn Grids.keep(g: Grids, band: lumen.model.Band, row: u64, rows: u64) needs 
     }
 }
 
-priv fn grain() -> Texture needs { lumen.gl.Gl } {
+priv fn grain(mut kept: Kept) -> Texture needs { lumen.gl.Gl } {
     let side = lumen.model.GRAIN
-    let t = cube(lumen.gl.RGBA8, side, side, side, .Around)
+    let t = cube(mut kept, lumen.gl.RGBA8, side, side, side, .Around)
     whole(t, side, lumen.model.grain())
     t
 }
 
 /// Blender's AgX look as a table, three bytes for each colour.
-priv fn display_table(file: u32) -> Texture needs { lumen.gl.Gl, lumen.model.Files } fails { lumen.model.Broken } {
+priv fn display_table(
+    mut kept: Kept, file: u32,
+) -> Texture needs { lumen.gl.Gl, lumen.model.Files } fails { lumen.model.Broken } {
     let len = TABLE * TABLE * TABLE * 3
     if lumen.model.Files.size(file) != len { fail lumen.model.Broken { what: "the table of colours" } }
     let packed: Vec<u8> = Vec.filled(len, 0u8)
@@ -149,7 +184,7 @@ priv fn display_table(file: u32) -> Texture needs { lumen.gl.Gl, lumen.model.Fil
         colours.push(packed[i])
         if i % 3 == 2 { colours.push(255) }
     }
-    let t = cube(lumen.gl.RGBA8, TABLE, TABLE, TABLE, .Smooth)
+    let t = cube(mut kept, lumen.gl.RGBA8, TABLE, TABLE, TABLE, .Smooth)
     whole(t, TABLE, colours)
     t
 }

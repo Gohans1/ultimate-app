@@ -26,6 +26,7 @@ pub struct Scenery {
 }
 
 pub struct Studio {
+    priv kept: Kept,
     priv programs: Programs,
     priv pictures: Pictures,
     priv shade: Shade,
@@ -37,42 +38,75 @@ pub struct Studio {
     priv cove: Mesh,
     priv floor: Mesh,
     priv layers: Layers,
+    /// Only the layers, which are made anew for another size.
+    priv sized: Kept,
     priv room: lumen.Room,
     /// What the feed and the map of shadows were drawn for.
     priv fed: Option<(lumen.Rig, f32)>,
     priv shaded: Option<lumen.Rig>,
 }
 
+/// Gives everything back, for whoever leaves before the studio is open.
+pub fn StudioShaders.close(move s: StudioShaders) needs { lumen.gl.Gl } { s.kept.release() }
+
+/// After a failure nothing is left on the card.
 pub fn StudioShaders.open(
-    s: StudioShaders, files: StudioDownloads,
+    move s: StudioShaders, files: StudioDownloads,
 ) -> Studio needs { lumen.gl.Gl, lumen.model.Files } fails { Refused } {
     lumen.gl.Gl.pixel_store_i(lumen.gl.UNPACK_ALIGNMENT, 1)
-    let (pictures, bust) = try { (Pictures.load(files)?, lumen.model.StandIn.open(files.stand_in)?) } catch {
-        lumen.model.Broken { what } => fail Refused { what }
+    let (pictures, bust, programs) = try {
+        (Pictures.load(mut s.kept, files)?, lumen.model.StandIn.open(files.stand_in)?, s.finish()?)
+    } catch {
+        lumen.model.Broken { what } | Refused { what } => {
+            s.kept.release()
+            fail Refused { what }
+        }
     }
-    Studio {
-        programs: s.finish()?
+    let kept = std.mem.replace(mut s.kept, Kept {})
+    let sized = Kept {}
+    let studio = Studio {
+        programs: move programs
         pictures
-        shade: Shade.new()
-        feed: Feed.new()
-        equipment: Equipment.new()
-        marks: Marks.new()
-        bust: bust_mesh(bust)
-        plinth: mesh_of(lumen.model.plinth())
-        cove: mesh_of(lumen.model.cove())
-        floor: mesh_of(lumen.model.floor(28.0))
+        shade: Shade.new(mut kept)
+        feed: Feed.new(mut kept)
+        equipment: Equipment.new(mut kept)
+        marks: Marks.new(mut kept)
+        bust: bust_mesh(mut kept, bust)
+        plinth: mesh_of(mut kept, lumen.model.plinth())
+        cove: mesh_of(mut kept, lumen.model.cove())
+        floor: mesh_of(mut kept, lumen.model.floor(28.0))
         // The size of a canvas that nobody has sized yet.
-        layers: Layers.new(lumen.gl.RGBA8, lumen.Size { width: 300, height: 150 })
+        layers: Layers.new(mut sized, lumen.gl.RGBA8, lumen.Size { width: 300, height: 150 })
         room: lumen.Room.new()
         fed: .None
         shaded: .None
+        kept: move kept
+        sized: move sized
     }
+    try { studio.check()? } catch {
+        Refused { what } => {
+            studio.close()
+            fail Refused { what }
+        }
+    }
+    studio
 }
 
-priv fn bust_mesh(b: lumen.model.StandIn) -> Mesh needs { lumen.gl.Gl } {
+priv fn Studio.check(s: Studio) needs { lumen.gl.Gl } fails { Refused } {
+    s.kept.check()?
+    s.sized.check()?
+}
+
+/// Gives everything back.
+pub fn Studio.close(move s: Studio) needs { lumen.gl.Gl } {
+    s.kept.release()
+    s.sized.release()
+}
+
+priv fn bust_mesh(mut kept: Kept, b: lumen.model.StandIn) -> Mesh needs { lumen.gl.Gl } {
     let colours = b.shape.len() * 24
     let m = mesh(
-        colours + b.shape.len() * 4, b.shape.corners.len()
+        mut kept, colours + b.shape.len() * 4, b.shape.corners.len()
         [floats(POSITION, 3, 24, 0), floats(NORMAL, 3, 24, 12), bytes_of(COLOUR, 3, 4, colours)]
     )
     fill(0, b.shape.points)
@@ -81,17 +115,18 @@ priv fn bust_mesh(b: lumen.model.StandIn) -> Mesh needs { lumen.gl.Gl } {
     m
 }
 
-/// The canvas has this many dots from now on.
-pub fn Studio.resize(mut s: Studio, size: lumen.Size) needs { lumen.gl.Gl } {
+/// The canvas has this many dots from now on. After a failure the studio can only be closed.
+pub fn Studio.resize(mut s: Studio, size: lumen.Size) needs { lumen.gl.Gl } fails { Refused } {
     if s.layers.size == size { return }
-    s.layers.delete()
-    s.layers = Layers.new(lumen.gl.RGBA8, size)
+    s.sized.release()
+    s.layers = Layers.new(mut s.sized, lumen.gl.RGBA8, size)
+    s.sized.check()?
 }
 
 pub fn Studio.draw(mut s: Studio, v: Scenery) needs { lumen.gl.Gl } {
     let set = math.Mat4.from_rotation_y(lumen.radians(v.rig.scene_turn))
     let turn = math.Mat4.from_rotation_y(lumen.radians(v.rig.turn))
-    let standing = s.equipment.stand(v.rig)
+    let standing = s.equipment.stand(mut s.kept, v.rig)
     let light = SetLight {
         lighting: lumen.Lighting.of(v.rig, s.room), display: s.pictures.display, exposure: v.rig.exposure
         monochrome: v.monochrome
@@ -274,23 +309,38 @@ priv fn Studio.draw_marks(
         contacts.push(Contact { x: foot.x, z: foot.z, strength: 0.31, feet: .Some(lumen.gear.LAMP_FEET) })
     }
     let is_strong = v.from_top || v.is_dragged
-    // The chalk lies over the shadows behind the middle and under those before it
-    s.draw_contacts(v.eye, contacts, true)
+    let flats: Vec<Flat> = [Flat.Shadow(c) for c in contacts]
+    flats.push(.Chalk)
+    if v.camera != .Away { flats.push(.Track) }
+    s.programs.contact.begin(v.eye)
     s.programs.flat.begin(v.eye)
     s.programs.flat.set("dashed", 0.0)
-    s.programs.flat.paint(CHALK, if is_strong { 0.38 } else { 0.16 }, true)
-    s.programs.flat.put(s.marks.circle, set)
-    s.draw_contacts(v.eye, contacts, false)
+    for flat in from_afar(v.eye, flats) {
+        match flat {
+            .Shadow(c) => {
+                lumen.gl.Gl.use_program(s.programs.contact.id)
+                s.marks.draw_contact(mut s.programs.contact, c)
+            }
+            .Chalk => {
+                lumen.gl.Gl.use_program(s.programs.flat.id)
+                s.programs.flat.paint(CHALK, if is_strong { 0.38 } else { 0.16 }, true)
+                s.programs.flat.put(s.marks.circle, set)
+            }
+            .Track => {
+                lumen.gl.Gl.use_program(s.programs.flat.id)
+                s.programs.flat.paint(BLUE, 0.3, false)
+                s.programs.flat.put(s.marks.track, math.Mat4.IDENTITY)
+            }
+        }
+    }
     if v.camera != .Away { s.draw_handle(camera, turn) }
     if v.camera == .Moves { return }
     if v.selected is .Some(i) && i < standing.len() && standing[i].lamp.on { s.draw_aim(v, standing[i], is_strong) }
 }
 
-/// Where the camera can go.
+/// The handle around the camera's feet.
 priv fn Studio.draw_handle(mut s: Studio, camera: math.Vec3, turn: f32) needs { lumen.gl.Gl } {
     lumen.gl.Gl.use_program(s.programs.flat.id)
-    s.programs.flat.paint(BLUE, 0.3, false)
-    s.programs.flat.put(s.marks.track, math.Mat4.IDENTITY)
     lumen.gl.Gl.disable(lumen.gl.CULL_FACE)
     s.programs.flat.paint(BLUE, 0.78, false)
     let at = math.Mat4.from_translation(math.Vec3.new(camera.x, 0.012, camera.z))
@@ -311,14 +361,4 @@ priv fn Studio.draw_aim(mut s: Studio, v: Scenery, one: Standing, is_strong: boo
     }
     lumen.gl.Gl.use_program(s.programs.flat.id)
     s.marks.draw_aim(mut s.programs.flat, one.pose, is_strong)
-}
-
-/// The shadows farther from the eye than the middle of the set, or the others.
-priv fn Studio.draw_contacts(mut s: Studio, eye: Eye, contacts: Vec<Contact>, behind: bool) needs { lumen.gl.Gl } {
-    s.programs.contact.begin(eye)
-    let middle = eye.view.transform_point3(math.Vec3.ZERO).z
-    for c in contacts {
-        let depth = eye.view.transform_point3(math.Vec3.new(c.x, 0.001, c.z)).z
-        if (depth < middle) == behind { s.marks.draw_contact(mut s.programs.contact, c) }
-    }
 }
