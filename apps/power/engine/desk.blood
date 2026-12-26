@@ -1,0 +1,147 @@
+/// What the power timer knows, and how it changes. Memory is the truth and the store follows it.
+namespace power.engine
+
+priv const SETTINGS: store.Kept<power.Settings> = store.Kept { name: "power.settings" }
+priv const KEPT: store.Kept<Saved> = store.Kept { name: "power.plan" }
+
+/// What outlives the program. The last end stays too: from it a cancelled plan can be made again.
+@derive(Eq, std.Json, std.Default)
+priv struct Saved { plan: Option<power.Plan> = .None, ended: Option<power.Ended> = .None }
+
+priv bundle Around = { action.Host, store.Store, win.power.Power, std.sys.Clock, std.tasks.Tasks, std.Log }
+
+priv struct Desk {
+    can_sleep: bool,
+    /// Whether the plan of the last run of the program was looked up.
+    is_loaded: bool = false,
+    /// Whether the store holds the same.
+    is_saved: bool = true,
+    plan: Option<power.Plan> = .None,
+    /// When a span is over, on the steady clock.
+    due: u64 = 0,
+    /// How long the computer had slept at the last look.
+    slept_ms: i64 = 0,
+    /// Whether the last minute was announced.
+    is_alarm: bool = false,
+    going: Option<Going> = .None,
+    ended: Option<power.Ended> = .None,
+}
+
+/// The order that Windows got, or is just getting.
+priv struct Going { plan: power.Plan, since: u64 }
+
+priv fn state_of(d: Desk, here: Here) -> power.State {
+    power.State { plan: d.plan.clone(), ended: d.ended.clone(), is_going: d.going is .Some(_), can_sleep: d.can_sleep, zone: here.zone, now: here.now }
+}
+
+priv fn Desk.saved(d: Desk) -> Saved { Saved { plan: d.plan.clone(), ended: d.ended.clone() } }
+
+/// Everybody hears of the change. Called under the lock, so that news comes in the order of the changes.
+priv fn tell(d: Desk, here: Here) needs { action.Host } {
+    power.CHANGES.publish(state_of(d, here))
+    if d.plan is .Some(plan) { action.Host.show(status(plan, here)) } else { action.Host.clear("power.countdown") }
+}
+
+priv fn put_plan(mut d: Desk, plan: power.Plan, here: Here) needs { action.Host } {
+    d.due = here.steady + (std.num.max(plan.at - here.now, 0) * 1_000_000).to_u64()
+    d.slept_ms = here.slept_ms
+    d.plan = .Some(plan.clone())
+    mark_changed(mut d, here)
+}
+
+/// Takes the plan away.
+priv fn end_plan(mut d: Desk, how: power.How, here: Here) -> Option<power.Ended> needs { action.Host } {
+    let ended = power.Ended { plan: d.plan.clone()?, how }
+    d.ended = .Some(ended.clone())
+    d.plan = .None
+    mark_changed(mut d, here)
+    .Some(ended)
+}
+
+priv fn mark_changed(mut d: Desk, here: Here) needs { action.Host } {
+    d.is_saved = false
+    d.is_alarm = false
+    tell(d, here)
+}
+
+/// The countdown begins anew from what is true now.
+priv fn restart_countdown() needs { action.Host } {
+    action.Host.stop(power.Actions.Api.countdown())
+    action.Host.start(power.Actions.Api.countdown())
+}
+
+priv fn check_free(d: Desk) fails { action.Error } {
+    if d.going is .Some(_) {
+        fail action.Error { reason: .Conflict, message: "the computer is going down already", next: "nothing can stop it from here", code: "power.going" }
+    }
+}
+
+priv fn notify(ended: power.Ended, here: Here) needs { action.Host } {
+    let mood: action.Mood = if ended.how is .Held | .Refused { .Alert } else { .Quiet }
+    action.NOTICES.publish(action.Notice { app: "power", text: ended.words(here.zone), mood })
+}
+
+priv fn status(plan: power.Plan, here: Here) -> action.Status {
+    let (fact, clock) = (plan.what.fact(), power.clock_text(here.zone.wall(plan.at)))
+    let is_alarm = plan.at - here.now <= power.ALARM_MS
+    let text = if is_alarm {
+        action.Words { en: "${fact.en} at $clock. Save your work now.", vi: "${fact.vi} lúc $clock. Hãy lưu công việc ngay." }
+    } else { action.Words { en: "${fact.en} at $clock", vi: "${fact.vi} lúc $clock" } }
+    action.Status {
+        name: "power.countdown",
+        text,
+        mood: if is_alarm { .Alert } else { .Working },
+        since: plan.since,
+        until: .Some(plan.at),
+        offers: [
+            power.Actions.Api.cancel().offer(action.Words { en: "Cancel", vi: "Huỷ" }),
+            power.Actions.Api.later().offer(action.Words { en: "30 min later", vi: "Lùi 30 phút" }),
+        ],
+        alarm: is_alarm,
+    }
+}
+
+/// Looks up what was planned when the program last ran, once. Every action does that first.
+priv fn load(desk: std.sync.Mutex<Desk>, here: Here) needs { Around } fails { action.Error } {
+    if desk.with({ mut d => d.is_loaded }) { return }
+    // `get` cannot tell "nothing planned" from "cannot be read now".
+    let _ = store.Store.load(KEPT.name)?
+    let saved = KEPT.get()
+    desk.with { mut d =>
+        if d.is_loaded { return }
+        d.is_loaded = true
+        d.ended = saved.ended.clone()
+        let plan = saved.plan ?? return
+        if plan.at < 0 || plan.at > here.now + FARTHEST_MS {
+            // Nobody could plan that: the file is damaged.
+            d.is_saved = false
+            return
+        }
+        put_plan(mut d, plan, here)
+        // With less than the last minute left the person would hardly see it, as after waking.
+        if plan.at - here.now < power.ALARM_MS {
+            if end_plan(mut d, .NotRunning, here) is .Some(ended) { notify(ended, here) }
+        }
+    }
+}
+
+/// Brings the store up to date. When that fails, the countdown tries again: a cancelled plan must not come
+/// back with the next start.
+priv fn save(desk: std.sync.Mutex<Desk>) needs { Around } {
+    loop {
+        let now = desk.with { mut d => d.saved() }
+        try { let _ = KEPT.edit { mut kept => kept = Saved { plan: now.plan.clone(), ended: now.ended.clone() } }? } catch {
+            e => {
+                std.Log.log(.Warn, "power", "cannot keep the plan", [.Str("error", e.message)])
+                return
+            }
+        }
+        // Somebody may have changed it meanwhile, and saved before this did.
+        let is_same = desk.with { mut d =>
+            let is_same = d.saved() == now
+            if is_same { d.is_saved = true }
+            is_same
+        }
+        if is_same { return }
+    }
+}
