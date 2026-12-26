@@ -1,0 +1,301 @@
+/// Joins the two texts of a conflict: what only one side changed is joined at once, and where both changed the same words
+/// the person answers. The same on every device, as nothing here looks at a clock.
+namespace notes.rules
+
+@derive(Copy, Eq, Show)
+pub enum Answer {
+    Mine
+    Pc
+    /// Mine and then the PC's.
+    Both
+}
+
+@derive(Copy, Eq, Show)
+pub enum JoinKind {
+    /// Nobody changed it.
+    Same
+    /// Only this side changed it, or only the PC, or both in the same way. It is joined, and `base` tells what went.
+    Mine
+    Pc
+    Alike
+    /// Waits for an answer.
+    Open
+}
+
+/// A stretch of the joined text: whole lines, or some words of a line.
+@derive(Eq)
+pub struct JoinPiece {
+    pub kind: JoinKind
+    /// It begins a line. Otherwise it goes on in the line of the piece before.
+    pub starts_line: bool
+    /// What stands there in the common text, here and on the PC. `.None` where that text has no line at this place, which
+    /// is not the same as an empty one; `base` is also `.None` when there is no common text.
+    pub base: Option<Vec<u16>>
+    pub mine: Option<Vec<u16>>
+    pub pc: Option<Vec<u16>>
+    pub answer: Option<Answer>
+}
+
+pub struct Joining { pub pieces: Vec<JoinPiece> }
+
+/// `common` is the last text that both sides had. Without one, and when comparing takes too long, every difference is a
+/// place to answer.
+pub fn Joining.new(common: Option<Vec<u16>>, mine: [u16], pc: [u16]) -> Joining {
+    if common is .Some(base) { if join_lines(base, mine, pc) is .Some(pieces) { return Joining { pieces } } }
+    let here = js.split(mine, '\n')
+    let there = js.split(pc, '\n')
+    let pieces: Vec<JoinPiece> = []
+    let runs = changed_lines(here, there) ?? [LineRun { old_from: 0, old_to: here.len(), new_from: 0, new_to: there.len() }]
+    let at: u64 = 0
+    for run in runs {
+        push_same(mut pieces, here, at, run.old_from)
+        let (own, other) = (lines_text(here, run.old_from, run.old_to), lines_text(there, run.new_from, run.new_to))
+        pieces.push(JoinPiece { kind: .Open, starts_line: true, base: .None, mine: own, pc: other, answer: .None })
+        at = run.old_to
+    }
+    push_same(mut pieces, here, at, here.len())
+    Joining { pieces }
+}
+
+/// Answers an open piece, or changes the answer. Other pieces take none.
+pub fn Joining.answer(mut joining: Joining, piece: u64, answer: Answer) {
+    if piece < joining.pieces.len() && joining.pieces[piece].kind == .Open { joining.pieces[piece].answer = .Some(answer) }
+}
+
+/// How many places still wait for an answer.
+pub fn Joining.open_count(joining: Joining) -> u64 {
+    let count: u64 = 0
+    for piece in joining.pieces { if piece.kind == .Open && piece.answer is .None { count += 1 } }
+    count
+}
+
+/// The joined text, once every place has its answer.
+pub fn Joining.text(joining: Joining) -> Option<Vec<u16>> {
+    if joining.open_count() > 0 { return .None }
+    let text: Vec<u16> = []
+    let is_first = true
+    for piece in joining.pieces {
+        let .Some(words) = piece.joined() else { continue }
+        if piece.starts_line {
+            if !is_first { text.push('\n') }
+            is_first = false
+        }
+        js.push(mut text, words)
+    }
+    .Some(text)
+}
+
+priv fn JoinPiece.joined(piece: JoinPiece) -> Option<Vec<u16>> {
+    let answer = match piece.kind {
+        .Pc => Answer.Pc
+        .Open => piece.answer ?? return .None
+        .Same | .Mine | .Alike => Answer.Mine
+    }
+    match answer {
+        .Mine => piece.mine.clone()
+        .Pc => piece.pc.clone()
+        .Both => {
+            let .Some(both) = piece.mine.clone() else { return piece.pc.clone() }
+            let .Some(other) = piece.pc else { return .Some(both) }
+            if piece.starts_line {
+                both.push('\n')
+            } else if !both.is_empty() && !other.is_empty() && !js.is_space(both[both.len() - 1]) && !js.is_space(other[0]) {
+                both.push(' ')
+            }
+            js.push(mut both, other)
+            .Some(both)
+        }
+    }
+}
+
+/// The lines `from..to` as one text.
+priv fn lines_text(lines: Vec<[u16]>, from: u64, to: u64) -> Option<Vec<u16>> {
+    if from >= to { return .None }
+    let text = lines[from].to_vec()
+    for i in from + 1..to {
+        text.push('\n')
+        js.push(mut text, lines[i])
+    }
+    .Some(text)
+}
+
+priv fn push_same(mut pieces: Vec<JoinPiece>, lines: Vec<[u16]>, from: u64, to: u64) {
+    let text = lines_text(lines, from, to)
+    if text is .None { return }
+    pieces.push(JoinPiece { kind: .Same, starts_line: true, base: text.clone(), mine: text.clone(), pc: text, answer: .None })
+}
+
+/// `from..to` of the common text became `mine` here and `pc` there. Without a change on a side that is where the same
+/// text stands now.
+@derive(Copy)
+priv struct Region {
+    from: u64
+    to: u64
+    mine_from: u64
+    mine_to: u64
+    pc_from: u64
+    pc_to: u64
+    is_mine: bool
+    is_pc: bool
+    /// Each change in it has as many lines behind as before.
+    keeps_count: bool
+}
+
+/// Puts the changes of both sides together. Changes of the same place become one spot, and so do one that only adds
+/// something and its neighbour, as nobody can tell which comes first. With `apart` even neighbours are separate.
+priv fn regions_of(mine: Vec<LineRun>, pc: Vec<LineRun>, apart: bool) -> Vec<Region> {
+    let regions: Vec<Region> = []
+    let i: u64 = 0
+    let k: u64 = 0
+    // How far each side's text is ahead of the common one.
+    let mine_shift: i64 = 0
+    let pc_shift: i64 = 0
+    while i < mine.len() || k < pc.len() {
+        let first = if k == pc.len() || (i < mine.len() && mine[i].old_from <= pc[k].old_from) { mine[i] } else { pc[k] }
+        let spot = Region {
+            from: first.old_from, to: first.old_from, mine_from: moved(first.old_from, mine_shift), mine_to: 0,
+            pc_from: moved(first.old_from, pc_shift), pc_to: 0, is_mine: false, is_pc: false, keeps_count: true,
+        }
+        let is_new = true
+        loop {
+            if i < mine.len() && (is_new && mine[i] == first || !is_new && meets(spot, mine[i], apart)) {
+                spot.is_mine = true
+                spot.take(mine[i], mut mine_shift)
+                i += 1
+            } else if k < pc.len() && (is_new && pc[k] == first || !is_new && meets(spot, pc[k], apart)) {
+                spot.is_pc = true
+                spot.take(pc[k], mut pc_shift)
+                k += 1
+            } else { break }
+            is_new = false
+        }
+        spot.mine_to = moved(spot.to, mine_shift)
+        spot.pc_to = moved(spot.to, pc_shift)
+        regions.push(spot)
+    }
+    regions
+}
+
+priv fn moved(at: u64, shift: i64) -> u64 { (at.to_i64() + shift).to_u64() }
+
+priv fn meets(spot: Region, run: LineRun, apart: bool) -> bool {
+    if run.old_from < spot.to { return true }
+    if run.old_from > spot.to { return false }
+    !apart || run.old_from == run.old_to || spot.from == spot.to
+}
+
+priv fn Region.take(mut spot: Region, run: LineRun, mut shift: i64) {
+    let old = run.old_to - run.old_from
+    let new = run.new_to - run.new_from
+    spot.to = std.num.max(spot.to, run.old_to)
+    if old != new { spot.keeps_count = false }
+    shift += new.to_i64() - old.to_i64()
+}
+
+/// `.None` when comparing took too long.
+priv fn join_lines(common: [u16], mine: [u16], pc: [u16]) -> Option<Vec<JoinPiece>> {
+    let base = js.split(common, '\n')
+    let here = js.split(mine, '\n')
+    let there = js.split(pc, '\n')
+    let .Some(own) = changed_lines(base, here) else { return .None }
+    let .Some(others) = changed_lines(base, there) else { return .None }
+    let pieces: Vec<JoinPiece> = []
+    let work = WORD_WORK
+    let at: u64 = 0
+    for spot in regions_of(own, others, true) {
+        push_same(mut pieces, base, at, spot.from)
+        at = spot.to
+        if spot.is_mine && spot.is_pc && spot.keeps_count {
+            for i in 0..spot.to - spot.from {
+                push_line(mut pieces, base[spot.from + i], here[spot.mine_from + i], there[spot.pc_from + i], mut work)
+            }
+            continue
+        }
+        let own_text = lines_text(here, spot.mine_from, spot.mine_to)
+        let other_text = lines_text(there, spot.pc_from, spot.pc_to)
+        let kind = kind_of(spot.is_mine, spot.is_pc, own_text == other_text)
+        pieces.push(JoinPiece {
+            kind, starts_line: true, base: lines_text(base, spot.from, spot.to), mine: own_text, pc: other_text, answer: .None,
+        })
+    }
+    push_same(mut pieces, base, at, base.len())
+    .Some(pieces)
+}
+
+priv fn kind_of(is_mine: bool, is_pc: bool, is_alike: bool) -> JoinKind {
+    if !is_pc { .Mine } else if !is_mine { .Pc } else if is_alike { .Alike } else { .Open }
+}
+
+/// One line that both sides may have changed: by words where they still have much in common.
+priv fn push_line(mut pieces: Vec<JoinPiece>, base: [u16], mine: [u16], pc: [u16], mut work: u64) {
+    if mine != base && pc != base && mine != pc {
+        let own = word_runs(base, mine, mut work)
+        let others = word_runs(base, pc, mut work)
+        if own is .Some(a) && others is .Some(b) {
+            push_words(mut pieces, base, mine, pc, regions_of(a, b, false))
+            return
+        }
+    }
+    let kind = if mine == base && pc == base { JoinKind.Same } else { kind_of(mine != base, pc != base, mine == pc) }
+    let last = pieces.len()
+    // Lines beside each other that wait for an answer are one place.
+    if kind == .Open && last > 0 && pieces[last - 1].kind == .Open && pieces[last - 1].starts_line {
+        add_line(mut pieces[last - 1].base, base)
+        add_line(mut pieces[last - 1].mine, mine)
+        add_line(mut pieces[last - 1].pc, pc)
+        return
+    }
+    pieces.push(JoinPiece { kind, starts_line: true, base: .Some(base.to_vec()), mine: .Some(mine.to_vec()), pc: .Some(pc.to_vec()), answer: .None })
+}
+
+priv fn add_line(mut text: Option<Vec<u16>>, line: [u16]) {
+    let all: Vec<u16> = []
+    if text is .Some(before) {
+        js.push(mut all, before)
+        all.push('\n')
+    }
+    js.push(mut all, line)
+    text = .Some(all)
+}
+
+/// What changed from one line to the other, with units in the place of lines.
+priv fn word_runs(old: [u16], new: [u16], mut work: u64) -> Option<Vec<LineRun>> {
+    let .Some(words) = compare_words(old, new, mut work) else { return .None }
+    let runs: Vec<LineRun> = []
+    let old_at: u64 = 0
+    let new_at: u64 = 0
+    let is_open = false
+    for word in words {
+        let count = word.end - word.start
+        if word.kind == .Same {
+            old_at += count
+            new_at += count
+            is_open = false
+            continue
+        }
+        if !is_open { runs.push(LineRun { old_from: old_at, old_to: old_at, new_from: new_at, new_to: new_at }) }
+        is_open = true
+        if word.kind == .Removed { old_at += count } else { new_at += count }
+        runs[runs.len() - 1].old_to = old_at
+        runs[runs.len() - 1].new_to = new_at
+    }
+    .Some(runs)
+}
+
+priv fn push_words(mut pieces: Vec<JoinPiece>, base: [u16], mine: [u16], pc: [u16], regions: Vec<Region>) {
+    let at: u64 = 0
+    let is_first = true
+    for spot in regions {
+        if spot.from > at || is_first { push_word(mut pieces, .Same, is_first, base[at..spot.from], base[at..spot.from], base[at..spot.from]) }
+        is_first = false
+        let own = mine[spot.mine_from..spot.mine_to]
+        let other = pc[spot.pc_from..spot.pc_to]
+        push_word(mut pieces, kind_of(spot.is_mine, spot.is_pc, own == other), false, base[spot.from..spot.to], own, other)
+        at = spot.to
+    }
+    if at < base.len() { push_word(mut pieces, .Same, is_first, base[at..base.len()], base[at..base.len()], base[at..base.len()]) }
+}
+
+priv fn push_word(mut pieces: Vec<JoinPiece>, kind: JoinKind, starts_line: bool, base: [u16], mine: [u16], pc: [u16]) {
+    pieces.push(JoinPiece { kind, starts_line, base: .Some(base.to_vec()), mine: .Some(mine.to_vec()), pc: .Some(pc.to_vec()), answer: .None })
+}

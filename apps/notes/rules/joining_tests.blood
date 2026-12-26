@@ -1,0 +1,221 @@
+namespace notes.rules
+
+priv fn joining_of(common: str, mine: str, pc: str) -> Joining { Joining.new(.Some(js.units(common)), js.units(mine), js.units(pc)) }
+
+/// Each piece as `kind:mine` or, where it waits, `[mine|pc]`; `/` where a line begins and `~` for no line at all.
+priv fn shown(joining: Joining) -> str {
+    let out = ""
+    for piece in joining.pieces {
+        if piece.starts_line { out.push("/") }
+        out.push(match piece.kind {
+            .Same => word_of(piece.mine)
+            .Mine => "<mine ${word_of(piece.mine)}>"
+            .Pc => "<pc ${word_of(piece.pc)}>"
+            .Alike => "<both ${word_of(piece.mine)}>"
+            .Open => "[${word_of(piece.mine)}|${word_of(piece.pc)}]"
+        })
+    }
+    out
+}
+
+priv fn word_of(text: Option<Vec<u16>>) -> str { if text is .Some(words) { js.to_utf8(words) } else { "~" } }
+
+priv fn answered(joining: Joining, answer: Answer) -> str {
+    let all = Joining { pieces: joining.pieces.clone() }
+    for i in 0..all.pieces.len() { all.answer(i, answer) }
+    if all.text() is .Some(text) { js.to_utf8(text) } else { "?" }
+}
+
+test "a place that only one side touched is joined" {
+    let joining = joining_of("one\ntwo\nthree\nfour", "ONE\ntwo\nthree\nfour", "one\ntwo\nfour\nfive")
+    std.test.assert_eq("pieces", shown(joining), "/<mine ONE>/two/<pc ~>/four/<pc five>")
+    assert joining.open_count() == 0
+    assert joining.text() == .Some(js.units("ONE\ntwo\nfour\nfive"))
+    // What went is there to be seen.
+    assert joining.pieces[2].base == .Some(js.units("three"))
+}
+
+test "changes of neighbouring lines and of other words in one line are joined" {
+    std.test.assert_eq("lines", shown(joining_of("a\nb", "A\nb", "a\nB")), "/<mine A>/<pc B>")
+    let words = joining_of("the quick brown fox jumps", "the slow brown fox jumps", "the quick brown fox sleeps")
+    std.test.assert_eq("words", shown(words), "/the <mine slow> brown fox <pc sleeps>")
+    assert words.text() == .Some(js.units("the slow brown fox sleeps"))
+}
+
+test "where both changed the same words the person answers" {
+    let joining = joining_of("the quick brown fox jumps", "the slow brown fox jumps", "the lazy brown fox jumps")
+    std.test.assert_eq("pieces", shown(joining), "/the [slow|lazy] brown fox jumps")
+    assert joining.open_count() == 1
+    assert joining.text() is .None
+    assert answered(joining, .Mine) == "the slow brown fox jumps"
+    assert answered(joining, .Pc) == "the lazy brown fox jumps"
+    assert answered(joining, .Both) == "the slow lazy brown fox jumps"
+    joining.answer(0, .Pc)
+    joining.answer(99, .Pc)
+    assert joining.open_count() == 1
+    joining.answer(1, .Pc)
+    joining.answer(1, .Mine)
+    assert joining.text() == .Some(js.units("the slow brown fox jumps"))
+}
+
+test "lines with nothing in common are one place" {
+    let joining = joining_of("a\nb\nc", "x\ny\nc", "1\n2\nc")
+    std.test.assert_eq("pieces", shown(joining), "/[x\ny|1\n2]/c")
+    assert answered(joining, .Both) == "x\ny\n1\n2\nc"
+}
+
+test "what both added or changed in the same way is joined once" {
+    std.test.assert_eq("changed", shown(joining_of("a\nb", "a\nB", "a\nB")), "/a/<both B>")
+    std.test.assert_eq("added", shown(joining_of("a", "a\nx", "a\nx")), "/a/<both x>")
+}
+
+test "additions at one place and a deletion of what the other changed wait for an answer" {
+    let added = joining_of("a\nb", "a\nx\nb", "a\ny\nb")
+    std.test.assert_eq("added", shown(added), "/a/[x|y]/b")
+    assert answered(added, .Both) == "a\nx\ny\nb"
+    let gone = joining_of("a\nb\nc", "a\nc", "a\nB!\nc")
+    std.test.assert_eq("gone", shown(gone), "/a/[~|B!]/c")
+    assert answered(gone, .Mine) == "a\nc"
+    assert answered(gone, .Both) == "a\nB!\nc"
+}
+
+test "empty lines and empty texts keep their number of lines" {
+    assert joining_of("a\n", "a\n\n", "b\n").text() == .Some(js.units("b\n\n"))
+    assert joining_of("", "a", "").text() == .Some(js.units("a"))
+    assert joining_of("a", "", "a").text() == .Some([])
+    assert joining_of("a\n\nb", "a\nb", "a\n\nb").text() == .Some(js.units("a\nb"))
+}
+
+test "without a common text every difference waits for an answer" {
+    let joining = Joining.new(.None, js.units("a\nmine\nb\nc"), js.units("a\npc\nb\nc\nd"))
+    std.test.assert_eq("pieces", shown(joining), "/a/[mine|pc]/b\nc/[~|d]")
+    assert joining.open_count() == 2
+    assert answered(joining, .Mine) == "a\nmine\nb\nc"
+    assert answered(joining, .Pc) == "a\npc\nb\nc\nd"
+}
+
+test "texts too different to compare in time are one place" {
+    let mine: Vec<str> = []
+    let pc: Vec<str> = []
+    for i in 0..8000 {
+        mine.push("mine $i")
+        pc.push("pc $i")
+    }
+    let joining = joining_of("a", std.text.join(mine, "\n"), std.text.join(pc, "\n"))
+    assert joining.open_count() == 1
+}
+
+priv fn below(mut seed: u32, limit: u64) -> u64 {
+    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+    (seed >> 8).to_u64() % limit
+}
+
+/// `lines` with some of them gone, changed or added. Each new word has a number of its own.
+priv fn changed_at_random(lines: Vec<str>, mut seed: u32, mut number: u64, side: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in lines {
+        match below(mut seed, 12) {
+            0 => {}
+            1 => {
+                number += 1
+                out.push("$side$number")
+            }
+            2 => {
+                number += 1
+                out.push("$line $side$number")
+            }
+            3 => {
+                number += 1
+                out.push("$side$number")
+                out.push(line.clone())
+            }
+            4 => {
+                number += 1
+                out.push(std.text.replace(line, "green", "$side$number"))
+            }
+            _ => out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "in random texts nothing is lost without an answer" {
+    let seed: u32 = 7
+    let number: u64 = 0
+    let opens: u64 = 0
+    for round in 0..400 {
+        let base: Vec<str> = []
+        for i in 0..below(mut seed, 9) + 1 { base.push(if below(mut seed, 4) == 0 { "" } else { "some green words in line $i" }) }
+        let mine = changed_at_random(base, mut seed, mut number, "m")
+        let pc = changed_at_random(base, mut seed, mut number, "p")
+        let texts = [std.text.join(base, "\n"), std.text.join(mine, "\n"), std.text.join(pc, "\n")]
+        let joining = joining_of(texts[0], texts[1], texts[2])
+        opens += joining.open_count()
+
+        // Every side is there whole.
+        assert side_of(joining, .Mine) == texts[1]
+        assert side_of(joining, .Pc) == texts[2]
+        // With "Both" every new word of both sides is in the text.
+        let both = answered(joining, .Both)
+        let words = "${texts[1]} ${texts[2]}".replace("\n", " ")
+        for word in words.split(" ") {
+            if word.len() > 1 && (word.starts_with("m") || word.starts_with("p")) { assert both.contains(word) }
+        }
+        // One side alone, or both the same, leaves nothing to answer.
+        assert joining_of(texts[0], texts[1], texts[0]).text() == .Some(js.units(texts[1]))
+        assert joining_of(texts[0], texts[0], texts[2]).text() == .Some(js.units(texts[2]))
+        assert joining_of(texts[0], texts[1], texts[1]).text() == .Some(js.units(texts[1]))
+        // The other way round it is the same, with the sides changed.
+        let turned = joining_of(texts[0], texts[2], texts[1])
+        assert turned.open_count() == joining.open_count()
+        assert answered(turned, .Pc) == answered(joining, .Mine)
+    }
+    assert opens > 100
+}
+
+/// All pieces as one side has them.
+priv fn side_of(joining: Joining, side: Answer) -> str {
+    let all: Vec<JoinPiece> = joining.pieces.map { piece => JoinPiece { kind: .Open, answer: .Some(side), ..piece.clone() } }
+    js.to_utf8(Joining { pieces: all }.text() ?? [])
+}
+
+test "every way out of a conflict can be undone" {
+    for way in 0..3 {
+        let note = open_note("one\ntwo\nthree")
+        type_into(mut note, "ONE\ntwo\nthree")
+        note.in_conflict = true
+        let pc = js.units("one\ntwo\nTHREE")
+        let joining = note.join(.None, pc)
+        assert joining.open_count() == 0
+        let joined = joining.text() ?? []
+        assert js.is(joined, "ONE\ntwo\nTHREE")
+        if way == 0 { note.keep_mine(pc, OPENED) } else if way == 1 { note.use_pc(pc, .None, OPENED) } else { note.save_joined(joined, pc, OPENED) }
+        assert !note.in_conflict
+        let answer = note.text().to_vec()
+
+        let .Some(change) = note.undo() else { return std.test.fail_msg("no step") }
+        assert note.in_conflict
+        assert text_of(note) == "ONE\ntwo\nthree"
+        assert edits.replace_range(answer, change.start, change.end, change.text) == note.text().to_vec()
+        assert note.returned_pc_text == .Some(pc)
+        assert !note.has_changes()
+        assert note.undo().is_some()
+        assert text_of(note) == "one\ntwo\nthree"
+    }
+}
+
+test "what came from the PC into a joined text is unread, and typing after it keeps the steps" {
+    let note = open_note("one\ntwo\nthree")
+    type_into(mut note, "ONE\ntwo\nthree")
+    note.in_conflict = true
+    let pc = js.units("one\ntwo\nTHREE")
+    note.save_joined(js.units("ONE\ntwo\nTHREE"), pc, OPENED)
+    assert reviewed_of(note) == "ONE\ntwo\nthree"
+    note.type_text(js.units("ONE\ntwo\nTHREE!"), OPENED + 5000)
+    assert note.undo().is_some()
+    assert note.undo().is_some()
+    assert !note.in_conflict
+    assert note.text() == pc.view_of()
+    assert note.undo().is_some()
+    assert text_of(note) == "ONE\ntwo\nthree"
+}
