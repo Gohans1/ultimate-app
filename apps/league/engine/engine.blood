@@ -1,0 +1,98 @@
+/// The background work: one part follows League for as long as somebody needs that, the other accepts matches while
+/// the automation is on. Both end by themselves; whoever makes a reason for them starts them again.
+namespace league.engine
+
+pub bundle Engine = {
+    Outside, Switch, Feed, Connection, win.http.LocalHttp, std.sys.Clock, std.Log
+}
+
+priv const ROUND: std.time.Duration = std.time.seconds(1)
+/// A wait for the end of the program cannot be called off, so it is made of short ones.
+priv const CLOSING_WAIT: std.time.Duration = std.time.millis(500)
+
+/// Wakes [[run_engine]]. The reason for it must be there already.
+priv fn wake() needs { action.Host } { action.Host.start(league.Actions.Api.follow()) }
+
+priv fn has_page() -> bool needs { action.Host } {
+    action.Host.is_followed(league.STATE.name) || action.Host.is_followed(league.CHAMPIONS.name)
+}
+
+priv fn has_reason() -> bool needs { Switch, action.Host } {
+    !(Switch.position() is .Off) || has_page() || action.Host.is_followed(league.MATCH.name)
+}
+
+/// Follows League while there is a reason. `rest` waits for the time given and answers whether to go on, at once
+/// when not.
+priv fn run_engine(rest: (std.time.Duration) -> bool) needs { Engine, action.Host, std.tasks.Tasks } {
+    if has_reason() { follow_league(rest) }
+    Connection.forget()
+    Outside.rests()
+}
+
+priv fn follow_league(rest: (std.time.Duration) -> bool) needs { Engine, action.Host, std.tasks.Tasks } {
+    let is_over: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    scope {
+        // A round may be waiting for League just then. Nothing new follows what is on its way.
+        let closing = fork {
+            loop {
+                if !rest(CLOSING_WAIT) {
+                    stop()
+                    break
+                }
+                if is_over.load(.Acquire) { break }
+            }
+        }
+        let watch = Watch {}
+        loop {
+            let time = engine_round(mut watch)
+            if !rest(time) || !has_reason() { break }
+        }
+        is_over.store(true, .Release)
+        let _ = closing.join()
+    }
+}
+
+/// One look at League, no deeper than somebody needs. Answers how long to rest after it.
+priv fn engine_round(mut w: Watch) -> std.time.Duration needs { Engine, action.Host } {
+    let is_running = !(Switch.position() is .Off)
+    if !is_running && !has_page() {
+        phase_round(mut w)
+        return if w.is_connected == .Some(true) { ROUND } else { LOOK_AGAIN }
+    }
+    // Settings that could not be read are reported, and asked for again until they can.
+    let settings = (try Outside.settings()).ok()
+    watch_round(mut w)
+    let is_arena = is_running && settings is .Some(s) && (s.auto_ban || s.auto_pick)
+    if w.is_connected == .Some(true) && (is_arena || action.Host.is_followed(league.CHAMPIONS.name)) {
+        if !w.has_asked_list && !(Outside.champions().roster is .Known) { refresh_roster() }
+        w.has_asked_list = true
+    } else {
+        w.has_asked_list = false
+    }
+    ROUND
+}
+
+/// One stretch of automatic accepting, from START to the end. Returns at once when the automation is off.
+priv fn accept_run(is_closing: || -> bool) needs { Accepting, Feed } {
+    let run = match Switch.position() {
+        .Off => return,
+        .On { run } | .Stopping { run } => run,
+    }
+    let is_stopped = Switch.is_on(run) && !accept_matches(run) { time => rest_in_run(time, is_closing()) }
+    if !is_stopped {
+        if Switch.give_up(run) {
+            tell_always(.AutomationStopped)
+            return Outside.status(.GaveUp)
+        }
+        // STOP came at the same moment: take its order, so that the next run does not find it.
+        while rest_in_run(ROUND, is_closing()) {}
+    }
+    Switch.settle()
+    Switch.ended(run)
+    if !is_closing() { Outside.status(.Stopped) }
+}
+
+priv fn rest_in_run(time: std.time.Duration, is_closing: bool) -> bool needs { Switch, Feed, Outside, std.Log } {
+    if is_closing { stop() }
+    Switch.rest(time)
+}

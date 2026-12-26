@@ -1,0 +1,107 @@
+/// How a connection opens, at both ends.
+namespace socket
+
+/// What a server answers to a request that wants a WebSocket: the head that opens it, or why not.
+pub fn accept(request: http.Request) -> Result<http.ResponseHead, http.Response> {
+    if !has_word(request.header("Upgrade"), "websocket") || !has_word(request.header("Connection"), "upgrade") {
+        return .Err(refusal(426, "Only a WebSocket is answered here.").with_header("Upgrade", "websocket"))
+    }
+    if request.header("Sec-WebSocket-Version") != .Some("13") {
+        return .Err(refusal(426, "Only version 13 of WebSocket is spoken here.").with_header("Sec-WebSocket-Version", "13"))
+    }
+    let key = http.websocket_accept_key(request.header("Sec-WebSocket-Key") ?? "")
+    if key == "" { return .Err(refusal(400, "The WebSocket's key is wrong.")) }
+    let head: Option<http.ResponseHead> = try {
+        http.ResponseHead.new(101).with_header("Upgrade", "websocket")?.with_header("Connection", "Upgrade")?.with_header("Sec-WebSocket-Accept", key)?
+    }
+    match head { .Some(head) => .Ok(head), .None => .Err(refusal(400, "The WebSocket's key is wrong.")) }
+}
+
+priv fn refusal(status: u16, move text: str) -> http.Response { http.Response.text(status, text) }
+
+priv fn has_word(header: Option<str>, word: str) -> bool {
+    std.text.split(header ?? "", ",").any { one => one.trim().eq_ignore_ascii_case(word) }
+}
+
+/// The server's end, once the head of [[accept]] went out. `max`: the longest message to take in, in bytes.
+pub fn Socket.from_server(move detached: http.DetachedConn, max: u64) -> Socket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+{
+    let (fd, came) = detached.into_fd()
+    socket_of(State { fd, masks: .None, max, post: parcel.Post.new(max), came, heard: std.sys.Clock.now() })?
+}
+
+/// Nothing answers on that port, or not with a WebSocket.
+@derive(Eq, Show)
+pub struct NoConnection {
+    pub why: str,
+    /// What the program answered instead, or 0 when nothing did.
+    pub status: u16 = 0,
+}
+
+/// On this computer an answer takes less than a millisecond. The system tries a port that nobody listens on again and again
+/// for two seconds.
+priv const DIAL: std.os.Timespec = std.os.Timespec { sec: 0, nsec: 500_000_000 }
+priv const ANSWER: u64 = 5_000_000_000
+priv const MAX_HEAD: u64 = 16 << 10
+
+/// Connects to a program on this computer. `headers` go with the request, and `max` is the longest message to take in.
+pub fn connect(port: u16, path: str, headers: [(str, str)], max: u64) -> Socket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { NoConnection }
+{
+    let bytes = std.sys.Random.bytes(24) catch { _ => fail NoConnection { why: "the system gave no random numbers" } }
+    if bytes.len() < 24 { fail NoConnection { why: "the system gave no random numbers" } }
+    let key = std.enc.base64_str(bytes.view_of()[..16], .Standard)
+    let request = "GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $key\r\n"
+    for (name, value) in headers { request = "$request$name: $value\r\n" }
+    let random = std.rand.seeded(std.bytes.load_u64_le(bytes, 16))
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(DIAL)) catch { e => fail unreachable(e) }
+    let state = State { fd, masks: .Some(random), max, post: parcel.Post.new(max), came: std.bytes.Bytes.new(), heard: 0 }
+    {
+        errdefer close_state(move state)
+        shake_hands(mut state, "$request\r\n", http.websocket_accept_key(key))?
+    }
+    socket_of(move state) catch { e => fail unreachable(e) }
+}
+
+priv fn unreachable(error: std.sys.IoError) -> NoConnection { NoConnection { why: error.kind.message() } }
+
+priv fn shake_hands(mut state: State, request: str, accepted: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NoConnection } {
+    try {
+        std.sys.Net.send(state.fd, request)?
+        std.sys.Net.set_nonblocking(state.fd, true)?
+    } catch { e => fail unreachable(e) }
+    let poller = std.sys.Poll.open() catch { e => fail unreachable(e) }
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(mut poller, state.fd.borrow(), TOKEN, .of(.Readable)) catch { e => fail unreachable(e) }
+    let until = std.sys.Clock.now().saturating_add(ANSWER)
+    loop {
+        if end_of_head(state.came.view_of()) is .Some(end) {
+            check_answer(std.text.from_utf8_lossy(state.came.view_of()[..end]), accepted)?
+            // The first messages may be here already.
+            state.came.consume(end)
+            return
+        }
+        let now = std.sys.Clock.now()
+        if now >= until || state.came.len() > MAX_HEAD || state.is_over { fail NoConnection { why: "no answer came" } }
+        let _ = sleep(mut poller, state.fd.borrow().raw_fd(), false, false, .Some(until - now))
+        let _ = read(mut state, now)
+    }
+}
+
+priv fn end_of_head(came: [u8]) -> Option<u64> {
+    for i in 3..came.len() { if came[i] == '\n' && came[i - 1] == '\r' && came[i - 2] == '\n' { return .Some(i + 1) } }
+    .None
+}
+
+priv fn check_answer(head: str, accepted: str) fails { NoConnection } {
+    let lines = std.text.split(head, "\r\n")
+    let words = std.text.split(lines[0], " ")
+    let status = if words.len() > 1 { std.num.min(std.num.parse_u64(words[1]) ?? 0, 999).to_u16() } else { 0 }
+    if status != 101 { fail NoConnection { why: "the program answered $status", status } }
+    for line in lines {
+        let colon = line.find(":") ?? continue
+        if line[..colon].eq_ignore_ascii_case("Sec-WebSocket-Accept") && line[colon + 1..].trim() == accepted { return }
+    }
+    fail NoConnection { why: "the answer is not from a WebSocket", status }
+}

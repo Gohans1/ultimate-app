@@ -1,0 +1,192 @@
+/// An address that this program made can be stopped here for as long as it exists.
+namespace local.engine
+
+priv fn is_there(at: u32) -> bool needs { win.tailscale.Tailscale } { ((try win.tailscale.Tailscale.mappings()).ok() ?? []).any { m => m.port == at } }
+
+priv fn says(out: str) -> win.tailscale.Printed { win.tailscale.Printed { out: out.clone(), errors: "", code: .Some(0), cut: false } }
+
+test "switched off and on again, the addresses stay and can be stopped here" {
+    provide { Around } {
+        provide { Live } {
+            shop(2, 3000)
+            let _ = shared(3000)
+            std.test.assert_eq("nothing to bring back", local.Actions.ByName.off()?, "{}")
+        }
+        assert is_there(3000)
+        provide { Live } {
+            assert one(SHOP)?.shares.any { a => a.ours }
+            std.test.assert_eq("stop", stopped(3000), "stopped")
+            assert !is_there(3000)
+        }
+    }
+}
+
+test "an address that a later Tailscale describes with more is still ours" {
+    provide { Around } {
+        provide { Live } {
+            shop(2, 3000)
+            win.tailscale.Program.Control.write_also("\"Later\":1")
+            std.test.assert_eq("share", shared(3000), "https://my-pc.example.ts.net:3000/")
+            std.test.assert_eq("stop", stopped(3000), "stopped")
+        }
+    }
+}
+
+test "an address that could not be looked at after it was made is told as such, and stays ours" {
+    // The looks before it was made are true ones: nothing is stored yet.
+    for looks in [3u32, 4] {
+        provide { Around } {
+            provide { Live } {
+                shop(2, 3000)
+                let seen = r#"{"TCP":{"3000":{"HTTPS":true}},"Web":{"my-pc.example.ts.net:3000":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000"}}}}}"#
+                for i in 0..looks { win.tailscale.Program.Control.answer("serve status", says(if i < 3 { "{}" } else { seen })) }
+                win.tailscale.Program.Control.answer("serve status", says("hello"))
+                std.test.assert_eq("after $looks", shared(3000), "local.unsure")
+                std.test.assert_eq("stop", stopped(3000), "stopped")
+            }
+        }
+    }
+}
+
+test "what took the port in the same moment is left alone, and nobody is told that it is shared" {
+    provide { Around } {
+        provide { Live } {
+            shop(2, 3000)
+            // Tailscale kept that of the other.
+            for _ in 0..3 { win.tailscale.Program.Control.answer("serve status", says("{}")) }
+            win.tailscale.Program.Control.answer("serve --bg", says(""))
+            win.tailscale.Program.Control.put(win.tailscale.pretended(3000, 7777))
+            std.test.assert_eq("share", shared(3000), "local.unsure")
+            std.test.assert_eq("stop", stopped(3000), "local.changed")
+            assert win.tailscale.Tailscale.mappings()? == [win.tailscale.pretended(3000, 7777)]
+        }
+    }
+}
+
+test "an address is not forgotten because Tailscale does not show it" {
+    provide { Around } {
+        provide { Live } {
+            shop(2, 3000)
+            let _ = shared(3000)
+            win.tailscale.Program.Control.become(.SignedOut)
+            std.test.assert_eq("signed out", stopped(3000), "local.tailscale")
+            win.tailscale.Program.Control.become(.On)
+            win.tailscale.Program.Control.sign_in("other.example.ts.net")
+            std.test.assert_eq("nothing here", stopped(3000), "local.no_address")
+            std.test.assert_eq("another one", shared(3000), "https://other.example.ts.net:3000/")
+            assert !std.json.encode(local.Actions.servers()).contains("my-pc")
+            win.tailscale.Program.Control.sign_in("my-pc.example.ts.net")
+            std.test.assert_eq("the first", stopped(3000), "stopped")
+            win.tailscale.Program.Control.sign_in("other.example.ts.net")
+            std.test.assert_eq("the second", stopped(3000), "stopped")
+        }
+    }
+}
+
+test "a yes to stop one address does not stop the next one at its port" {
+    provide { Around } {
+        provide { Live } {
+            shop(2, 3000)
+            win.tailscale.Program.Control.take(std.time.millis(20)) // so that they are made at different moments
+            let _ = shared(3000)
+            let old = local.Stop { port: 3000, since: since(3000) }
+            std.test.assert_eq("first", stopped(3000), "stopped")
+            let _ = shared(3000)
+            assert local.Actions.stop_subject(old)? is .None
+            assert (try local.Actions.stop_sharing(old)) is .Err(e) && e.code == "local.replaced"
+            assert is_there(3000)
+            std.test.assert_eq("second", stopped(3000), "stopped")
+        }
+    }
+}
+
+test "one of two servers with the same name is still itself after it was shared" {
+    provide { Around } {
+        provide { Live } {
+            shop(2, 3000)
+            shop(3, 4000)
+            std.test.assert_eq("in the list", one(SHOP)?.name, "shop, server.js, port 3000")
+            let _ = shared(3000)
+            assert states() == [.Works]
+            let input = local.Stop { port: 3000, since: since(3000) }
+            std.test.assert_eq("asked", local.Actions.stop_subject(input)?, .Some("shop, server.js, port 3000"))
+        }
+    }
+}
+
+/// Another program holds the file for a moment.
+priv layer Held: store.Store {
+    fn load(_name: str) -> Option<store.Entry> fails { action.Error } { fail held() }
+    fn save_then(_name: str, _text: str, _seen: u64, _then: || -> ()) -> bool fails { action.Error } { fail held() }
+    fn remove(_name: str) fails { action.Error } { fail held() }
+    fn names(_prefix: str) -> Vec<str> { [] }
+}
+
+priv fn held() -> action.Error { action.Error { reason: .Unavailable, message: "another program holds the file", code: "store.load" } }
+
+test "when the records cannot be read, an address is not called that of others" {
+    provide { Around } {
+        provide { Live } {
+            shop(2, 3000)
+            let _ = shared(3000)
+        }
+        provide { Held } { provide { Live } { std.test.assert_eq("stop", stopped(3000), "store.load") } }
+        provide { Live } { std.test.assert_eq("later", stopped(3000), "stopped") }
+    }
+}
+
+test "while Tailscale is off an address stays, and stopping says why" {
+    provide { Around } {
+        provide { Live } {
+            shop(2, 3000)
+            let _ = shared(3000)
+            win.tailscale.Program.Control.become(.Off)
+            let e = match try local.Actions.stop_sharing(local.Stop { port: 3000, since: since(3000) }) { .Err(e) => e, .Ok(_) => return assert false }
+            std.test.assert_eq("why", e.message, "Tailscale is off. The address opens nothing now and comes back when Tailscale is on.")
+            assert is_there(3000)
+            win.tailscale.Program.Control.become(.On)
+            std.test.assert_eq("on", stopped(3000), "stopped")
+        }
+    }
+}
+
+test "a new address is in the way of no other program" {
+    let cases: Vec<(str, str, u32, u32)> = [
+        // Where the server listens, where another program does and at which port, and the port that is offered.
+        ("127.0.0.1", "0.0.0.0", 3000, 10001),
+        ("127.0.0.1", "::1", 3000, 3000),
+        ("127.0.0.1", "100.64.0.1", 3000, 10001),
+        ("0.0.0.0", "0.0.0.0", 10001, 10002),
+        ("0.0.0.0", "127.0.0.1", 10001, 10001),
+    ]
+    for (own, their, at, offered) in cases {
+        provide { Around } {
+            provide { Live } {
+                Machine.Control.run(Process { id: 2, started: 2000, name: "node.exe" }, .Some(r"node C:\work\shop\server.js"), 3000, [own.clone()])
+                Machine.Control.run(Process { id: 7, started: 7000, name: "other.exe" }, .None, at, [their.clone()])
+                let offer: u32 = match one(SHOP)?.offer { .Some(place) => local.number(place.port), .None => 0 }
+                std.test.assert_eq("$own, $their at $at", offer, offered)
+                if offered != 3000 { std.test.assert_eq("its own port", shared(3000), "local.taken") }
+            }
+        }
+    }
+}
+
+test "signs that steer a screen stay out of names and titles" {
+    std.test.assert_eq("title", title_of("<title>a\u{1b}[2J\u{202e}b\u{0}c\u{2066}</title>"), "a[2Jbc")
+    std.test.assert_eq("name", recognise("node.exe", .Some("node C:\\work\\sh\u{202e}op\\ser\u{7}ver.js")).name, "shop, server.js")
+    std.test.assert_eq("program", recognise("a\u{202e}b.exe", .None).name, "ab")
+}
+
+test "the name of the person is no project" {
+    for line in [r"node \\nas\Users\alice\a.js", r"node \\wsl.localhost\Ubuntu\home\alice\a.js", r"node C:\Users\alice\a.js", r"node C:\msys64\home\alice\a.js", r"node ..\a.js"] {
+        let facts = recognise("node.exe", .Some(line.clone()))
+        std.test.assert_eq(line, facts.name, "a.js")
+        assert facts.folder is .None
+    }
+}
+
+test "of an address of others only computer and port are told" {
+    let m = win.tailscale.Mapping { target: .Proxy { url: "http://192.168.1.5:80/hook?token=SECRET" }, ..win.tailscale.pretended(3000, 1) }
+    std.test.assert_eq("holder", holder(m), "192.168.1.5:80")
+}

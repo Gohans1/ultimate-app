@@ -3,12 +3,28 @@ namespace action
 
 /// What the program has to do for its engines.
 @derive(Eq, Show)
-pub enum Order { Start { work: str }, Stop { work: str } }
+pub enum Order {
+    Start { work: str },
+    Stop { work: str },
+    /// Something new in a topic that keeps, for a process that passes it on.
+    News { topic: str, item: str },
+    /// An alarm began, see [[Orders.next_ring]].
+    Ring,
+}
 
 /// The other side of [[Host]], for the program and for tests.
 pub shareable service Orders {
     /// The next thing an engine asked for. None when nothing came for `time`.
     fn next(time: std.time.Duration) -> Option<Order>
+    /// A mini app was switched off: its newest news is true no longer.
+    fn forget(app: str)
+    /// The status for which to ring once more now. One alarm rings to its end before the next begins, and the most urgent
+    /// comes first. What was seen or is gone rings no more.
+    fn next_ring() -> Option<str>
+    /// The person has seen this alarm. False when there is none with this name.
+    fn see(name: str) -> bool
+    /// Nothing more is taken: [[next]] gives what is left and then None at once.
+    fn end()
 }
 
 /// More than this waits for a follower only when it is stuck.
@@ -28,9 +44,14 @@ priv linear struct Board {
     priv statuses: Vec<Status>,
     /// The newest piece of every topic that keeps.
     priv newest: Map<str, str>,
+    /// The alarms that have not rung to their end. The first one rings now.
+    priv rings: Vec<Ring>,
 }
 
-priv fn board_new() -> std.sync.Mutex<Board> { std.sync.Mutex.new(Board { last: 0, followers: [], statuses: [], newest: Map.new() }) }
+/// `place`: smaller is more urgent.
+priv struct Ring { priv name: str, priv left: u32, priv place: u32, priv has_begun: bool = false }
+
+priv fn board_new() -> std.sync.Mutex<Board> { std.sync.Mutex.new(Board { last: 0, followers: [], statuses: [], newest: Map.new(), rings: [] }) }
 
 priv fn board_close(move board: std.sync.Mutex<Board>) {
     let Board { followers, .. } = move std.sync.Mutex.into_inner(move board)
@@ -44,12 +65,14 @@ priv fn follower_close(move f: Follower) {
 
 /// A follower that cannot take more is stopped: it asks again and starts from the present.
 priv fn deliver(mut f: Follower, item: str) {
+    // Once something was left out, the rest would look whole.
+    if f.line.is_stopped() { return }
     if f.started {
-        if !f.line.offer(item) { f.line.stop() }
+        if !f.line.offer(item) { f.line.cut() }
     } else if f.held.len() < MAX_HELD {
         f.held.push(item.clone())
     } else {
-        f.line.stop()
+        f.line.cut()
     }
 }
 
@@ -80,6 +103,52 @@ priv fn spread_statuses(mut board: Board) {
     spread(mut board, STATUSES.name, item)
 }
 
+/// The countdown before the computer turns off, then what needs the person elsewhere, then questions of agents.
+priv fn place_of(status: Status, alarm: Alarm) -> u32 {
+    if app_of(status.name) == "app" { return 3 }
+    match alarm { .Once => 1, .Thrice => 2 }
+}
+
+/// Puts the alarm of a new status in its place, or takes the one of an old status out. True when one began.
+priv fn change_rings(mut board: Board, before: Option<Status>, after: Status) -> bool {
+    let had_alarm = if before is .Some(b) { b.alarm is .Some(_) } else { false }
+    let alarm = after.alarm ?? {
+        drop_ring(mut board, after.name)
+        return false
+    }
+    if had_alarm { return false }
+    // An agent that asks ten things makes one sound.
+    if app_of(after.name) == "app" {
+        for s in board.statuses { if s.name != after.name && s.alarm is .Some(_) && app_of(s.name) == "app" { return false } }
+    }
+    let place = place_of(after, alarm)
+    // The one that rings now is not pushed aside.
+    let at = for i in 0..board.rings.len() { if !board.rings[i].has_begun && board.rings[i].place > place { break i } } else { board.rings.len() }
+    (try board.rings.insert(at, Ring { name: after.name.clone(), left: match alarm { .Once => 1, .Thrice => 3 }, place })) is .Ok(_)
+}
+
+priv fn drop_ring(mut board: Board, name: str) { board.rings.retain { r => r.name != name } }
+
+priv fn take_ring(mut board: Board) -> Option<str> {
+    if board.rings.len() == 0 { return .None }
+    let name = board.rings[0].name.clone()
+    board.rings[0].has_begun = true
+    board.rings[0].left -= 1
+    if board.rings[0].left == 0 { let _ = board.rings.try_remove(0) }
+    .Some(name)
+}
+
+priv fn see_alarm(mut board: Board, name: str) -> bool {
+    let i = for i in 0..board.statuses.len() { if board.statuses[i].name == name { break i } } else { return false }
+    if board.statuses[i].alarm is .None { return false }
+    drop_ring(mut board, name)
+    if !board.statuses[i].is_seen {
+        board.statuses[i].is_seen = true
+        spread_statuses(mut board)
+    }
+    true
+}
+
 pub layer Host.Live: Host, Orders {
     let board: std.sync.Mutex<Board> = board_new()
     defer board_close(move board)
@@ -90,6 +159,7 @@ pub layer Host.Live: Host, Orders {
         board.with { mut b =>
             if keep { b.newest.insert(topic.clone(), item.clone()) }
             spread(mut b, topic, item)
+            if keep { let _ = orders.send(.News { topic: topic.clone(), item: item.clone() }) }
         }
     }
     fn is_followed(topic: str) -> bool {
@@ -112,12 +182,12 @@ pub layer Host.Live: Host, Orders {
     fn show(status: Status) {
         board.with { mut b =>
             let place = for i in 0..b.statuses.len() { if b.statuses[i].name == status.name { break i } } else { b.statuses.len() }
-            if place < b.statuses.len() {
-                if b.statuses[place] == status { return }
-                b.statuses[place] = status.clone()
-            } else {
-                b.statuses.push(status.clone())
-            }
+            let before: Option<Status> = if place < b.statuses.len() { .Some(b.statuses[place].clone()) } else { .None }
+            let after = status.clone()
+            after.is_seen = if before is .Some(old) { old.is_seen && old.alarm is .Some(_) && status.alarm is .Some(_) } else { false }
+            if before is .Some(b) && b == after { return }
+            if place < b.statuses.len() { b.statuses[place] = after.clone() } else { b.statuses.push(after.clone()) }
+            if change_rings(mut b, before, after) { let _ = orders.send(.Ring) }
             spread_statuses(mut b)
         }
     }
@@ -125,6 +195,7 @@ pub layer Host.Live: Host, Orders {
         board.with { mut b =>
             let before = b.statuses.len()
             b.statuses.retain { s => s.name != name }
+            drop_ring(mut b, name)
             if b.statuses.len() != before { spread_statuses(mut b) }
         }
     }
@@ -132,6 +203,15 @@ pub layer Host.Live: Host, Orders {
     fn start(work: str) { let _ = orders.send(.Start { work: work.clone() }) }
     fn stop(work: str) { let _ = orders.send(.Stop { work: work.clone() }) }
     fn next(time: std.time.Duration) -> Option<Order> { orders.recv_timeout(if time.ns > 0 { time.ns.to_u64() } else { 0 }).ok() }
+    fn forget(app: str) {
+        board.with { mut b =>
+            let gone: Vec<str> = [name.clone() for name in b.newest.keys() if app_of(name) == app]
+            for name in gone { let _ = b.newest.remove(name) }
+        }
+    }
+    fn next_ring() -> Option<str> { board.with { mut b => take_ring(mut b) } }
+    fn see(name: str) -> bool { board.with { mut b => see_alarm(mut b, name) } }
+    fn end() { orders.close() }
 }
 
 priv fn orders_close(move orders: std.sync.Channel<Order>) { std.sync.Channel.release(move orders) }

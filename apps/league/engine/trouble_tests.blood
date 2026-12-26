@@ -1,0 +1,301 @@
+/// What holds when the disk, the clock or another task gets in the way.
+namespace league.engine
+
+priv fn new_time() -> std.sync.Mutex<u64> { std.sync.Mutex.new<u64>(6_000_000_000) }
+
+/// Each look is a little earlier than the one before, as when the task that looked first gets a lock last.
+priv layer ClockGoingBack: std.sys.Clock {
+    let at: std.sync.Mutex<u64> = new_time()
+    fn now() -> u64 { at.with { mut at => { at -= 1000; at } } }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv fn note_often(line: str) needs { Feed } { for _ in 0..100_000 { Feed.note(line, .Quiet) } }
+
+test "a clock that seems to go back ends nothing" {
+    provide { ClockGoingBack, Feed.Live } {
+        Feed.note("one", .Quiet)
+        assert Feed.is_news("two", .Quiet)
+        Feed.note("two", .Quiet)
+        assert !Feed.is_news("one", .Quiet)
+    }
+}
+
+test "two tasks may report at the same moment" {
+    provide { std.sys.Clock.Live, Feed.Live, std.tasks.PoolTasks } {
+        scope {
+            let one = fork { note_often("one") }
+            let two = fork { note_often("two") }
+            one.join()
+            two.join()
+        }
+        assert !Feed.is_news("one", .Quiet)
+    }
+}
+
+/// A disk whose files another program can hold.
+priv shareable service Hold { fn hold(is_held: bool); fn damage(); }
+
+priv struct HeldText { text: str = "", is_held: bool = false }
+
+priv fn new_held() -> std.sync.Shared<std.sync.Mutex<HeldText>> { std.sync.Shared.new_mutex<HeldText>(HeldText {}) }
+
+priv fn is_held() -> action.Error { action.Error { reason: .Unavailable, message: "another program holds the file", next: "try again", code: "store.load" } }
+
+priv layer HeldStore: store.Store, Hold {
+    let kept: std.sync.Shared<std.sync.Mutex<HeldText>> = new_held()
+
+    fn hold(is_held: bool) { std.sync.Shared.with_mutex(kept) { mut k => k.is_held = is_held } }
+    fn damage() { std.sync.Shared.with_mutex(kept) { mut k => k.text = "{" } }
+    fn load(name: str) -> Option<store.Entry> fails { action.Error } {
+        std.sync.Shared.with_mutex(kept) { mut k =>
+            if k.is_held { fail is_held() }
+            if name != SETTINGS.name || k.text == "" { return .None }
+            if !store.is_json(k.text) { fail action.Error { reason: .Unavailable, message: "no JSON", next: "save it again", code: store.DAMAGED } }
+            .Some(store.Entry { version: store.version_of(k.text), text: k.text.clone() })
+        }
+    }
+    fn save_then(name: str, text: str, _seen: u64, then: || -> ()) -> bool fails { action.Error } {
+        std.sync.Shared.with_mutex(kept) { mut k =>
+            if k.is_held { fail is_held() }
+            if name == SETTINGS.name { k.text = text.clone() }
+        }
+        then()
+        true
+    }
+    fn remove(_name: str) {}
+    fn names(_prefix: str) -> Vec<str> { [] }
+}
+
+/// For the stand-in client, which wants to know what the player can change.
+priv layer NoSetup: Setup {
+    fn now() -> league.Settings { league.Settings {} }
+    fn change(_settings: league.Settings) {}
+}
+
+priv bundle Held = { Played, NoSetup, action.Host.Live, Outside.Live, HeldStore, Actions, std.tasks.PoolTasks }
+
+test "while the settings were never read nothing is sent to League, and the status says why" {
+    provide { Held, win.process.Processes.Fixed([PROGRAM]) } {
+        make_lockfile()?
+        let _ = SETTINGS.change(patch(r#"{"auto_accept":false,"auto_ban":true,"ban":53}"#))?
+        Hold.hold(true)
+        accept_through([Game { phase: "ReadyCheck", has_check: true }])?
+        std.test.assert_eq("accepting is off", writes(0), [])
+        std.test.assert_eq("said", action.Host.statuses()[0].text.en, "Your settings could not be read, so nothing runs yet")
+        let watch = Watch {}
+        StandIn.play(bans_open([0, 2, 4]))
+        rounds(mut watch, 3)
+        std.test.assert_eq("banning unknown", writes(0), [])
+        std.test.assert_eq("start", error_of(try league.Actions.start()), "Unavailable store.load")
+
+        Hold.hold(false)
+        rounds(mut watch, 2)
+        std.test.assert_eq("read at last", writes(0), [BAN])
+        std.test.assert_eq("said no more", action.Host.statuses().len(), 0)
+    }
+}
+
+test "settings that were read once count on while the file is held" {
+    provide { Held, win.process.Processes.Fixed([PROGRAM]) } {
+        make_lockfile()?
+        let _ = league.Actions.set(patch(r#"{"auto_accept":false,"auto_ban":true,"ban":53}"#))?
+        Hold.hold(true)
+        accept_through([Game { phase: "ReadyCheck", has_check: true }])?
+        std.test.assert_eq("accepting stays off", writes(0), [])
+        let watch = Watch {}
+        StandIn.play(bans_open([0, 2, 4]))
+        rounds(mut watch, 3)
+        std.test.assert_eq("banning goes on", writes(0), [BAN])
+        std.test.assert_eq("no change", error_of(try league.Actions.set(patch(r#"{"auto_ban":false}"#))), "Unavailable store.load")
+        std.test.assert_eq("still on", league.Actions.check()?.len(), 0)
+    }
+}
+
+priv const LOST: str = "Check your settings: they were lost. Nothing runs until you do."
+
+test "damaged settings start nothing, and the status says so until the player has changed or confirmed them" {
+    let changes = [(r#"{"auto_accept":false}"#, false), ("{}", true)]
+    for (change, is_accepting) in changes {
+        provide { Held, win.process.Processes.Fixed([PROGRAM]) } {
+            make_lockfile()?
+            Hold.damage()
+            run_engine { _ => false }
+            std.test.assert_eq("nobody needs them", action.Host.statuses().len(), 0)
+            std.test.assert_eq("start", error_of(try league.Actions.start()), "Unavailable store.damaged")
+            std.test.assert_eq("still said", action.Host.statuses()[0].text.en, LOST)
+            let offer = action.Host.statuses()[0].offers[0].clone()
+            std.test.assert_eq("confirming", (offer.action, offer.input), ("league.set", "{}"))
+            accept_through([Game { phase: "ReadyCheck", has_check: true }])?
+            let watch = Watch {}
+            StandIn.play(bans_open([0, 2, 4]))
+            rounds(mut watch, 3)
+            std.test.assert_eq("sent", writes(0), [])
+
+            let now = league.Actions.set(patch(change))?
+            std.test.assert_eq("accepting", now.auto_accept, is_accepting)
+            std.test.assert_eq("said no more", action.Host.statuses().len(), 0)
+            std.test.assert_eq("can start", league.Actions.check()?.len(), 0)
+        }
+    }
+}
+
+test "a change keeps the other settings when the file was damaged meanwhile" {
+    provide { Held, win.process.Processes.Fixed([PROGRAM]) } {
+        let _ = league.Actions.set(patch(r#"{"auto_accept":false,"ban":53}"#))?
+        Hold.damage()
+        let now = league.Actions.set(patch(r#"{"auto_ban":true}"#))?
+        std.test.assert_eq("all", now, league.Settings { auto_accept: false, auto_ban: true, ban: id(53) })
+        std.test.assert_eq("kept", SETTINGS.get()?, now)
+    }
+}
+
+/// Two callers in turn: the second starts once the first is saved, and gets a while to finish before the first goes on.
+priv shareable service Turns { fn is_saved() -> bool; fn finish(); }
+
+@derive(Copy)
+priv struct TurnState { saves: u64 = 0, is_finished: bool = false }
+
+priv fn new_turns() -> std.sync.Shared<std.sync.Mutex<TurnState>> { std.sync.Shared.new_mutex<TurnState>(TurnState {}) }
+
+priv layer SlowStore: store.Store, Turns needs { std.tasks.Tasks } {
+    let kept: std.sync.Shared<std.sync.Mutex<HeldText>> = new_held()
+    let turns: std.sync.Shared<std.sync.Mutex<TurnState>> = new_turns()
+
+    fn is_saved() -> bool { std.sync.Shared.with_mutex(turns) { mut t => t.saves > 0 } }
+    fn finish() { std.sync.Shared.with_mutex(turns) { mut t => t.is_finished = true } }
+    fn load(name: str) -> Option<store.Entry> fails { action.Error } {
+        let text = std.sync.Shared.with_mutex(kept) { mut k => k.text.clone() }
+        if text == "" { return .None }
+        .Some(store.Entry { version: store.version_of(text), text })
+    }
+    fn save_then(_name: str, text: str, _seen: u64, then: || -> ()) -> bool fails { action.Error } {
+        std.sync.Shared.with_mutex(kept) { mut k => k.text = text.clone() }
+        then()
+        let is_first = std.sync.Shared.with_mutex(turns) { mut t => { t.saves += 1; t.saves == 1 } }
+        for _ in 0..200 {
+            if !is_first || std.sync.Shared.with_mutex(turns, { mut t => t.is_finished }) { break }
+            let _ = try std.tasks.sleep(std.time.millis(1))
+        }
+        true
+    }
+    fn remove(_name: str) {}
+    fn names(_prefix: str) -> Vec<str> { [] }
+}
+
+priv fn change_second() needs { league.Actions, Turns, std.tasks.Tasks } {
+    while !Turns.is_saved() { let _ = try std.tasks.sleep(std.time.millis(1)) }
+    let _ = (try league.Actions.set(patch(r#"{"auto_ban":false}"#))).is_ok()
+    Turns.finish()
+}
+
+test "of two changes at once the later one counts for the engine too" {
+    provide { Live, Around, SlowStore, win.process.Processes.Fixed([PROGRAM]) } {
+        scope {
+            let second = fork { change_second() }
+            let _ = (try league.Actions.set(patch(r#"{"auto_ban":true}"#))).is_ok()
+            second.join()
+        }
+        std.test.assert_eq("on disk", SETTINGS.get()?.auto_ban, false)
+        std.test.assert_eq("in the engine", Outside.settings()?.auto_ban, false)
+    }
+}
+
+/// Answers with the owned champions, or fails, and notes what the picker offers at that moment.
+priv layer Peeking: win.http.LocalHttp needs { Outside, Notes } {
+    fn send(_request: win.http.HttpRequest) -> Vec<u8> fails { win.http.HttpError } {
+        let champions = Outside.champions()
+        Notes.add("${champions.roster} ${champions.owned.len()} ${champions.owned_ids() is .Some(_)}".replace("Roster.", ""))
+        if Notes.all().len() == 2 { fail .Status { code: 500 } }
+        std.bytes.of_str(r#"[{"id":1,"name":"Annie"}]"#)
+    }
+}
+
+test "the champions stay known while they are asked for again, and when that fails" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, std.Log.Null, action.Host.Live, KeptNotes, Switch.Live, store.Store.Memory,
+        Outside.Live, Connection.Live, Peeking, win.process.Processes.Fixed([PROGRAM]),
+    } {
+        make_lockfile()?
+        for _ in 0..3 { refresh_roster() }
+        std.test.assert_eq("during each question", Notes.all(), ["Loading 0 false", "Loading 1 true", "Loading 1 true"])
+    }
+}
+
+test "an answer that comes late does not replace a newer one" {
+    provide { Live, Around, win.process.Processes.Fixed([PROGRAM]), store.Store.Memory } {
+        let (early, late) = (Outside.question(), Outside.question())
+        Outside.roster(late, .Known, [league.Champion { id: id(1), name: "Annie" }])
+        Outside.roster(early, .Loading, [])
+        Outside.roster(early, .Failed, [])
+        std.test.assert_eq("known", (Outside.champions().roster, Outside.champions().owned.len()), (league.Roster.Known, 1u64))
+    }
+}
+
+/// Whether the program is closing. League gets its answer only when the engine had time to notice.
+priv shareable service Door { fn close(); fn is_open() -> bool; }
+
+priv fn new_door() -> std.sync.Mutex<bool> { std.sync.Mutex.new<bool>(true) }
+
+priv layer Door.Real: Door {
+    let door: std.sync.Mutex<bool> = new_door()
+    fn close() { door.with { mut is_open => is_open = false } }
+    fn is_open() -> bool { door.with { mut is_open => is_open } }
+}
+
+/// A champion select with the ban open. The program is closed during the first look at it.
+priv layer ClosingClient: win.http.LocalHttp needs { Door, Switch, Notes, std.tasks.Tasks } {
+    fn send(request: win.http.HttpRequest) -> Vec<u8> fails { win.http.HttpError } {
+        if request.method != "GET" { Notes.add("${request.method} ${request.path}") }
+        let game = bans_open([0, 2, 4])
+        let body = answer_as(mut game, request)?
+        if request.path == "/lol-champ-select/v1/session" && Door.is_open() {
+            Door.close()
+            for _ in 0..500 {
+                if Switch.run() is .None { break }
+                let _ = try std.tasks.sleep(std.time.millis(1))
+            }
+        }
+        std.bytes.of_str(body)
+    }
+}
+
+priv fn wait_at_door(time: std.time.Duration) -> bool needs { Door, std.tasks.Tasks } {
+    for _ in 0..time.ns / 1_000_000 {
+        if !Door.is_open() { return false }
+        let _ = try std.tasks.sleep(std.time.millis(1))
+    }
+    Door.is_open()
+}
+
+test "once the program is closing nothing new goes to League" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, std.Log.Null, std.tasks.PoolTasks, KeptNotes, Switch.Live, Feed.Live,
+        NotedOutside(arena_settings()), Connection.Live, Door.Real, ClosingClient, win.process.Processes.Fixed([PROGRAM]),
+        action.Host.Live,
+    } {
+        make_lockfile()?
+        let _ = Switch.start()?
+        run_engine { time => wait_at_door(time) }
+        std.test.assert_eq("changes", [note.clone() for note in Notes.all() if note.starts_with("PATCH")], [])
+    }
+}
+
+test "STOP while a ban is looked at once more: nothing is said about it" {
+    provide { Played, NotedOutside(arena_settings()), win.process.Processes.Fixed([PROGRAM]) } {
+        make_lockfile()?
+        let _ = Switch.start()?
+        let watch = Watch {}
+        let game = bans_open([0, 2, 4])
+        game.is_deaf = true
+        StandIn.play(move game)
+        rounds(mut watch, 2)
+        play { mut g => open_picks(mut g); g.turns[1].is_locked = false; g.turns[1].champion = 0 }
+        StandIn.stop_during(count_requests() + 4)
+        rounds(mut watch, 2)
+        std.test.assert_eq("stopped", Switch.run() is .None, true)
+        std.test.assert_eq("told", count_notes("event Your ban may be missing. The pick goes on by itself."), 0)
+    }
+}

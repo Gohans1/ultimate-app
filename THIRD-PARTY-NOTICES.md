@@ -14,6 +14,9 @@ Copyright © 1991-2026 Unicode, Inc. The full text is in [licenses/unicode.txt](
 [vendor/ui/PATCHES.md](vendor/ui/PATCHES.md) says what. Blood's standard library is compiled into the app as well, unchanged.
 Copyright (c) 2026 Anomaly. The full text is in [licenses/blood.txt](licenses/blood.txt).
 
+Its standard library holds work of others: Żmij, Dragonbox, FDLIBM, musl, Zstandard, libdeflate and data of Unicode.
+Blood's own notices for them, with their licences, are in [licenses/blood-std.md](licenses/blood-std.md).
+
 ## jsdiff 9.0.0 (BSD 3-Clause)
 
 `apps/notes/rules/compare.blood` and `apps/notes/rules/words.blood` follow [jsdiff](https://github.com/kpdecker/jsdiff).

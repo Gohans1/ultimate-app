@@ -32,7 +32,7 @@ rule that looks ahead has to do that too, or an edit there will be missed. `edit
 mistakes: it reads anew after random edits and compares.
 
 Helpers for views: `doc.part_at(place)` and `doc.part_at_line(line)` find a part, `part.path_at(place)` and
-`part.path_at_line(line)` the innermost block in it, `doc.sections(text)` the headings for a list of contents, and
+`part.path_at_line(line)` the innermost block in it, `doc.sections(text)`, with the text it was read from, the headings for a list of contents, and
 `block.is_html_table()` tells tables made of tags from those made of `|`.
 
 ## What it reads
@@ -54,9 +54,11 @@ Diagrams are code blocks; `Code.language` names them. Where it differs from GitH
 ## Safety
 
 - No HTML goes through: a tag is one of the few known ones or it is text. Of its attributes only the known ones are kept.
-- `Link.href` and `Image.source` are `http:`, `https:`, `mailto:`, `tel:`, or a place without a scheme: a heading of the
-  note or a file beside it (`allowed.blood`). All else is no link and no picture, `data:` pictures and `//server` too.
-  They are ASCII. Two things are left to the view: to keep places with `..` inside the folder of the notes, and to hold
+- `Link.href` is `http:`, `https:`, `mailto:`, `tel:`, or a place without a scheme: a heading of the note or a file beside
+  it. No path has a drive or an empty name in it, as in `/C:/x` and `.//server` (`allowed.blood`). All else is no link.
+- `Image.source` is the same, or the picture itself: `data:image/` with `png`, `jpeg`, `gif`, `webp` or `avif` in
+  base64. An SVG is refused. Such a source must never be opened as a link.
+- Both are ASCII. Two things are left to the view: to keep places with `..` inside the folder of the notes, and to hold
   back pictures from the internet.
 - `Colour` is a name, `#` with digits, or `rgb()`/`hsl()` with numbers, and nothing else that CSS knows.
 - Nothing grows faster than the text: blocks deeper than 100 are left out, marks deeper than 100 are text, short table

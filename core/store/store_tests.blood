@@ -10,11 +10,12 @@ priv const TASTE: Kept<Taste> = Kept { name: "test.taste" }
 
 test "what was never set reads as the defaults, and a change leaves the rest alone" {
     provide { Store.Memory, action.Host.Live } {
-        std.test.assert_eq("defaults", TASTE.get(), Taste { volume: 40, name: "none", loud: false })
+        std.test.assert_eq("defaults", TASTE.get()?, Taste { volume: 40, name: "none", loud: false })
         let after = TASTE.change(action.Patch { fields: r#"{"volume":70}"# })?
         std.test.assert_eq("answer", after, Taste { volume: 70, name: "none", loud: false })
-        TASTE.set(Taste { name: "salt", ..TASTE.get() })?
-        std.test.assert_eq("kept", TASTE.get(), Taste { volume: 70, name: "salt", loud: false })
+        let salted = TASTE.edit { mut t => t.name = "salt" }?
+        std.test.assert_eq("edited", salted, Taste { volume: 70, name: "salt", loud: false })
+        std.test.assert_eq("kept", TASTE.get()?, Taste { volume: 70, name: "salt", loud: false })
     }
 }
 
@@ -25,24 +26,28 @@ test "a change outside the limits changes nothing and says the limits" {
                 e => assert e.reason is .Invalid
             }
         }
-        std.test.assert_eq("untouched", TASTE.get(), Taste {})
+        std.test.assert_eq("untouched", TASTE.get()?, Taste {})
     }
 }
 
 test "a field that no longer fits takes its default, and one of a newer version is kept" {
     provide { Store.Memory, action.Host.Live } {
         assert Store.save("test.taste", r#"{"volume":900,"name":"old","colour":"red"}"#, 0)?
-        std.test.assert_eq("read", TASTE.get(), Taste { volume: 40, name: "old", loud: false })
+        std.test.assert_eq("read", TASTE.get()?, Taste { volume: 40, name: "old", loud: false })
         let _ = TASTE.change(action.Patch { fields: r#"{"loud":true}"# })?
         let text = r#"{"volume":900,"name":"old","colour":"red","loud":true}"#
-        std.test.assert_eq("stored", Store.load("test.taste")?, .Some(Entry { text, version: 2 }))
+        std.test.assert_eq("stored", Store.load("test.taste")?, .Some(Entry { version: version_of(text), text }))
     }
 }
 
 test "damage reads as the defaults" {
     provide { Store.Memory, action.Host.Live } {
-        assert Store.save("test.taste", "{\"volume\":5", 0)?
-        std.test.assert_eq("read", TASTE.get(), Taste {})
+        let seen: u64 = 0
+        for text in ["[5]", "null", "7", r#"{"volume":"loud"}"#] {
+            assert Store.save("test.taste", text, seen)?
+            std.test.assert_eq(text, TASTE.get()?, Taste {})
+            seen = version_of(text)
+        }
     }
 }
 
@@ -50,9 +55,9 @@ test "whoever saves over a change that they have not seen is told" {
     provide { Store.Memory } {
         assert Store.save("a.b", "1", 0)?
         assert !Store.save("a.b", "2", 0)?
-        assert Store.save("a.b", "2", 1)?
+        assert Store.save("a.b", "2", version_of("1"))?
         assert Store.save("a.c", "3", 0)?
-        std.test.assert_eq("names", Store.names("a."), ["a.b", "a.c"])
+        std.test.assert_eq("names", Store.names("a.")?, ["a.b", "a.c"])
         Store.remove("a.b")?
         assert Store.load("a.b")? is .None
     }
@@ -84,7 +89,152 @@ test "when saving fails, the old value stays and nobody hears of a change" {
         try { let _ = TASTE.change(action.Patch { fields: r#"{"volume":1}"# })?; assert false } catch {
             e => std.test.assert_eq("code", e.code, "store.save")
         }
-        std.test.assert_eq("value", TASTE.get(), Taste {})
+        std.test.assert_eq("value", TASTE.get()?, Taste {})
         std.test.assert_eq("news", items.len(), 0)
     }
+}
+
+@derive(Eq, Show, Default, std.Json, action.Schema)
+@std.Json(deny_unknown_fields)
+priv struct Sign { @std.Json(omit_empty) text: str = "", n: u32 = 0 }
+
+priv const SIGN: Kept<Sign> = Kept { name: "test.sign" }
+
+test "a field that is left out when it is empty can be emptied" {
+    provide { Store.Memory, action.Host.Live } {
+        let _ = SIGN.edit { mut s => s.text = "secret" }?
+        let _ = SIGN.edit { mut s => s.text = "" }?
+        std.test.assert_eq("cleared", SIGN.get()?, Sign { text: "", n: 0 })
+        std.test.assert_eq("stored", (Store.load("test.sign")? ?? Entry { text: "", version: 0 }).text, "{}")
+    }
+}
+
+priv fn count_up(first: u32) needs { Store, action.Host } {
+    for _ in 0..50 { let _ = try SIGN.edit { mut s => s.n += first } }
+}
+
+test "changes at the same time are all kept, and the last news is what is stored" {
+    let items = std.sync.Channel.unbounded<action.Message>()
+    defer std.sync.Channel.release(move items)
+    let line = action.Line.new(1, items.sink(), std.tasks.CancelSource.new())
+    defer action.Line.close(move line)
+    provide { Store.Memory, action.Host.Live, std.tasks.PoolTasks } {
+        let follower = action.Host.follow("test.sign", line)
+        defer action.Host.unfollow(follower)
+        action.Host.begin(follower)
+        let _ = all { count_up(1), count_up(100), count_up(10000), count_up(1000000) }
+        std.test.assert_eq("stored", SIGN.get()?.n, 50_505_050)
+        let last: u32 = 0
+        for _ in 0..200 {
+            let message = items.recv()?
+            if message is .Item { item, .. } {
+                let n = std.json.decode<Sign>(item)?.n
+                assert n > last
+                last = n
+            }
+        }
+        std.test.assert_eq("news", last, 50_505_050)
+    }
+}
+
+/// The file is held by another program at the first read.
+priv layer HeldOnce: Store needs { Store } {
+    let calls: std.sync.Mutex<u32> = std.sync.Mutex.new<u32>(0)
+    defer drop_count(move calls)
+    fn load(name: str) -> Option<Entry> fails { action.Error } {
+        if calls.with({ mut c => c += 1; c }) == 1 { fail refused() }
+        Store.load(name)?
+    }
+    fn save_then(name: str, text: str, seen: u64, then: || -> ()) -> bool fails { action.Error } { Store.save_then(name, text, seen, then)? }
+    fn remove(name: str) fails { action.Error } { Store.remove(name)? }
+    fn names(prefix: str) -> Vec<str> fails { action.Error } { Store.names(prefix)? }
+}
+
+priv fn drop_count(move calls: std.sync.Mutex<u32>) { let _ = std.sync.Mutex.into_inner(move calls) }
+
+test "an edit that cannot read says so and loses nothing" {
+    let full = Taste { volume: 77, name: "salt", loud: true }
+    provide { Store.Memory, action.Host.Live } {
+        let _ = TASTE.edit { mut t => t = full.clone() }?
+        provide { HeldOnce } {
+            assert (try TASTE.edit { mut t => t.name = "pepper" }) is .Err(_)
+            std.test.assert_eq("untouched", TASTE.get()?, full)
+            std.test.assert_eq("next", TASTE.edit({ mut t => t.name = "pepper" })?, Taste { name: "pepper", ..full.clone() })
+        }
+    }
+}
+
+test "every store refuses what cannot be a file name" {
+    provide { Store.Memory } {
+        for name in ["", "a", ".a", "a.", "../a.b", "a/b.c", "Power.settings", "a b.c", "nul.x", "com1.x", "a:b.c"] {
+            try { let _ = Store.save(name, "1", 0)?; assert false } catch { e => std.test.assert_eq(name, e.code, "store.name") }
+            assert (try Store.load(name)) is .Err(_)
+        }
+        assert Store.save("comb.x", "1", 0)?
+    }
+}
+
+test "strange patches are refused" {
+    provide { Store.Memory, action.Host.Live } {
+        for bad in ["{\"name\":${"[".repeat(200000)}", r#"{"volume":1e999}"#, r#"{"volume":-0}"#, r#"{"volume":99999999999999999999999}"#, r#"{"volume":1,"volume":2}"#, "null", "", "\u{feff}{}"] {
+            assert (try TASTE.change(action.Patch { fields: bad.clone() })) is .Err(_)
+        }
+    }
+}
+
+test "of a field that stands there twice the last one counts, and an edit cleans up" {
+    provide { Store.Memory, action.Host.Live } {
+        assert Store.save("test.taste", r#"{"volume":5,"loud":true,"volume":6}"#, 0)?
+        std.test.assert_eq("read", TASTE.get()?, Taste { volume: 6, loud: true, ..TASTE.get()? })
+        let _ = TASTE.edit { mut t => t.volume = Percent(7) }?
+        std.test.assert_eq("edited", TASTE.get()?, Taste { volume: 7, loud: true, ..TASTE.get()? })
+        assert TASTE.get()?.loud
+    }
+}
+
+test "what is no JSON is refused, and nothing changes" {
+    provide { Store.Memory } {
+        for text in ["hello", "", "{", "1 2"] { assert (try Store.save("a.b", text, 0)) is .Err(_) }
+        assert Store.load("a.b")? is .None
+    }
+}
+
+test "a page is told when the settings cannot be read, and never shown the defaults for them" {
+    let items = std.sync.Channel.new<action.Message>(4)
+    defer std.sync.Channel.release(move items)
+    let line = action.Line.new(1, items.sink(), std.tasks.CancelSource.new())
+    defer action.Line.close(move line)
+    provide { Store.Memory, HeldOnce, action.Host.Live, std.tasks.PoolTasks } {
+        assert (try TASTE.watch(action.Stream.of<Taste>(line))) is .Err(_)
+        std.test.assert_eq("nothing sent", items.len(), 0)
+    }
+}
+
+test "an edit that refuses writes nothing and tells nobody" {
+    provide { Store.Memory, action.Host.Live } {
+        let _ = TASTE.edit { mut t => t.volume = Percent(7) }?
+        let before = Store.load("test.taste")?
+        let refused = try TASTE.edit { mut t =>
+            t.volume = Percent(8)
+            fail action.Error { reason: .Conflict, message: "the list is full" }
+        }
+        assert refused is .Err(e) && e.message == "the list is full"
+        std.test.assert_eq("kept", Store.load("test.taste")?, before)
+    }
+}
+
+/// Held by another program.
+priv layer Held: Store {
+    fn load(_name: str) -> Option<Entry> fails { action.Error } { fail action.Error { reason: .Unavailable, message: "held", code: "store.disk" } }
+    fn save_then(_name: str, _text: str, _seen: u64, _then: || -> ()) -> bool fails { action.Error } { false }
+    fn remove(_name: str) fails { action.Error } {}
+    fn names(_prefix: str) -> Vec<str> { [] }
+}
+
+test "what cannot be read is an error for who decides, and the defaults only for who shows" {
+    provide { Held } {
+        assert (try TASTE.get()) is .Err(e) && e.reason is .Unavailable
+        std.test.assert_eq("shown", TASTE.or_default(), Taste {})
+    }
+    provide { Store.Memory } { std.test.assert_eq("never set", TASTE.get()?, Taste {}) }
 }

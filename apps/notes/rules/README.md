@@ -10,9 +10,25 @@ A text is `[u16]`, as in `core/js`, with `\n` as its only line end.
 - `note.blood`: `Note`, the open note. One function for each thing that can happen to it: typing, a write from the PC,
   undo, a mark, a conflict, a merge with other devices. Most callers need only this one.
 - `file.blood`, `draft.blood`: saving, line ends, a lost answer, and what to do with unsaved text found on the device.
-- `joining.blood`: a conflict. `Note.join` puts both texts together, `Joining` has the pieces and the places to answer, and
-  `Note.save_joined` takes the finished text.
+- `joining.blood`: the two texts of a conflict put together, in pieces, with the places to answer.
 - `state.blood`, `sync.blood`: what the PC stores for a note besides its text, and how two devices' copies merge.
+
+## A conflict
+
+The PC refused a save, as it has a new text, `pc`:
+
+    note.start_conflict(file.saved)
+    let joining = note.join(pc)
+    joining.answer(piece, .Mine)                 // for each open piece
+    match note.save_joined(joining, pc, now) {
+        .Done => {}                              // save the text on top of the PC's newest version, then `text_saved`
+        .HasOpenPlaces => {}
+        .IsOutdated => {}                        // one of the texts changed: `join` again
+    }
+
+`keep_mine` and `use_pc` end it without a joining. Look at `in_conflict` after each `undo`: right after an answer it brings
+the conflict back, and then nothing may be saved without the person. Always give what the file has now: when that is only
+the answer that was undone, the note takes the PC's text from before it.
 
 ## The parts
 
@@ -48,9 +64,15 @@ them. A device sends a `PinChange`, never the whole list, so what two devices do
 - Deleted or undone text that was typed here stays in the undo steps when another device's steps arrive without it: then
   those are dropped here. Otherwise the devices of the owner share their steps, so Undo there can take back what was
   typed here. A history has at most 100 steps and 200,000 characters.
+- The steps go on when a program writes while the note is closed: its write becomes one step on top of them. For that a
+  state knows the text of its steps, also while some of it is unread (`NoteState.text`).
 - A new text from outside ends Redo, like typing does.
 - Undo right after an answer to a conflict brings the conflict back, as long as the note stays open, and the PC's text stays
   in a step. Later the ordinary steps lead back through both texts. A note in conflict needs its `Draft` even when its text
-  is the one last saved.
+  is the one last saved. Closed and opened again, a conflict that came back has no common text any more, so every
+  difference waits for an answer.
+- The review and the steps go to the PC before the text. A device that has not seen the PC's newest text keeps its own
+  ones until it has, or until `Note.text_saved` says that the PC took its text.
 - A note has one history on the PC. Where the histories of two devices parted, the one that is sent last stays there; the
-  other one stays on its device until the note is closed. So text that a program deleted, not a person, can go with it.
+  other one stays on its device until the note is closed. Text that is only in the steps of that one goes with it, also
+  what a program or an answer to a conflict took out. Steps that never were on the PC outlive closing (`Note.pending`).

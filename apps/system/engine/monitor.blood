@@ -1,0 +1,114 @@
+/// The page of Libre Hardware Monitor: another program, with a driver, that somebody may run already. We
+/// only ever read, and only from this computer. Whatever stands there is foreign text.
+namespace system.engine
+
+pub shareable service MonitorPage {
+    /// Its `data.json`. None when nobody answers.
+    fn read(port: u32) -> Option<str>
+}
+
+/// The page of a computer full of sensors has 100 KB.
+priv const LONGEST_PAGE: u64 = 1_048_576
+
+/// For the `http.ClientFetch` that [[MonitorPage.Live]] stands on: a page of this computer has no encryption.
+pub const THIS_COMPUTER: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+
+pub layer MonitorPage.Live: MonitorPage needs { http.Client } {
+    fn read(port: u32) -> Option<str> {
+        let request = http.ClientRequest.get("http://127.0.0.1:$port/data.json")
+        request.max_response_bytes = LONGEST_PAGE
+        request.timeout = http.ClientTimeout { connect_ms: 1000, headers_ms: 2000, total_ms: 3000, idle_ms: 1000 }
+        let answer = (try http.Client.execute(request)).ok() ?? return .None
+        if answer.status != 200 { return .None }
+        .Some(std.text.from_utf8_lossy(answer.body))
+    }
+}
+
+/// One knot of its tree: the computer, a part of it, a kind of sensor, or a sensor.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct Knot {
+    pub text: str = ""
+    pub hardware_id: str = ""
+    pub sensor_id: str = ""
+    pub type: str = ""
+    /// A number, or null, or the word "NaN".
+    @std.Json(raw)
+    pub raw_value: str = "null"
+    pub children: Vec<Knot> = []
+}
+
+/// Parts that Windows tells enough about, by the start of their number there.
+priv const KNOWN_PARTS: [str; 7] = ["/gpu", "/nvme", "/hdd", "/ssd", "/nic", "/ram", "/battery"]
+/// More than any computer has. Keeps a broken page small.
+priv const MOST_READINGS: u64 = 300
+priv const LONGEST_NAME: u64 = 80
+
+/// None when the text is not such a page.
+priv fn parse_page(text: str) -> Option<Vec<system.HeatPart>> {
+    let page = (try std.json.decode<Knot>(text)).ok() ?? return .None
+    if page.children.is_empty() { return .None }
+    let parts: Vec<system.HeatPart> = []
+    for computer in page.children { add_parts(mut parts, computer) }
+    .Some(parts)
+}
+
+/// Every part gets its own sensors. A chip on the mainboard is a part inside a part.
+priv fn add_parts(mut parts: Vec<system.HeatPart>, knot: Knot) {
+    if for known in KNOWN_PARTS { if knot.hardware_id.starts_with(known) { break true } } else { false } { return }
+    if knot.hardware_id != "" {
+        let readings: Vec<system.HeatReading> = []
+        for group in knot.children { if group.hardware_id == "" { add_readings(mut readings, group) } }
+        if !readings.is_empty() && count(parts) + readings.len() <= MOST_READINGS { parts.push(system.HeatPart { name: name_of(knot), readings }) }
+    }
+    for child in knot.children { if child.sensor_id == "" { add_parts(mut parts, child) } }
+}
+
+priv fn count(parts: [system.HeatPart]) -> u64 {
+    let n: u64 = 0
+    for p in parts { n += p.readings.len() }
+    n
+}
+
+priv fn add_readings(mut readings: Vec<system.HeatReading>, group: Knot) {
+    for sensor in group.children {
+        let kind: system.HeatKind = match sensor.type { "Temperature" => .Celsius, "Fan" => .Fan, "Voltage" => .Volts, _ => continue }
+        let value = (try std.num.parse_f64(sensor.raw_value)).ok() ?? continue
+        if value.is_finite() && value.abs() < 1e6 { readings.push(system.HeatReading { kind, name: name_of(sensor), value: (value * 1000.0).round() / 1000.0 }) }
+    }
+}
+
+priv fn name_of(knot: Knot) -> str { knot.text[..knot.text.floor_char_boundary(std.num.min(knot.text.len(), LONGEST_NAME))].clone() }
+
+priv const SETTINGS: store.Kept<system.Settings> = store.Kept { name: "system.settings" }
+
+priv fn read_heat(settings: system.Settings) -> system.Heat needs { MonitorPage } {
+    if !settings.reads_libre_hardware_monitor { return system.Heat { state: .Off } }
+    let port: u32 = settings.libre_hardware_monitor_port
+    let text = MonitorPage.read(port) ?? return system.Heat { state: .Silent }
+    match parse_page(text) { .Some(parts) => system.Heat { state: .On, parts }, .None => system.Heat { state: .Silent } }
+}
+
+/// Reads every two seconds. While there is no page it looks only every ten.
+priv fn watch_heat(state: std.sync.Mutex<State>, stop: action.Stop) needs { action.Host, store.Store, MonitorPage, std.tasks.Tasks } {
+    let last: Option<system.Heat> = .None
+    let settings = system.Settings {}
+    while is_wanted(state, .Heat) {
+        settings = settings_after(settings)
+        let heat = read_heat(settings)
+        let pause: u32 = if heat.state == .On { 2 } else { 10 }
+        if last is .Some(old) && old == heat { } else { system.HEAT.publish(heat) }
+        last = .Some(heat)
+        // A changed setting counts at once.
+        for _ in 0..pause {
+            if !stop.wait(std.time.seconds(1)) { return stopped(state, .Heat) }
+            if settings_after(settings) != settings || !action.Host.is_followed(system.HEAT.name) { break }
+        }
+    }
+}
+
+/// What the person has set. While it cannot be read, `last` stays in force; the first one asks nobody.
+priv fn settings_after(last: system.Settings) -> system.Settings needs { store.Store } {
+    let read: Option<system.Settings> = try SETTINGS.get()
+    read ?? last
+}

@@ -1,0 +1,322 @@
+namespace win.control
+
+/// One process: its number, and when it started in milliseconds since 1970, because Windows gives a
+/// number again after its process has ended.
+@derive(Copy, Eq, Show)
+pub struct Target { pub id: u32, pub started: i64 }
+
+/// Whether a person may end a process.
+@derive(Copy, Eq, Show)
+pub enum Ending {
+    Allowed
+    /// Only as administrator: it belongs to somebody else or runs with raised rights.
+    Administrator
+    /// Nobody: Windows needs it, one of its services or guards it, it is this program, or Windows does not say.
+    Never
+}
+
+@derive(Copy, Eq, Show)
+pub enum Problem {
+    /// There is no such process, service or entry, or not any more. A number may belong to another process now.
+    Gone
+    /// Never allowed, not to an administrator either.
+    Guarded
+    NeedsAdministrator
+    /// Asked to end, and still there.
+    StillRuns
+    /// Whoever started the process holds it to its priority.
+    Held
+    /// Windows' number for what went wrong.
+    Failed { code: u32 }
+}
+
+/// Parts of Windows that stay, whoever asks: ending one ends the session or the computer.
+priv const CORE: [str; 13] = [
+    "csrss.exe", "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe", "lsaiso.exe", "smss.exe", "dwm.exe", "fontdrvhost.exe"
+    "system", "registry", "secure system", "memory compression"
+]
+
+/// Whether the name alone forbids it. A program may take such a name to be left alone; that is the lesser evil.
+pub fn is_core(id: u32, name: str) -> bool {
+    let plain = std.text.lower(name)
+    id <= 4 || for c in CORE { if c == plain { break true } } else { false }
+}
+
+/// What the list of processes says about a row, which has to ask [[Hosts.may_end]] too: that changes while
+/// a process runs, and this does not. [[end_all]] asks again for itself.
+pub fn ending(id: u32, name: str, own_path: str) -> Ending needs { win.sensors.Raw } {
+    if is_core(id, name) { return .Never }
+    let path = win.sensors.Raw.process_path(id) ?? return .Administrator
+    if own_path != "" && std.text.lower(path) == std.text.lower(own_path) { return .Never }
+    if win.sensors.Raw.process_critical(id) != .Some(false) || win.sensors.Raw.process_protected(id) != .Some(false) { return .Never }
+    if win.sensors.Raw.process_elevated(id) == .Some(false) { .Allowed } else { .Administrator }
+}
+
+/// Ends processes at once: what they have not saved is lost. Everything is asked again on the open
+/// processes, so nothing can take their place in between. When one of them may not be ended, none is; one
+/// that has ended already does not count. How many there were to end. `own_path` is the file of this program.
+pub fn end_all(targets: [Target], own_path: str) -> u32 needs { Power, win.sensors.Raw } fails { Problem } {
+    let processes = open_all(targets, END | LOOK, own_path)?
+    defer close_handles(processes)
+    let ended = processes.len().to_u32()
+    let problem: Option<Problem> = .None
+    for (_, p) in processes {
+        if Power.has_ended(p, 0) { continue } // with the one before
+        try { Power.end(p)? } catch { e =>
+            // Windows says "not allowed" as well for a process that is ending already.
+            if e.code == NOT_ALLOWED && Power.has_ended(p, 1000) { ended -= 1 } else { problem = .Some(of_code(e.code)) }
+        }
+    }
+    if problem is .Some(e) { fail e }
+    for (_, p) in processes { if !Power.has_ended(p, 5000) { fail .StillRuns } }
+    ended
+}
+
+/// Asks programs to close, which may ask back whether to save. How many windows they have.
+pub fn close_all(targets: [Target], own_path: str) -> u32 needs { Power, win.sensors.Raw } fails { Problem } {
+    let processes = open_all(targets, LOOK, own_path)?
+    defer close_handles(processes)
+    let windows: u32 = 0
+    for (id, _) in processes { windows += Power.close_windows(id) }
+    windows
+}
+
+/// Number and handle of the processes that still run, each once, or a failure when one of them is not to
+/// be touched.
+priv fn open_all(targets: [Target], access: u32, own_path: str) -> Vec<(u32, u64)> needs { Power, win.sensors.Raw } fails { Problem } {
+    let hosts = Hosts.new()
+    let _ = hosts.look()
+    let processes: Vec<(u32, u64)> = []
+    let problem: Option<Problem> = .None
+    for i in 0..targets.len {
+        if processes.find_index({ p => p.0 == targets[i].id }) is .Some(_) { continue }
+        match try open(targets[i], access) {
+            .Ok(p) => {
+                processes.push((targets[i].id, p))
+                if !may_touch(targets[i].id, p, own_path, hosts) || Power.shell() == .Some(targets[i].id) { problem = .Some(.Guarded) }
+            }
+            .Err(.Gone) => {}
+            .Err(e) => if problem != .Some(.Guarded) { problem = .Some(e) }
+        }
+    }
+    if problem is .Some(e) {
+        close_handles(processes)
+        fail e
+    }
+    processes
+}
+
+priv fn close_handles(processes: [(u32, u64)]) needs { Power } { for (_, p) in processes { Power.close(p) } }
+
+priv fn may_touch(id: u32, process: u64, own_path: str, hosts: Hosts) -> bool needs { Power } {
+    let path = Power.path(process) ?? return false
+    let name = win.sensors.file_of(path)
+    let is_own = std.text.lower(path) == std.text.lower(own_path)
+    !is_own && !is_core(id, name) && hosts.may_end(id, name) && Power.is_critical(process) == .Some(false) && Power.is_protected(process) == .Some(false)
+}
+
+/// Ends the taskbar and the desktop, which Windows then starts again. When it does not, we do.
+pub fn restart_shell() needs { Power, std.sys.Clock } fails { Problem } {
+    let id = Power.shell() ?? fail .Gone
+    let process = try { Power.open(id, END | LOOK)? } catch { e => fail of_code(e.code) }
+    defer Power.close(process)
+    let path = Power.path(process) ?? fail .Guarded
+    // Somebody may use another program in its place, which we know nothing about.
+    if std.text.lower(win.sensors.file_of(path)) != "explorer.exe" { fail .Guarded }
+    try { Power.end(process)? } catch { e => fail of_code(e.code) }
+    if !Power.has_ended(process, 5000) { fail .StillRuns }
+    for _ in 0..40 {
+        if Power.shell() is .Some(now) && now != id { return }
+        std.time.sleep(std.time.millis(250))
+    }
+    try { Power.run(path, "")? } catch { e => fail of_code(e.code) }
+}
+
+/// Opens the folder of a file in the Explorer, with the file chosen in it.
+pub fn show_file(path: str) needs { Power, win.sensors.Raw } fails { Problem } {
+    // No name of a file can hold a quotation mark.
+    try { Power.run(win.sensors.Raw.expand("%windir%\\explorer.exe"), "/select,\"$path\"")? } catch { e => fail of_code(e.code) }
+}
+
+/// The process itself and not a later one with its number.
+priv fn open(target: Target, access: u32) -> u64 needs { Power } fails { Problem } {
+    if target.id <= 4 { fail .Guarded }
+    let process = try { Power.open(target.id, access)? } catch { e => fail of_code(e.code) }
+    if Power.started(process) is .Some(t) && unix_ms(t) == target.started && !Power.has_ended(process, 0) { return process }
+    Power.close(process)
+    fail .Gone
+}
+
+priv fn of_code(code: u32) -> Problem {
+    if code == NO_SUCH_PROCESS { .Gone } else if code == NOT_ALLOWED { .NeedsAdministrator } else { .Failed { code } }
+}
+
+/// Milliseconds since 1970 from 100 ns since 1601.
+pub fn unix_ms(time: u64) -> i64 { (time / 10_000).to_i64() - 11_644_473_600_000 }
+
+/// The processes that `root` started, and those that they started, itself first. A number can belong to
+/// somebody else by now, so a child counts only when it started after its parent.
+pub fn family(list: [win.sensors.Process], root: Target) -> Vec<Target> {
+    let found: Vec<Target> = []
+    for p in list { if p.id == root.id && unix_ms(p.started) == root.started { found.push(root) } }
+    let i: u64 = 0
+    while i < found.len() {
+        let parent = found[i]
+        for p in list {
+            let child = Target { id: p.id, started: unix_ms(p.started) }
+            if p.parent == parent.id && child.started >= parent.started && !found.contains(child) { found.push(child) }
+        }
+        i += 1
+    }
+    found
+}
+
+/// How early a process gets the processor. Windows' highest, "Realtime", is not offered: it can stop the mouse.
+@derive(Copy, Eq, Show)
+pub enum Priority { Low, BelowNormal, Normal, AboveNormal, High }
+
+priv const CLASSES: [(Priority, u32); 5] = [(.Low, 0x40), (.BelowNormal, 0x4000), (.Normal, 0x20), (.AboveNormal, 0x8000), (.High, 0x80)]
+
+/// None for Realtime and for what Windows adds later.
+pub fn Priority.of_class(class: u32) -> Option<Priority> { for (p, c) in CLASSES { if c == class { break .Some(p) } } else { .None } }
+
+pub fn Priority.to_class(p: Priority) -> u32 { for (q, c) in CLASSES { if q == p { break c } } else { 0x20 } }
+
+/// Gives back what it was. The same processes are left alone as in [[end_all]], but for the taskbar.
+pub fn set_priority(target: Target, to: Priority, own_path: str) -> Option<Priority> needs { Power, win.sensors.Raw } fails { Problem } {
+    let hosts = Hosts.new()
+    let _ = hosts.look()
+    let process = open(target, CHANGE | LOOK)?
+    defer Power.close(process)
+    if !may_touch(target.id, process, own_path, hosts) { fail .Guarded }
+    let before = Priority.of_class(Power.priority(process))
+    try { Power.set_priority(process, to.to_class())? } catch { e => fail of_code(e.code) }
+    // Windows says yes even when it changes nothing.
+    if Power.priority(process) != to.to_class() { fail .Held }
+    before
+}
+
+/// Turns a startup entry on or off as Task Manager does: with a note beside it, so that nothing is lost.
+/// `now` in 100 ns since 1601. Does nothing when the note has a form that nobody has explained.
+pub fn set_startup(place: win.sensors.StartupPlace, name: str, on: bool, now: u64) needs { win.sensors.Raw, Power } fails { Problem } {
+    let (root, path) = place.approval()
+    if place == .Store { return set_store_startup(root, "$path\\$name", on)? }
+    let old = win.sensors.Raw.values(root, path)
+    let note: Vec<u8> = []
+    if win.sensors.value_at(old, name) is .Some(i) {
+        let is_on = win.sensors.parse_approval(old[i].data) ?? fail .Guarded
+        if is_on == on { return }
+        note = old[i].data.clone()
+        if note.len() < 12 { note.resize_u8(12, 0) }
+        note[0] = if on { note[0] & 0xFE | 2 } else { note[0] | 1 }
+    } else {
+        if on { return }
+        note = [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    }
+    let time: Vec<u8> = []
+    time.push_u64_le(if on { 0 } else { now })
+    for i in 0..8u64 { note[4 + i] = time[i] }
+    try { Power.write_value(root, path, name, 3, note)? } catch { e => fail of_code(e.code) }
+}
+
+priv fn set_store_startup(root: win.sensors.Place, path: str, on: bool) needs { win.sensors.Raw, Power } fails { Problem } {
+    let state = win.sensors.number_value(win.sensors.Raw.values(root, path), "State") ?? fail .Gone
+    if state > 2 { fail .Guarded } // decided by who manages the computer, or unknown
+    if (state == 2) == on { return }
+    let new: [u8; 4] = [if on { 2 } else { 1 }, 0, 0, 0]
+    try { Power.write_value(root, path, "State", 4, new)? } catch { e => fail of_code(e.code) }
+}
+
+/// Services that run and cannot go on without this one.
+pub fn dependents(name: str) -> Vec<str> needs { Power } fails { Problem } {
+    let (count, a) = try { Power.dependents(name)? } catch { e => fail of_code(e.code) }
+    [a.text(win.sensors.u64_at(a.data, i * 48), 256) for i in 0..std.num.min(count.to_u64(), a.data.len() / 48)]
+}
+
+pub fn start_service(name: str) needs { Power, win.sensors.Raw, std.sys.Clock } fails { Problem } {
+    let _ = find_service(win.sensors.services() ?? [], name)?
+    start_one(name)?
+}
+
+/// Stops it together with the running services that need it, those first, and answers which these were.
+/// None of them is stopped when Windows guards one. When one does not stop, those before it are started again.
+pub fn stop_service(name: str) -> Vec<str> needs { Power, win.sensors.Raw, std.sys.Clock } fails { Problem } {
+    let others = dependents(name)?
+    let all = others.clone()
+    all.push(name.clone())
+    may_stop(all)?
+    let ordered: Vec<str> = []
+    try {
+        for s in all {
+            if state_of(s)? == .Stopped { continue }
+            ordered.push(s.clone())
+            stop_one(s)?
+        }
+    } catch { e => {
+        let _ = start_all(ordered)
+        fail e
+    } }
+    others
+}
+
+/// Stops it as [[stop_service]] does and starts them all again. When that fails, each was tried.
+pub fn restart_service(name: str) needs { Power, win.sensors.Raw, std.sys.Clock } fails { Problem } {
+    let all = stop_service(name)?
+    all.push(name.clone())
+    if start_all(all) is .Some(e) { fail e }
+}
+
+/// Fails when one of these services may never be stopped, whoever asks. Only what is in Windows' list of
+/// services counts as one: by name it would also stop drivers.
+pub fn may_stop(names: [str]) needs { win.sensors.Raw } fails { Problem } {
+    let hosts = Hosts.new()
+    let list = win.sensors.services() ?? fail .Guarded
+    for name in names { if !hosts.may_stop(find_service(list, name)?) { fail .Guarded } }
+}
+
+/// Fails with [[TURNED_OFF]] when Windows would start one of these services for nobody. One that does not tell
+/// is left to try.
+pub fn may_start(names: [str]) needs { win.sensors.Raw } fails { Problem } {
+    for name in names { if win.sensors.service_facts(name) is .Some(facts) && facts.start == .Never { fail .Failed { code: TURNED_OFF } } }
+}
+
+pub fn find_service(list: [win.sensors.Service], name: str) -> win.sensors.Service fails { Problem } {
+    for s in list { if std.text.lower(s.name) == std.text.lower(name) { return s.clone() } }
+    fail .Gone
+}
+
+/// Starts services in the opposite order to that in which they were stopped, tries each, and answers with
+/// the first problem.
+priv fn start_all(stopped: [str]) -> Option<Problem> needs { Power, std.sys.Clock } {
+    let problem: Option<Problem> = .None
+    let i = stopped.len
+    while i > 0 {
+        i -= 1
+        try { start_one(stopped[i])? } catch { e => if problem is .None { problem = .Some(e) } }
+    }
+    problem
+}
+
+priv fn start_one(name: str) needs { Power, std.sys.Clock } fails { Problem } {
+    if state_of(name)? == .Running { return }
+    try { Power.start_service(name)? } catch { e => fail of_code(e.code) }
+    wait_for(name, .Running)?
+}
+
+priv fn stop_one(name: str) needs { Power, std.sys.Clock } fails { Problem } {
+    try { Power.stop_service(name)? } catch { e => fail of_code(e.code) }
+    wait_for(name, .Stopped)?
+}
+
+priv fn state_of(name: str) -> win.sensors.ServiceState needs { Power } fails { Problem } {
+    try { Power.service_state(name)? } catch { e => fail of_code(e.code) }
+}
+
+/// Up to 30 seconds, as long as Windows itself waits.
+priv fn wait_for(name: str, state: win.sensors.ServiceState) needs { Power, std.sys.Clock } fails { Problem } {
+    for _ in 0..120 {
+        if state_of(name)? == state { return }
+        std.time.sleep(std.time.millis(250))
+    }
+    fail .StillRuns
+}

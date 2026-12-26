@@ -1,0 +1,125 @@
+/// The actions of the League helper, and everything that belongs to its engine.
+namespace league.engine
+
+/// All parts of the engine, for the program. Making them opens nothing and starts nothing.
+pub bundle Live = { Actions, Outside.Live, Switch.Live, Feed.Live, Connection.Live }
+
+pub layer Actions: league.Actions needs { Engine, store.Store, action.Host, std.tasks.Tasks } {
+    fn now() -> league.State { Outside.state() }
+    fn watch(out: action.Stream<league.State>) {
+        out.follow(league.STATE) {
+            // Lost settings are reported when the page opens.
+            let _ = (try Outside.settings()).is_ok()
+            wake()
+            Outside.state()
+        }
+    }
+    fn champions(out: action.Stream<league.Champions>) {
+        out.follow(league.CHAMPIONS) {
+            wake()
+            Outside.champions()
+        }
+    }
+    fn settings(out: action.Stream<league.Settings>) fails { action.Error } { SETTINGS.watch(out)? }
+    fn check() -> Vec<league.Problem> fails { action.Error } { problems()? }
+
+    fn set(input: action.Patch<league.Settings>) -> league.Settings fails { action.Error } {
+        Outside.change_settings(input)?
+    }
+    fn choose(input: league.Choice) -> league.Settings fails { action.Error } {
+        let now = Outside.change_settings(action.Patch { fields: "{${std.json.encode(input.field)}:${input.champion}}" })?
+        Outside.chosen(input.field, input.champion)
+        now
+    }
+    fn start() -> league.State fails { action.Error } {
+        start()?
+        Outside.state()
+    }
+    fn stop() -> league.State {
+        stop()
+        Outside.state()
+    }
+    fn show() fails { action.Error } {
+        defer let_go()
+        if show_client() { return }
+        fail action.Error {
+            reason: .Conflict,
+            message: "the League client does not run or did not answer",
+            next: "open League of Legends, then try again",
+            code: "league.closed",
+        }
+    }
+    fn refresh() {
+        defer let_go()
+        refresh_roster()
+    }
+
+    fn follow(stop: action.Stop) {
+        run_engine { time => stop.wait(time) }
+        if stop.is_stopped() { Outside.forget() }
+    }
+    fn accept(stop: action.Stop) { accept_run() { stop.is_stopped() } }
+    fn off() -> league.Left {
+        let left = league.Left { is_on: Switch.run() is .Some(_) }
+        stop()
+        Outside.forget()
+        left
+    }
+    fn restore(left: league.Left) fails { action.Error } { if left.is_on { start()? } }
+}
+
+priv fn problems() -> Vec<league.Problem> needs { Outside } fails { action.Error } {
+    let settings = Outside.settings()?
+    let champions = Outside.champions()
+    let issues = league.setup_issues(settings, champions.owned_ids())
+    [league.Problem { issue: issue.clone(), text: issue.words(settings, champions) } for issue in issues]
+}
+
+/// Keeps no way into League for which there is no reason.
+priv fn let_go() needs { Switch, Connection, action.Host } { if !has_reason() { Connection.forget() } }
+
+/// Turns the automation on. Here a champion that the player does not own counts as an error. Later such a
+/// pick is only skipped, and such a ban raises an alarm.
+priv fn start() needs { Switch, Client, Outside, action.Host } fails { action.Error } {
+    defer let_go()
+    std.Log.info("Starting bot...")
+    let settings = Outside.settings()?
+    let needs_list = (settings.auto_ban || settings.auto_pick) && Outside.champions().roster is .Unknown
+    if needs_list && Connection.link() is .Some(_) { refresh_roster() }
+    let problems = problems()?
+    if !problems.is_empty() {
+        fail action.Error {
+            reason: .Invalid,
+            message: "the Arena setup is not ready: ${std.text.join([problem.text.en.clone() for problem in problems], " ")}",
+            next: "ask `league.check`, change the fields it names, then start again",
+            code: "league.setup",
+        }
+    }
+    let _ = Switch.start() catch { _ => fail action.Error {
+        reason: .Conflict,
+        message: "the last run is still stopping",
+        next: "wait a moment, then start again",
+        code: "league.stopping",
+    } }
+    wake()
+    action.Host.start(league.Actions.Api.accept())
+}
+
+/// Turns the automation off. Nothing new is sent to League from now on; the status says when all has ended.
+priv fn stop() needs { Switch, Feed, Outside, std.Log } {
+    if !Switch.stop() { return }
+    std.Log.info("Bot Stopping...")
+    tell_always(.AutomationStopped)
+    Outside.status(.Stopping)
+    Switch.interrupt()
+}
+
+/// Asks the client which champions the player owns.
+priv fn refresh_roster() needs { Client, Outside } {
+    let question = Outside.question()
+    Outside.roster(question, .Loading, [])
+    match read_owned() {
+        .Some(champions) => Outside.roster(question, .Known, champions),
+        .None => Outside.roster(question, .Failed, []),
+    }
+}
