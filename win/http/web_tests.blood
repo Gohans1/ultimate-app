@@ -1,0 +1,85 @@
+namespace win.http
+
+priv fn message() -> WebPost {
+    WebPost { host: "push.test", path: "/p/a?b=c", headers: ["TTL: 60", "Urgency: high"], body: [0u8, 255, 13, 10, 0, 7] }
+}
+
+priv fn said(answer: Result<WebReply, HttpError>) -> str {
+    match answer {
+        .Ok(reply) => "${reply.status} ${reply.retry_after ?? "-"}",
+        .Err(error) => words(.Err(error.clone())),
+    }
+}
+
+/// Sends the message to a server with this reply. Gives the answer as text, and what the server got.
+priv fn tell(reply: Reply) -> (str, str) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, HttpApi, win.sys.Kernel } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let session: std.sync.Mutex<Option<u64>> = std.sync.Mutex.new<Option<u64>>(.None)
+    scope {
+        let server = fork { serve(listener, reply)? }
+        let answer = said(try post(session, NO_PROXY, here(port, false), message()))
+        (answer, std.tasks.Task.join(move server)?)
+    }
+}
+
+priv fn here(port: u16, is_secure: bool) -> Route { Route { host: "127.0.0.1", port, is_secure, step_seconds: 2, whole_seconds: 4 } }
+
+@timeout(ms: 60000) test "a post carries its headers and bytes, and every status is an answer" {
+    provide { Real } {
+        for (status, header, expected) in [
+            ("201", "", "201 -"),
+            ("404", "", "404 -"),
+            ("429", "Retry-After: 120\r\n", "429 120"),
+            ("503", "Retry-After: Fri, 01 Jan 2027 00:00:00 GMT\r\n", "503 Fri, 01 Jan 2027 00:00:00 GMT"),
+            ("307", "Location: http://127.0.0.1:9/\r\n", "307 -"),
+        ] {
+            let (answer, got) = tell(Reply { text: "HTTP/1.1 $status X\r\n${header}Content-Length: 0\r\n\r\n" })?
+            std.test.assert_eq(status, answer, expected)
+            assert got.starts_with("POST /p/a?b=c HTTP/1.1\r\n") && got.contains("\r\nTTL: 60\r\nUrgency: high\r\n") && got.contains("\r\nContent-Length: 6\r\n")
+        }
+        // It arrived, so a slow body must not turn it into a failure and send it twice.
+        std.test.assert_eq("body", tell(Reply { text: "HTTP/1.1 201 X\r\nContent-Length: 10\r\n\r\nabc", hold: 3000 })?.0, "201 -")
+        std.test.assert_eq("silence", tell(Reply { text: "", hold: 3000 })?.0, "failed: no answer within 2 seconds")
+    }
+}
+
+/// Offers one HTTPS connection and returns what came over it in two seconds.
+priv fn offer_tls(listener: std.os.Fd, certificate: Vec<u8>) -> str needs { std.sys.Net, std.sys.Clock } fails { tls.Error } {
+    let server = tls_server(certificate) catch { e => return "$e" }
+    defer tls.TlsServer.close(move server)
+    let connection = std.sys.Net.accept(listener) catch { e => return "$e" }
+    std.sys.Net.set_nonblocking(connection, true) ?? ()
+    let stream = open_stream(tls.io.Handshake.server_manual(server, move connection, [7u8; 32]))?
+    let data = std.bytes.Bytes.new()
+    for _ in 0..200 {
+        let (next, _) = stream.read(mut data)
+        stream = next
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let _ = stream.close()
+    std.text.from_utf8_lossy(data.view_of())
+}
+
+@timeout(ms: 60000) test "a server on the internet needs a certificate that Windows trusts, and gets nothing without it" {
+    provide { Real } {
+        let certificate = strange_certificate()?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let session: std.sync.Mutex<Option<u64>> = std.sync.Mutex.new<Option<u64>>(.None)
+        scope {
+            let served = fork { offer_tls(listener, certificate)? }
+            std.test.assert_eq("answer", said(try post(session, NO_PROXY, here(port, true), message())), "failed: the certificate of the server is not trusted")
+            assert !((try std.tasks.Task.join(move served)) is .Ok(got) && got != "")
+        }
+    }
+}
+
+test "a post cannot smuggle in a header or a second request" {
+    provide { win.sys.Kernel, Live } {
+        assert said(try Web.send(WebPost { path: "/a\r\nX: y", ..message() })).starts_with("failed: the path")
+        assert said(try Web.send(WebPost { headers: ["TTL: 1\r\nX: y"], ..message() })).starts_with("failed: a header")
+    }
+}

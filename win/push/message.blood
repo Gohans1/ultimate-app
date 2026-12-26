@@ -1,0 +1,57 @@
+/// What goes over the line: the encrypted message (RFC 8291, RFC 8188) and the token that names the sender (RFC 8292).
+namespace win.push
+
+/// Longer than any notice. A message through Google to Firefox on Android may have 4096 bytes as base64 in JSON.
+pub const MOST_BYTES: u64 = 2048
+
+/// The text, the mark of its end, and zeros up to one length, so that the length says nothing.
+priv fn padded(text: str) -> Vec<u8> {
+    let data = std.bytes.of_str(text)
+    data.push(2)
+    while data.len() <= MOST_BYTES { data.push(0) }
+    data
+}
+
+/// The first and only block of HKDF's second half, cut to `size`.
+priv fn expand(key: [u8], info: [u8], size: u64) -> Vec<u8> needs { CryptoApi } fails { win.sys.OsError } {
+    let data = info.to_vec()
+    data.push(1)
+    let block = hmac(key, data)?
+    block.truncate(size)
+    block
+}
+
+/// The body of the request. `salt` and `sender` are new for every message.
+priv fn seal(data: [u8], device_key: [u8], auth: [u8], sender: Pair, salt: [u8]) -> Vec<u8> needs { Crypto } fails { win.sys.OsError } {
+    let info = std.bytes.of_str("WebPush: info\0")
+    info.append_copy(device_key)
+    info.append_copy(sender.public)
+    let shared = expand(hmac(auth, agree(sender, device_key)?)?, info, 32)?
+    let base = hmac(salt, shared)?
+    let key = expand(base, std.bytes.of_str("Content-Encoding: aes128gcm\0"), 16)?
+    let nonce = expand(base, std.bytes.of_str("Content-Encoding: nonce\0"), 12)?
+
+    let body = salt.to_vec()
+    body.push_u32_be(4096) // the size of a record, of which there is one
+    body.push(65)
+    body.append_copy(sender.public)
+    body.append_move(encrypt(key, nonce, data)?)
+    body
+}
+
+priv fn base64(data: [u8]) -> str { std.enc.base64_str(data, .UrlNoPad) }
+
+/// The bytes of `text`, if there are `size` of them.
+priv fn unbase64(text: str, size: u64) -> Option<Vec<u8>> {
+    let .Some(data) = (try std.enc.base64_decode_vec(std.bytes.of_str(text), .UrlNoPad)).ok() else { return .None }
+    if data.len() == size { .Some(data) } else { .None }
+}
+
+/// Says to the push service at `audience` that the owner of `keys` sends, until `until` (seconds since 1970). It has no
+/// `sub`, the optional address of a person.
+priv fn new_token(keys: Pair, audience: str, until: i64) -> str needs { CryptoApi } fails { win.sys.OsError } {
+    let head = base64(std.bytes.of_str(r#"{"typ":"JWT","alg":"ES256"}"#))
+    let claims = base64(std.bytes.of_str("{\"aud\":\"$audience\",\"exp\":$until}"))
+    let signed = "$head.$claims"
+    "$signed.${base64(sign(keys, std.bytes.of_str(signed))?)}"
+}

@@ -1,0 +1,131 @@
+/// P-256, HMAC and AES by bcrypt.dll. Blood's std has the last two as well, but calls itself unaudited and not for
+/// production.
+namespace win.push
+
+priv shareable extern service CryptoApi {
+    fn generate(algorithm: u64, @ptr mut key: [u64], bits: u32, flags: u32) -> u32 = "BCryptGenerateKeyPair";
+    fn finish(key: u64, flags: u32) -> u32 = "BCryptFinalizeKeyPair";
+    fn give(key: u64, wrapped: u64, @ptr kind: [u16], @ptr mut blob: [u8], size: u32, @ptr mut used: [u32], flags: u32) -> u32 = "BCryptExportKey";
+    fn take(algorithm: u64, wrapped: u64, @ptr kind: [u16], @ptr mut key: [u64], @ptr blob: [u8], size: u32, flags: u32) -> u32 = "BCryptImportKeyPair";
+    fn close(key: u64) -> u32 = "BCryptDestroyKey";
+    fn agree(own: u64, other: u64, @ptr mut agreed: [u64], flags: u32) -> u32 = "BCryptSecretAgreement";
+    fn derive(agreed: u64, @ptr way: [u16], options: u64, @ptr mut out: [u8], size: u32, @ptr mut used: [u32], flags: u32) -> u32 = "BCryptDeriveKey";
+    fn close_agreed(agreed: u64) -> u32 = "BCryptDestroySecret";
+    fn sign(key: u64, padding: u64, @ptr digest: [u8], digest_size: u32, @ptr mut out: [u8], size: u32, @ptr mut used: [u32], flags: u32) -> u32 = "BCryptSignHash";
+    fn hash(algorithm: u64, @ptr key: [u8], key_size: u32, @ptr data: [u8], data_size: u32, @ptr mut out: [u8], size: u32) -> u32 = "BCryptHash";
+    fn new_cipher(algorithm: u64, @ptr mut cipher: [u64], room: u64, room_size: u32, @ptr key: [u8], key_size: u32, flags: u32) -> u32 = "BCryptGenerateSymmetricKey";
+    fn encrypt(cipher: u64, @ptr data: [u8], data_size: u32, mode: u64, start: u64, start_size: u32, @ptr mut out: [u8], size: u32, @ptr mut used: [u32], flags: u32) -> u32 = "BCryptEncrypt";
+    fn random(algorithm: u64, @ptr mut out: [u8], size: u32, flags: u32) -> u32 = "BCryptGenRandom";
+}
+
+priv bundle Crypto = { CryptoApi, win.sys.Kernel }
+
+/// The two uses of a P-256 key: `BCRYPT_ECDH_P256_ALG_HANDLE` and `BCRYPT_ECDSA_P256_ALG_HANDLE`, with the first four
+/// bytes of a private and of a public key.
+@derive(Copy)
+priv struct Use { algorithm: u64, private_mark: u32, public_mark: u32 }
+priv const AGREEING: Use = Use { algorithm: 0x2A1, private_mark: 0x324B4345, public_mark: 0x314B4345 }
+priv const SIGNING: Use = Use { algorithm: 0x2E1, private_mark: 0x32534345, public_mark: 0x31534345 }
+
+/// A P-256 key pair: 65 bytes (4, then X and Y) and 32.
+priv struct Pair { public: Vec<u8>, secret: Vec<u8> }
+
+/// Names the call and never its data.
+priv fn check_status(call: str, status: u32) fails { win.sys.OsError } {
+    if status != 0 { fail win.sys.OsError { code: status, message: "$call failed" } }
+}
+
+priv fn random_bytes(size: u64) -> Vec<u8> needs { CryptoApi } fails { win.sys.OsError } {
+    let bytes: Vec<u8> = Vec.filled(size, 0u8)
+    check_status("BCryptGenRandom", CryptoApi.random(0, mut bytes, size.to_u32(), 2))? // BCRYPT_USE_SYSTEM_PREFERRED_RNG
+    bytes
+}
+
+priv fn new_pair(use: Use) -> Pair needs { CryptoApi } fails { win.sys.OsError } {
+    let key = [0u64]
+    check_status("BCryptGenerateKeyPair", CryptoApi.generate(use.algorithm, mut key, 256, 0))?
+    defer CryptoApi.close(key[0])
+    check_status("BCryptFinalizeKeyPair", CryptoApi.finish(key[0], 0))?
+    // `BCRYPT_ECCKEY_BLOB`: the mark, the size of a number, then X, Y and the secret number, big end first.
+    let (blob, used) = (Vec.filled(104, 0u8), [0u32])
+    check_status("BCryptExportKey", CryptoApi.give(key[0], 0, win.sys.wide("ECCPRIVATEBLOB"), mut blob, 104, mut used, 0))?
+    let public = [4u8]
+    public.append_copy(blob.view_of()[8..72])
+    Pair { public, secret: blob.slice(72, 104) }
+}
+
+/// Windows refuses X and Y that are no point of the curve. The caller closes the key.
+priv fn open_public(use: Use, public: [u8]) -> u64 needs { CryptoApi } fails { win.sys.OsError } {
+    open_key(use.algorithm, "ECCPUBLICBLOB", use.public_mark, public[1..], [])?
+}
+
+priv fn open_secret(use: Use, pair: Pair) -> u64 needs { CryptoApi } fails { win.sys.OsError } {
+    open_key(use.algorithm, "ECCPRIVATEBLOB", use.private_mark, pair.public.view_of()[1..], pair.secret)?
+}
+
+priv fn open_key(algorithm: u64, kind: str, mark: u32, point: [u8], secret: [u8]) -> u64 needs { CryptoApi } fails { win.sys.OsError } {
+    let blob: Vec<u8> = []
+    blob.push_u32_le(mark)
+    blob.push_u32_le(32)
+    blob.append_copy(point)
+    blob.append_copy(secret)
+    let key = [0u64]
+    check_status("BCryptImportKeyPair", CryptoApi.take(algorithm, 0, win.sys.wide(kind), mut key, blob, blob.len().to_u32(), 0))?
+    key[0]
+}
+
+/// ECDH: the X of the shared point, big end first.
+priv fn agree(own: Pair, other: [u8]) -> Vec<u8> needs { CryptoApi } fails { win.sys.OsError } {
+    let theirs = open_public(AGREEING, other)?
+    defer CryptoApi.close(theirs)
+    let ours = open_secret(AGREEING, own)?
+    defer CryptoApi.close(ours)
+    let agreed = [0u64]
+    check_status("BCryptSecretAgreement", CryptoApi.agree(ours, theirs, mut agreed, 0))?
+    defer CryptoApi.close_agreed(agreed[0])
+    let (secret, used) = (Vec.filled(32, 0u8), [0u32])
+    check_status("BCryptDeriveKey", CryptoApi.derive(agreed[0], win.sys.wide("TRUNCATE"), 0, mut secret, 32, mut used, 0))? // BCRYPT_KDF_RAW_SECRET
+    secret.reverse() // this one value comes with its little end first
+    secret
+}
+
+/// ES256: R and S, 32 bytes each.
+priv fn sign(pair: Pair, data: [u8]) -> Vec<u8> needs { CryptoApi } fails { win.sys.OsError } {
+    let digest = hash(0x41, [], data)? // BCRYPT_SHA256_ALG_HANDLE
+    let key = open_secret(SIGNING, pair)?
+    defer CryptoApi.close(key)
+    let (signature, used) = (Vec.filled(64, 0u8), [0u32])
+    check_status("BCryptSignHash", CryptoApi.sign(key, 0, digest, 32, mut signature, 64, mut used, 0))?
+    signature
+}
+
+priv fn hash(algorithm: u64, key: [u8], data: [u8]) -> Vec<u8> needs { CryptoApi } fails { win.sys.OsError } {
+    let digest: Vec<u8> = Vec.filled(32, 0u8)
+    check_status("BCryptHash", CryptoApi.hash(algorithm, key, key.len.to_u32(), data, data.len.to_u32(), mut digest, 32))?
+    digest
+}
+
+priv fn hmac(key: [u8], data: [u8]) -> Vec<u8> needs { CryptoApi } fails { win.sys.OsError } { hash(0xB1, key, data)? } // BCRYPT_HMAC_SHA256_ALG_HANDLE
+
+/// AES-128-GCM with a nonce of 12 bytes: the encrypted data, then the tag of 16 bytes.
+priv fn encrypt(key: [u8], nonce: [u8], data: [u8]) -> Vec<u8> needs { Crypto } fails { win.sys.OsError } {
+    let cipher = [0u64]
+    check_status("BCryptGenerateSymmetricKey", CryptoApi.new_cipher(0x1E1, mut cipher, 0, 0, key, 16, 0))? // BCRYPT_AES_GCM_ALG_HANDLE
+    defer CryptoApi.close(cipher[0])
+    // `BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO` has 88 bytes. The nonce and room for the tag follow it.
+    let mode = win.sys.Block.new(88 + 12 + 16)
+    defer win.sys.Block.free(move mode)
+    let (nonce_at, tag_at) = (mode.address + 88, mode.address + 100)
+    win.sys.Kernel.store(nonce_at, nonce, 12)
+    win.sys.store_u32(mode.address, 88)
+    win.sys.store_u32(mode.address + 4, 1) // its version
+    win.sys.store_u64(mode.address + 8, nonce_at)
+    win.sys.store_u32(mode.address + 16, 12)
+    win.sys.store_u64(mode.address + 40, tag_at)
+    win.sys.store_u32(mode.address + 48, 16)
+    let size = data.len.to_u32()
+    let (sealed, used) = (Vec.filled(data.len, 0u8), [0u32])
+    check_status("BCryptEncrypt", CryptoApi.encrypt(cipher[0], data, size, mode.address, 0, 0, mut sealed, size, mut used, 0))?
+    sealed.append_move(win.sys.load_bytes(tag_at, 16))
+    sealed
+}
