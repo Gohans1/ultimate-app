@@ -1,0 +1,101 @@
+namespace bench.tree
+
+/// What all programs of a [[Tree]] hold and have used at one moment.
+@derive(Eq, Show, std.Json)
+pub struct Cost {
+    pub processes: u64 = 0,
+    /// RAM that only these programs hold. The parts of several processes can be added up without counting anything twice.
+    pub private_working_set: u64 = 0,
+    /// The same with what they share with others. For several processes shared pages count once for each,
+    /// so the sum is more than they really take.
+    pub working_set: u64 = 0,
+    /// What Windows has promised them, in RAM or not.
+    pub committed: u64 = 0,
+    pub threads: u64 = 0,
+    pub handles: u64 = 0,
+    /// Since the start of each thread that still runs.
+    pub context_switches: u64 = 0,
+    /// Of processes that have ended too. Windows counts it in steps of up to 15.6 ms.
+    pub processor_ns: u64 = 0,
+    /// Exact, but only of processes that still run.
+    pub cycles: u64 = 0,
+    pub read_bytes: u64 = 0,
+    pub written_bytes: u64 = 0,
+    /// The most that was committed at any one time so far.
+    pub highest_committed: u64 = 0,
+    /// Whether all of them run at the priority that Windows gives by default.
+    pub is_normal_priority: bool = true,
+}
+
+priv const NORMAL_PRIORITY: u32 = 0x20
+// PROCESS_MEMORY_COUNTERS_EX2
+priv const MEMORY_SIZE: u32 = 96
+
+pub fn Tree.cost(tree: Tree) -> Cost needs { Calls, win.sys.Kernel } fails { win.sys.OsError } {
+    let cost = Cost {}
+    let ids = tree.ids()?
+    for id in ids {
+        // PROCESS_QUERY_LIMITED_INFORMATION; one that has just ended is left out
+        let process = Calls.open(0x1000, 0, id)
+        if process == 0 { continue }
+        defer close(process)
+        let memory: Vec<u8> = Vec.filled(MEMORY_SIZE.to_u64(), 0u8)
+        std.bytes.store_u32_le_slice(mut memory, 0, MEMORY_SIZE)
+        win.sys.check(Calls.memory(process, mut memory, MEMORY_SIZE))?
+        let cycles = [0u64]
+        win.sys.check(Calls.cycles(process, mut cycles))?
+        cost.processes += 1
+        cost.working_set += std.bytes.load_u64_le(memory, 16)
+        cost.committed += std.bytes.load_u64_le(memory, 72)
+        cost.private_working_set += std.bytes.load_u64_le(memory, 80)
+        cost.cycles += cycles[0]
+        if Calls.priority(process) != NORMAL_PRIORITY { cost.is_normal_priority = false }
+    }
+    count_threads(ids, mut cost)
+
+    // JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION: times in steps of 100 ns, the bytes read and written from 72.
+    let used = tree.ask(8, 96)?
+    cost.processor_ns = (std.bytes.load_u64_le(used, 0) + std.bytes.load_u64_le(used, 8)) * 100
+    cost.read_bytes = std.bytes.load_u64_le(used, 72)
+    cost.written_bytes = std.bytes.load_u64_le(used, 80)
+    cost.highest_committed = std.bytes.load_u64_le(tree.ask(EXTENDED_LIMITS, EXTENDED_LIMITS_SIZE)?, 136)
+    cost
+}
+
+priv fn Tree.ask(tree: Tree, kind: u32, size: u64) -> Vec<u8> needs { Calls, win.sys.Kernel } fails { win.sys.OsError } {
+    let info: Vec<u8> = Vec.filled(size, 0u8)
+    win.sys.check(Calls.ask_job(tree.job, kind, mut info, size.to_u32(), 0))?
+    info
+}
+
+priv const MOST_PROCESSES: u64 = 1024
+
+priv fn Tree.ids(tree: Tree) -> Vec<u32> needs { Calls, win.sys.Kernel } fails { win.sys.OsError } {
+    // JOBOBJECT_BASIC_PROCESS_ID_LIST: how many there are, how many follow, then the ids
+    let list = tree.ask(3, 8 + 8 * MOST_PROCESSES)?
+    [std.bytes.load_u32_le(list, 8 + 8 * i) for i in 0..std.bytes.load_u32_le(list, 4).to_u64()]
+}
+
+/// SYSTEM_PROCESS_INFORMATION for every process of the computer; its threads follow from 256, 80 bytes each.
+priv fn count_threads(ids: Vec<u32>, mut cost: Cost) needs { Calls } {
+    let size: u64 = 1 << 20
+    let all: Vec<u8> = Vec.filled(size, 0u8)
+    let needed = [0u32]
+    while Calls.system(5, mut all, size.to_u32(), mut needed) != 0 {
+        if size >= 64 << 20 { return }
+        size *= 2
+        all = Vec.filled(size, 0u8)
+    }
+    let at: u64 = 0
+    loop {
+        if ids.contains(std.bytes.load_u32_le(all, at + 80)) {
+            let threads = std.bytes.load_u32_le(all, at + 4).to_u64()
+            cost.threads += threads
+            cost.handles += std.bytes.load_u32_le(all, at + 96).to_u64()
+            for t in 0..threads { cost.context_switches += std.bytes.load_u32_le(all, at + 256 + 80 * t + 64).to_u64() }
+        }
+        let step = std.bytes.load_u32_le(all, at).to_u64()
+        if step == 0 { break }
+        at += step
+    }
+}

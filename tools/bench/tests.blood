@@ -1,0 +1,84 @@
+namespace bench
+
+priv fn life(value: f64, is_warm_up: bool) -> Life {
+    Life { subject: "a", round: 0, is_warm_up, is_normal_priority: true, values: [Value { measure: "start.ready", value, unit: "ms" }] }
+}
+
+test "a summary holds real values and leaves the warm-up out" {
+    let lives = [life(i.to_f64(), false) for i in 1..=20]
+    lives.push(life(900.0, true))
+    let rows = summaries(lives)
+    std.test.assert_eq("rows", rows.len(), 1)
+    std.test.assert_eq("count", rows[0].count, 20)
+    assert rows[0].best == 1.0 && rows[0].median == 10.5 && rows[0].near_worst == 19.0 && rows[0].worst == 20.0
+    assert rows[0].is_normal_priority
+}
+
+test "one run at another priority marks the whole row" {
+    let odd = life(1.0, false)
+    odd.is_normal_priority = false
+    assert !summaries([life(1.0, false), odd])[0].is_normal_priority
+}
+
+test "a line that was cut off is measured again, whole ones stay" {
+    provide { std.sys.MemFs } {
+        add_life("s", life(1.0, false))?
+        let whole = std.sys.Fs.read_text("s")?
+        std.sys.write_text("s", "$whole{\"measure\":\"sta")?
+        std.test.assert_eq("lives", read_lives("s")?, [life(1.0, false)])
+        std.test.assert_eq("file", std.sys.Fs.read_text("s")?, whole)
+        assert read_lives("none")?.is_empty()
+    }
+}
+
+test "every program has one turn in each round, in an order that can be repeated" {
+    let plan = Plan { seed: 7, commit: "", subjects: [Subject { name: name.clone(), args: [], folder: "" } for name in ["a", "b", "c"]] }
+    let differs = false
+    for round in 0..20 {
+        let order = turns(plan, round)
+        assert order == turns(plan, round)
+        if order != turns(plan, 0) { differs = true }
+        order.sort()
+        std.test.assert_eq("all", order, [0u64, 1, 2])
+    }
+    assert differs
+}
+
+priv bundle Real = { std.sys.Host, win.sys.Kernel, bench.tree.Calls }
+
+@timeout(ms: 60000) test "a real program is measured once a round, and a second run adds only what is missing" {
+    provide { Real } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let path = folder.join("lives.jsonl")?
+        let subject = Subject {
+            name: "waits", folder: folder.path(),
+            args: ["C:\\Windows\\System32\\cmd.exe", "/d", "/c", "echo ready & ping.exe -n 30 127.0.0.1"],
+        }
+        let plan = Plan { seed: 1, commit: "", rounds: 1, warm_up: 1, settle_ms: 100, rest_ms: 100, subjects: [subject] }
+        run(plan, path)?
+        let first = read_lives(path)?
+        std.test.assert_eq("rounds", [(l.round, l.is_warm_up) for l in first], [(0u64, true), (1, false)])
+        plan.rounds = 2
+        run(plan, path)?
+        let all = read_lives(path)?
+        std.test.assert_eq("lives", all.len(), 3)
+        std.test.assert_eq("kept", all[..2].to_vec(), first)
+        for row in summaries(all) {
+            if row.measure.starts_with("memory.") || row.measure == "start.ready" { assert row.best > 0.0 }
+            std.test.assert_eq("count", row.count, 2)
+        }
+    }
+}
+
+test "a plan names only what differs from the usual, and a wrong name in it is refused" {
+    let text = r#"{"seed":1,"commit":"abc","subjects":[{"name":"a","args":["a.exe"],"folder":"f","environment":["HOME_OF_A=f"]}]}"#
+    provide { std.sys.MemFs } {
+        std.sys.write_text("plan", text)?
+        let plan = read_plan("plan")?
+        assert plan.rounds == 30 && plan.warm_up == 3 && plan.subjects[0].environment == ["HOME_OF_A=f"]
+        std.sys.write_text("plan", text.replace("commit", "comit"))?
+        let refused: Option<Plan> = try read_plan("plan")
+        assert refused is .None
+    }
+}

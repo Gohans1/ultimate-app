@@ -1,0 +1,85 @@
+namespace bench
+
+/// A program that did not do what the plan says, so that nothing can be measured.
+@derive(Eq, Show)
+pub struct Trouble { pub subject: str, pub what: str }
+
+/// The programs of one round in the order of their turns. It depends only on seed and round, so a run
+/// that goes on later keeps it.
+pub fn turns(plan: Plan, round: u64) -> Vec<u64> {
+    let order = [i for i in 0..plan.subjects.len()]
+    let dice = std.rand.seeded(std.rand.splitmix_word(plan.seed, round))
+    dice.shuffle(mut order)
+    order
+}
+
+/// Every program once in each round. What `path` holds already is not measured again.
+pub fn run(plan: Plan, path: str) needs { Machine } fails { std.sys.IoError, std.Malformed, std.json.Bad, win.sys.OsError, Trouble } {
+    let done: Set<(u64, str)> = Set.new()
+    for life in read_lives(path)? { let _ = done.insert((life.round, life.subject.clone())) }
+    for round in 0..plan.warm_up + plan.rounds {
+        for turn in turns(plan, round) {
+            let subject = plan.subjects[turn]
+            if done.contains((round, subject.name.clone())) { continue }
+            let (values, is_normal_priority) = measure(plan, subject)?
+            add_life(path, Life { subject: subject.name.clone(), round, is_warm_up: round < plan.warm_up, is_normal_priority, values })?
+        }
+    }
+}
+
+pub bundle Machine = { std.sys.Fs, std.sys.Clock, std.sys.Env, win.sys.Kernel, bench.tree.Calls }
+
+priv const LONGEST_START_NS: u64 = 60_000_000_000
+
+/// One life of one program: start, rest, end. The second value says whether all of it ran at normal priority.
+priv fn measure(plan: Plan, subject: Subject) -> (Vec<Value>, bool) needs { Machine } fails { std.sys.IoError, win.sys.OsError, Trouble } {
+    for name in subject.clears {
+        let path = std.path.join(subject.folder, name)
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove_tree(path)? }
+    }
+    let output = std.path.join(subject.folder, "bench-output.txt")
+    let tree = bench.tree.Tree.start(bench.tree.Start {
+        args: subject.args.clone(), folder: subject.folder.clone(), output: output.clone(), environment: subject.environment.clone(),
+    })?
+    defer tree.end()
+    let ready_ns = wait_until_ready(tree, subject, output)?
+    std.sys.Clock.sleep(std.time.millis(plan.settle_ms.to_i64()))
+    let before = tree.cost()?
+    std.sys.Clock.sleep(std.time.millis(plan.rest_ms.to_i64()))
+    let after = tree.cost()?
+    let seconds = plan.rest_ms.to_f64() / 1000.0
+    (
+        [
+            Value { measure: "start.ready", value: (ready_ns - tree.started_ns).to_f64() / 1e6, unit: "ms" }
+            Value { measure: "memory.private_working_set", value: before.private_working_set.to_f64(), unit: "bytes" }
+            Value { measure: "memory.working_set", value: before.working_set.to_f64(), unit: "bytes" }
+            Value { measure: "memory.committed", value: before.committed.to_f64(), unit: "bytes" }
+            Value { measure: "count.processes", value: before.processes.to_f64(), unit: "processes" }
+            Value { measure: "count.threads", value: before.threads.to_f64(), unit: "threads" }
+            Value { measure: "count.handles", value: before.handles.to_f64(), unit: "handles" }
+            Value { measure: "rest.processor_cycles", value: difference(before.cycles, after.cycles) / seconds, unit: "cycles/s" }
+            Value { measure: "rest.context_switches", value: difference(before.context_switches, after.context_switches) / seconds, unit: "switches/s" }
+            Value { measure: "rest.written", value: difference(before.written_bytes, after.written_bytes) / seconds, unit: "bytes/s" }
+        ],
+        before.is_normal_priority && after.is_normal_priority,
+    )
+}
+
+/// Counters of processes and threads that end in between go down, which says nothing about rest.
+priv fn difference(before: u64, after: u64) -> f64 { if after > before { (after - before).to_f64() } else { 0.0 } }
+
+/// Looks about every half millisecond, in the same way for every program.
+priv fn wait_until_ready(tree: bench.tree.Tree, subject: Subject, output: str) -> u64 needs { Machine } fails { std.sys.IoError, Trouble } {
+    loop {
+        let now = std.sys.Clock.now()
+        if is_ready(subject, output)? { return now }
+        if tree.wait(0) is .Some(code) { fail Trouble { subject: subject.name.clone(), what: "it ended with code $code before it was ready" } }
+        if now - tree.started_ns > LONGEST_START_NS { fail Trouble { subject: subject.name.clone(), what: "it was not ready after a minute" } }
+        std.sys.Clock.sleep(std.time.nanos(500_000))
+    }
+}
+
+priv fn is_ready(subject: Subject, output: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if subject.ready_file != "" { return std.sys.Fs.exists(std.path.join(subject.folder, subject.ready_file))? }
+    (std.sys.Fs.read_text(output) ?? "").contains("\n")
+}

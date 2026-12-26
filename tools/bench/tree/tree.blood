@@ -1,0 +1,102 @@
+namespace bench.tree
+
+/// A running program and all it started, held together by a job of Windows.
+pub linear struct Tree {
+    priv job: u64,
+    priv process: u64,
+    /// Just before Windows was asked to make the process.
+    pub started_ns: u64,
+}
+
+pub struct Start {
+    /// The full path of the program, then its arguments.
+    pub args: Vec<str>,
+    pub folder: str,
+    /// What it prints goes into this file, which is made anew.
+    pub output: str,
+    /// `NAME=value`, added to the environment that it inherits.
+    pub environment: Vec<str> = [],
+}
+
+priv const EXTENDED_LIMITS: u32 = 9
+priv const EXTENDED_LIMITS_SIZE: u64 = 144
+priv const INVALID_HANDLE: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// Starts it suspended and lets it run once the job holds it, so nothing it starts can be missed.
+/// Its windows show themselves without taking the keyboard.
+pub fn Tree.start(what: Start) -> Tree needs { Calls, win.sys.Kernel, std.sys.Clock, std.sys.Env } fails { win.sys.OsError } {
+    let job = win.sys.check_handle(Calls.create_job(0, 0))?
+    errdefer close(job)
+    let limits: Vec<u8> = Vec.filled(EXTENDED_LIMITS_SIZE, 0u8)
+    std.bytes.store_u32_le_slice(mut limits, 16, 0x2000) // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    win.sys.check(Calls.set_job(job, EXTENDED_LIMITS, limits, EXTENDED_LIMITS_SIZE.to_u32()))?
+
+    let output = open_output(what.output)?
+    defer close(output)
+    // STARTUPINFOW: size, flags at 60, how to show at 64, the three standard handles from 80.
+    let start = win.sys.Block.new(104)
+    defer win.sys.Block.free(move start)
+    win.sys.store_u32(start.address, 104)
+    win.sys.store_u32(start.address + 60, 0x100 | 0x1) // STARTF_USESTDHANDLES, STARTF_USESHOWWINDOW
+    win.sys.store_u32(start.address + 64, 4) // SW_SHOWNOACTIVATE
+    win.sys.store_u64(start.address + 88, output)
+    win.sys.store_u64(start.address + 96, output)
+
+    let environment = environment_block(what.environment)
+    defer win.sys.Block.free(move environment)
+    let line = win.sys.wide(std.sys.win_build_command_line(what.args[0], what.args[1..].to_vec()))
+    let folder = win.sys.wide(what.folder)
+    let made = [0u64, 0, 0]
+    let flags: u32 = 0x4 | 0x400 | 0x8000000 // CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CREATE_NO_WINDOW
+    let started_ns = std.sys.Clock.now()
+    win.sys.check(Calls.create(0, mut line, 0, 0, 1, flags, environment.address, folder, start.address, mut made))?
+    let (process, thread) = (made[0], made[1])
+    defer close(thread)
+    if Calls.assign(job, process) == 0 {
+        let error = win.sys.OsError.of(win.sys.Kernel.last_error())
+        let _ = Calls.end_job(job, 1)
+        close(process)
+        fail error
+    }
+    let _ = Calls.resume(thread)
+    Tree { job, process, started_ns }
+}
+
+/// Ends all of it at once and waits until the first program is gone.
+pub fn Tree.end(move tree: Tree) needs { Calls, win.sys.Kernel } {
+    let Tree { job, process, started_ns: _ } = move tree
+    let _ = Calls.end_job(job, 1)
+    let _ = Calls.wait(process, 10_000)
+    close(process)
+    close(job)
+}
+
+/// The exit code of the first program, or None while it runs after `ms`.
+pub fn Tree.wait(tree: Tree, ms: u32) -> Option<u32> needs { Calls } {
+    if Calls.wait(tree.process, ms) != 0 { return .None }
+    let code = [0u32]
+    let _ = Calls.exit_code(tree.process, mut code)
+    .Some(code[0])
+}
+
+priv fn close(handle: u64) needs { win.sys.Kernel } { let _ = win.sys.Kernel.close_handle(handle) }
+
+priv fn open_output(path: str) -> u64 needs { Calls, win.sys.Kernel } fails { win.sys.OsError } {
+    // SECURITY_ATTRIBUTES: size, no descriptor, and the child may inherit the handle.
+    let safety = win.sys.Block.new(24)
+    defer win.sys.Block.free(move safety)
+    win.sys.store_u32(safety.address, 24)
+    win.sys.store_u32(safety.address + 16, 1)
+    // GENERIC_WRITE, shared for reading and writing, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL
+    let file = Calls.create_file(win.sys.wide(path), 0x40000000, 0x3, safety.address, 2, 0x80, 0)
+    if file == INVALID_HANDLE { fail win.sys.OsError.of(win.sys.Kernel.last_error()) }
+    file
+}
+
+priv fn environment_block(added: Vec<str>) -> win.sys.Block needs { win.sys.Kernel, std.sys.Env } {
+    let entries: Vec<str> = ["$name=$value" for (name, value) in std.sys.Env.vars()]
+    for entry in added { entries.push(entry.clone()) }
+    let data: Vec<u8> = []
+    for unit in std.sys.win_build_env_block(entries) { data.push_u16_le(unit) }
+    win.sys.Block.of_bytes(data)
+}
