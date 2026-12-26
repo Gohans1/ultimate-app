@@ -19,7 +19,13 @@ pub shareable service Outside {
     fn settings() -> league.Settings fails { action.Error };
     /// The one place where settings change.
     fn change_settings(patch: action.Patch<league.Settings>) -> league.Settings fails { action.Error };
+    /// What the run is doing. Any but `NoClient` and `ChampSelect` ends a standing alarm.
     fn status(status: Status);
+    /// Calls the player, unless `run` is over. It stands above every status, and each call rings anew.
+    fn alarm(run: Run, alarm: Alarm);
+    fn standing() -> Option<Alarm>;
+    /// The reason for the alarm is gone.
+    fn calm();
     fn event(event: Event);
     fn news(news: News);
     fn connection(is_connected: bool);
@@ -47,6 +53,7 @@ priv struct Shown {
     /// As last read or changed. From then on the file is not read again: another program may hold it.
     settings: Option<league.Settings> = .None,
     status: Option<Status> = .None,
+    alarm: Option<Alarm> = .None,
     is_connected: bool = false,
     activity: Vec<league.Activity> = [],
     roster: league.Roster = .Unknown,
@@ -79,7 +86,31 @@ pub layer Outside.Live: Outside needs { Switch, store.Store, action.Host, std.sy
             now
         }
     }
-    fn status(status: Status) { shown.with { mut s => s.show(status) } }
+    fn status(status: Status) {
+        shown.with { mut s =>
+            let alarm: Option<Alarm> = if status is .NoClient | .ChampSelect { s.alarm } else { .None }
+            s.say(.Some(status), alarm)
+        }
+    }
+    fn alarm(run: Run, alarm: Alarm) {
+        shown.with { mut s =>
+            if !Switch.is_on(run) { return }
+            // The program rings when an alarm begins, not when its text changes.
+            if s.alarm is .Some(_) {
+                s.alarm = .None
+                action.Host.clear(STATUS)
+            }
+            let status = s.status
+            s.say(status, .Some(alarm))
+        }
+    }
+    fn standing() -> Option<Alarm> { shown.with { mut s => s.alarm } }
+    fn calm() {
+        shown.with { mut s =>
+            let status = s.status
+            s.say(status, .None)
+        }
+    }
     fn event(event: Event) {
         let news = league.Activity { at: now_ms(), topic: event.topic(), text: event.words(), mood: event.mood() }
         shown.with { mut s =>
@@ -138,6 +169,7 @@ pub layer Outside.Live: Outside needs { Switch, store.Store, action.Host, std.sy
         shown.with { mut s =>
             let was_on = s.match_now.is_on
             s.status = .None
+            s.alarm = .None
             s.is_connected = false
             s.match_now.is_on = false
             if was_on { league.MATCH.publish(s.match_now) }
@@ -153,31 +185,34 @@ pub layer Outside.Live: Outside needs { Switch, store.Store, action.Host, std.sy
 priv fn Shown.known_settings(mut s: Shown) -> league.Settings needs { Switch, store.Store, action.Host, std.sys.Clock } fails { action.Error } {
     if s.settings is .Some(known) { return known }
     let read = SETTINGS.get() catch { e => {
-        s.show(.SettingsUnknown { is_damaged: e.code == store.DAMAGED })
+        s.say(.Some(.SettingsUnknown { is_damaged: e.code == store.DAMAGED }), .None)
         fail e
     } }
     s.know(read)
     read
 }
 
-priv fn Shown.know(mut s: Shown, settings: league.Settings) needs { Switch, action.Host } {
+priv fn Shown.know(mut s: Shown, settings: league.Settings) needs { Switch, action.Host, std.sys.Clock } {
     s.settings = .Some(settings)
-    if s.status is .Some(.SettingsUnknown { .. }) {
-        s.status = .None
-        action.Host.clear(STATUS)
-        league.STATE.publish(s.state())
-    }
+    if s.status is .Some(.SettingsUnknown { .. }) { s.say(.None, .None) }
 }
 
-priv fn Shown.show(mut s: Shown, status: Status) needs { Switch, action.Host, std.sys.Clock } {
-    if s.status is .Some(last) {
-        if last.looks_like(status) { return }
-        // The program rings when an alarm begins, not when its text changes.
-        if last is .Alarm { .. } && status is .Alarm { .. } { action.Host.clear(STATUS) }
+/// The one line for people.
+priv fn Shown.line(s: Shown) -> Option<Status> { if s.alarm is .Some(alarm) { .Some(.Alarm { alarm }) } else { s.status } }
+
+priv fn Shown.say(mut s: Shown, status: Option<Status>, alarm: Option<Alarm>) needs { Switch, action.Host, std.sys.Clock } {
+    let before = s.line()
+    s.status = status
+    s.alarm = alarm
+    let now = s.line()
+    if is_same(before, now) { return }
+    match now {
+        .Some(line) => {
+            action.Host.show(shown_status(line))
+            if line.notice() is .Some(text) { publish_notice(text.clone(), line.mood()) }
+        },
+        .None => action.Host.clear(STATUS),
     }
-    s.status = .Some(status)
-    action.Host.show(shown_status(status))
-    if status.notice() is .Some(text) { publish_notice(text.clone(), status.mood()) }
     league.STATE.publish(s.state())
 }
 
@@ -195,18 +230,18 @@ priv fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000
 
 priv fn Shown.state(s: Shown) -> league.State needs { Switch } {
     let running: league.Running = match Switch.position() { .Off => .Off, .On { .. } => .On, .Stopping { .. } => .Stopping }
-    let stage: league.Stage = match s.status { .Some(status) => status.stage(s.is_connected), .None => .NotStarted }
-    league.State { running, stage, is_connected: s.is_connected, activity: s.activity.clone() }
+    // START counts at once, also before the run has said anything.
+    let status: Status = if running is .On && s.status is .None | .Some(.Stopped) | .Some(.GaveUp) { .Starting } else { s.line() ?? .Stopped }
+    league.State { running, stage: status.stage(s.is_connected), is_connected: s.is_connected, activity: s.activity.clone() }
 }
 
 priv fn Shown.champions(s: Shown) -> league.Champions needs { store.Store } {
     league.Champions { roster: s.roster, owned: s.owned.clone(), memory: MEMORY.or_default() }
 }
 
-/// The engine repeats its status every second. Only a change is worth telling; a countdown runs by itself. An alarm
-/// is never repeated: each one calls the player anew.
-priv fn Status.looks_like(a: Status, b: Status) -> bool {
-    (a == b && !(a is .Alarm { .. })) || (a is .Joining { .. } && b is .Joining { .. })
+/// The engine repeats its status every second. Only a change is worth telling; a countdown runs by itself.
+priv fn is_same(a: Option<Status>, b: Option<Status>) -> bool {
+    a == b || (a is .Some(.Joining { .. }) && b is .Some(.Joining { .. }))
 }
 
 priv fn shown_status(status: Status) -> action.Status needs { std.sys.Clock } {

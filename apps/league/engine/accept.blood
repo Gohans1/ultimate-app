@@ -9,8 +9,8 @@ priv struct Search {
     /// When the last match was accepted, until it is clear what became of it.
     accepted_at: Option<u64> = .None,
     in_champ_select: bool = false,
-    /// The client did not answer during champion select, and the status says so.
-    is_lost: bool = false,
+    /// Since when the client has not answered in champion select.
+    lost_since: Option<u64> = .None,
     /// Until then the status shows that accepting failed.
     failed_until: u64 = 0,
 }
@@ -19,6 +19,8 @@ priv struct Search {
 /// that somebody did not take the match.
 priv const GRACE: std.time.Duration = std.time.seconds(5)
 priv const JOIN_WITHIN: std.time.Duration = std.time.seconds(25)
+/// Without League for longer than this, champion select has gone on without the player.
+priv const LOST_FOR_GOOD: std.time.Duration = std.time.seconds(60)
 priv const SHOW_FAILURE: std.time.Duration = std.time.seconds(3)
 
 /// Works until STOP, or until an accepted match leads nowhere; true in that case. `rest` waits for the
@@ -40,7 +42,12 @@ priv fn accept_round(mut s: Search, run: Run) -> bool needs { Accepting } {
     // Without an answer nothing is known about the champion select, so nothing is forgotten either.
     let phase = phase ?? {
         Outside.status(.NoClient)
-        s.is_lost = s.in_champ_select
+        if s.in_champ_select {
+            let now = std.sys.Clock.now()
+            let since = s.lost_since ?? now
+            s.lost_since = .Some(since)
+            if now - since >= LOST_FOR_GOOD.ns.to_u64() { Outside.calm() }
+        }
         return true
     }
     if phase == "ChampSelect" {
@@ -50,16 +57,16 @@ priv fn accept_round(mut s: Search, run: Run) -> bool needs { Accepting } {
             s.in_champ_select = true
             Outside.status(.ChampSelect)
             Outside.moment(.MatchJoined)
-        } else if s.is_lost {
+        } else if s.lost_since is .Some(_) {
             Outside.status(.ChampSelect)
         }
-        s.is_lost = false
+        s.lost_since = .None
         return true
     }
     if s.in_champ_select {
         std.Log.info("Champ Select ended → phase $phase; auto-accept remains active.")
         s.in_champ_select = false
-        s.is_lost = false
+        s.lost_since = .None
     }
     if phase == "InProgress" {
         s.accepted_at = .None
@@ -79,10 +86,15 @@ priv fn search_match(mut s: Search, run: Run, phase: str, check: Option<ReadyChe
     if !Switch.is_on(run) { return }
     let in_queue = phase == "Matchmaking" || phase == "ReadyCheck"
     let settings = (try Outside.settings()).ok() ?? return
-    Outside.status(match is_searching {
-        .Some(true) => .Searching,
-        .Some(false) => if phase == "Lobby" { .Ready } else { .Queueing { in_queue } },
-        .None => .CheckingQueue { in_queue },
+    Outside.status(match (is_searching, phase) {
+        (.Some(true), _) => .Searching,
+        (_, "GameStart") => .GameLoading,
+        (_, "Reconnect") => .LeftGame,
+        (_, "WaitingForStats" | "PreEndOfGame" | "EndOfGame") => .GameOver,
+        // `None` is the first page of the client.
+        (.Some(false), "Lobby" | "None") => .Ready,
+        (.Some(false), _) => .Queueing { in_queue },
+        (.None, _) => .CheckingQueue { in_queue },
     })
     if !settings.auto_accept { return }
 
