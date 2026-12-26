@@ -52,6 +52,7 @@ pub shareable service egg.Actions {
 ```
 
 - The mini app is named by its package and the action by its operation: `egg.boil`. The name never changes.
+- An action that has to know who calls asks for it after its input: `fn cancel(by: Option<action.Caller>)`. The program fills it in from how the caller connected, no client can send it, and it is `.None` when another engine or background work calls.
 - An action takes one struct, an `action.Patch` of one, or nothing. The derive refuses anything else. Inputs, outputs and their parts are written with `@derive(Eq, Show, std.Json, action.Schema)`:
 
   ```blood

@@ -1,0 +1,69 @@
+/// Two calls at the same time, by callers of different kinds.
+namespace host
+
+/// Says who calls.
+@derive(action.Api)
+pub shareable service Greeter {
+    /// Tells who called, once two calls are here.
+    @action.read
+    fn greet(input: Greeting, by: Option<action.Caller>) -> Greeted
+    /// The same as a stream.
+    @action.read
+    @action.events
+    fn greet_on(by: Option<action.Caller>, out: action.Stream<Greeted>)
+}
+
+@derive(Eq, Show, std.Json, action.Schema)
+pub struct Greeting { pub word: str }
+
+@derive(Eq, Show, std.Json, action.Schema)
+pub struct Greeted { pub word: str, pub by: Option<action.Caller> }
+
+layer Slow: Greeter needs { std.sys.Clock } {
+    let here: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+    defer drop_count(move here)
+    fn greet(input: Greeting, by: Option<action.Caller>) -> Greeted {
+        here.with { mut n => n += 1 }
+        for _ in 0..1000 { if here.with({ mut n => n }) >= 2 { break }; std.time.sleep(std.time.millis(5)) }
+        Greeted { word: input.word.clone(), by }
+    }
+    fn greet_on(by: Option<action.Caller>, out: action.Stream<Greeted>) { let _ = out.send(Greeted { word: "on", by }) }
+}
+
+layer GreeterOnly: Apps, MiniApps needs { Greeter } {
+    fn check(name: str, input: str) fails { action.Error } { Greeter.ByName.check(name, input)? }
+    fn run(name: str, input: str, line: action.Line) -> str fails { action.Error } { Greeter.ByName.run(name, input, line)? }
+    fn subject(name: str, input: str) -> Option<str> fails { action.Error } { Greeter.ByName.subject(name, input)? }
+    fn work(name: str, stop: action.Stop) { Greeter.ByName.work(name, stop) }
+    fn off(_app: str) -> str fails { action.Error } { Greeter.ByName.off()? }
+    fn restore(_app: str, left: str) fails { action.Error } { Greeter.ByName.restore(left)? }
+}
+
+priv fn call_as(callers: Vec<action.Caller>) needs { Crew, std.test.Asserts } {
+    defer Crew.close()
+    let out = std.sync.Channel.new<action.Message>(8)
+    defer std.sync.Channel.release(move out)
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    for i in 0..callers.len() { Crew.call("host.greet", r#"{"word":"hello"}"#, callers[i], action.Line.new(i, out.sink(), stop.share())) }
+    for _ in callers {
+        let .Ok(.Done { call, output }) = try out.recv() else { assert false; return }
+        assert (try std.json.decode<Greeted>(output)) is .Ok(told) && told.by == .Some(callers[call]) && told.word == "hello"
+    }
+    // One that calls itself something else.
+    Crew.call("host.greet", r#"{"word":"hello","by":"window"}"#, .Mcp, action.Line.new(8, out.sink(), stop.share()))
+    let spoofed = out.recv() ?? .Failed { call: 0, error: closing() }
+    std.test.assert_eq("spoofed", spoofed, .Done { call: 8, output: r#"{"word":"hello","by":"mcp"}"# })
+    Crew.call("host.greet_on", "", .CommandLine, action.Line.new(9, out.sink(), stop.share()))
+    assert (try out.recv()) is .Ok(first) && first == .Item { call: 9, item: r#"{"word":"on","by":"command_line"}"# }
+}
+
+test "each call sees who made it, also when two run at the same time" {
+    let actions = Greeter.ByName.app().actions
+    std.test.assert_eq("input", actions[0].input, action.schema_of<Greeting>())
+    std.test.assert_eq("no input", actions[1].input, action.schema_of<action.Nothing>())
+    for a in actions { assert !a.description.contains("Caller") && !a.input.contains("\"by\"") }
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, Slow, GreeterOnly, Crew.Live([Greeter.ByName.app()]), Switches.Live([Greeter.ByName.app()]) } {
+        let _ = all { run_crew(), call_as([.Mcp, .Window]) }
+    }
+}
