@@ -1,0 +1,54 @@
+/// How long the engine takes, on a monitor that is only memory.
+namespace screen.trial
+
+priv const RUNS: u64 = 200
+
+priv bundle Measuring = {
+    std.tasks.PoolTasks, std.Log.Null, store.Store.Memory, action.Host.Live,
+    win.screen.Display.Test, screen.engine.Guard.Test, screen.engine.Live
+}
+
+priv fn shows(level: u32) -> bool needs { win.screen.Display } {
+    win.screen.Display.backlight(MONITOR.handle) is .Some(now) && now.current == level
+}
+
+/// How many nanoseconds pass from `screen.set` until the monitor has the level, or `.None` after 10 seconds.
+// Without a rest between two looks, which would be longer than what is measured.
+priv fn time_to(level: u32) -> Option<u64> needs { screen.Actions, win.screen.Display, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let is_set = (try screen.Actions.set(action.Patch { fields: "{\"browsing\":$level}" })).is_ok()
+    if !is_set { return .None }
+    while !shows(level) { if std.sys.Clock.now() - start > 10_000_000_000 { return .None } }
+    .Some(std.sys.Clock.now() - start)
+}
+
+priv fn say_times(what: str, times: Vec<u64>) needs { std.sys.Stdio } {
+    let sorted = times.clone()
+    sorted.sort()
+    let line = "{\"what\":\"$what\",\"unit\":\"ns\",\"runs\":${sorted.len()},\"best\":${sorted[0]},\"median\":${sorted[sorted.len() / 2]},\"p95\":${sorted[sorted.len() * 95 / 100]}}\n"
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line))
+}
+
+/// The exit code: 0 when every level arrived.
+priv fn measure() -> i32 needs { std.tasks.Tasks, screen.Actions, win.screen.Display, win.screen.Display.TestControl, std.sys.Clock, std.sys.Stdio } {
+    win.screen.Display.TestControl.plug(MONITOR.clone(), win.screen.Backlight { min: 0, current: 80, max: 100 }, true)
+    let _ = (try screen.Actions.set(action.Patch { fields: "{\"is_on\":true,\"browsing\":60}" })).is_ok()
+    let source = std.tasks.CancelSource.new()
+    let times: Vec<u64> = []
+    let start = std.sys.Clock.now()
+    let writes: u64 = 0
+    scope {
+        let work = fork { screen.Actions.dim(action.Stop.of(source)) }
+        while !shows(60) && std.sys.Clock.now() - start < 10_000_000_000 {}
+        say_times("dimmer on until dark, 3 steps", [std.sys.Clock.now() - start])
+        writes = win.screen.Display.TestControl.calls().len()
+        for i in 0..RUNS { if time_to(if i % 2 == 0 { 70 } else { 60 }) is .Some(time) { times.push(time) } }
+        source.cancel()
+        std.tasks.Task.join(move work)
+    }
+    std.tasks.CancelSource.close(move source)
+    if times.is_empty() { return 1 }
+    say_times("level set until the monitor has it", times)
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("{\"what\":\"writes to the monitor for one dimming\",\"count\":$writes}\n"))
+    if times.len() == RUNS { 0 } else { 1 }
+}
