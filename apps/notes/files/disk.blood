@@ -25,6 +25,7 @@ priv enum DiskError {
 priv struct FileStat {
     pub is_file: bool
     pub is_folder: bool
+    pub is_read_only: bool
     pub stamp: Stamp
     /// Which file on which disk, the same for every name it has.
     pub file_id: u64
@@ -127,6 +128,7 @@ priv fn stat_of(handle: u64) -> FileStat needs { Windows } fails { DiskError } {
     FileStat {
         is_file: !folder
         is_folder: folder
+        is_read_only: info.attributes & 1 != 0
         stamp: Stamp { size: joined(info.size_high, info.size_low), written: joined(info.written[1], info.written[0]) }
         file_id: joined(info.index_high, info.index_low)
         volume: info.volume
@@ -240,11 +242,12 @@ priv fn write_all(handle: u64, bytes: [u8]) needs { Windows } fails { DiskError 
 priv fn rename(from: [u16], to: [u16], replaces: bool = false) needs { Windows } fails { DiskError } {
     let handle = open(from, .Delete, true)?
     defer close(handle)
-    rename_open(handle, from, to, replaces)?
+    if !rename_open(handle, to, replaces)? { rename_by_name(from, to, replaces)? }
 }
 
-/// The same for a file that is open already.
-priv fn rename_open(handle: u64, from: [u16], to: [u16], replaces: bool) needs { Windows } fails { DiskError } {
+/// The same for a file that is open already. Answers `false`, with nothing done, on a disk that does not know this way: a
+/// network share or a stick. [[rename_by_name]] is left then.
+priv fn rename_open(handle: u64, to: [u16], replaces: bool) -> bool needs { Windows } fails { DiskError } {
     let name = wide(to)?
     let len = (name.len() - 1) * 2
     // FILE_RENAME_INFO: the flags, a folder that is not used, the length of the name in bytes, the name.
@@ -257,13 +260,26 @@ priv fn rename_open(handle: u64, from: [u16], to: [u16], replaces: bool) needs {
         info[21 + 2 * i] = (name[i] >> 8).to_u8()
     }
     // FileRenameInfoEx
-    let code: u32 = if Windows.set_handle_info(handle, 22, info, info.len().to_u32()) != 0 { 0 } else { Windows.last_error() }
-    match code {
-        0 => {}
-        // INVALID_FUNCTION, NOT_SUPPORTED or INVALID_PARAMETER: a disk without it, such as a network share.
-        1 | 50 | 87 => if Windows.move_file(wide(from)?, name, if replaces { 1 } else { 0 }) == 0 { fail DiskError.of(Windows.last_error()) }
-        _ => fail DiskError.of(code)
-    }
+    if Windows.set_handle_info(handle, 22, info, info.len().to_u32()) != 0 { return true }
+    let code = Windows.last_error()
+    // INVALID_FUNCTION, NOT_SUPPORTED, INVALID_PARAMETER
+    if code == 1 || code == 50 || code == 87 { false } else { fail DiskError.of(code) }
+}
+
+/// The older way of [[rename]], for every disk. It replaces no file that anybody has open, this program included.
+priv fn rename_by_name(from: [u16], to: [u16], replaces: bool) needs { Windows } fails { DiskError } {
+    if Windows.move_file(wide(from)?, wide(to)?, if replaces { 1 } else { 0 }) != 0 { return }
+    let error = DiskError.of(Windows.last_error())
+    fail match error { .Busy { code: 5 } if replaces => why_not_replaced(to), _ => error }
+}
+
+/// The older way says ACCESS_DENIED for a file that somebody has open as well as for one that may not be touched.
+priv fn why_not_replaced(path: [u16]) -> DiskError needs { Windows } {
+    let handle = open(path, .Delete) catch { DiskError.Missing => return .Busy { code: 5 }, error => return error }
+    defer close(handle)
+    let is_protected = match try stat_of(handle) { .Ok(found) => found.is_read_only || found.is_folder, .Err(_) => true }
+    // SHARING_VIOLATION
+    .Busy { code: if is_protected { 5 } else { 32 } }
 }
 
 /// `unlink(path)`: the name is gone at once, even while another program still reads the file.

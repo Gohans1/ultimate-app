@@ -8,6 +8,8 @@ priv struct StateMove {
     bytes: Option<Vec<u8>> = .None
     /// Left by another note that once had the new name.
     there: Option<Vec<u8>> = .None
+    /// Whether `to` holds `bytes` by now.
+    is_ahead: bool = false
 }
 
 /// Renames a note where it is, and answers its new name.
@@ -21,10 +23,14 @@ pub fn NoteFiles.rename_note(files: NoteFiles, root: str, path: str, new_name: s
     let name = clean_note_name(js.units(new_name))?
     let file = entry_of(place)?
     let dest = path_join(path_folder(file), name)
-    let folder = parts_of(root_name, place.base, path_folder(place.named))
-    let (old, new) = (address_in(folder, path_name(file))?, address_in(folder, name)?)
-    if old == new { return js.to_utf8(name) }
-    let moves = [StateMove { from: state_file(files.states, kind.name(), old), to: state_file(files.states, kind.name(), new) } for kind in STATE_KINDS]
+    if js.is(path_name(file), js.to_utf8(name)) { return js.to_utf8(name) }
+    let addresses = addresses_of(root_name, place, file, name)?
+    let moves: Vec<StateMove> = []
+    for (old, new) in addresses {
+        for kind in STATE_KINDS {
+            moves.push(StateMove { from: state_file(files.states, kind.name(), old), to: state_file(files.states, kind.name(), new) })
+        }
+    }
     let busy: Vec<[u16]> = [file.view_of(), dest.view_of(), files.pins_path.view_of()]
     for each in moves { busy.push(each.from.view_of()); busy.push(each.to.view_of()) }
 
@@ -36,21 +42,42 @@ pub fn NoteFiles.rename_note(files: NoteFiles, root: str, path: str, new_name: s
         each.bytes = read_if_there(each.from) catch { error => fail state_error(error) }
         each.there = read_if_there(each.to) catch { error => fail state_error(error) }
     }
-    let (from, to) = (js.units(old), js.units(new))
-    let pinned = is_pinned(pins, from)
+    let (pins_ahead, pins_after) = (pins.all.clone(), pins.all.clone())
+    for (old, new) in addresses {
+        pins_ahead = renamed_pins(pins_ahead, js.units(old), js.units(new), true)
+        pins_after = renamed_pins(pins_after, js.units(old), js.units(new), false)
+    }
+    let pinned = addresses.any { pair => is_pinned(pins, js.units(pair.0)) }
+    let has_pins_ahead = false
     let done: Result<(), NoteError> = try {
-        save_ahead(files, moves) catch { error => fail state_error(error) }
-        if pinned { write_pins(files, pins, renamed_pins(pins, from, to, true)) catch { error => fail state_error(error) } }
+        save_ahead(mut moves) catch { error => fail state_error(error) }
+        if pinned {
+            write_pins(files, pins, pins_ahead) catch { error => fail state_error(error) }
+            has_pins_ahead = true
+        }
         move_note(file, dest)?
     }
     if done is .Err(error) {
-        take_back(files, moves, if pinned { .Some(pins) } else { .None }) catch { _ => fail .NewNameLeft }
+        if !take_back(files, moves, if has_pins_ahead { .Some(pins) } else { .None }) { fail .NewNameLeft }
         fail error
     }
     // From here on the note has its new name and everything that belongs to it. What can't be removed is only of no use.
     for each in moves { remove_file(each.from) ?? () }
-    if pinned { write_pins(files, pins, renamed_pins(pins, from, to, false)) ?? () }
+    if pinned { write_pins(files, pins, pins_after) ?? () }
     js.to_utf8(name)
+}
+
+/// The old and the new address of the note: the way the person came, and the plain one when that is another, since the note
+/// may also have been opened there.
+priv fn addresses_of(root: [u16], place: Place, file: [u16], name: [u16]) -> Vec<(str, str)> fails { NoteError } {
+    let old_name = path_name(file)
+    let used = parts_of(root, place.base, path_folder(place.named))
+    let pairs = [(address_in(used, old_name)?, address_in(used, name)?)]
+    if path_inside(place.base, path_folder(file)).is_some() {
+        let plain = parts_of(root, place.base, path_folder(file))
+        if plain != used { pairs.push((address_in(plain, old_name)?, address_in(plain, name)?)) }
+    }
+    pairs
 }
 
 /// The file or link that has the name of the address. A link to a note is renamed itself, not the note it leads to.
@@ -81,16 +108,23 @@ priv fn check_free(file: [u16], dest: [u16]) needs { Windows } fails { NoteError
 
 priv fn same_name(file: [u16], dest: [u16]) -> bool { js.to_lower_case(path_name(file)) == js.to_lower_case(path_name(dest)) }
 
-priv fn save_ahead(files: NoteFiles, moves: [StateMove]) needs { Windows, std.sys.Random, std.sys.Clock } fails { DiskError } {
-    for each in moves { put_state(each.to, each.bytes)? }
+priv fn save_ahead(mut moves: Vec<StateMove>) needs { Windows, std.sys.Random, std.sys.Clock } fails { DiskError } {
+    for each in mut moves {
+        if each.bytes is .None && each.there is .None { continue }
+        put_state(each.to, each.bytes)?
+        each.is_ahead = true
+    }
 }
 
-/// Puts everything back as it was. `pins` is what [[read_pins]] gave, when they were written since.
-priv fn take_back(files: NoteFiles, moves: [StateMove], pins: Option<Pins>)
-    needs { Windows, std.sys.Random, std.sys.Clock } fails { DiskError }
-{
-    for each in moves { put_state(each.to, each.there)? }
-    if pins is .Some(before) { let _ = replace_file(files.pins_path, pins_text(before.all), .Always)? }
+/// Puts back what was changed, as far as that is possible, and answers whether that was all of it. `pins` is what
+/// [[read_pins]] gave, when they were written since.
+priv fn take_back(files: NoteFiles, moves: [StateMove], pins: Option<Pins>) -> bool needs { Windows, std.sys.Random, std.sys.Clock } {
+    let is_all = true
+    for each in moves {
+        if each.is_ahead && (try put_state(each.to, each.there)) is .Err(_) { is_all = false }
+    }
+    if pins is .Some(before) && (try replace_file(files.pins_path, pins_text(before.all), .Always)) is .Err(_) { is_all = false }
+    is_all
 }
 
 priv fn put_state(path: [u16], bytes: Option<Vec<u8>>) needs { Windows, std.sys.Random, std.sys.Clock } fails { DiskError } {
