@@ -9,6 +9,8 @@ priv struct State {
     pub shown: u64 = 0
     pub known: Vec<Known> = []
     pub checks: Vec<Check> = []
+    /// Our records as they were read last, for the time when they cannot be.
+    pub made: Option<Vec<Made>> = .None
     pub tail: Option<Tail> = .None
     /// The look that `tail` is from.
     pub tail_from: u64 = 0
@@ -19,20 +21,22 @@ priv fn drop_state(move state: std.sync.Mutex<State>) { let _ = std.sync.Mutex.i
 
 /// Reads everything, tells whoever follows when something changed, and answers it. Tailscale is asked only
 /// when `with_tailscale`, for that starts two programs; otherwise its last answer counts.
-priv fn renew(state: std.sync.Mutex<State>, with_tailscale: bool) -> local.Overview needs { Machine, win.tailscale.Tailscale, store.Store, action.Host } {
+priv fn renew(state: std.sync.Mutex<State>, with_tailscale: bool) -> local.Overview needs { Machine, win.tailscale.Tailscale, store.Store, action.Host, std.sys.Clock } {
     let (number, old) = state.with { mut s =>
         s.begun += 1
         (s.begun, s.tail.clone())
     }
     let asking = with_tailscale || old is .None
     let tail = if asking { read_tail() } else { old.clone() ?? read_tail() }
-    let look = Look { listeners: Machine.listeners(), known: read_known(state), own_process: Machine.own_process(), tail, made: SHARES.get().made, checks: [] }
+    let look = Look { listeners: Machine.listeners(), known: read_known(state), own_process: Machine.own_process(), own: Machine.addresses(), tail, made: read_made(), checks: [] }
     state.with { mut s =>
+        if look.made is .None { look.made = s.made.clone() } else { s.made = look.made.clone() }
+        let now = std.sys.Clock.now()
         if asking && number > s.tail_from {
             s.tail = .Some(look.tail.clone())
             s.tail_from = number
         }
-        s.checks.retain { c => look.known.any { k => k.process.id == c.which.process && k.process.started == c.which.started } }
+        s.checks.retain { c => look.known.any({ k => k.process.id == c.which.process && k.process.started == c.which.started }) && c.counts(now) }
         look.checks = s.checks.clone()
         let overview = overview_of(look)
         if number > s.shown {
@@ -95,7 +99,7 @@ priv const LOOK_EVERY: std.time.Duration = std.time.seconds(2)
 priv const LOOKS_FOR_TAILSCALE: u64 = 3
 
 /// Looks for as long as somebody follows.
-priv fn sample(state: std.sync.Mutex<State>, stop: action.Stop) needs { Machine, win.tailscale.Tailscale, store.Store, action.Host, std.tasks.Tasks } {
+priv fn sample(state: std.sync.Mutex<State>, stop: action.Stop) needs { Machine, win.tailscale.Tailscale, store.Store, action.Host, std.sys.Clock, std.tasks.Tasks } {
     let looks: u64 = 0
     while is_wanted(state) {
         // Whoever follows has read everything a moment ago.
