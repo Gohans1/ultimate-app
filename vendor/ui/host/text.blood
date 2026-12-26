@@ -1054,6 +1054,9 @@ priv fn ensure_expanded_prefix(
     }
 }
 
+/// `max_run_dp` for a host that draws a single line of any width: only wrapped runs are expanded.
+pub const NO_RUN_LIMIT: f32 = 1.0e9
+
 /// Expands wrapped `TextRun`s (matching `text_run_is_wrapped`) and single-line runs wider than
 /// `max_run_dp` logical points (or longer than `MAX_MEASURE_SINGLE_STR` bytes) into contiguous
 /// single-line runs in `out`, capped at `max_runs`, sharing `HostText.wrap`'s exact cursor and
@@ -1095,7 +1098,6 @@ pub fn expand_frame_runs_with(
     let cached_face: u8 = 0u8
     let cached_size_milli: u16 = 0u16
     let cached_line_h: f32 = 0.0
-    let baseline: f32 = 0.0
     for i in 0u64..runs.len() {
         if expanded && out.len() >= max_runs { break }
         let tr = runs[i]
@@ -1116,9 +1118,8 @@ pub fn expand_frame_runs_with(
             continue
         }
         let size_pt = tr.size_milli.to_f32() / 16.0
-        let flags = RUN_CLIP_INDEX | RUN_BANDED
-        let style = if (tr.align & flags) == flags { std.simd.f32x4.to_array(tr.clip)[1u64].to_bits() } else { 0u32 }
-        let pitch = ((style >> 19u32) & 4095u32).to_f32() / 16.0
+        let style = tr.style()
+        let pitch = run_pitch(style)
         let face = tr.face.to_u32() | (style & 0x7ff00u32)
         let mc = MeasureCtx { t, size_pt, sc: size_pt / 13.0, face }
         let sh = std.simd.f32x2.to_array(tr.shift)
@@ -1126,7 +1127,7 @@ pub fn expand_frame_runs_with(
         let sy = if std.f32.is_finite(sh[1u64]) { sh[1u64] } else { 0.0 }
         let r_hi = r_lo + r_len
         let cache = span_cache_new()
-        if ui.engine.text_run_is_wrapped(tr.align, size_pt, rh0) {
+        if ui.engine.text_run_is_wrapped(tr.align, size_pt, rh0, style) {
             ensure_expanded_prefix(runs, i, max_runs, mut expanded, mut out)
             if out.len() >= max_runs { break }
             let clip = resolve_run_clip_bounds(tr, clips, sx, sy)
@@ -1137,7 +1138,6 @@ pub fn expand_frame_runs_with(
             } else {
                 let resolved = txa_resolve_pt_probe(t, mc.size_pt, mc.sc, tr.face)
                 let lh = txa_line_h(resolved, mc.sc)
-                baseline = txa_ink(resolved, mc.sc, 0.0, 1u64).base
                 has_cached_lh = false
                 if resolved.host || t.handle == 0u64 {
                     has_cached_lh = true
@@ -1154,8 +1154,8 @@ pub fn expand_frame_runs_with(
                 continue
             }
             let step = if pitch > 0.0 { pitch } else { line_h }
-            let trimmed = (style & 0x8000_0000) == 0
-            let inset = if trimmed { 0.0 } else { ui.line_inset(step, line_h, baseline) }
+            let trimmed = run_is_trimmed(style)
+            let inset = if trimmed { 0.0 } else { ui.line_inset(step, line_h) }
             // Reject on the original top edge only when no line can start above rc[1]; contracted
             // untrimmed lines (inset < 0) and the +0.5 bottom slack can overhang rc vertically.
             if clip.has_clip && inset >= 0.0 && !(rc[1] < clip.y1) { continue }
@@ -1178,26 +1178,9 @@ pub fn expand_frame_runs_with(
             }
             continue
         }
-        // With both outer edges kept, even a single line has leading. The atlas
-        // centers ink in its box, so hand it the natural box at the requested baseline.
-        if (style & 0x80000000u32) != 0u32 && pitch > 0.0 {
-            ensure_expanded_prefix(runs, i, max_runs, mut expanded, mut out)
-            if out.len() >= max_runs { break }
-            let resolved = txa_resolve_pt_probe(t, mc.size_pt, mc.sc, tr.face)
-            let ink = txa_ink(resolved, mc.sc, 0.0, 1u64)
-            let dy = (rh0 - pitch) * 0.5 + ui.line_inset(pitch, ink.h, ink.base)
-            rh0 = ink.h
-            if zoom == zoom_y && zoom != 1.0 && tr.loose == 0.0 {
-                let rest_y = rc[1] + dy
-                sy += dy * (zoom_y - 1.0)
-                ry0 = rest_y / zoom_y
-                tr.rect = std.simd.f32x4.from_array([rc[0], rest_y, rc[2], rh0 * zoom_y])
-                tr.shift = std.simd.f32x2.from_array([sx, sy])
-            } else {
-                ry0 += dy
-                tr.rect = std.simd.f32x4.from_array([rc[0], ry0 * zoom_y, rc[2], rh0 * zoom_y])
-            }
-            if !has_drawable_screen_size(tr) { continue }
+        if max_run_dp >= NO_RUN_LIMIT {
+            if expanded { out.push(tr) }
+            continue
         }
         let long = r_len > MAX_TEXT_PROBE_BYTES
         let width = if long { 0.0 } else { host_measure_cached(mc, bytes, r_lo, r_hi, mut cache) }
