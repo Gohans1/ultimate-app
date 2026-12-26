@@ -1,0 +1,117 @@
+namespace local.trial
+
+priv bundle Around = {
+    local.engine.Machine.Fixed, win.tailscale.Test, win.desktop.Desktop.Test, store.Store.Memory, action.Host.Live, std.tasks.PoolTasks
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))? } catch { _ => std.sys.Stdio.eprintln("not printed: $line") }
+}
+
+priv fn say_times(what: str, times: Vec<u64>) needs { std.sys.Stdio } {
+    if times.is_empty() { return say("{\"what\":\"$what\",\"runs\":0}") }
+    let sorted = times.clone()
+    sorted.sort()
+    say("{\"what\":\"$what\",\"unit\":\"ns\",\"runs\":${sorted.len()},\"best\":${sorted[0]},\"median\":${sorted[sorted.len() / 2]},\"p95\":${sorted[sorted.len() * 95 / 100]}}")
+}
+
+/// A server of the person at this port.
+priv fn serve(port: u32) needs { local.engine.Machine.Control } {
+    local.engine.Machine.Control.run(local.engine.Process { id: port, started: port.to_i64(), name: "node.exe" }, .Some("node C:\\work\\shop$port\\server.js"), port, ["127.0.0.1"])
+}
+
+/// Whole looks with this many servers. The first one also reads every command line.
+priv fn measure_looks(ports: u32) needs { local.Actions, local.engine.Machine.Control, std.sys.Clock, std.sys.Stdio } {
+    for i in 0..ports { serve(10_000 + i) }
+    let start = std.sys.Clock.now()
+    let count = local.Actions.servers().servers.len()
+    say_times("$count servers: the first look", [std.sys.Clock.now() - start])
+    let times: Vec<u64> = []
+    for _ in 0u32..30 {
+        let begin = std.sys.Clock.now()
+        let _ = local.Actions.servers()
+        times.push(std.sys.Clock.now() - begin)
+    }
+    say_times("$count servers: every later look", times)
+}
+
+/// The background work as the program starts it, while nobody watches.
+priv fn measure_rest() needs { local.Actions, local.engine.Machine.Control, win.tailscale.Program.Control, std.sys.Clock, std.sys.Stdio } {
+    let never = std.tasks.CancelSource.new()
+    let start = std.sys.Clock.now()
+    local.Actions.sampler(action.Stop.of(never))
+    say_times("nobody watches: the background work until it has ended", [std.sys.Clock.now() - start])
+    say("{\"what\":\"nobody watches: looks at the ports\",\"count\":${local.engine.Machine.Control.looks()}}")
+    say("{\"what\":\"nobody watches: programs of Tailscale started\",\"count\":${win.tailscale.Program.Control.runs().len()}}")
+    std.tasks.CancelSource.close(move never)
+}
+
+/// Whether news with this in it comes within 30 seconds.
+priv fn hears(items: std.sync.Channel<action.Message>, part: str) -> bool {
+    while items.recv_timeout(30_000_000_000) is .Ok(message) { if message is .Item { item, .. } && item.contains(part) { return true } }
+    false
+}
+
+/// Somebody has the page open, while `pages` more are opened one after the other and `starts` servers start.
+priv fn measure_page(answer: std.time.Duration, name: str, pages: u32, starts: u32) needs { local.Actions, local.engine.Machine.Control, win.tailscale.Program.Control, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    win.tailscale.Program.Control.take(answer)
+    let items = std.sync.Channel.new<action.Message>(64)
+    let stop = std.tasks.CancelSource.new()
+    let lines = line_to(items, stop)
+    scope {
+        let page = fork { show_page(lines) }
+        if hears(items, "servers") {
+            let work = fork { local.Actions.sampler(action.Stop.of(stop)) }
+            let opened: Vec<u64> = []
+            for _ in 0..pages { if time_page() is .Some(time) { opened.push(time) } }
+            say_times("$name: another page until its list is there", opened)
+            let shown: Vec<u64> = []
+            for i in 0..starts {
+                let start = std.sys.Clock.now()
+                serve(20_000 + i)
+                if hears(items, "\"port\":${20_000 + i},") { shown.push(std.sys.Clock.now() - start) }
+                // So that not every server starts right after a look.
+                std.sys.Clock.sleep(std.time.millis(i.to_i64() * 61 % 2000))
+            }
+            say_times("$name: a server that starts until the page shows it", shown)
+            stop.cancel()
+            std.tasks.Task.join(move work)
+        }
+        stop.cancel()
+        std.tasks.Task.join(move page)
+    }
+    std.sync.Channel.close_drain(move lines) { move l => l.close() }
+    std.tasks.CancelSource.close(move stop)
+    std.sync.Channel.release(move items)
+}
+
+/// In a channel, because no other task may look at a line itself.
+priv fn line_to(items: std.sync.Channel<action.Message>, stop: std.tasks.CancelSource) -> std.sync.Channel<action.Line> {
+    let lines = std.sync.Channel.new<action.Line>(1)
+    match move lines.try_send(action.Line.new(1, items.sink(), stop.share())) { .Ok(_) => {}, .Err(.Full { item } | .Closed { item }) => item.close() }
+    lines
+}
+
+priv fn show_page(lines: std.sync.Channel<action.Line>) needs { local.Actions, std.sys.Stdio } {
+    let line = lines.recv() ?? return
+    defer action.Line.close(move line)
+    try { let _ = local.Actions.ByName.run("local.watch", "", line)? } catch { e => std.sys.Stdio.eprintln("the page ended: ${e.message}") }
+}
+
+priv fn time_page() -> Option<u64> needs { local.Actions, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let items = std.sync.Channel.new<action.Message>(64)
+    let stop = std.tasks.CancelSource.new()
+    let lines = line_to(items, stop)
+    let time: Option<u64> = .None
+    let start = std.sys.Clock.now()
+    scope {
+        let page = fork { show_page(lines) }
+        if hears(items, "servers") { time = .Some(std.sys.Clock.now() - start) }
+        stop.cancel()
+        std.tasks.Task.join(move page)
+    }
+    std.sync.Channel.close_drain(move lines) { move l => l.close() }
+    std.tasks.CancelSource.close(move stop)
+    std.sync.Channel.release(move items)
+    time
+}

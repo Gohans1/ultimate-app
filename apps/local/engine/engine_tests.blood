@@ -1,0 +1,376 @@
+namespace local.engine
+
+priv bundle Around = {
+    Machine.Fixed, win.tailscale.Test, win.desktop.Desktop.Test, store.Store.Memory, action.Host.Live, std.sys.Clock.Live, std.sys.Net.Live, std.tasks.PoolTasks
+}
+
+priv fn shop(id: u32, port: u32) needs { Machine.Control } {
+    Machine.Control.run(Process { id, started: id.to_i64() * 1000, name: "node.exe" }, .Some(r"node C:\work\shop\server.js --token SECRET"), port, ["127.0.0.1"])
+}
+
+priv fn other(id: u32, port: u32) needs { Machine.Control } {
+    Machine.Control.run(Process { id, started: id.to_i64() * 1000, name: "other.exe" }, .None, port, ["127.0.0.1"])
+}
+
+priv fn one(which: local.Which) -> local.Server needs { local.Actions } fails { action.Error } { local.Actions.server(which)?.servers[0].clone() }
+
+priv const SHOP: local.Which = local.Which { port: 3000, process: 2, started: 2000 }
+
+/// The code of the error, or what came out.
+priv fn shared(at: local.Port) -> str needs { local.Actions } {
+    try {
+        match local.Actions.share(local.Share { which: SHOP, at })? { .Done { address } => address.url.clone(), .AllowFirst { url } => "allow $url" }
+    } catch { e => e.code.clone() }
+}
+
+/// When the address at this port was made, or 0.
+priv fn since(at: local.Port) -> i64 needs { local.Actions, store.Store } {
+    for a in all_addresses(local.Actions.servers()) { if a.port == at && a.since is .Some(moment) { return moment } }
+    for old in SHARES.or_default().made { if old.at == at { return old.since } }
+    0
+}
+
+priv fn stopped(at: local.Port) -> str needs { local.Actions, store.Store } {
+    let input = local.Stop { port: at, since: since(at) }
+    try {
+        local.Actions.stop_sharing(input)?
+        "stopped"
+    } catch { e => e.code.clone() }
+}
+
+priv fn states() -> Vec<local.AddressState> needs { local.Actions } { [a.state for a in all_addresses(local.Actions.servers())] }
+
+test "a server is shared, seen and stopped" {
+    provide { Around } {
+        provide { Live } {
+            shop(2, 3000)
+            assert one(SHOP)?.offer is .Some(place) && place.port == 3000 && place.url == "https://my-pc.example.ts.net:3000/"
+            std.test.assert_eq("url", shared(3000), "https://my-pc.example.ts.net:3000/")
+            let after = one(SHOP)?
+            assert after.shares.len() == 1 && after.shares[0].ours && after.offer is .None && after.reach == [.Tailscale]
+            std.test.assert_eq("again", shared(3000), "local.taken")
+            std.test.assert_eq("stop", stopped(3000), "stopped")
+            std.test.assert_eq("twice", stopped(3000), "local.no_address")
+            assert one(SHOP)?.shares.is_empty()
+            assert !std.json.encode(local.Actions.servers()).contains("SECRET")
+        }
+    }
+}
+
+test "an address stays ours after a restart, and tells when another program took the port" {
+    provide { Around } {
+        provide { Live } {
+            shop(2, 3000)
+            let _ = shared(3000)
+        }
+        provide { Live } {
+            assert states() == [.Works]
+            Machine.Control.end(2)
+            assert states() == [.NothingThere]
+            other(5, 3000)
+            assert states() == [.OtherProgram]
+            Machine.Control.end(5)
+            // The same project in a new process is no other program.
+            shop(8, 3000)
+            assert states() == [.Works]
+            win.tailscale.Program.Control.become(.Off)
+            assert states() == [.TailscaleOff]
+            std.test.assert_eq("stop", stopped(3000), "local.tailscale_off")
+        }
+    }
+}
+
+test "what others made is shown and never touched" {
+    provide { Around } {
+        provide { Live } {
+            shop(2, 3000)
+            win.tailscale.Program.Control.put(win.tailscale.pretended(3000, 9119))
+            win.tailscale.Program.Control.put(win.tailscale.Mapping { public: true, ..win.tailscale.pretended(443, 3000) })
+            std.test.assert_eq("taken", shared(3000), "local.taken")
+            std.test.assert_eq("outside", stopped(3000), "local.not_ours")
+            std.test.assert_eq("public", stopped(443), "local.not_ours")
+            assert one(SHOP)?.offer is .Some(place) && place.port == 10001
+            std.test.assert_eq("next", shared(10001), "https://my-pc.example.ts.net:10001/")
+            // Somebody changes ours.
+            win.tailscale.Program.Control.put(win.tailscale.pretended(10001, 4000))
+            std.test.assert_eq("changed", stopped(10001), "local.changed")
+            std.test.assert_eq("changes", win.tailscale.Program.Control.changes(), ["serve --bg --https=10001 http://127.0.0.1:3000"])
+        }
+    }
+}
+
+test "somebody else is faster" {
+    provide { Around } {
+        provide { Live } {
+            shop(2, 3000)
+            // Between our reading and our writing, at another port: ours is made and theirs is kept.
+            win.tailscale.Program.Control.put_before_change(win.tailscale.pretended(5000, 5000))
+            std.test.assert_eq("both", shared(3000), "https://my-pc.example.ts.net:3000/")
+            assert all_addresses(local.Actions.servers()).len() == 2
+            // The server ends, and another program gets the port before the press arrives.
+            let _ = stopped(3000)
+            Machine.Control.end(2)
+            std.test.assert_eq("ended", shared(3000), "local.gone")
+            other(5, 3000)
+            std.test.assert_eq("other", shared(3000), "local.gone")
+            // The number of the process comes back with another start.
+            Machine.Control.end(5)
+            Machine.Control.run(Process { id: 2, started: 9000, name: "node.exe" }, .None, 3000, ["127.0.0.1"])
+            std.test.assert_eq("same number", shared(3000), "local.gone")
+            Machine.Control.answer(false, true)
+            std.test.assert_eq("mute", shared(3000), "local.unread")
+        }
+    }
+}
+
+test "a failed sharing leaves nothing that counts as ours" {
+    provide { Around } {
+        provide { Live } {
+            shop(2, 3000)
+            win.tailscale.Program.Control.allow_https(false)
+            std.test.assert_eq("https", shared(3000), "local.no_https")
+            win.tailscale.Program.Control.allow_https(true)
+            win.tailscale.Program.Control.answer("serve --bg", win.tailscale.Printed { out: "visit https://login.tailscale.com/f/x", errors: "", code: .None, cut: false })
+            std.test.assert_eq("consent", shared(3000), "allow https://login.tailscale.com/f/x")
+            win.tailscale.Program.Control.answer("serve --bg", win.tailscale.Printed { out: "", errors: "busy", code: .Some(1), cut: false })
+            std.test.assert_eq("failed", shared(3000), "local.failed")
+            assert SHARES.or_default().made.is_empty()
+            for state in [win.tailscale.State.Off, .Silent, .SignedOut, .Missing, .Starting] {
+                win.tailscale.Program.Control.become(state)
+                std.test.assert_eq("not on", shared(3000), "local.tailscale")
+            }
+        }
+    }
+}
+
+test "nothing is shared when that could not be remembered" {
+    provide { Around } {
+        provide { store.Store.Refusing } {
+            provide { Live } {
+                shop(2, 3000)
+                std.test.assert_eq("disk", shared(3000), "store.save")
+                assert win.tailscale.Program.Control.changes().is_empty()
+            }
+        }
+    }
+}
+
+test "every state of Tailscale is told, and turning on works from off alone" {
+    provide { Around } {
+        provide { Live } {
+            for (state, told) in [
+                (win.tailscale.State.Missing, local.TailscaleState.NotInstalled), (.Silent, .Silent), (.SignedOut, .SignedOut), (.Unapproved, .Unapproved),
+                (.OtherUser, .OtherUser), (.Starting, .Starting), (.Off, .Off), (.On, .On),
+            ] {
+                win.tailscale.Program.Control.become(state)
+                assert local.Actions.tailscale().state == told
+            }
+            let now = local.Actions.tailscale()
+            assert now.name == .Some("my-pc.example.ts.net") && now.https
+            win.tailscale.Program.Control.become(.SignedOut)
+            assert (try local.Actions.turn_on()) is .Err(e) && e.code == "local.tailscale"
+            assert win.tailscale.Program.Control.changes().is_empty()
+            win.tailscale.Program.Control.become(.Off)
+            local.Actions.turn_on()?
+            assert local.Actions.tailscale().state is .On
+            local.Actions.turn_on()?
+            assert win.tailscale.Program.Control.changes() == ["up"]
+        }
+    }
+}
+
+test "servers and addresses open in the browser of this computer" {
+    provide { Around } {
+        provide { Live } {
+            shop(2, 3000)
+            win.tailscale.Program.Control.put(win.tailscale.pretended(9119, 9119))
+            local.Actions.open_server(SHOP)?
+            Machine.Control.run(Process { id: 9, started: 9000, name: "other.exe" }, .None, 9119, ["127.0.0.1"])
+            local.Actions.open_address(local.OpenAddress { port: 9119 })?
+            assert (try local.Actions.open_address(local.OpenAddress { port: 1 })) is .Err(_)
+            assert (try local.Actions.open_server(local.Which { started: 1, ..SHOP })) is .Err(_)
+            std.test.assert_eq("opened", win.desktop.Desktop.TestControl.calls(), ["open http://localhost:3000/", "open https://my-pc.example.ts.net:9119/"])
+        }
+    }
+}
+
+test "this program and what is not at this computer alone are never asked" {
+    provide { Around } {
+        provide { Live } {
+            Machine.Control.run(Process { id: 1, started: 1, name: "ultimate.exe" }, .None, 3001, ["127.0.0.1"])
+            Machine.Control.run(Process { id: 4, started: 4, name: "node.exe" }, .None, 3002, ["192.168.1.5"])
+            for which in [local.Which { port: 3001, process: 1, started: 1 }, local.Which { port: 3002, process: 4, started: 4 }] {
+                assert (try local.Actions.check(which)) is .Err(e) && e.code == "local.obstacle"
+            }
+        }
+    }
+}
+
+@timeout(ms: 60000) test "a check settles what a server is, for this process only" {
+    provide { Around } {
+        provide { Live } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let at = port(std.sys.Net.local_port(listener)?.to_u32())?
+            other(5, at)
+            let which = local.Which { port: at, process: 5, started: 5000 }
+            assert one(which)?.obstacle is .Some(.Unchecked)
+            let (_, answer) = all { serve_once(listener, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<title>Found</title>", 0), local.Actions.check(which)? }
+            assert answer == .WebPage { title: "Found", code: 200 }
+            let after = one(which)?
+            assert after.obstacle is .None && after.kind is .Web && after.checked == .Some(answer)
+            Machine.Control.end(5)
+            other(6, at)
+            assert one(local.Which { port: at, process: 6, started: 6000 })?.checked is .None
+        }
+    }
+}
+
+@timeout(ms: 60000) test "a check of a shared server tells when it refuses its Tailscale name" {
+    provide { Around } {
+        provide { Live } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let at = port(std.sys.Net.local_port(listener)?.to_u32())?
+            other(5, at)
+            win.tailscale.Program.Control.put(win.tailscale.pretended(9000, local.number(at)))
+            let (_, answer) = all { serve_picky(listener), local.Actions.check(local.Which { port: at, process: 5, started: 5000 })? }
+            assert answer == .WebPage { title: "", code: 200, refuses_address: true }
+        }
+    }
+}
+
+priv fn made(at: u32) -> Made { Made { at, tail: "my-pc.example.ts.net", since: 5, to: 3000, program: "node.exe", name: "shop, server.js", folder: "work" } }
+
+test "a question names the server and its port, and nothing when that is gone" {
+    provide { Around } {
+        provide { Live } {
+            shop(2, 3000) // its command line holds SECRET
+            Machine.Control.run(Process { id: 4, started: 4000, name: "bun.exe" }, .Some("bun --token SECRET"), 4000, ["127.0.0.1"])
+            let ask = local.Share { which: SHOP, at: 3000 }
+            std.test.assert_eq("share", local.Actions.share_subject(ask)?, .Some("shop, server.js, port 3000"))
+            std.test.assert_eq("no secret", local.Actions.share_subject(local.Share { which: local.Which { port: 4000, process: 4, started: 4000 }, at: 4000 })?, .Some("bun, port 4000"))
+            assert local.Actions.share_subject(local.Share { which: local.Which { port: 3001, process: 2, started: 2000 }, at: 3000 })? is .None
+            assert local.Actions.share_subject(local.Share { which: local.Which { port: 3000, process: 2, started: 1999 }, at: 3000 })? is .None
+            assert local.Actions.stop_subject(local.Stop { port: 10001, since: 5 })? is .None
+            let _ = make(made(10001))?
+            std.test.assert_eq("stop", local.Actions.stop_subject(local.Stop { port: 10001, since: 5 })?, .Some("shop, server.js, port 10001"))
+            win.tailscale.Program.Control.put(win.tailscale.pretended(5000, 5000))
+            assert local.Actions.stop_subject(local.Stop { port: 5000, since: 5 })? is .None
+            let runs = win.tailscale.Program.Control.runs().len()
+            Machine.Control.end(2)
+            assert local.Actions.share_subject(ask)? is .None && win.tailscale.Program.Control.runs().len() == runs
+            Machine.Control.answer(false, true)
+            assert (try local.Actions.share_subject(ask)) is .Err(e) && e.code == "local.unread"
+            // As the program asks, by name.
+            Machine.Control.answer(true, true)
+            shop(2, 3000)
+            let input = std.json.encode(ask)
+            std.test.assert_eq("by name", local.Actions.ByName.subject("local.share", input)?, .Some("shop, server.js, port 3000"))
+        }
+    }
+}
+
+priv fn watch(lines: std.sync.Channel<action.Line>) needs { local.Actions } {
+    let line = lines.recv() ?? return
+    defer action.Line.close(move line)
+    let _ = try local.Actions.ByName.run("local.watch", "", line)
+}
+
+priv fn work(stops: std.sync.Channel<std.tasks.CancelSource>) needs { local.Actions, action.Orders } {
+    let source = stops.recv() ?? return
+    defer std.tasks.CancelSource.close(move source)
+    // As the program does it: the sampler runs once it was asked for.
+    while action.Orders.next(std.time.seconds(5)) is .Some(order) { if order is .Start { .. } { break } }
+    local.Actions.ByName.work(local.Actions.Api.sampler(), action.Stop.of(source))
+}
+
+priv fn change_and_stop(items: std.sync.Channel<action.Message>, stop: std.tasks.CancelSource) needs { Machine.Control } {
+    defer stop.cancel()
+    let soon: u64 = 10_000_000_000
+    assert items.recv_timeout(soon) is .Ok(.Item { item, .. }) && item.contains("\"servers\":[]")
+    shop(2, 3000)
+    // The first news may still be the empty list.
+    let news = items.recv_timeout(soon)
+    if news is .Ok(.Item { item, .. }) && item.contains("\"servers\":[]") { news = items.recv_timeout(soon) }
+    assert news is .Ok(.Item { item, .. }) && item.contains("\"shop, server.js\"") && !item.contains("SECRET")
+}
+
+@timeout(ms: 60000) test "who watches hears of changes, and nothing is read once nobody does" {
+    let items = std.sync.Channel.new<action.Message>(8)
+    defer std.sync.Channel.release(move items)
+    let lines = std.sync.Channel.new<action.Line>(1)
+    defer std.sync.Channel.close_drain(move lines) { move l => l.close() }
+    let stops = std.sync.Channel.new<std.tasks.CancelSource>(1)
+    defer std.sync.Channel.close_drain(move stops) { move s => s.close() }
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let never = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move never)
+    match move lines.try_send(action.Line.new(1, items.sink(), stop.share())) { .Ok(_) => {}, .Err(.Full { item } | .Closed { item }) => item.close() }
+    match move stops.try_send(never.share()) { .Ok(_) => {}, .Err(.Full { item } | .Closed { item }) => item.close() }
+    provide { Around } {
+        provide { Live } {
+            // This comes to an end only because the sampler does so by itself: nobody tells it to.
+            let _ = all { watch(lines), work(stops), change_and_stop(items, stop) }
+            assert action.Orders.next(std.time.millis(1)) is .None
+        }
+    }
+}
+
+@timeout(ms: 60000) test "three presses at once share once, and the address stays ours" {
+    let lost: Vec<str> = []
+    for round in 0u32..15 {
+        provide { Around } {
+            provide { Live } {
+                shop(2, 3000)
+                win.tailscale.Program.Control.take(std.time.millis(20))
+                let (a, b, c) = all { shared(3000), shared(3000), shared(3000) }
+                let made = [x.clone() for x in [a, b, c] if x.starts_with("https://")]
+                if made.len() != 1 || stopped(3000) != "stopped" { lost.push("$round") }
+            }
+        }
+    }
+    std.test.assert_eq("disowned", lost, [])
+}
+
+test "a server at ::1 is offered and shared" {
+    provide { Around } {
+        provide { Live } {
+            Machine.Control.run(Process { id: 2, started: 2000, name: "node.exe" }, .Some(r"node C:\work\shop\server.js"), 3000, ["::1"])
+            assert one(SHOP)?.offer is .Some(_)
+            std.test.assert_eq("shared", shared(3000), "https://my-pc.example.ts.net:3000/")
+            std.test.assert_eq("command", win.tailscale.Program.Control.changes(), ["serve --bg --https=3000 http://[::1]:3000"])
+        }
+    }
+}
+
+test "stopping while Tailscale is missing keeps the address ours" {
+    provide { Around } {
+        provide { Live } {
+            shop(2, 3000)
+            let _ = shared(3000)
+            win.tailscale.Program.Control.become(.Missing)
+            std.test.assert_eq("missing", stopped(3000), "local.tailscale")
+            win.tailscale.Program.Control.become(.On)
+            std.test.assert_eq("back", stopped(3000), "stopped")
+        }
+    }
+}
+
+test "only the offered address is shared, and none that is dead opens" {
+    provide { Around } {
+        provide { Live } {
+            shop(2, 3000)
+            Machine.Control.run(Process { id: 7, started: 7000, name: "other.exe" }, .None, 10001, ["0.0.0.0"])
+            for at in [local.Port(1), local.Port(22), local.Port(3001), local.Port(10001)] { std.test.assert_eq("not offered", shared(at), "local.taken") }
+            let _ = shared(3000)
+            std.test.assert_eq("a second one", shared(10001), "local.taken")
+            Machine.Control.end(2)
+            assert (try local.Actions.open_address(local.OpenAddress { port: 3000 })) is .Err(_)
+            shop(2, 3000)
+            win.tailscale.Program.Control.become(.Off)
+            assert (try local.Actions.open_address(local.OpenAddress { port: 3000 })) is .Err(_)
+        }
+    }
+}
