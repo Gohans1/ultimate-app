@@ -130,3 +130,53 @@ test "deep and huge things in messages are refused" {
         assert (try std.json.decode<Ask>(text)) is .Err(_)
     }
 }
+
+test "an answer that this version cannot read still ends its call" {
+    let link = opened()
+    let (id, _) = link.call(watch())?
+    let (events, asks) = link.receive("{\"type\":\"failed\",\"id\":$id,\"error\":{\"reason\":\"tired\",\"message\":\"m\"}}")
+    std.test.assert_eq("asks", asks, [])
+    assert events.len() == 1 && events[0] is .Failed { error, .. } && error.code == "wire.unreadable"
+    std.test.assert_eq("a number nobody waits for", link.receive(r#"{"type":"failed","id":77,"error":1}"#).0, [])
+}
+
+test "nothing comes after a cancel but the end" {
+    let link = opened()
+    let (id, _) = link.call(watch())?
+    let _ = link.cancel(id)
+    std.test.assert_eq("late item", link.receive("{\"type\":\"item\",\"id\":$id,\"item\":1}").0, [])
+    std.test.assert_eq("end", link.receive("{\"type\":\"done\",\"id\":$id,\"output\":{}}").0.len(), 1)
+}
+
+test "a refusal, a cancel and late answers in any order lose and repeat nothing" {
+    for order in 0..6 {
+        let link = opened()
+        let (a, _) = link.call(watch())?
+        let (b, _) = link.call(boil())?
+        let ends: u64 = 0
+        let asks: u64 = 0
+        let steps: Vec<u64> = match order { 0 => [0, 1, 2, 3], 1 => [1, 0, 3, 2], 2 => [2, 0, 1, 3], 3 => [3, 1, 0, 2], 4 => [0, 3, 2, 1], _ => [1, 2, 0, 3] }
+        for s in steps {
+            let (events, sent): (Vec<Event>, Vec<str>) = match s {
+                0 => { let _ = link.cancel(a); let _ = link.cancel(b); ([], []) }
+                1 => (link.closed(), []),
+                2 => link.receive(HELLO),
+                _ => link.receive(r#"{"type":"refused","error":{"reason":"denied","message":"m"}}"#),
+            }
+            for e in events { if e is .Failed { .. } { ends += 1 } }
+            for t in sent { if t.contains("egg.boil") { asks += 1 } }
+        }
+        std.test.assert_eq("every call ends once, order $order", (ends, asks), (2, 0))
+    }
+}
+
+test "only a look has surely stopped when the connection breaks after a cancel" {
+    for (danger, code) in [(action.Danger.Read, ""), (.Change, "wire.lost"), (.Dangerous, "wire.lost")] {
+        let link = Link.new()
+        let _ = link.receive(r#"{"type":"hello","version":"1","contract":"a"}"#)
+        let (id, _) = link.call(action.Request<action.Nothing> { action: "egg.x", input: "{}", danger, streams: false })?
+        let _ = link.cancel(id)
+        let events = link.closed()
+        assert events.len() == 1 && events[0] is .Failed { error, .. } && error.code == code && (error.reason is .Unknown) == (code != "")
+    }
+}

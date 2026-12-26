@@ -1,0 +1,154 @@
+namespace host
+
+/// The egg timer as the only mini app, next to the program itself.
+layer EggOnly: Apps, MiniApps needs { egg.Actions } {
+    fn check(name: str, input: str) fails { action.Error } { egg.Actions.ByName.check(name, input)? }
+    fn run(name: str, input: str, line: action.Line) -> str fails { action.Error } { egg.Actions.ByName.run(name, input, line)? }
+    fn subject(name: str, input: str) -> Option<str> fails { action.Error } { egg.Actions.ByName.subject(name, input)? }
+    fn work(name: str, stop: action.Stop) { egg.Actions.ByName.work(name, stop) }
+    fn off(_app: str) -> str fails { action.Error } { egg.Actions.ByName.off()? }
+    fn restore(_app: str, left: str) fails { action.Error } { egg.Actions.ByName.restore(left)? }
+}
+
+/// What an action answers, or its first item when it streams.
+priv fn answer_of(name: str, input: str) -> action.Message needs { Crew } {
+    let out = std.sync.Channel.new<action.Message>(8)
+    defer std.sync.Channel.release(move out)
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    Crew.call(name, input, .Window, action.Line.new(1, out.sink(), stop.share()))
+    let first = out.recv() ?? .Failed { call: 0, error: closing() }
+    stop.cancel()
+    first
+}
+
+priv fn code_of(message: action.Message) -> str { match message { .Failed { error, .. } => error.code.clone(), _ => "" } }
+
+priv fn call_often() needs { Crew } {
+    defer Crew.close()
+    for _ in 0..100 { assert answer_of("egg.now", "") == .Done { call: 1, output: r#"{"ready":null}"# } }
+    assert answer_of("egg.watch", "") == .Item { call: 1, item: r#"{"ready":null}"# }
+}
+
+test "actions run on tasks that are used again" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, EggOnly, Crew.Live([egg.Actions.ByName.app()]), Switches.Live([egg.Actions.ByName.app()]) } {
+        let _ = all { run_crew(), call_often() }
+    }
+}
+
+priv fn switch_off_and_on() needs { Crew, Switches, action.Host } {
+    defer Crew.close()
+    assert Switches.list()[0].is_on
+    let boiled = answer_of("egg.boil", r#"{"minutes":5}"#)
+    assert (try Switches.off("egg")) is .Ok(_)
+    assert !Switches.list()[0].is_on
+    assert code_of(answer_of("egg.now", "")) == "app.is_off"
+    assert action.Host.statuses().len() == 0
+    assert (try Switches.off("egg")) is .Err(_)
+    assert (try Switches.on("egg", true)) is .Ok(.None)
+    assert answer_of("egg.now", "") == boiled
+
+    assert (try Switches.off("egg")) is .Ok(_)
+    assert (try Switches.on("egg", false)) is .Ok(.None)
+    assert answer_of("egg.now", "") == .Done { call: 1, output: r#"{"ready":null}"# }
+}
+
+test "a mini app that is off does nothing, and Undo brings back what ran" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, EggOnly, Crew.Live([egg.Actions.ByName.app()]), Switches.Live([egg.Actions.ByName.app()]) } {
+        let _ = all { run_crew(), switch_off_and_on() }
+    }
+}
+
+priv fn switch_off_with_alarm() needs { Crew, Switches, action.Host } {
+    defer Crew.close()
+    action.Host.show(action.Status { name: "egg.timer", text: action.Words { en: "Ready", vi: "Chín" }, mood: .Alert, since: 0, alarm: .Some(.Once) })
+    action.Host.show(action.Status { name: "eggs.other", text: action.Words { en: "Other", vi: "Khác" }, mood: .Working, since: 0 })
+    assert (try Switches.off("egg")) is .Ok(_)
+    assert [s.name.clone() for s in action.Host.statuses()] == ["eggs.other"]
+}
+
+test "the alarm of a mini app goes when it is switched off" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, EggOnly, Crew.Live([egg.Actions.ByName.app()]), Switches.Live([egg.Actions.ByName.app()]) } {
+        let _ = all { run_crew(), switch_off_with_alarm() }
+    }
+}
+
+priv fn switch_off_what_stays() needs { Crew, Switches, action.Host } {
+    defer Crew.close()
+    let words = action.Words { en: "The stove stays on", vi: "Bếp vẫn bật" }
+    assert Switches.list()[0].stays == .Some(words.clone())
+    let heard = std.sync.Channel.new<action.Message>(8)
+    defer std.sync.Channel.release(move heard)
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let line = action.Line.new(1, heard.sink(), stop.share())
+    defer action.Line.close(move line)
+    let follower = action.Host.follow(action.NOTICES.name, line)
+    action.Host.begin(follower)
+    assert (try Switches.off("egg")) is .Ok(.Some(answer)) && answer == words
+    let said = heard.recv() ?? .Failed { call: 0, error: closing() }
+    action.Host.unfollow(follower)
+    assert said == .Item { call: 1, item: std.json.encode(action.Notice { app: "egg", text: words }) }
+}
+
+test "what goes on without the mini app is said when it is listed and when it is switched off" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, EggOnly, Crew.Live([egg.Actions.ByName.app()]), Switches.Live([egg.Actions.ByName.app()]) } {
+        let _ = all { run_crew(), switch_off_what_stays() }
+    }
+}
+
+priv fn switch_off_wrong() needs { Crew, Switches } {
+    defer Crew.close()
+    for name in ["app", "", "nothing"] { assert (try Switches.off(name)) is .Err(_) }
+}
+
+test "the program itself cannot be switched off" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, EggOnly, Crew.Live([egg.Actions.ByName.app()]), Switches.Live([egg.Actions.ByName.app()]) } {
+        let _ = all { run_crew(), switch_off_wrong() }
+    }
+}
+
+/// Work that has had its last look when it takes a word from `looked`, and returns when it gets one from `go`.
+priv layer SlowToReturn(looked: std.sync.Channel<bool>, go: std.sync.Channel<bool>): Apps, MiniApps {
+    fn check(_name: str, _input: str) fails { action.Error } {}
+    fn run(_name: str, _input: str, _line: action.Line) -> str fails { action.Error } { "{}" }
+    fn subject(_name: str, _input: str) -> Option<str> fails { action.Error } { .None }
+    fn work(_name: str, _stop: action.Stop) {
+        let _ = looked.try_send(true)
+        let _ = try go.recv()
+    }
+    fn off(_app: str) -> str fails { action.Error } { "{}" }
+    fn restore(_app: str, _left: str) fails { action.Error } {}
+}
+
+priv const A_WHILE: u64 = 10_000_000_000
+
+priv fn start_while_it_returns(looked: std.sync.Channel<bool>, go: std.sync.Channel<bool>) needs { Crew } {
+    defer Crew.close()
+    defer go.close()
+    assert looked.recv_timeout(A_WHILE) is .Ok(_)
+    for _ in 0..100 { Crew.start("egg.timer") }
+    let _ = go.try_send(true)
+    assert looked.recv_timeout(A_WHILE) is .Ok(_)
+    let _ = go.try_send(true)
+    // A hundred were one more, and not two.
+    assert looked.recv_timeout(300_000_000) is .Err(_)
+    // Whoever stops it means the starts before that too.
+    Crew.start("egg.timer")
+    assert looked.recv_timeout(A_WHILE) is .Ok(_)
+    Crew.start("egg.timer")
+    Crew.stop("egg.timer")
+    let _ = go.try_send(true)
+    assert looked.recv_timeout(300_000_000) is .Err(_)
+}
+
+test "a start that comes while work returns is not lost, and many are one" {
+    let looked = std.sync.Channel.unbounded<bool>()
+    defer std.sync.Channel.release(move looked)
+    let go = std.sync.Channel.unbounded<bool>()
+    defer std.sync.Channel.release(move go)
+    let apps: Vec<action.App> = [egg.Actions.ByName.app()]
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, SlowToReturn(looked, go), Crew.Live(apps), Switches.Live(apps) } {
+        let _ = all { run_crew(), start_while_it_returns(looked, go) }
+    }
+}

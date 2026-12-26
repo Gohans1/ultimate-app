@@ -1,0 +1,157 @@
+namespace js
+
+/// The UTF-16 units of `s`, the way a string literal reads in JavaScript.
+pub fn units(s: str) -> Vec<u16> { std.utf16.utf8_to_utf16(s) }
+
+/// UTF-8 of `text`, as `TextEncoder` writes it: a lone surrogate becomes U+FFFD.
+pub fn to_utf8(text: [u16]) -> str { std.utf16.utf16_to_utf8_lossy(text) }
+
+/// `new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes)`: a byte order mark stays, and each broken
+/// sequence becomes U+FFFD. `Response.text()` and `.json()` drop one leading U+FEFF, which this leaves to the caller.
+/// Saving the result would damage a file that is not UTF-8. To refuse such a file as the old server does, use
+/// `js.units(std.text.from_utf8_slice(bytes)?)`.
+pub fn from_utf8(bytes: [u8]) -> Vec<u16> { units(std.text.from_utf8_lossy(bytes)) }
+
+/// Whether `text` reads exactly as `s`, without making a copy of either.
+pub fn is(text: [u16], s: str) -> bool {
+    let bytes: [u8] = s
+    // Every scalar takes at least as many UTF-8 bytes as UTF-16 units.
+    if text.len() > bytes.len() { return false }
+    let at: u64 = 0
+    for c in s.chars() {
+        if c < 0x10000 {
+            if at >= text.len() || text[at].to_u32() != c { return false }
+            at += 1
+        } else {
+            if at + 1 >= text.len() || code_point(text, at) != c { return false }
+            at += 2
+        }
+    }
+    at == text.len()
+}
+
+/// The code point at `at`, which moves past it, or `.None` at the end: `for (const c of text)`.
+/// A pair counts as one, a lone surrogate as itself.
+pub fn next_code_point(text: [u16], mut at: u64) -> Option<u32> {
+    if at >= text.len() { return .None }
+    let c = code_point(text, at)
+    at += code_point_len(c)
+    .Some(c)
+}
+
+priv fn code_point(text: [u16], at: u64) -> u32 {
+    let unit = text[at]
+    if std.utf16.is_high_surrogate(unit) && at + 1 < text.len() && std.utf16.is_low_surrogate(text[at + 1]) {
+        std.utf16.surrogate_scalar(unit, text[at + 1])
+    } else { unit.to_u32() }
+}
+
+priv fn code_point_len(c: u32) -> u64 { if c < 0x10000 { 1 } else { 2 } }
+
+priv fn push_char(mut out: Vec<u16>, c: std.text.Char) {
+    if c < 0x10000 {
+        out.push(c.to_u16())
+    } else {
+        out.push((0xD800 + ((c - 0x10000) >> 10)).to_u16())
+        out.push((0xDC00 + ((c - 0x10000) & 0x3FF)).to_u16())
+    }
+}
+
+/// Appends `more`.
+pub fn push(mut out: Vec<u16>, more: [u16]) {
+    let from = out.len()
+    out.reserve(more.len())
+    out.items.copy_from_slice(from, more, 0, more.len())
+}
+
+pub fn push_str(mut out: Vec<u16>, more: str) { std.utf16.utf8_to_utf16_into(more, mut out) }
+
+/// `text.slice(from, to)`: offsets past the end stop at the end, and negative ones count back from it.
+pub fn slice(text: [u16], from: i64, to: i64 = std.i64.MAX) -> [u16] {
+    let start = resolve_offset(from, text.len())
+    let end = resolve_offset(to, text.len())
+    if start < end { text[start..end] } else { text[0..0] }
+}
+
+priv fn resolve_offset(offset: i64, len: u64) -> u64 {
+    if offset >= 0 { return std.num.min(offset.to_u64(), len) }
+    let back = offset.unsigned_abs()
+    if back >= len { 0 } else { len - back }
+}
+
+/// `text.split(separator)`, as views into `text`: always one part more than there are separators.
+pub fn split(text: [u16], separator: u16) -> Vec<[u16]> {
+    let parts: Vec<[u16]> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    let wanted = std.simd.u16x16.splat(separator)
+    while at + 16 <= text.len() {
+        let hits = (std.simd.u16x16.load_slice(text, at) == wanted).bitmask()
+        while hits != 0 {
+            let end = at + hits.trailing_zeros().to_u64()
+            let part: [u16] = text[start..end]
+            parts.push(part)
+            start = end + 1
+            hits &= hits - 1
+        }
+        at += 16
+    }
+    while at < text.len() {
+        if text[at] == separator {
+            let part: [u16] = text[start..at]
+            parts.push(part)
+            start = at + 1
+        }
+        at += 1
+    }
+    let rest: [u16] = text[start..text.len()]
+    parts.push(rest)
+    parts
+}
+
+/// `parts.join(separator)`.
+pub fn join(parts: Vec<[u16]>, separator: [u16]) -> Vec<u16> {
+    let len: u64 = 0
+    for part in parts { len += part.len() + separator.len() }
+    let out = Vec.with_capacity<u16>(len)
+    for i in 0..parts.len() {
+        if i > 0 { push(mut out, separator) }
+        push(mut out, parts[i])
+    }
+    out
+}
+
+/// `text.replaceAll(needle, () => replacement)`. As there, an empty `needle` is found around every unit.
+pub fn replace_all(text: [u16], needle: [u16], replacement: [u16]) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(text.len())
+    if needle.is_empty() {
+        push(mut out, replacement)
+        for unit in text {
+            out.push(unit)
+            push(mut out, replacement)
+        }
+        return out
+    }
+    let from: u64 = 0
+    while index_of(text, needle, from) is .Some(at) {
+        push(mut out, text[from..at])
+        push(mut out, replacement)
+        from = at + needle.len()
+    }
+    push(mut out, text[from..text.len()])
+    out
+}
+
+/// `text.replace(/\r\n?/g, "\n")`.
+pub fn to_lf(text: [u16]) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(text.len())
+    let from: u64 = 0
+    while index_of_unit(text, '\r', from) is .Some(at) {
+        push(mut out, text[from..at])
+        out.push('\n')
+        from = at + 1
+        if from < text.len() && text[from] == '\n' { from += 1 }
+    }
+    push(mut out, text[from..text.len()])
+    out
+}
