@@ -1,0 +1,289 @@
+/// The setup of the player at work: the order of the picks, and settings that change while the engine runs.
+/// Played with the stand-in client of `game_tests.blood`.
+namespace league.engine
+
+priv const LIST: str = "/lol-champions/v1/owned-champions-minimal"
+
+priv fn pick_of(champion: u64) -> str { "PATCH /22 {\"championId\": $champion}" }
+
+priv fn order(picks: [u64; 4]) -> league.Settings {
+    let settings = arena_settings()
+    settings.main = league.ChampionId.new(picks[0])
+    settings.backup1 = league.ChampionId.new(picks[1])
+    settings.backup2 = league.ChampionId.new(picks[2])
+    settings.backup3 = league.ChampionId.new(picks[3])
+    settings
+}
+
+/// Changes the settings as the player does.
+priv fn choose(change: (mut league.Settings) -> ()) needs { Setup } {
+    let settings = Setup.now()
+    change(mut settings)
+    Setup.change(settings)
+}
+
+test "of the four picks the first that is free is taken, and with none left the player is called once" {
+    let cases: Vec<([u64; 4], Vec<u64>, u64)> = [
+        ([1, 2, 3, 4], [], 1),
+        ([1, 2, 3, 4], [1], 2),
+        ([1, 2, 3, 4], [1, 2], 3),
+        ([1, 2, 3, 4], [1, 2, 3], 4),
+        ([1, 2, 3, 4], [1, 2, 3, 4], 0),
+        ([1, 0, 3, 0], [1], 3),
+        ([1, 0, 0, 4], [1], 4),
+        ([1, 0, 0, 0], [1], 0),
+    ]
+    for (picks, gone, want) in cases {
+        for is_banned in [true, false] {
+            provide { Played, NotedOutside(order(picks)), win.process.Processes.Fixed([PROGRAM]) } {
+                make_lockfile()?
+                let _ = Switch.start()?
+                let watch = Watch {}
+                StandIn.play(bans_open([0, 1, 2, 3, 4]))
+                rounds(mut watch, 2)
+                play { mut g =>
+                    open_picks(mut g)
+                    let seats = [20u64, 21, 23, 24]
+                    if is_banned { g.their_bans.append_copy(gone) } else { for i in 0..gone.len() { put(mut g, seats[i], gone[i]) } }
+                }
+                rounds(mut watch, 4)
+                let sent: Vec<str> = if want == 0 { [BAN] } else { [BAN, pick_of(want)] }
+                std.test.assert_eq("order ${picks.to_vec()} without $gone, banned $is_banned", writes(0), sent)
+                std.test.assert_eq("alarms", count_notes("ring"), if want == 0 { 1u64 } else { 0 })
+            }
+        }
+    }
+}
+
+test "when others take one pick after the other, the next in order follows" {
+    provide { Played, NotedOutside(order([1, 2, 3, 4])), win.process.Processes.Fixed([PROGRAM]) } {
+        make_lockfile()?
+        let _ = Switch.start()?
+        let watch = Watch {}
+        good_game(mut watch, [0, 1, 2, 3, 4])
+        for (seat, champion) in [(20u64, 1u64), (21, 2), (23, 3)] {
+            std.test.assert_eq("no alarm yet", count_notes("ring"), 0)
+            play { mut g => put(mut g, seat, champion) }
+            rounds(mut watch, 3)
+        }
+        std.test.assert_eq("writes", writes(0), [BAN, pick_of(1), pick_of(2), pick_of(3), pick_of(4)])
+        play { mut g => put(mut g, 24, 4) }
+        rounds(mut watch, 5)
+        std.test.assert_eq("nothing more", writes(0).len(), 5)
+        std.test.assert_eq("called once", count_notes("ring"), 1)
+    }
+}
+
+/// When the player changes a setting.
+@derive(Copy, Eq, Show)
+priv enum ChangeAt { Lobby, BansClosed, BanSet, PickSet }
+
+test "a changed setting counts at once, before and during champion select" {
+    let on = arena_settings()
+    let ban_off = arena_settings()
+    ban_off.auto_ban = false
+    let pick_off = arena_settings()
+    pick_off.auto_pick = false
+    let other_ban = arena_settings()
+    other_ban.ban = league.ChampionId.new(4)
+    let ban_other = "PATCH /12 {\"championId\": 4}"
+
+    // The settings before and after, then what is sent when they change before the ban, between ban and pick, and after both.
+    let cases: Vec<(str, league.Settings, league.Settings, Vec<str>, Vec<str>, Vec<str>)> = [
+        ("ban off", on, ban_off, [PICK], [BAN, PICK], [BAN, PICK]),
+        ("ban on", ban_off, on, [BAN, PICK], [PICK], [PICK]),
+        ("pick off", on, pick_off, [BAN], [BAN], [BAN, PICK]),
+        ("pick on", pick_off, on, [BAN, PICK], [BAN, PICK], [BAN, PICK]),
+        ("another ban", on, other_ban, [ban_other, PICK], [BAN, PICK], [BAN, PICK]),
+        ("another order", on, order([2, 1, 3, 0]), [BAN, PICK_NEXT], [BAN, PICK_NEXT], [BAN, PICK]),
+    ]
+    for (name, before, after, early, between, late) in cases {
+        for at in [ChangeAt.Lobby, .BansClosed, .BanSet, .PickSet] {
+            let want = match at { .Lobby | .BansClosed => early.clone(), .BanSet => between.clone(), .PickSet => late.clone() }
+            provide { Played, NotedOutside(before), win.process.Processes.Fixed([PROGRAM]) } {
+                make_lockfile()?
+                let _ = Switch.start()?
+                let watch = Watch {}
+                rounds(mut watch, 2)
+                if at is .Lobby { Setup.change(after) }
+                let game = bans_open([0, 2, 4])
+                for i in 0..3 { game.turns[i].is_active = false }
+                StandIn.play(move game)
+                rounds(mut watch, 2)
+                if at is .BansClosed { Setup.change(after) }
+                play { mut g => for i in 0..3 { g.turns[i].is_active = true } }
+                rounds(mut watch, 2)
+                if at is .BanSet { Setup.change(after) }
+                play { mut g => open_picks(mut g) }
+                rounds(mut watch, 3)
+                if at is .PickSet { Setup.change(after) }
+                rounds(mut watch, 3)
+                std.test.assert_eq("$name, $at", writes(0), want)
+            }
+        }
+    }
+}
+
+test "a setup that becomes invalid stops ban and pick until it is right again" {
+    provide { Played, NotedOutside(arena_settings()), win.process.Processes.Fixed([PROGRAM]) } {
+        make_lockfile()?
+        let _ = Switch.start()?
+        let watch = Watch {}
+        choose { mut s => s.main = league.ChampionId.none() }
+        good_game(mut watch, [0, 2, 4])
+        std.test.assert_eq("without a main", writes(0), [])
+        choose { mut s => s.main = league.ChampionId.new(1) }
+        rounds(mut watch, 3)
+        std.test.assert_eq("right again", writes(0), [PICK])
+    }
+}
+
+test "a pick that League has accepted is awaited, also when the player changes the order meanwhile" {
+    provide { Played, NotedOutside(arena_settings()), win.process.Processes.Fixed([PROGRAM]) } {
+        make_lockfile()?
+        let _ = Switch.start()?
+        let watch = Watch {}
+        StandIn.play(bans_open([0, 2, 4]))
+        rounds(mut watch, 2)
+        play { mut g =>
+            open_picks(mut g)
+            g.is_deaf = true
+        }
+        rounds(mut watch, 2)
+        choose { mut s =>
+            s.main = league.ChampionId.new(2)
+            s.backup1 = league.ChampionId.new(1)
+        }
+        rounds(mut watch, 2)
+        play { mut g => put(mut g, 22, 1) }
+        rounds(mut watch, 3)
+        std.test.assert_eq("writes", writes(0), [BAN, PICK])
+        std.test.assert_eq("told", count_notes("tell PICK đã xác minh: Annie"), 1)
+    }
+}
+
+test "a setting changed while League is slow counts for the rest of the round" {
+    let no_pick = arena_settings()
+    no_pick.auto_pick = false
+    provide { Played, NotedOutside(arena_settings()), win.process.Processes.Fixed([PROGRAM]) } {
+        make_lockfile()?
+        let _ = Switch.start()?
+        let watch = Watch {}
+        // Ban and pick are open at the same time, so one round does both.
+        let game = bans_open([0, 2, 4])
+        for i in 0..game.turns.len() { game.turns[i].is_active = true }
+        game.our_bans = [99]
+        game.their_bans = [200]
+        StandIn.change_during(4, no_pick)
+        StandIn.play(move game)
+        rounds(mut watch, 1)
+        std.test.assert_eq("no pick after the ban", writes(0), [BAN])
+
+        choose { mut s => s.auto_pick = true }
+        rounds(mut watch, 12)
+        std.test.assert_eq("on again", writes(0), [BAN, PICK])
+    }
+    provide { Played, NotedOutside(arena_settings()), win.process.Processes.Fixed([PROGRAM]) } {
+        make_lockfile()?
+        let _ = Switch.start()?
+        let watch = Watch {}
+        StandIn.play(bans_open([0, 2, 4]))
+        rounds(mut watch, 12)
+        play { mut g => open_picks(mut g) }
+        let from = count_requests()
+        StandIn.change_during(from + 4, order([2, 1, 3, 0]))
+        rounds(mut watch, 1)
+        std.test.assert_eq("asked for the owned champions", StandIn.requests()[from + 3].clone(), "GET $LIST")
+        std.test.assert_eq("the new order", writes(from), [PICK_NEXT])
+    }
+}
+
+test "accepting can be switched off and on while it runs, also with a match open" {
+    let off = league.Settings { auto_accept: false }
+    let open = Game { phase: "ReadyCheck", has_check: true }
+    for (name, before, change_at, after, want) in [
+        ("off in the queue", league.Settings {}, 1u64, off, 0u64),
+        ("on in the queue", off, 1, league.Settings {}, 1),
+        ("on with a match open", off, 3, league.Settings {}, 1),
+        ("never on", off, 9, off, 0),
+    ] {
+        provide { Played, NotedOutside(before), win.process.Processes.Fixed([PROGRAM]) } {
+            make_lockfile()?
+            let run = Switch.start()?
+            StandIn.play(Game { phase: "Matchmaking" })
+            let n: u64 = 0
+            let _ = accept_matches(run) { time =>
+                std.sys.Clock.Test.advance(time)
+                n += 1
+                if n == change_at { Setup.change(after) }
+                if n == 2 { StandIn.play(open.clone()) }
+                // Once taken, League does not ask again.
+                if !writes(0).is_empty() { StandIn.play(Game { phase: "ReadyCheck" }) }
+                n < 6
+            }
+            std.test.assert_eq(name, writes(0).len(), want)
+        }
+    }
+    provide { Played, NotedOutside(league.Settings {}), win.process.Processes.Fixed([PROGRAM]) } {
+        make_lockfile()?
+        StandIn.change_during(2, off)
+        accept_through([open.clone()])?
+        std.test.assert_eq("off during the question about the queue", writes(0), [])
+    }
+}
+
+test "after one refused ban the player is called when the pick opens" {
+    provide { Played, NotedOutside(arena_settings()), win.process.Processes.Fixed([PROGRAM]) } {
+        make_lockfile()?
+        let _ = Switch.start()?
+        let watch = Watch {}
+        let game = bans_open([0, 2, 4])
+        game.refuses = 500
+        StandIn.play(move game)
+        rounds(mut watch, 1)
+        std.test.assert_eq("refused once", (writes(0), count_notes("ring")), ([BAN], 0u64))
+        play { mut g =>
+            for i in 3..6 { g.turns[i].is_active = true }
+            g.refuses = 0
+        }
+        rounds(mut watch, 4)
+        std.test.assert_eq("no second ban", writes(0), [BAN])
+        std.test.assert_eq("called", count_notes("ring"), 1)
+    }
+}
+
+test "a team mate who hovers the champion of the ban does not make it theirs" {
+    provide { Played, NotedOutside(arena_settings()), win.process.Processes.Fixed([PROGRAM]) } {
+        make_lockfile()?
+        let _ = Switch.start()?
+        let watch = Watch {}
+        let game = bans_open([0, 2, 4])
+        put(mut game, 20, 53)
+        StandIn.play(move game)
+        rounds(mut watch, 3)
+        std.test.assert_eq("writes", writes(0), [BAN])
+        std.test.assert_eq("told", count_notes("tell BAN đã xác minh: Blitzcrank"), 1)
+    }
+}
+
+test "the player is called once when nothing can be picked, also when an awaited pick is lost after that" {
+    provide { Played, NotedOutside(arena_settings()), win.process.Processes.Fixed([PROGRAM]) } {
+        make_lockfile()?
+        let _ = Switch.start()?
+        let watch = Watch {}
+        StandIn.play(bans_open([0, 2, 4]))
+        rounds(mut watch, 2)
+        play { mut g =>
+            open_picks(mut g)
+            g.is_deaf = true
+        }
+        rounds(mut watch, 2)
+        play { mut g => g.their_bans = [0] }
+        rounds(mut watch, 45)
+        std.test.assert_eq("called", count_notes("ring"), 1)
+        play { mut g => put(mut g, 20, 1) }
+        rounds(mut watch, 5)
+        std.test.assert_eq("lost", count_notes("event Annie is taken → picking another"), 1)
+        std.test.assert_eq("still once", count_notes("ring"), 1)
+    }
+}
