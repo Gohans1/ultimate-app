@@ -1,0 +1,185 @@
+/// The client's end: which calls wait for an answer, and what becomes of them when the connection goes.
+/// It holds no socket and no clock, so every client is the same and tests need neither.
+namespace wire
+
+/// A call that is not over.
+priv struct Waiting {
+    priv id: u64,
+    priv action: str,
+    priv input: str,
+    priv confirm: str,
+    priv is_read: bool,
+    priv streams: bool,
+    priv cancelled: bool = false,
+}
+
+pub struct Link {
+    priv last: u64 = 0,
+    priv waiting: Vec<Waiting> = [],
+    priv is_open: bool = false,
+    /// Connections in a row that did not get as far as `hello`.
+    priv failures: u32 = 0,
+    /// Of the program at the other end, once it said hello.
+    pub contract: str = "",
+}
+
+pub fn Link.new() -> Link { Link {} }
+
+/// What a client is told. `id` is the number that [[Link.call]] gave.
+@derive(Eq, Show)
+pub enum Event {
+    /// The program answers. `changed`: its actions are not the ones this link knew before.
+    Open { version: str, contract: str, changed: bool },
+    Item { id: u64, item: str },
+    Done { id: u64, output: str },
+    Failed { id: u64, error: action.Error },
+    /// The program ends this connection for a reason. Every call has ended with `failed` before.
+    Refused { error: action.Error },
+}
+
+/// What to send now, and the number that the answers will carry. While there is no connection a call that
+/// only looks waits for the next one, and any other fails at once: nobody wants a click from a minute
+/// ago to turn the computer off.
+///
+/// `confirm` is [[action.Error.confirm]] of the same call before. It stays with a call that only looks.
+pub fn Link.call<T>(mut link: Link, request: action.Request<T>, confirm: str = "") -> (u64, Vec<str>) fails { action.Error } {
+    let is_read = request.danger is .Read
+    if !link.is_open && !is_read {
+        fail action.Error {
+            reason: .Unavailable,
+            message: "there is no connection to the program",
+            next: "try again once it is back",
+            code: "wire.closed",
+        }
+    }
+    let id = link.last + 1
+    let ask = std.json.encode(Ask.Call { id, action: request.action.clone(), input: request.input.clone(), confirm: confirm.clone() })
+    if ask.len() > MAX_FROM_CLIENT {
+        fail action.Error {
+            reason: .Invalid,
+            message: "this is too long to send: ${ask.len() >> 20} MB, and at most ${MAX_FROM_CLIENT >> 20} MB are possible",
+            next: "make it shorter, or split it",
+            code: "wire.too_long",
+        }
+    }
+    link.last = id
+    link.waiting.push(Waiting { id, action: request.action.clone(), input: request.input.clone(), confirm: confirm.clone(), is_read, streams: request.streams })
+    (id, if link.is_open { [ask] } else { [] })
+}
+
+/// Stops a call. No item comes after it, and its end still comes as an event: without a connection, with
+/// the next one.
+pub fn Link.cancel(mut link: Link, id: u64) -> Vec<str> {
+    let at = link.place(id) ?? return []
+    link.waiting[at].cancelled = true
+    if link.is_open { [std.json.encode(Ask.Cancel { id })] } else { [] }
+}
+
+/// Takes one message in. Answers what happened, and what to send because of it.
+pub fn Link.receive(mut link: Link, text: str) -> (Vec<Event>, Vec<str>) {
+    let tell = try { std.json.decode<Tell>(text)? } catch { std.json.Bad { .. } => return (link.unreadable(text), []) }
+    match tell {
+        .Hello { version, contract } => {
+            let changed = link.contract != "" && link.contract != contract
+            link.contract = contract.clone()
+            link.is_open = true
+            link.failures = 0
+            let asks: Vec<str> = []
+            let events: Vec<Event> = [.Open { version, contract, changed }]
+            let kept: Vec<Waiting> = []
+            for w in std.mem.take(mut link.waiting) {
+                if w.is_read && !w.cancelled {
+                    asks.push(w.ask())
+                    kept.push(w.clone())
+                } else { events.push(w.lost()) }
+            }
+            link.waiting = kept
+            (events, asks)
+        }
+        .Item { id, item } => (if link.place(id) is .Some(at) && !link.waiting[at].cancelled { [.Item { id, item }] } else { [] }, []),
+        .Done { id, output } => (if link.end(id) { [.Done { id, output }] } else { [] }, []),
+        .Failed { id, error } => {
+            let at = link.place(id) ?? return ([], [])
+            let w = link.waiting[at].clone()
+            // The program cut the stream off because this client was slow. A look starts again from the present.
+            if error.code == action.BEHIND && w.is_read && !w.cancelled { return ([], [w.ask()]) }
+            let _ = link.end(id)
+            (if error.code == action.BEHIND { [w.lost()] } else { [.Failed { id, error }] }, [])
+        }
+        .Refused { error } => {
+            let events: Vec<Event> = [.Failed { id: w.id, error: action.Error { code: "wire.refused", ..unknown_end() } } for w in std.mem.take(mut link.waiting)]
+            events.push(.Refused { error })
+            (events, [])
+        }
+    }
+}
+
+/// Another version may answer in a way that this one cannot read. The call has ended all the same.
+priv fn Link.unreadable(mut link: Link, text: str) -> Vec<Event> {
+    let about: Option<Numbered> = try std.json.decode<Numbered>(text)
+    let id = (about ?? return []).id
+    if !link.end(id) { return [] }
+    [.Failed { id, error: action.Error { reason: .Unknown, message: "the answer cannot be read", next: "both ends may be of different versions: look at the present state", code: "wire.unreadable" } }]
+}
+
+@derive(Copy, std.Json)
+priv struct Numbered { priv id: u64 }
+
+/// The connection is gone, or never came. Calls that only look wait for the next one. The others end
+/// here, because sending them twice could do them twice.
+pub fn Link.closed(mut link: Link) -> Vec<Event> {
+    link.is_open = false
+    link.failures = link.failures.saturating_add(1)
+    let events: Vec<Event> = []
+    let kept: Vec<Waiting> = []
+    for w in std.mem.take(mut link.waiting) {
+        if w.is_read && !w.cancelled { kept.push(w.clone()) } else {
+            events.push(w.lost())
+        }
+    }
+    link.waiting = kept
+    events
+}
+
+/// How long to wait before the next try to connect: at once, then longer and longer, at most 10 s.
+pub fn Link.delay(link: Link) -> std.time.Duration {
+    match link.failures {
+        0 | 1 => std.time.millis(100),
+        2 => std.time.millis(500),
+        3 => std.time.seconds(2),
+        _ => std.time.seconds(10),
+    }
+}
+
+pub fn Link.is_open(link: Link) -> bool { link.is_open }
+
+priv fn Waiting.ask(w: Waiting) -> str {
+    std.json.encode(Ask.Call { id: w.id, action: w.action.clone(), input: w.input.clone(), confirm: w.confirm.clone() })
+}
+
+/// Only a look has surely stopped. A change may have been done before the cancel arrived.
+priv fn Waiting.lost(w: Waiting) -> Event { .Failed { id: w.id, error: if w.cancelled && w.is_read { stopped() } else { unknown_end() } } }
+
+priv fn stopped() -> action.Error { action.Error { reason: .Cancelled, message: "stopped" } }
+
+priv fn unknown_end() -> action.Error {
+    action.Error {
+        reason: .Unknown,
+        message: "the answer did not come, so this may have been done or not",
+        next: "look at the present state before you try again",
+        code: "wire.lost",
+    }
+}
+
+priv fn Link.place(link: Link, id: u64) -> Option<u64> {
+    for i in 0..link.waiting.len() { if link.waiting[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Whether the call was still waited for.
+priv fn Link.end(mut link: Link, id: u64) -> bool {
+    match link.place(id) {
+        .Some(at) => { let _ = link.waiting.try_remove(at); true }
+        .None => false,
+    }
+}

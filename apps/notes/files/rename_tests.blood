@@ -1,0 +1,195 @@
+namespace notes.files
+
+test "renames a note, adds .md when missing, and keeps its bytes" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        put(desk, "docs/old.md", "\u{FEFF}dòng một\r\ndòng hai\r\n")?
+        put_folder(desk, "docs/my notes")?
+        put(desk, "docs/my notes/draft.md", "hello")?
+        assert desk.files.rename_note("docs", "old.md", "  Đã đổi tên  ")? == "Đã đổi tên.md"
+        assert text_of(desk, "docs/Đã đổi tên.md")? == "\u{FEFF}dòng một\r\ndòng hai\r\n"
+        assert desk.files.rename_note("docs", "my notes/draft.md", "final.md")? == "final.md"
+        assert names_in(desk, "docs/my notes")? == ["final.md"]
+        assert names_in(desk, "docs")? == ["my notes", "Đã đổi tên.md"]
+    }
+}
+
+test "moves the note's pin, state, scroll position and unread-change dot to the new name" {
+    provide { std.sys.Host, Windows, Icu, std.tasks.PoolTasks } {
+        let desk = new_desk()?
+        put_folder(desk, "docs/sub")?
+        put(desk, "docs/sub/old.md", "written by AI")?
+        put(desk, "docs/keep.md", "stay")?
+        desk.files.set_pin("/docs/keep.md", true)?
+        desk.files.set_pin("/docs/sub/old.md", true)?
+        let state = r#"{"marks":[4],"reviewed":"earlier text","history":{"done":[],"undone":[],"hash":""}}"#
+        let version = desk.files.save_state("/docs/sub/old.md", .Note, .NoneYet, state)?
+        let _ = desk.files.save_state("/docs/sub/old.md", .Scroll, .Nothing, r#"{"top":120}"#)?
+
+        assert desk.files.rename_note("docs", "sub/old.md", "new name")? == "new name.md"
+
+        assert desk.files.pins()? == ["/docs/keep.md", "/docs/sub/new%20name.md"]
+        assert desk.files.open_state("/docs/sub/old.md", .Note)? is .None
+        assert desk.files.open_state("/docs/sub/new%20name.md", .Note)? == .Some(Opened { bytes: std.bytes.of_str(state), version })
+        assert desk.files.open_state("/docs/sub/new%20name.md", .Scroll)?.map { move found => found.bytes } == .Some(std.bytes.of_str(r#"{"top":120}"#))
+        assert desk.files.list("docs", "sub")? == Listing { folders: [], notes: ["new name.md"], changed: ["new name.md"], others: [] }
+    }
+}
+
+test "changes only the letter case, and a rename to the same name is harmless" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        put(desk, "docs/notes.md", "case test")?
+        desk.files.set_pin("/docs/notes.md", true)?
+        assert desk.files.rename_note("docs", "notes.md", "Notes.md")? == "Notes.md"
+        assert names_in(desk, "docs")? == ["Notes.md"]
+        assert desk.files.pins()? == ["/docs/Notes.md"]
+        assert desk.files.rename_note("docs", "Notes.md", "Notes")? == "Notes.md"
+        assert text_of(desk, "docs/Notes.md")? == "case test"
+    }
+}
+
+test "refuses to take the name of another file or folder" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        put(desk, "docs/a.md", "first")?
+        put(desk, "docs/b.md", "second")?
+        put_folder(desk, "docs/folder.md")?
+        assert (try desk.files.rename_note("docs", "a.md", "b.md")) == .Err(.NameTaken)
+        assert (try desk.files.rename_note("docs", "a.md", "folder.md")) == .Err(.NameTaken)
+        assert text_of(desk, "docs/a.md")? == "first"
+        assert text_of(desk, "docs/b.md")? == "second"
+    }
+}
+
+test "refuses to rename what is missing, a folder, no note, or outside the root" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        put(desk, "secret.md", "secret")?
+        put(desk, "docs/a.txt", "text")?
+        put_folder(desk, "docs/sub")?
+        put_folder(desk, "docs/dir.md")?
+        assert (try desk.files.rename_note("docs", "missing.md", "b.md")) == .Err(.Missing)
+        assert (try desk.files.rename_note("docs", "dir.md", "b.md")) == .Err(.Missing)
+        assert (try desk.files.rename_note("docs", "sub", "b.md")) == .Err(.NotNote)
+        assert (try desk.files.rename_note("docs", "a.txt", "b.md")) == .Err(.NotNote)
+        assert (try desk.files.rename_note("docs", "../secret.md", "b.md")) == .Err(.Outside)
+    }
+}
+
+test "a save and a rename at once lose no edits" {
+    provide { std.sys.Host, Windows, Icu, std.tasks.PoolTasks } {
+        for _ in 0..10 {
+            let desk = new_desk()?
+            put(desk, "docs/a.md", "old")?
+            let version = desk.files.open_note("docs", "a.md")?.version
+            let (saved, renamed) = scope {
+                let saving = fork { try desk.files.save_note("docs", "a.md", .Some(version.clone()), "new text") }
+                let renaming = fork { try desk.files.rename_note("docs", "a.md", "b.md") }
+                (saving.join_ok(), renaming.join_ok())
+            }
+            assert renamed == .Ok("b.md")
+            if saved.is_err() { assert saved == .Err(.Missing) }
+            assert text_of(desk, "docs/b.md")? == (if saved.is_ok() { "new text" } else { "old" })
+            assert names_in(desk, "docs")? == ["b.md"]
+        }
+    }
+}
+
+test "never loses state: with a damaged pins.json it moves, and when it can't be moved the note stays" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        put(desk, "docs/a.md", "a")?
+        let state = r#"{"marks":[1]}"#
+        let _ = desk.files.save_state("/docs/a.md", .Note, .NoneYet, state)?
+        put(desk, "pins.json", "{broken")?
+        assert desk.files.rename_note("docs", "a.md", "b.md")? == "b.md"
+        assert desk.files.open_state("/docs/b.md", .Note)?.map { move found => found.bytes } == .Some(std.bytes.of_str(state))
+        // A folder where the state has to go.
+        put_folder(desk, "state/${js.to_utf8(path_name(state_file([], "note", "/docs/c.md")))}")?
+        assert (try desk.files.rename_note("docs", "b.md", "c.md")) is .Err(.StateFailed { .. })
+        assert names_in(desk, "docs")? == ["b.md"]
+        assert desk.files.open_state("/docs/b.md", .Note)?.map { move found => found.bytes } == .Some(std.bytes.of_str(state))
+    }
+}
+
+/// Time in which another program does something: it happens at the first wait.
+priv layer Meanwhile(path: Vec<u16>, handle: u64): std.sys.Clock needs { Windows } {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) {
+        write_new(path, "precious") ?? ()
+        close(handle)
+    }
+}
+
+test "never takes the place of a note that appears meanwhile, and leaves everything as it was" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        put(desk, "docs/a.md", "a")?
+        desk.files.set_pin("/docs/a.md", true)?
+        let _ = desk.files.save_state("/docs/a.md", .Note, .NoneYet, "undo steps")?
+        let handle = hold_open(desk, "docs/a.md", 3)?
+        provide { Meanwhile(in_folder(desk.folder, "docs/b.md"), handle) } {
+            assert (try desk.files.rename_note("docs", "a.md", "b.md")) == .Err(.NameTaken)
+        }
+        assert text_of(desk, "docs/b.md")? == "precious"
+        assert text_of(desk, "docs/a.md")? == "a"
+        assert desk.files.pins()? == ["/docs/a.md"]
+        assert state_text(desk.files, "/docs/a.md", .Note)? == "undo steps"
+        assert state_text(desk.files, "/docs/b.md", .Note)? == "none"
+    }
+}
+
+test "a rename that fails gives back what the other name had" {
+    provide { std.sys.Host, Windows, Icu } { provide { std.sys.Clock.Fixed } {
+        let desk = new_desk()?
+        put(desk, "docs/a.md", "a")?
+        let _ = desk.files.save_state("/docs/a.md", .Note, .NoneYet, "of a")?
+        let _ = desk.files.save_state("/docs/b.md", .Note, .NoneYet, "of an older b")?
+        let handle = hold_open(desk, "docs/a.md", 3)?
+        assert (try desk.files.rename_note("docs", "a.md", "b.md")) == .Err(.InUse)
+        close(handle)
+        assert state_text(desk.files, "/docs/a.md", .Note)? == "of a"
+        assert state_text(desk.files, "/docs/b.md", .Note)? == "of an older b"
+        assert desk.files.rename_note("docs", "a.md", "b.md")? == "b.md"
+        assert state_text(desk.files, "/docs/b.md", .Note)? == "of a"
+        assert state_text(desk.files, "/docs/a.md", .Note)? == "none"
+    } }
+}
+
+test "through a linked folder, pin and state move under the address the person used and under the plain one" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        put_folder(desk, "docs/real")?
+        put(desk, "docs/real/n.md", "n")?
+        link(desk, "docs/near", "docs/real")?
+        desk.files.set_pin("/docs/near/n.md", true)?
+        let _ = desk.files.save_state("/docs/near/n.md", .Note, .NoneYet, "by the link")?
+        let _ = desk.files.save_state("/docs/real/n.md", .Note, .NoneYet, "by the folder")?
+        desk.files.set_pin("/docs/real/n.md", true)?
+        assert desk.files.rename_note("docs", "near/n.md", "n2")? == "n2.md"
+        assert names_in(desk, "docs/real")? == ["n2.md"]
+        assert desk.files.pins()? == ["/docs/near/n2.md", "/docs/real/n2.md"]
+        assert state_text(desk.files, "/docs/near/n2.md", .Note)? == "by the link"
+        assert state_text(desk.files, "/docs/near/n.md", .Note)? == "none"
+        assert state_text(desk.files, "/docs/real/n2.md", .Note)? == "by the folder"
+        assert state_text(desk.files, "/docs/real/n.md", .Note)? == "none"
+    }
+}
+
+test "says that something was left behind only when it was" {
+    provide { std.sys.Host, Windows, Icu } { provide { std.sys.Clock.Fixed } {
+        let desk = new_desk()?
+        put(desk, "docs/a.md", "a")?
+        let _ = desk.files.save_state("/docs/b.md", .Note, .NoneYet, "of an older b")?
+        let state = "state/${js.to_utf8(path_name(state_file([], "note", "/docs/b.md")))}"
+        // Nothing of the new name could be touched, so there is nothing to take back.
+        let handle = hold_open(desk, state, 3)?
+        assert (try desk.files.rename_note("docs", "a.md", "b.md")) is .Err(.StateFailed { .. })
+        close(handle)
+        assert state_text(desk.files, "/docs/b.md", .Note)? == "of an older b"
+        assert names_in(desk, "docs")? == ["a.md"]
+    } }
+}

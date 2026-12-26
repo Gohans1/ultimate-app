@@ -1,0 +1,208 @@
+/// What the running program does for the engine of a mini app: news for whoever watches, a status that
+/// shows outside the mini app, and work that goes on after the call that started it.
+namespace action
+
+/// Words for people, in the languages of the program.
+@derive(Eq, Show, std.Json, Schema)
+pub struct Words {
+    pub en: str,
+    pub vi: str,
+}
+
+/// How a status looks.
+@derive(Copy, Eq, Show, std.Json, std.Name, Schema)
+@std.Json(rename_all: "snake_case")
+pub enum Mood {
+    /// Nothing is going on.
+    Quiet,
+    Working,
+    /// Waits for something, or tries again.
+    Waiting,
+    Good,
+    /// The person has to do something.
+    Alert,
+}
+
+/// The person has to act soon: clients put the status in the alarm place, and the program rings on this computer.
+@derive(Copy, Eq, Show, std.Json, std.Name, Schema)
+@std.Json(rename_all: "snake_case")
+pub enum Alarm {
+    /// Rings once: the last minute of a countdown.
+    Once,
+    /// Rings three times: something elsewhere needs the person at once.
+    Thrice,
+}
+
+/// What a person can do about a status with one press.
+@derive(Eq, Show, std.Json, Schema)
+pub struct Offer {
+    pub label: Words,
+    /// Name of the action to run, such as `power.cancel`.
+    pub action: str,
+    /// Its input.
+    @std.Json(raw)
+    pub input: str = "{}",
+    /// Only the window may press it. A phone leaves the button out, and when none is left it says that this
+    /// waits for a yes on the computer.
+    pub at_computer: bool = false,
+}
+
+pub fn Request.offer<T>(request: Request<T>, label: Words) -> Offer {
+    Offer { label: label.clone(), action: request.action.clone(), input: request.input.clone() }
+}
+
+/// What a mini app wants seen outside itself: in the sidebar, the tray, on the phone, by an agent.
+/// The program keeps it, so a client that connects later sees it at once.
+@derive(Eq, Show, std.Json, Schema)
+pub struct Status {
+    /// `<mini app>.<what>`, such as `power.countdown`. A status with the same name takes its place.
+    pub name: str,
+    pub text: Words,
+    pub mood: Mood,
+    /// When this began, in milliseconds since 1970.
+    pub since: i64,
+    /// What it counts down to, in milliseconds since 1970.
+    pub until: Option<i64> = .None,
+    /// Clients show the first two.
+    pub offers: Vec<Offer> = [],
+    /// The program rings when this begins, not when the text or the countdown changes. Leave it out, or clear
+    /// the status, before the same name rings again. An engine never makes a sound itself.
+    pub alarm: Option<Alarm> = .None,
+    /// Somebody has seen the alarm, on any device: it is quiet and leaves the alarm place, and the status stays
+    /// as it is until its reason is gone. Only the program sets this.
+    pub is_seen: bool = false,
+}
+
+/// News of one kind under a name such as `notes.changes`. Each piece is a `T`.
+pub struct Topic<T> {
+    pub name: str,
+    /// The newest piece stays, and whoever follows later gets it first. For what is true now, such as
+    /// whether a match is on, and for other mini apps to follow.
+    pub keeps: bool = false,
+}
+
+/// Every status there is, sent whole whenever one changes. Agents and phones see them without asking, and
+/// so they see every [[Notice]]: put no titles, names or contents in either.
+pub const STATUSES: Topic<Vec<Status>> = Topic { name: "app.statuses" }
+
+/// A few words that show for a moment and are gone, such as the result of something that nobody is
+/// looking at. Whoever connects later never sees it: what stays true belongs in a [[Status]].
+@derive(Eq, Show, std.Json, Schema)
+pub struct Notice {
+    /// The mini app.
+    pub app: str,
+    pub text: Words,
+    pub mood: Mood = .Quiet,
+    /// It also comes as a notification to devices that are not looking. Only for what the person would want to
+    /// know away from the computer. A [[Status]] with an alarm always does.
+    pub reaches: bool = false,
+}
+
+pub const NOTICES: Topic<Notice> = Topic { name: "app.notices" }
+
+/// The program, as an engine sees it. [[Host.Live]] is the one implementation, in tests too.
+pub shareable service Host {
+    /// Sends `item`, which is JSON, to everybody who follows `topic`. Never waits: whoever cannot keep up
+    /// is cut off, and asks again. So publish while you still hold the lock under which the change was made:
+    /// then the order of the news is the order of the changes, and the last news is what is true.
+    /// With `keep`, whoever follows later gets it first.
+    fn publish(topic: str, item: str, keep: bool)
+    /// Whether anybody follows. Saves the work for news that nobody reads.
+    fn is_followed(topic: str) -> bool
+    /// Holds what is published from now on for `line`, until [[begin]]. The number is for the other two.
+    fn follow(topic: str, line: Line) -> u64
+    /// Sends what was held, and from now on everything at once.
+    fn begin(follower: u64)
+    fn unfollow(follower: u64)
+    fn show(status: Status)
+    fn clear(name: str)
+    fn statuses() -> Vec<Status>
+    /// Runs work of a service (`@action.background`) by its name, such as `power.countdown`. When it runs
+    /// already, nothing happens; when it was told to stop and has not ended yet, it runs again after that.
+    ///
+    /// It never fails, and there is no limit to how much runs. While the mini app is off, being switched off, or
+    /// not known to be on, nothing begins. All its background work begins once it is on. So the work takes nothing
+    /// with it but its name: first put down what it is to do, then start it, and let it read that when it begins.
+    /// What must outlive the program belongs in the store.
+    fn start(work: str)
+    /// Asks it to end, and does not wait for that.
+    fn stop(work: str)
+}
+
+pub fn Topic.publish<T: std.Json>(topic: Topic<T>, item: T) needs { Host } {
+    if topic.keeps || Host.is_followed(topic.name) { Host.publish(topic.name, std.json.encode(item), topic.keeps) }
+}
+
+/// The whole body of an action that sends `topic` to its caller until the caller has enough. `first` gives
+/// what the caller starts from. News that comes while `first` works follows after it, so nothing is
+/// missed, and something may come twice.
+pub fn Stream.follow<T: std.Json>(out: Stream<T>, topic: Topic<T>, first: || -> T) needs { Host, std.tasks.Tasks } {
+    let follower = Host.follow(topic.name, out.line)
+    defer Host.unfollow(follower)
+    if out.send(first()) {
+        Host.begin(follower)
+        out.line.stop.token().wait()
+    }
+}
+
+/// [[Stream.follow]] when the present may be impossible to tell. Then the call ends with that error.
+pub fn Stream.follow_or_fail<T: std.Json>(out: Stream<T>, topic: Topic<T>, first: || -> Result<T, Error>) needs { Host, std.tasks.Tasks } fails { Error } {
+    let follower = Host.follow(topic.name, out.line)
+    defer Host.unfollow(follower)
+    if out.send(first()?) {
+        Host.begin(follower)
+        out.line.stop.token().wait()
+    }
+}
+
+/// [[Stream.follow]] for news that has no present, such as [[NOTICES]]: only what comes from now on.
+pub fn Stream.pass_on<T>(out: Stream<T>, topic: Topic<T>) needs { Host, std.tasks.Tasks } {
+    let follower = Host.follow(topic.name, out.line)
+    defer Host.unfollow(follower)
+    Host.begin(follower)
+    out.line.stop.token().wait()
+}
+
+/// Runs `body` for every piece of news until `stop`: how the engine of one mini app listens to another.
+/// It only needs the other's `api` package. A topic that keeps gives its newest piece first.
+///
+/// For what is true now, not for counting: when `body` is more than some hundred pieces behind, those in
+/// between are left out, and a topic that keeps goes on with its newest.
+///
+///     @action.background
+///     fn dim(stop: action.Stop)      // in the service
+///     fn dim(stop: action.Stop) {    // in the engine
+///         if SETTINGS.get()?.follows_matches { league.MATCH.each(stop) { m => .. } }
+///     }
+pub fn Topic.each<T: std.Json>(topic: Topic<T>, stop: Stop, body: |T| -> ()) needs { Host, std.tasks.Tasks } {
+    let items = std.sync.Channel.new<Message>(MAX_HELD)
+    defer std.sync.Channel.release(move items)
+    // A channel closes with its last sink, and lines come and go below.
+    let open = items.sink()
+    defer std.sync.Sink.release(move open)
+    let _ = all { close_at(stop, items), topic.listen(stop, items, body) }
+}
+
+priv fn close_at(stop: Stop, items: std.sync.Channel<Message>) needs { std.tasks.Tasks } {
+    stop.source.token().wait()
+    items.close()
+}
+
+priv fn Topic.listen<T: std.Json>(topic: Topic<T>, stop: Stop, items: std.sync.Channel<Message>, body: |T| -> ()) needs { Host } {
+    while !stop.source.is_cancelled() {
+        let line = Line.new(0, items.sink(), std.tasks.CancelSource.new())
+        defer Line.close(move line)
+        let follower = Host.follow(topic.name, line)
+        defer Host.unfollow(follower)
+        Host.begin(follower)
+        // A line that fell behind is stopped with its last items still in the channel.
+        while !(line.is_stopped() && items.len() == 0) {
+            let message = items.recv() ?? return
+            if stop.source.is_cancelled() { return }
+            if message is .Item { item, .. } {
+                let piece: Option<T> = try std.json.decode<T>(item)
+                if piece is .Some(p) { body(p) }
+            }
+        }
+    }
+}

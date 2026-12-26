@@ -1,0 +1,202 @@
+/// The paired phones.
+namespace host
+
+pub shareable service Devices {
+    /// A code that pairs one phone. The one before it ends.
+    fn pair() -> app.Pairing fails { action.Error }
+    /// A phone shows the code. Gives the key that it keeps, which is written down nowhere here.
+    fn admit(code: str, name: str) -> str fails { action.Error }
+    /// The id of the phone with this key. Fails when it cannot be read now which phones are paired: the phone
+    /// then keeps its key and tries again.
+    fn known(key: str) -> Option<str> fails { action.Error }
+    fn list() -> Vec<app.Device>
+    fn forget(id: str) fails { action.Error }
+    /// Where phones reach this computer. Never waits, but for a small file the first time.
+    fn addresses() -> Vec<str>
+    fn set(patch: action.Patch<app.Settings>) -> app.Settings fails { action.Error }
+}
+
+pub const SETTINGS: store.Kept<app.Settings> = store.Kept { name: "app.settings" }
+
+priv const PAIR_MS: i64 = 5 * 60_000
+/// Then the code is dead: guessing is hopeless with 40 bits and this few tries.
+priv const TRIES: u32 = 10
+priv const CODE_LEN: u64 = 8
+/// Without characters that look alike.
+priv const LETTERS: str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+priv const MAX_NAME: u64 = 40
+/// `seen` is written at most this often.
+priv const SEEN_MS: i64 = 60 * 60_000
+
+@derive(Eq, Show, std.Json)
+priv struct Paired {
+    priv id: str,
+    priv name: str,
+    priv added: i64,
+    priv seen: i64,
+    /// SHA-256 of the key, so whoever reads this file still cannot connect.
+    priv hash: str,
+}
+
+@derive(Eq, Show, Default, std.Json)
+priv struct Phones { priv devices: Vec<Paired> = [] }
+
+priv const PHONES: store.Kept<Phones> = store.Kept { name: "app.phones" }
+
+priv struct Offered { priv code: str, priv until: i64, priv tries: u32 }
+
+pub layer Devices.Live: Devices needs { action.Host, store.Store, std.Log, std.sys.Clock, std.sys.Random } {
+    let offered: std.sync.Mutex<Option<Offered>> = std.sync.Mutex.new<Option<Offered>>(.None)
+    defer close_offer(move offered)
+    /// Phones come and go one at a time, so that the news about them comes in order.
+    let turn: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+    defer close_turn(move turn)
+
+    /// The address in force, once it was read.
+    let address: std.sync.Mutex<Option<str>> = std.sync.Mutex.new<Option<str>>(.None)
+    defer close_address(move address)
+
+    fn pair() -> app.Pairing fails { action.Error } {
+        let bytes = std.sys.Random.bytes(CODE_LEN) catch { _ => fail no_random() }
+        let code = ""
+        for b in bytes {
+            let i = b.to_u64() % LETTERS.len()
+            code.push(LETTERS[i..i + 1])
+        }
+        let until = offered.with { mut o =>
+            let end = now_ms() + PAIR_MS
+            o = .Some(Offered { code: code.clone(), until: end, tries: 0 })
+            end
+        }
+        app.Pairing { code, until }
+    }
+    fn admit(code: str, name: str) -> str fails { action.Error } {
+        let now = now_ms()
+        let key = random_hex(32)?
+        let phone = Paired { id: random_hex(8)?, name: name_of(name), added: now, seen: now, hash: hash_of(key) }
+        // The code is good for one phone, and used up only once that phone is written down.
+        offered.with { mut o =>
+            check_offer(mut o, code, now_ms())?
+            turn.with { _ => add(phone)? }
+            o = .None
+        }
+        key
+    }
+    fn known(key: str) -> Option<str> fails { action.Error } {
+        let hash = hash_of(key)
+        let phones = PHONES.get()?
+        for i in 0..phones.devices.len() {
+            if !std.crypto.ct_eq(phones.devices[i].hash, hash) { continue }
+            let now = now_ms()
+            if now - phones.devices[i].seen >= SEEN_MS {
+                let id = phones.devices[i].id.clone()
+                // Only for the person's eyes: the phone is let in all the same when it cannot be written.
+                if (try PHONES.edit { mut p => for k in 0..p.devices.len() { if p.devices[k].id == id { p.devices[k].seen = now } } }) is .Err(e) {
+                    std.Log.log(.Warn, "app", "when a phone was seen is not saved: ${e.message}", [])
+                }
+            }
+            return .Some(phones.devices[i].id.clone())
+        }
+        .None
+    }
+    fn list() -> Vec<app.Device> { shown(PHONES.or_default()) }
+    fn addresses() -> Vec<str> {
+        let at = address.with { mut a =>
+            // While it cannot be read, no phone gets in.
+            if a is .None && (try SETTINGS.get()) is .Ok(s) { a = .Some(s.address.clone()) }
+            (a ?? "").clone()
+        }
+        if at == "" { [] } else { [at] }
+    }
+    fn set(patch: action.Patch<app.Settings>) -> app.Settings fails { action.Error } {
+        let wanted = action.read_json<app.Settings>(patch.fields, "the change")?
+        if !is_address(wanted.address) {
+            fail action.Error { reason: .Invalid, message: "`address` is only a name and its port", next: "write it like `my-pc.example.ts.net:8450`", code: "app.address" }
+        }
+        address.with { mut a =>
+            let after = SETTINGS.change(patch)?
+            a = .Some(after.address.clone())
+            after
+        }
+    }
+    fn forget(id: str) fails { action.Error } {
+        turn.with { _ => take_out(id)? }
+    }
+}
+
+priv fn close_address(move address: std.sync.Mutex<Option<str>>) { let _ = std.sync.Mutex.into_inner(move address) }
+
+/// A host with its port, and nothing around it.
+priv fn is_address(text: str) -> bool {
+    for b in ["/", " ", "@", "?", "#"] { if text.contains(b) { return false } }
+    text == "" || text.contains(".")
+}
+
+priv fn add(phone: Paired) needs { store.Store, action.Host } fails { action.Error } {
+    app.DEVICES.publish(shown(PHONES.edit({ mut p => p.devices.push(phone.clone()) })?))
+}
+
+priv fn take_out(id: str) needs { store.Store, action.Host } fails { action.Error } {
+    let after = PHONES.edit({ mut p =>
+        let before = p.devices.len()
+        p.devices.retain { d => d.id != id }
+        if p.devices.len() == before {
+            fail action.Error { reason: .NotFound, message: "no paired phone has the id `$id`", next: "look at `app.devices`" }
+        }
+    })?
+    app.DEVICES.publish(shown(after))
+}
+
+priv fn close_turn(move turn: std.sync.Mutex<()>) { std.sync.Mutex.into_inner(move turn) }
+
+priv fn close_offer(move offered: std.sync.Mutex<Option<Offered>>) { let _ = std.sync.Mutex.into_inner(move offered) }
+
+priv fn check_offer(mut offered: Option<Offered>, code: str, now: i64) needs { action.Host } fails { action.Error } {
+    let given = std.text.ascii_upper_str(code.trim())
+    let o = std.mem.replace<Option<Offered>>(mut offered, .None) ?? fail wrong_code()
+    if o.until <= now { fail wrong_code() }
+    let is_dead = o.tries >= TRIES
+    let is_right = std.crypto.ct_eq(o.code, given)
+    if !is_right && !is_dead {
+        o.tries += 1
+        if o.tries == TRIES { action.NOTICES.publish(too_many_tries()) }
+    }
+    offered = .Some(o)
+    if is_dead { fail dead_code() }
+    if !is_right { fail wrong_code() }
+}
+
+/// What a phone called itself, for people to read. Empty when it is not known.
+priv fn phone_name(id: str) -> str needs { store.Store } {
+    for d in PHONES.or_default().devices { if d.id == id { return name_of(d.name) } }
+    ""
+}
+
+priv fn name_of(name: str) -> str {
+    let line = plain(name, MAX_NAME, false).text
+    if line == "" { "Phone" } else { line }
+}
+
+priv fn hash_of(key: str) -> str { std.enc.hex_32(std.crypto.sha256(key)) }
+
+priv fn shown(phones: Phones) -> Vec<app.Device> {
+    [app.Device { id: d.id.clone(), name: d.name.clone(), added: d.added, seen: d.seen } for d in phones.devices]
+}
+
+priv fn no_random() -> action.Error { action.Error { reason: .Broken, message: "Windows gave no random numbers", next: "try again" } }
+
+priv fn wrong_code() -> action.Error {
+    action.Error { reason: .Denied, message: "this code is wrong or too old", next: "make a new one in the window on the computer", code: "app.wrong_code" }
+}
+
+priv fn dead_code() -> action.Error {
+    action.Error { reason: .Denied, message: "$TRIES wrong codes were typed, on this phone or another, so the code has ended", next: "make a new one in the window on the computer", code: "app.dead_code" }
+}
+
+priv fn too_many_tries() -> action.Notice {
+    action.Notice {
+        app: "app",
+        text: action.Words { en: "Too many wrong codes were typed, so the pairing code has ended. Make a new one", vi: "Đã nhập sai mã quá nhiều lần nên mã ghép hết hiệu lực. Hãy tạo mã mới" },
+        mood: .Alert,
+    }
+}

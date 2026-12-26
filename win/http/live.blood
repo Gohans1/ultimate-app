@@ -1,0 +1,221 @@
+/// The live layer, on WinHTTP in its asynchronous mode: only there does a time limit hold for a step that
+/// hangs inside a TLS handshake.
+namespace win.http
+
+priv shareable extern service HttpApi {
+    fn open(@ptr agent: [u16], access: u32, proxy: u64, bypass: u64, flags: u32) -> u64 = "WinHttpOpen";
+    fn close(handle: u64) -> i32 = "WinHttpCloseHandle";
+    fn set_timeouts(session: u64, resolve: i32, connect: i32, send: i32, receive: i32) -> i32 = "WinHttpSetTimeouts";
+    fn set_number(handle: u64, option: u32, @ptr value: [u32], size: u32) -> i32 = "WinHttpSetOption";
+    fn set_context(handle: u64, option: u32, @ptr value: [u64], size: u32) -> i32 = "WinHttpSetOption";
+    fn set_callback(handle: u64, callback: std.ffi.CFn<fn(u64, u64, u32, u64, u32)>, notifications: u32, reserved: u64) -> u64 = "WinHttpSetStatusCallback";
+    @c_symbol("win_http_progress")
+    fn progress() -> std.ffi.CFn<fn(u64, u64, u32, u64, u32)>;
+    fn connect(session: u64, @ptr host: [u16], port: u16, reserved: u32) -> u64 = "WinHttpConnect";
+    fn open_request(connection: u64, @ptr method: [u16], @ptr path: [u16], version: u64, referrer: u64, accept: u64, flags: u32) -> u64 = "WinHttpOpenRequest";
+    fn send(request: u64, @ptr headers: [u16], headers_size: u32, body: u64, body_size: u32, total: u32, context: u64) -> i32 = "WinHttpSendRequest";
+    fn receive(request: u64, reserved: u64) -> i32 = "WinHttpReceiveResponse";
+    fn query_number(request: u64, what: u32, name: u64, @ptr mut value: [u32], @ptr mut size: [u32], index: u64) -> i32 = "WinHttpQueryHeaders";
+    fn query_text(request: u64, what: u32, name: u64, @ptr mut value: [u16], @ptr mut size: [u32], index: u64) -> i32 = "WinHttpQueryHeaders";
+    fn query_available(request: u64, available: u64) -> i32 = "WinHttpQueryDataAvailable";
+    fn read(request: u64, buffer: u64, size: u32, read: u64) -> i32 = "WinHttpReadData";
+    fn create_event(security: u64, manual: i32, set: i32, name: u64) -> u64 = "CreateEventW";
+    fn set_event(event: u64) -> i32 = "SetEvent";
+    fn wait(event: u64, milliseconds: u32) -> u32 = "WaitForSingleObject";
+    fn now() -> u64 = "GetTickCount64";
+}
+
+priv bundle Windows = { HttpApi, win.sys.Kernel }
+
+/// What a program provides to get [[win.http.LocalHttp]] on the real Windows, beside [[win.sys.Kernel]].
+pub bundle Live = { HttpApi, LocalHttp.Live }
+
+priv const STEP_MILLISECONDS: u64 = 3000
+priv const WHOLE_MILLISECONDS: u64 = 10000
+priv const READ_SIZE: u64 = 65536
+/// Far more than any answer of a local server that this program asks.
+priv const MOST_BYTES: u64 = 16_777_216
+
+priv const HANDLE_CLOSING: u32 = 0x800
+priv const REQUEST_ERROR: u32 = 0x200000
+priv const DATA_AVAILABLE: u32 = 0x40000
+/// These, `HEADERS_AVAILABLE`, `READ_COMPLETE` and `SENDREQUEST_COMPLETE`.
+priv const NOTIFICATIONS: u32 = 0x6E0800
+
+// What a request shares with WinHTTP's threads lies in one block: the event of a finished step, the event of
+// the closed request, the kind of the last notification, its number, when the time is up, and the read buffer.
+priv const STEP_EVENT: u64 = 0
+priv const CLOSED_EVENT: u64 = 8
+priv const KIND: u64 = 16
+priv const NUMBER: u64 = 24
+priv const TIME_UP: u64 = 32
+priv const BUFFER: u64 = 40
+
+/// Called on a thread of WinHTTP.
+@c_fn("win_http_progress")
+priv fn http_progress(_request: u64, shared: u64, kind: u32, info: u64, size: u32) needs { HttpApi, win.sys.Kernel } {
+    if kind == HANDLE_CLOSING {
+        let _ = HttpApi.set_event(win.sys.load_u64(shared + CLOSED_EVENT))
+        return
+    }
+    let number = match kind {
+        DATA_AVAILABLE => win.sys.load_u32(info),
+        REQUEST_ERROR => win.sys.load_u32(info + 8), // the second field of `WINHTTP_ASYNC_RESULT`
+        _ => size,
+    }
+    win.sys.store_u64(shared + KIND, kind.to_u64())
+    win.sys.store_u64(shared + NUMBER, number.to_u64())
+    let _ = HttpApi.set_event(win.sys.load_u64(shared + STEP_EVENT))
+}
+
+/// Waits for the step just started and returns its number.
+priv fn finish_step(shared: u64, started: i32) -> u64 needs { Windows } fails { HttpError } {
+    if started == 0 { fail failure(win.sys.Kernel.last_error()) }
+    let left = std.u64.saturating_sub(win.sys.load_u64(shared + TIME_UP), HttpApi.now())
+    if HttpApi.wait(win.sys.load_u64(shared + STEP_EVENT), std.num.min(left, STEP_MILLISECONDS).to_u32()) != 0 {
+        fail .Failed { text: if left < STEP_MILLISECONDS { "no whole answer within 10 seconds" } else { "no answer within 3 seconds" } }
+    }
+    let number = win.sys.load_u64(shared + NUMBER)
+    if win.sys.load_u64(shared + KIND) == REQUEST_ERROR.to_u64() { fail failure(number.to_u32()) }
+    number
+}
+
+/// Short words for what happens often. `FormatMessage` finds those of WinHTTP only in its own library.
+priv fn failure(code: u32) -> HttpError needs { win.sys.Kernel } {
+    .Failed { text: match code {
+        12029 => "no server listens",
+        12030 => "the server closed the connection",
+        12152 => "the server broke off, or speaks no HTTP",
+        x if x >= 12000 && x < 13000 => "WinHTTP error $code",
+        _ => "${win.sys.OsError.of(code)}",
+    } }
+}
+
+priv fn query_status(request: u64) -> u16 needs { HttpApi } {
+    let (value, size) = ([0u32], [4u32])
+    let _ = HttpApi.query_number(request, 0x20000013, 0, mut value, mut size, 0) // WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE
+    value[0].to_u16()
+}
+
+/// The size of the body as the server announced it.
+priv fn query_length(request: u64) -> Option<u64> needs { HttpApi } {
+    let text: Vec<u16> = Vec.filled(32, 0u16)
+    let size = [64u32]
+    if HttpApi.query_text(request, 5, 0, mut text, mut size, 0) == 0 { return .None } // WINHTTP_QUERY_CONTENT_LENGTH
+    (try std.num.parse_u64(win.sys.from_wide(text))).ok()
+}
+
+/// Fills the buffer with what has arrived. A read alone would wait until the buffer is full.
+priv fn read_some(request: u64, shared: u64) -> u64 needs { Windows } fails { HttpError } {
+    let available = finish_step(shared, HttpApi.query_available(request, 0))?
+    if available == 0 { return 0 }
+    finish_step(shared, HttpApi.read(request, shared + BUFFER, std.num.min(available, READ_SIZE).to_u32(), 0))?
+}
+
+priv fn too_large() -> HttpError { .Failed { text: "the answer is larger than 16 MB" } }
+
+priv fn read_body(request: u64, shared: u64) -> Vec<u8> needs { Windows } fails { HttpError } {
+    if (query_length(request) ?? 0) > MOST_BYTES { fail too_large() }
+    let body: Vec<u8> = []
+    loop {
+        let size = read_some(request, shared)?
+        if size == 0 { break }
+        if body.len() + size > MOST_BYTES { fail too_large() }
+        body.append_move(win.sys.load_bytes(shared + BUFFER, size))
+        continue()
+    }
+    // WinHTTP takes a connection that closes early for the end of the body.
+    if query_length(request) is .Some(length) && body.len() < length && query_status(request) != 204 {
+        fail .Failed { text: "only ${body.len()} of $length bytes came" }
+    }
+    body
+}
+
+priv fn open_session() -> u64 needs { Windows } fails { win.sys.OsError } {
+    // Never a proxy: any machine behind it could answer for the local server. WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_ASYNC
+    let session = win.sys.check_handle(HttpApi.open(win.sys.wide("ultimate"), 1, 0, 0, 0x10000000))?
+    errdefer HttpApi.close(session)
+    win.sys.check(HttpApi.set_timeouts(session, 0, 0, 0, 0))? // none: `finish_step` has the limit
+    session
+}
+
+/// One session serves all requests: each would leave handles behind that Windows closes only a minute later.
+/// It stays open until the program ends. A `defer` in the layer could close it, but Blood 0.0.23 then rejects
+/// every `provide` of the layer (`service_wiring`).
+priv fn shared_session(session: std.sync.Mutex<Option<u64>>) -> u64 needs { Windows } fails { win.sys.OsError } {
+    session.with { mut s =>
+        if s is .Some(open) { return open }
+        let new = open_session()?
+        s = .Some(new)
+        new
+    }
+}
+
+priv fn exchange(session: u64, request: HttpRequest) -> Vec<u8> needs { Windows } fails { win.sys.OsError, HttpError } {
+    let connection = win.sys.check_handle(HttpApi.connect(session, win.sys.wide("127.0.0.1"), request.port, 0))?
+    defer HttpApi.close(connection)
+
+    let body = win.sys.Block.of_bytes(std.bytes.of_str(request.json ?? ""))
+    defer win.sys.Block.free(move body)
+    let shared = win.sys.Block.new(BUFFER + READ_SIZE)
+    defer win.sys.Block.free(move shared)
+    let step_event = win.sys.check_handle(HttpApi.create_event(0, 0, 0, 0))?
+    defer win.sys.Kernel.close_handle(step_event)
+    let closed_event = win.sys.check_handle(HttpApi.create_event(0, 0, 0, 0))?
+    defer win.sys.Kernel.close_handle(closed_event)
+    win.sys.store_u64(shared.address + STEP_EVENT, step_event)
+    win.sys.store_u64(shared.address + CLOSED_EVENT, closed_event)
+    win.sys.store_u64(shared.address + TIME_UP, HttpApi.now() + WHOLE_MILLISECONDS)
+
+    // WINHTTP_FLAG_ESCAPE_DISABLE, WINHTTP_FLAG_SECURE
+    let flags: u32 = if request.secure { 0x800040 } else { 0x40 }
+    let call = win.sys.check_handle(HttpApi.open_request(connection, win.sys.wide(request.method), win.sys.wide(request.path), 0, 0, 0, flags))?
+    let is_listening = HttpApi.set_context(call, 45, [shared.address], 8) != 0 && HttpApi.set_callback(call, HttpApi.progress(), NOTIFICATIONS, 0) != 0xFFFFFFFFFFFFFFFF
+    if !is_listening {
+        let error = win.sys.OsError.of(win.sys.Kernel.last_error())
+        let _ = HttpApi.close(call)
+        fail error
+    }
+    // WinHTTP may write to `shared` and read `body` until it says that the request is closed.
+    defer HttpApi.wait(closed_event, 0xFFFFFFFF)
+    defer HttpApi.close(call)
+    win.sys.check(HttpApi.set_number(call, 63, [15], 4))? // WINHTTP_OPTION_DISABLE_FEATURE: cookies, redirects, authentication, keep-alive
+    // Any certificate will do, which is safe only because the host above is this computer.
+    if request.secure { win.sys.check(HttpApi.set_number(call, 31, [0x3300], 4))? } // WINHTTP_OPTION_SECURITY_FLAGS
+
+    let headers = if request.authorization == "" { "" } else { "Authorization: ${request.authorization}\r\n" }
+    if request.json.is_some() { headers.push("Content-Type: application/json\r\n") }
+    let size = body.size.to_u32()
+    let _ = finish_step(shared.address, HttpApi.send(call, win.sys.wide(headers), 0xFFFFFFFF, body.address, size, size, shared.address))?
+    let _ = finish_step(shared.address, HttpApi.receive(call, 0))?
+    let status = query_status(call)
+    if status < 200 || status > 299 { fail .Status { code: status } }
+    read_body(call, shared.address)?
+}
+
+/// In a request line or a header such a character would start another one.
+priv fn has_control(text: str) -> bool {
+    for byte in std.bytes.of_str(text) { if byte < 32 || byte == 127 { return true } }
+    false
+}
+
+priv fn exchange_shared(session: std.sync.Mutex<Option<u64>>, request: HttpRequest) -> Vec<u8> needs { Windows } fails { win.sys.OsError, HttpError } {
+    exchange(shared_session(session)?, request)?
+}
+
+pub layer LocalHttp.Live: LocalHttp needs { Windows } {
+    let session: std.sync.Mutex<Option<u64>> = std.sync.Mutex.new<Option<u64>>(.None)
+
+    fn send(request: HttpRequest) -> Vec<u8> fails { HttpError } {
+        // To WinHTTP it would mean port 80 or 443.
+        if request.port == 0 { fail .Failed { text: "0 is no port" } }
+        if request.method == "" || has_control(request.method) || request.method.contains(" ") { fail .Failed { text: "this is no method" } }
+        if has_control(request.path) || request.path.contains(" ") { fail .Failed { text: "the path has a character that is not allowed" } }
+        if has_control(request.authorization) { fail .Failed { text: "the authorization has a character that is not allowed" } }
+        exchange_shared(session, request) catch {
+            win.sys.OsError { code, message } => fail .Failed { text: "$message (Windows error $code)" },
+            HttpError.Status { code } => fail .Status { code },
+            HttpError.Failed { text } => fail .Failed { text },
+        }
+    }
+}

@@ -1,0 +1,101 @@
+/// Listening, and the way of one request through this package.
+namespace server
+
+/// A phone's link can be slow, but one that sends nothing for a while is gone.
+priv const LIMITS: http.Config = http.Config {
+    // Each route has a limit of its own below this one.
+    max_body: MAX_BODY
+    // Also the longest that a silent connection keeps its place, and that a request may take to arrive.
+    idle_ms: 120_000
+    read_progress_ms: 30_000
+    write_ms: 300_000
+    queue_at_cap: true
+}
+
+/// Listens on this PC only, on a free port for 0. Hand the server to [[run]]; the handle ends it.
+pub fn bind(port: u16) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { std.sys.IoError } {
+    http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port, config: LIMITS, max_conns: 1024, drain_ms: 2_000 })?
+}
+
+/// Answers requests until the handle shuts the server down.
+pub fn run(move bound: http.BoundServer)
+    needs { Site, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded }
+{
+    let routes = Routes {}
+    Site.routes(mut routes)
+    let pools = {
+        errdefer bound.close()
+        new_pools(routes.areas.len())?
+    }
+    defer release_pools(move pools)
+    let door = new_door()
+    defer drop_door(move door)
+    provide { http.SseHub.None, Areas(routes) } { run_with(move bound, pools, door, routes)? }
+}
+
+priv fn run_with(move bound: http.BoundServer, pools: Vec<http.WorkerPool>, door: view Door, routes: Routes)
+    needs { Site, http.SseHub, http.WorkerHandler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, http.RouteConflict }
+{
+    scope {
+        let running = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        defer Vec.drain_with(move running) { move task => task.join_ok() }
+        running.push_linear(fork { receive_guests(door) })
+        for i in 0..pools.len_linear() { running.push_linear(fork { pools[i].run() }) }
+        defer close_pools(pools)
+        defer close_door(door)
+        provide { AreaLanes(pools, routes) } {
+            provide { Front(door, routes), http.Ticker.None, http.PipeLane.None } { bound.run()? }
+        }
+    }
+}
+
+priv fn refuse(request: http.Request) -> Option<http.Response> needs { Site } { if refusal(request) is .Some(why) { .Some(why) } else { Site.refuse(request) } }
+
+/// The thread of the connections: it only looks at heads and never waits for a disk.
+priv layer Front(door: Door, routes: Routes): http.Exchange needs { Site, std.sys.Net } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { compile(routes, mut b)? }
+
+    fn check_head(_meta: http.RequestMeta, request: http.Request) -> http.ExchangeHeadVerdict {
+        if refuse(request) is .Some(response) { .Reply(response) } else { .Proceed }
+    }
+
+    /// Only WebSockets and what no route takes come here.
+    fn handle(meta: http.RequestMeta, mut request: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if !is_socket(routes, meta.route_id) { return .Reply(refuse(request) ?? http.unmatched_response(request) ?? http.Response.status(404)) }
+        match socket.accept(request) {
+            .Ok(head) => {
+                if !has_room(door) { return .Reply(plain(503, "Too many connections.")) }
+                expect(door, meta.request_id, request)
+                .Upgrade { head, flight: http.FlightId.new(meta.request_id) }
+            }
+            .Err(why) => .Reply(why)
+        }
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let_in(door, flight.raw(), move detached)
+        .None
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        for (name, value) in SAFE_HEADERS {
+            if head.header(name).is_none() { head.headers.set(name, value) ?? () }
+        }
+    }
+}
+
+/// The threads of the areas.
+priv layer Areas(routes: Routes): http.WorkerHandler needs { Site } {
+    fn handle(meta: http.RequestMeta, mut request: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let .Some(work) = work_of(routes, meta.route_id) else { return .Reply(http.Response.status(404)) }
+        let response = match try unpacked(request, work.max_body) {
+            .Ok(.Plain) => Site.answer(work.route, request, request.body_bytes())
+            .Ok(.Unpacked { body }) => Site.answer(work.route, request, body)
+            .Err(why) => plain(why.status, why.text)
+        }
+        if response.body.len() > MAX_BODY { return .Reply(plain(500, "The answer is too long to be sent.")) }
+        .Reply(finish(response, request))
+    }
+}
