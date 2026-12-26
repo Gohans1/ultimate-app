@@ -24,13 +24,13 @@ test "a preset is kept with its picture and found again until it is removed" {
         let second = lumen.Actions.save(lumen.Save { name: "Window", setup: plain() })?
         std.test.assert_eq("name", first.name, "Window")
         assert first.id != second.id
-        std.test.assert_eq("newest first", [p.id.clone() for p in SHELF.get()?.presets], [second.id.clone(), first.id.clone()])
+        std.test.assert_eq("newest first", [p.id.clone() for p in shelf()?.presets], [second.id.clone(), first.id.clone()])
         std.test.assert_eq("setup", lumen.Actions.setup(lumen.Which { id: first.id.clone() })?, plain())
         std.test.assert_eq("thumb", lumen.Actions.thumb(lumen.Which { id: first.id.clone() })?.jpeg, JPEG)
         std.test.assert_eq("none", reason_of("lumen.thumb", std.json.encode(lumen.Which { id: second.id.clone() }), line), "lumen.no_thumb")
         std.test.assert_eq("asked about", lumen.Actions.remove_subject(lumen.Which { id: first.id.clone() })?, .Some("Window"))
         lumen.Actions.remove(lumen.Which { id: first.id.clone() })?
-        std.test.assert_eq("left", SHELF.get()?.presets.len(), 1)
+        std.test.assert_eq("left", shelf()?.presets.len(), 1)
         std.test.assert_eq("files", store.Store.names("lumen.")?, ["lumen.presets"])
         assert lumen.Actions.remove_subject(lumen.Which { id: first.id.clone() })? is .None
         std.test.assert_eq("gone", reason_of("lumen.remove", std.json.encode(lumen.Which { id: first.id.clone() }), line), "lumen.no_preset")
@@ -111,5 +111,89 @@ test "the open Lumen is given a setup and asked for a picture" {
         provide { Live } {
             let _ = all { listen(lines)?, draw(items), ask(stop)? }
         }
+    }
+}
+
+priv fn put(name: str, text: str) needs { store.Store } fails { action.Error } {
+    assert store.Store.save(name, text, 0)?
+}
+
+test "a preset that cannot be read stays as it is and takes no other with it" {
+    let setup = std.json.encode(plain())
+    let good = "{\"id\":\"a\",\"name\":\"A\",\"saved\":1,\"setup\":$setup}"
+    provide { Live, store.Store.Memory, action.Host.Live, std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks } {
+        // A wrong kind of value, a field of a newer Lumen, a colour nobody can read, and no preset at all
+        let bad = [
+            good.replace("\"A\"", "7"), good.replace("\"sweep\":", "\"haze\" : 0.50,\"sweep\":")
+            good.replace("#b7bdc8", "grey"), "[ 1, \"\\u00e9\" ]"
+        ]
+        for text in bad { assert text != good }
+        put(NAME, "{\"newer\": {\"x\":1},\"presets\":[${bad[0]},$good,${bad[1]},${bad[2]},${bad[3]}]}")?
+        let before = shelf()?
+        std.test.assert_eq("shown", [p.id.clone() for p in before.presets], ["a"])
+        std.test.assert_eq("unread", before.unread, 4)
+        assert before.trouble() is .Some(words) && words.en.starts_with("4 ")
+        let new = lumen.Actions.save(lumen.Save { name: "B", setup: plain() })?
+        lumen.Actions.remove(lumen.Which { id: "a" })?
+        std.test.assert_eq("left", [p.id.clone() for p in shelf()?.presets], [new.id.clone()])
+        let kept = store.Store.load(NAME)?
+        let text = if kept is .Some(entry) { entry.text.clone() } else { "" }
+        std.test.assert_eq_str(
+            "disk", text, "{\"newer\":{\"x\":1},\"presets\":[${std.json.encode(new)},${bad[0]},${bad[1]},${bad[2]},${bad[3]}]}"
+        )
+    }
+}
+
+test "a list that is none is put beside the new one, and the person is told" {
+    provide { Live, store.Store.Memory, action.Host.Live, std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks } {
+        for broken in ["{\"presets\":{\"a\":1}}", "{\"presets\":null}", "[1,2]", "7"] {
+            store.Store.remove(NAME)?
+            put(NAME, broken)?
+            assert shelf()?.is_damaged && shelf()?.trouble() is .Some(_)
+            let _ = lumen.Actions.save(lumen.Save { name: "B", setup: plain() })?
+            assert !shelf()?.is_damaged && shelf()?.presets.len() == 1
+            let aside = store.Store.load("$NAME.damaged.${store.version_of(broken)}")?
+            assert aside is .Some(entry) && entry.text == broken
+        }
+    }
+}
+
+test "a full shelf takes no more, and the picture that came with it goes again" {
+    let setup = std.json.encode(plain())
+    let many = std.text.join(["{\"id\":\"p$i\",\"name\":\"A\",\"saved\":1,\"setup\":$setup}" for i in 0..MOST_PRESETS], ",")
+    let items = std.sync.Channel.new<action.Message>(8)
+    defer std.sync.Channel.release(move items)
+    let line = action.Line.new(1, items.sink(), std.tasks.CancelSource.new())
+    defer action.Line.close(move line)
+    let one_more = std.json.encode(lumen.Save { name: "B", setup: plain(), thumb: .Some(lumen.Picture { jpeg: JPEG }) })
+    provide { Live, store.Store.Memory, action.Host.Live, std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks } {
+        put(NAME, "{\"presets\":[$many]}")?
+        std.test.assert_eq("full", reason_of("lumen.save", one_more, line), "lumen.shelf_full")
+        std.test.assert_eq("files", store.Store.names("lumen.")?, [NAME])
+        lumen.Actions.remove(lumen.Which { id: "p7" })?
+        assert reason_of("lumen.save", one_more, line).starts_with("ran: ")
+        // A picture whose preset is gone is nobody's
+        put(thumb_name("p7"), std.json.encode(lumen.Picture { jpeg: JPEG }))?
+        std.test.assert_eq("lost", reason_of("lumen.thumb", "{\"id\":\"p7\"}", line), "lumen.no_preset")
+    }
+}
+
+/// Four letters are three bytes; the first four begin a JPEG.
+priv fn sized(letters: u64) -> lumen.Picture {
+    lumen.Picture { jpeg: "/9j/${std.text.repeat("AAAA", letters / 4 - 1)}" }
+}
+
+test "pictures have a largest size, and one of usual size passes" {
+    for (letters, most, fits) in [
+        (30_000u64, LARGEST_THUMB, true), (LARGEST_THUMB, LARGEST_THUMB, true), (LARGEST_THUMB + 4, LARGEST_THUMB, false)
+        (4_000_000, LARGEST_PICTURE, true), (LARGEST_PICTURE + 4, LARGEST_PICTURE, false)
+    ] {
+        let checked = try check_picture(sized(letters), most)
+        assert checked.is_ok() == fits
+    }
+    provide { Live, store.Store.Memory, action.Host.Live, std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks } {
+        lumen.Actions.answer(lumen.Answer { number: 1, picture: sized(4_000_000) })?
+        let saved = try lumen.Actions.save(lumen.Save { name: "B", setup: plain(), thumb: .Some(sized(LARGEST_THUMB + 4)) })
+        assert saved is .Err(e) && e.code == "lumen.picture"
     }
 }
