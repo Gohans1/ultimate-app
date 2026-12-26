@@ -1,0 +1,124 @@
+/// The cloth of softboxes: one mesh with its sleeves, creases and seams, so that nothing thin flickers.
+namespace lumen.gear
+
+/// How a softbox is cut.
+@derive(Copy, Eq, Show)
+pub enum Cloth { Square, Strip, Eight }
+
+pub fn Cloth.sides(c: Cloth) -> u64 { if c is .Eight { 8 } else { 4 } }
+
+/// The corners of a frame with that many sides.
+pub fn ring(sides: u64, width: f32, height: f32, z: f32) -> Vec<[f32; 3]> {
+    let radius = 0.5 / (std.f32.PI / sides.to_f32()).cos()
+    let out: Vec<[f32; 3]> = []
+    for i in 0..sides {
+        let (sine, cosine) = std.f32.sin_cos(2.0 * std.f32.PI * (i.to_f32() + 0.5) / sides.to_f32())
+        out.push([radius * width * cosine, radius * height * sine, z])
+    }
+    out
+}
+
+/// The points across one side of the cloth, close together where a sleeve holds a stay.
+priv const ACROSS: [f32; 19] = [
+    0.0, 0.012, 0.023, 0.038, 0.055, 0.104, 0.18, 0.29, 0.38, 0.5,
+    0.62, 0.71, 0.82, 0.896, 0.945, 0.962, 0.977, 0.988, 1.0,
+]
+/// From the edge of a side inwards: how far the cloth stands out, and how bright it is.
+priv const SLEEVE: [(f32, f32); 6] = [
+    (0.021, 0.52), (0.024, 1.82), (0.015, 0.56), (0.008, 0.42), (-0.014, 0.79), (-0.01, 1.0),
+]
+
+/// How far a point of the outer cloth is moved from the axis, and how bright it is.
+priv fn drape(sides: u64, side: u64, across: u64, back: f32) -> (f32, f32) {
+    let u = ACROSS[across]
+    let edge = std.num.min(across, ACROSS.len() - 1 - across)
+    let (rib, seam): (f32, f32) = if edge < SLEEVE.len() { SLEEVE[edge] } else { (0.0, 1.0) }
+    let hand: f32 = if side % 2 == 1 { 1.0 } else { -1.0 }
+    let bow: f32 = if sides == 4 { 0.076 } else { 0.044 }
+    // Pull from the corners towards the collar. Creases are broader
+    // than the sleeve, and taper off where the cloth meets a stay.
+    let fold = (std.f32.PI * (5.0 * u + side.to_f32() * 0.37 + back * hand * 0.72)).cos()
+    let off = u - 0.18 - 0.12 * back
+    let crease = (-110.0 * off * off).exp()
+    let loose = (back * std.f32.PI).sin()
+    let sweep = (u * std.f32.PI).sin()
+    (
+        1.0 + loose * (rib - sweep * (bow + 0.025 * fold + 0.036 * crease)),
+        seam * (1.0 - 0.18 * crease - 0.43 * back * back * back * back) * (1.0 + 0.06 * hand),
+    )
+}
+
+/// Cloth over rings of corners, with a hard edge at each corner. `shades` is the brightness of each ring;
+/// without them it is the outer cloth with its sleeves.
+priv fn Gear.skin(mut g: Gear, rings: Vec<Vec<[f32; 3]>>, cuts: u64, shades: Vec<f32>, f: Finish) {
+    g.begin()
+    let sides = rings[0].len()
+    for i in 0..sides {
+        let at: Vec<math.Vec3> = []
+        let bright: Vec<f32> = []
+        let corners: Vec<u32> = []
+        for row in 0..rings.len() {
+            let (a, b) = (rings[row][i], rings[row][(i + 1) % sides])
+            for k in 0..cuts + 1 {
+                let u = if shades.is_empty() { ACROSS[k] } else { k.to_f32() / cuts.to_f32() }
+                let (wide, shade) = if shades.is_empty() {
+                    drape(sides, i, k, row.to_f32() / (rings.len() - 1).to_f32())
+                } else { (1.0f32, shades[row]) }
+                at.push(math.Vec3.new((a[0] + (b[0] - a[0]) * u) * wide, (a[1] + (b[1] - a[1]) * u) * wide, a[2]))
+                bright.push(shade)
+                if k == cuts || row == 0 { continue }
+                let first = ((row - 1) * (cuts + 1) + k).to_u32()
+                let next = first + cuts.to_u32() + 1
+                for corner in [first, first + 1, next + 1, next + 1, next, first] { corners.push(corner) }
+            }
+        }
+        let first = g.len().to_u32()
+        let normals = smooth(at, corners)
+        for k in 0..at.len() { let _ = g.point(at[k], normals[k], f.light().scale(bright[k]), f) }
+        for corner in corners { g.corners.push(first + corner) }
+    }
+}
+
+/// How much of the way to the collar each ring has gone, and its z.
+priv const DEPTHS: [(f32, f32); 9] = [
+    (0.0, 0.058), (0.028, 0.126), (0.083, 0.224), (0.191, 0.371), (0.415, 0.585),
+    (0.68, 0.81), (0.875, 0.939), (0.954, 0.984), (1.0, 1.0),
+]
+
+/// The box behind the front cloth, one wide, one high and one deep.
+pub fn softbox(cut: Cloth) -> Gear {
+    let g = Gear {}
+    let n = cut.sides()
+    let aspect: f32 = match cut { .Square => 0.82, .Strip => 0.29, .Eight => 1.0 }
+    let lip = ring(n, 1.027, 1.027, -0.145)
+    let seam = ring(n, 1.026, 1.026, 0.058)
+    // The throat is square even on a strip and sits against the round lamp
+    let cloth: Vec<Vec<[f32; 3]>> = []
+    for (t, z) in DEPTHS { cloth.push(ring(n, 1.026 + (0.183 / aspect - 1.026) * t, 1.026 - 0.843 * t, z)) }
+    let rear = cloth[cloth.len() - 1].clone()
+    g.skin(
+        [lip.clone(), ring(n, 1.03, 1.03, -0.005), ring(n, 1.034, 1.034, 0.014), ring(n, 1.03, 1.03, 0.033), seam.clone()],
+        4, [0.74, 0.84, 2.7, 0.73, 1.0], BINDING,
+    )
+    g.skin(cloth, ACROSS.len() - 1, [], FABRIC)
+    g.skin(
+        [ring(n, 1.003, 1.003, -0.079), ring(n, 0.999, 0.999, -0.095), ring(n, 1.002, 1.002, -0.126), ring(n, 1.013, 1.013, -0.145)],
+        1, [1.32, 0.57, 1.4, 0.85], FABRIC_EDGE,
+    )
+    let first = g.len().to_u32()
+    for at in rear { let _ = g.point(vec(at), math.Vec3.Z, RUBBER.light(), RUBBER) }
+    for i in 1..n.to_u32() - 1 { g.triangle(first, first + i, first + i + 1) }
+    for i in 0..n {
+        let j = (i + 1) % n
+        g.rod(lip[i], lip[j], 0.012, BINDING, 7)
+        g.rod(seam[i], seam[j], 0.006, FABRIC_EDGE, 6)
+        g.rod(rear[i], rear[j], 0.014, BLACK, 6)
+    }
+    for s in [-1.0f32, 1.0] {
+        // A folded webbing pull sewn into the hem on either side.
+        g.box([s * 0.519, -0.11, -0.005], [0.012, 0.086, 0.124], FABRIC_EDGE)
+        g.box([s * 0.525, -0.11, 0.055], [0.015, 0.081, 0.024], BINDING)
+        g.box([s * 0.526, -0.11, -0.031], [0.004, 0.044, 0.012], PIPING)
+    }
+    g
+}

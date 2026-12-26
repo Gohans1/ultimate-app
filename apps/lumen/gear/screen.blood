@@ -1,0 +1,256 @@
+/// The surfaces that shine: front cloths, lenses, glass and the small displays behind.
+namespace lumen.gear
+
+pub struct Screen {
+    /// Place, normal, picture place and brightness: nine numbers for each point.
+    pub points: Vec<f32> = [],
+    pub corners: Vec<u32> = [],
+}
+
+pub fn Screen.len(s: Screen) -> u64 { s.points.len() / 9 }
+
+priv fn Screen.point(mut s: Screen, at: math.Vec3, normal: math.Vec3, on: (f32, f32), bright: f32) {
+    for value in [at.x, at.y, at.z, normal.x, normal.y, normal.z, on.0, on.1, bright] { s.points.push(value) }
+}
+
+/// Points that share their normals with their neighbours.
+priv fn Screen.surface(mut s: Screen, at: Vec<math.Vec3>, on: Vec<(f32, f32)>, bright: Vec<f32>, corners: Vec<u32>) {
+    let first = s.len().to_u32()
+    let normals = smooth(at, corners)
+    for i in 0..at.len() { s.point(at[i], normals[i], on[i], bright[i]) }
+    for corner in corners { s.corners.push(first + corner) }
+}
+
+/// A flat sheet one wide and one high in `cells` by `cells` pieces, its z and brightness still zero.
+priv fn sheet(cells: u32) -> (Vec<math.Vec3>, Vec<(f32, f32)>, Vec<u32>) {
+    let (at, on, corners): (Vec<math.Vec3>, Vec<(f32, f32)>, Vec<u32>) = ([], [], [])
+    for row in 0..cells + 1 {
+        for column in 0..cells + 1 {
+            let (u, v) = (column.to_f32() / cells.to_f32(), 1.0 - row.to_f32() / cells.to_f32())
+            at.push(math.Vec3.new(u - 0.5, v - 0.5, 0.0))
+            on.push((u, v))
+            if row == cells || column == cells { continue }
+            let here = row * (cells + 1) + column
+            let below = here + cells + 1
+            for corner in [here, below, here + 1, below, below + 1, here + 1] { corners.push(corner) }
+        }
+    }
+    (at, on, corners)
+}
+
+/// The front cloth of a softbox with the crimped foil around it.
+pub fn front(cut: Cloth) -> Screen {
+    let s = Screen {}
+    if cut is .Eight {
+        s.fan(8, [(0.24, 1.18), (0.5, 0.95), (0.7, 0.74), (0.87, 0.56), (0.95, 0.44), (0.985, 0.31), (1.0, 0.19)], 1.26, 0.014)
+    } else {
+        // A strip spreads its light more evenly across than along
+        let (deep, narrow): (f32, f32) = if cut is .Strip { (0.006, 1.7) } else { (0.013, 3.7) }
+        let (at, on, corners) = sheet(12)
+        let bright: Vec<f32> = []
+        for i in 0..at.len() {
+            // More points at the edge that holds the cloth, and a slight bow in the middle
+            let (x, y) = ((at[i].x * std.f32.PI).sin() * 0.5, (at[i].y * std.f32.PI).sin() * 0.5)
+            at[i] = math.Vec3.new(x, y, -deep * (1.0 - 4.0 * x * x) * (1.0 - 4.0 * y * y))
+            let edge = power(2.0 * x.abs().max(y.abs()), 18)
+            bright.push((0.22 + (-(narrow * x * x + 4.6 * y * y)).exp()) * (1.0 - 0.56 * edge))
+        }
+        s.surface(at, on, bright, corners)
+    }
+    s.foil(cut.sides())
+    s
+}
+
+priv fn power(value: f32, times: u32) -> f32 {
+    let out: f32 = 1.0
+    for _ in 0..times { out *= value }
+    out
+}
+
+/// A round front out of rings with a size and a brightness, bowed to the back in the middle.
+priv fn Screen.fan(mut s: Screen, sides: u32, rows: Vec<(f32, f32)>, middle: f32, bow: f32) {
+    let at: Vec<math.Vec3> = [math.Vec3.new(0.0, 0.0, -bow)]
+    let bright: Vec<f32> = [middle]
+    let corners: Vec<u32> = []
+    for row in 0..rows.len() {
+        let (size, shade) = rows[row]
+        let radius = size / (2.0 * (std.f32.PI / sides.to_f32()).cos())
+        for i in 0..sides {
+            let (sine, cosine) = std.f32.sin_cos(2.0 * std.f32.PI * (i.to_f32() + 0.5) / sides.to_f32())
+            at.push(math.Vec3.new(radius * cosine, radius * sine, -bow * (1.0 - size * size)))
+            bright.push(shade)
+            let j = 1 + sides * row.to_u32() + i
+            let k = 1 + sides * row.to_u32() + (i + 1) % sides
+            if row == 0 {
+                for corner in [0, j, k] { corners.push(corner) }
+            } else {
+                for corner in [j - sides, j, k, k, k - sides, j - sides] { corners.push(corner) }
+            }
+        }
+    }
+    s.surface(at, [(0.0, 0.0) for _ in at], bright, corners)
+}
+
+/// The foil between the front cloth and the hook tape. Its picture place is below zero, which tells the shader.
+priv fn Screen.foil(mut s: Screen, sides: u64) {
+    let frame = ring(sides, 1.0, 1.0, 0.0)
+    let stations: [f32; 11] = [0.0, 0.045, 0.105, 0.21, 0.36, 0.51, 0.68, 0.81, 0.92, 0.965, 1.0]
+    let rows: [(f32, f32); 4] = [(0.997, 0.003), (0.993, -0.009), (1.002, -0.041), (1.005, -0.086)]
+    let (at, on, corners): (Vec<math.Vec3>, Vec<(f32, f32)>, Vec<u32>) = ([], [], [])
+    for i in 0..sides {
+        let (a, b) = (frame[i], frame[(i + 1) % sides])
+        for j in 0..rows.len() {
+            let (wide, z) = rows[j]
+            for k in 0..stations.len() {
+                let u = stations[k]
+                let ripple = if j == 2 {
+                    0.0045 * (k.to_f32() * 2.24 + i.to_f32() * 12.9).sin() * (std.f32.PI * u).sin()
+                } else { 0.0 }
+                let here = at.len().to_u32()
+                at.push(math.Vec3.new((a[0] + u * (b[0] - a[0])) * (wide + ripple), (a[1] + u * (b[1] - a[1])) * (wide + ripple), z))
+                on.push((-1.0 - u, (0.003 - z) / 0.089))
+                if k == 0 || j == 0 { continue }
+                let before = here - stations.len().to_u32()
+                for corner in [before - 1, before, here, here, here - 1, before - 1] { corners.push(corner) }
+            }
+        }
+    }
+    s.surface(at, on, [0.58 for _ in at], corners)
+}
+
+/// The lens of a Fresnel.
+pub fn lens() -> Screen {
+    let s = Screen {}
+    s.fan(40, [(0.045, 1.4), (0.1, 1.18), (0.15, 0.91), (0.192, 0.72), (0.207, 0.47), (0.218, 0.29)], 1.47, 0.0)
+    s
+}
+
+/// The front of an LED panel.
+pub fn diodes() -> Screen {
+    let s = Screen {}
+    let (at, on, corners) = sheet(12)
+    let bright: Vec<f32> = []
+    for p in at {
+        let edge = power(p.x.abs().max(p.y.abs()) * 2.0, 10)
+        bright.push(1.16 - 0.89 * (p.x * p.x + p.y * p.y) - 0.43 * edge)
+    }
+    s.surface(at, on, bright, corners)
+    s
+}
+
+/// The cloth of a card, a little loose in its frame.
+pub fn cloth() -> Screen {
+    let s = Screen {}
+    let (at, on, corners) = sheet(24)
+    for i in 0..at.len() {
+        let (x, y) = (at[i].x, at[i].y)
+        let stay = (x.abs() - y.abs()).abs()
+        let crease = (-stay * 17.0).exp() * (60.0 * stay).cos() * y.abs()
+        let fold = 0.4 * (x * 14.0 + y * 3.6).cos() + 0.23 * (x * 24.0 - y * 4.1).sin()
+        at[i].z = -(1.0 - 4.0 * x * x) * (1.0 - 4.0 * y * y) * (0.012 + 0.006 * fold + 0.012 * crease)
+    }
+    s.surface(at, on, [1.0 for _ in at], corners)
+    s
+}
+
+/// The frosted glass of a tube, one long and one thick.
+pub fn glass_tube() -> Screen {
+    let s = Screen {}
+    let (sides, rows): (u32, u32) = (28, 14)
+    for row in 0..rows + 1 {
+        let y = 0.5 - row.to_f32() / rows.to_f32()
+        for k in 0..sides + 1 {
+            let (sine, cosine) = std.f32.sin_cos(k.to_f32() * 2.0 * std.f32.PI / sides.to_f32())
+            s.point(math.Vec3.new(0.5 * sine, y, 0.5 * cosine), math.Vec3.new(sine, 0.0, cosine), (0.0, 0.0), tube_light(y))
+        }
+        if row > 0 { s.strip((row - 1) * (sides + 1), row * (sides + 1), sides) }
+    }
+    for up in [1.0f32, -1.0] {
+        let middle = s.len().to_u32()
+        let normal = math.Vec3.new(0.0, up, 0.0)
+        s.point(normal.scale(0.5), normal, (0.0, 0.0), tube_light(0.5))
+        for k in 0..sides + 1 {
+            let (sine, cosine) = std.f32.sin_cos(k.to_f32() * 2.0 * std.f32.PI / sides.to_f32())
+            s.point(math.Vec3.new(0.5 * sine, 0.5 * up, 0.5 * cosine), normal, (0.0, 0.0), tube_light(0.5))
+        }
+        for k in 0..sides {
+            let (here, next) = (middle + 1 + k, middle + 2 + k)
+            for corner in if up > 0.0 { [here, next, middle] } else { [next, here, middle] } { s.corners.push(corner) }
+        }
+    }
+    s
+}
+
+priv fn tube_light(y: f32) -> f32 { 1.23 - 0.76 * power(y.abs() * 2.0, 8) }
+
+/// Two triangles between two rows of points that lie one after the other.
+priv fn Screen.strip(mut s: Screen, first: u32, second: u32, steps: u32) {
+    for k in 0..steps {
+        for corner in [first + k, second + k, first + k + 1, second + k, second + k + 1, first + k + 1] { s.corners.push(corner) }
+    }
+}
+
+/// The opal glass of a bulb, one thick, with its neck in the socket.
+pub fn glass_bulb() -> Screen {
+    let s = Screen {}
+    let pear: [(f32, f32); 14] = [
+        (0.0, -0.5), (0.139, -0.482), (0.262, -0.434), (0.369, -0.352), (0.446, -0.254), (0.491, -0.139), (0.5, -0.047),
+        (0.482, 0.067), (0.438, 0.17), (0.365, 0.259), (0.283, 0.342), (0.234, 0.408), (0.206, 0.477), (0.2, 0.504),
+    ]
+    let last = pear.len() - 1
+    let outline: Vec<(f32, f32)> = []
+    for step in 0u64..33 {
+        let along = last.to_f32() * step.to_f32() / 32.0
+        let i = along.to_u64()
+        let t = along - i.to_f32()
+        let four = [pear[if i > 0 { i - 1 } else { 0 }], pear[i], pear[std.num.min(i + 1, last)], pear[std.num.min(i + 2, last)]]
+        outline.push((
+            smooth_step([four[0].0, four[1].0, four[2].0, four[3].0], t),
+            smooth_step([four[0].1, four[1].1, four[2].1, four[3].1], t),
+        ))
+    }
+    outline.push((0.0, 0.504))
+    let sides: u32 = 56
+    for (at, normal) in turned(outline, sides) {
+        s.point(at, normal, (0.0, 0.0), 1.37 - 1.18 * (at.z + 0.5) * (at.z + 0.5))
+    }
+    for i in 1..outline.len().to_u32() { s.strip(i * (sides + 1), (i - 1) * (sides + 1), sides) }
+    s
+}
+
+/// Between the second and the third of four values, on a uniform Catmull-Rom curve.
+priv fn smooth_step(p: [f32; 4], t: f32) -> f32 {
+    let (from, to) = ((p[2] - p[0]) * 0.5, (p[3] - p[1]) * 0.5)
+    ((2.0 * p[1] - 2.0 * p[2] + from + to) * t + (-3.0 * p[1] + 3.0 * p[2] - 2.0 * from - to)) * t * t + from * t + p[1]
+}
+
+/// The display behind an LED panel.
+pub fn panel_display() -> Screen {
+    let s = Screen {}
+    s.display(0.2772, 0.1386, 0.26, 0.146)
+    s
+}
+
+/// The display behind a lamp with a housing, and the ring in the colour of its light.
+pub fn display(spot: bool) -> Screen {
+    let s = Screen {}
+    s.display(0.088, 0.033, 0.024, 0.152)
+    let radius: f32 = if spot { 0.127 } else { 0.095 }
+    let first = s.len().to_u32()
+    let sides: u32 = 32
+    for z in [0.1035f32, 0.0965] {
+        for k in 0..sides + 1 {
+            let (sine, cosine) = std.f32.sin_cos(k.to_f32() * 2.0 * std.f32.PI / sides.to_f32())
+            s.point(math.Vec3.new(radius * sine, -radius * cosine, z), math.Vec3.new(sine, -cosine, 0.0), (0.0, 0.0), 0.86)
+        }
+    }
+    s.strip(first, first + sides + 1, sides)
+    s
+}
+
+priv fn Screen.display(mut s: Screen, width: f32, height: f32, y: f32, z: f32) {
+    for (u, v) in [(0.0f32, 1.0f32), (1.0, 1.0), (0.0, 0.0), (1.0, 0.0)] {
+        s.point(math.Vec3.new((u - 0.5) * width, y + (v - 0.5) * height, z), math.Vec3.Z, (u, v), 1.0)
+    }
+    for corner in [0u32, 2, 1, 2, 3, 1] { s.corners.push(corner) }
+}
