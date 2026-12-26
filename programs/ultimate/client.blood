@@ -2,8 +2,11 @@
 namespace ultimate
 
 priv const MAX_TO_CLIENT: u64 = 128 << 20
-/// A start takes a fraction of a second. After this long something is wrong.
-priv const START_MS: i64 = 10_000
+/// A start takes a fraction of a second, and one that waits for the end of the last run up to eight. After this
+/// long something is wrong.
+priv const START_MS: i64 = 15_000
+/// How long a host that was started has before it is seen whether another one is needed.
+priv const AGAIN_MS: i64 = 1_000
 
 /// Which key of [[Card]] a role uses.
 @derive(Copy, Eq)
@@ -18,27 +21,54 @@ pub struct Line {
 pub fn connect(home: str, role: Role, contract: str, may_start: bool) -> Option<Line>
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { action.Error }
 {
-    if reach(home, role) is .Some(line) { return .Some(same_build(move line, contract)?) }
+    if reach(home, role)? is .Some(line) { return .Some(same_build(move line, contract)?) }
     if !may_start { return .None }
-    start_host()?
     let until = host.now_ms() + START_MS
+    let next_start: i64 = 0
     while host.now_ms() < until {
+        // One that is about to end still has the folder, and another one would end at once.
+        if host.now_ms() >= next_start && is_free(home) {
+            start_host(home)?
+            next_start = host.now_ms() + AGAIN_MS
+        }
         std.time.sleep(std.time.millis(5))
-        if reach(home, role) is .Some(line) { return .Some(same_build(move line, contract)?) }
+        if reach(home, role)? is .Some(line) { return .Some(same_build(move line, contract)?) }
     }
-    fail action.Error { reason: .Unavailable, message: "the program was started and does not answer", next: "look at `log/ultimate.log` in $home", code: "cli.no_host" }
+    fail action.Error { reason: .Unavailable, message: "the program was started and does not answer", next: "look at `log/ultimate.log` in $home, or run `ultimate host` to see why", code: "cli.no_host" }
 }
 
-priv fn reach(home: str, role: Role) -> Option<Line> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let card = read_card(home)?
+/// Whether no host has the folder. When that cannot be told, a start tells why.
+priv fn is_free(home: str) -> bool needs { std.sys.Fs } {
+    match try host.own_folder(home) {
+        .Ok(.Some(lock)) => { lock.release(); true }
+        .Ok(.None) => false
+        .Err(_) => true
+    }
+}
+
+/// None when nobody is there. Fails when the host is there and lets nobody in.
+priv fn reach(home: str, role: Role) -> Option<Line> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { action.Error } {
+    let card = read_card(home) ?? return .None
     let key = match role { .CommandLine => card.command_line, .Mcp => card.mcp }
-    let end = (try socket.connect(card.port, "/api/socket", [("Authorization", "Bearer $key")], MAX_TO_CLIENT)).ok()?
+    let end = match try socket.connect(card.port, "/api/socket", [("Authorization", "Bearer $key")], MAX_TO_CLIENT) {
+        .Ok(end) => end
+        .Err(e) => {
+            if e.status == 503 { fail full() }
+            return .None
+        }
+    }
     let link = wire.Link.new()
-    // Another program may have the port by now, or the key is of a start before.
     let hello = end.receive()
-    if hello is .Some(text) { let _ = link.receive(text) }
-    if !link.is_open() { end.close(); return .None }
-    .Some(Line { socket: end, link })
+    let events: Vec<wire.Event> = if hello is .Some(text) { link.receive(text).0 } else { [] }
+    if link.is_open() { return .Some(Line { socket: end, link }) }
+    end.close()
+    // Another program may have the port by now, or the key is of a start before: then the card is old.
+    for event in events { if event is .Refused { error } && !(error.reason is .Denied) { fail error.clone() } }
+    .None
+}
+
+priv fn full() -> action.Error {
+    action.Error { reason: .Unavailable, message: "the program runs, and has as many connections as it takes", next: "end some, such as commands that go on in another window, and try again", code: "cli.full" }
 }
 
 priv fn same_build(move line: Line, contract: str) -> Line needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { action.Error } {
@@ -49,11 +79,14 @@ priv fn same_build(move line: Line, contract: str) -> Line needs { std.sys.Net, 
     line
 }
 
-/// Without a window or console, and it outlives this process.
-priv fn start_host() needs { std.sys.Process } fails { action.Error } {
+/// Without a window or console, and it outlives this process. In its own folder: a program keeps the folder it runs
+/// in from being removed, and this one is whatever the person or an agent works in.
+priv fn start_host(home: str) needs { std.sys.Fs, std.sys.Process } fails { action.Error } {
     try {
         let command = std.sys.command(std.sys.Process.self_path()?)
         std.sys.arg(mut command, "host")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.in_dir(mut command, home)
         let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false, detached: true })?
         match move child.detach() {
             .Ok(_) => {}
@@ -64,6 +97,9 @@ priv fn start_host() needs { std.sys.Process } fails { action.Error } {
         }
     } catch { std.sys.IoError { kind, .. } => fail action.Error { reason: .Unavailable, message: "the program cannot be started: $kind", next: "start it by hand", code: "cli.no_host" } }
 }
+
+/// A way to end the connection for somebody who does not hold it.
+pub fn Line.closer(line: Line) -> socket.Closer { line.socket.closer() }
 
 pub fn Line.close(move line: Line) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let Line { socket: end, .. } = move line

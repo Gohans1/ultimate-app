@@ -6,6 +6,8 @@ priv const INSTRUCTIONS: str = "Controls this computer through named actions. Fi
 
 /// About 6,000 tokens. More would push everything else out of an agent's mind.
 priv const MAX_TEXT: u64 = 24_000
+/// Read from the agent in one go.
+priv const READ_AT_ONCE: u64 = 64 << 10
 /// With this few matches the schemas come along, which saves a second call.
 priv const WITH_SCHEMA: u64 = 6
 
@@ -35,43 +37,199 @@ priv fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
     [
         mcp.Tool.new("find_actions", "Lists what this computer can do. With few matches the input schemas come along; with many, only names: narrow the words or the app.", mcp.Schema.parse(action.schema_of<Find>())?)
             .with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true), open_world_hint: .Some(false) }),
-        mcp.Tool.new("look", "Runs an action that only reads. Of one that sends items over time, it gives the first.", mcp.Schema.parse(run)?)
+        mcp.Tool.new("look", "Runs an action that only reads. Of one that sends items over time, it gives the first; of one that only tells what happens, it waits up to 30 seconds for that.", mcp.Schema.parse(run)?)
             .with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true), open_world_hint: .Some(false) }),
         mcp.Tool.new("act", "Runs an action that changes something. A dangerous one answers at once that the person was asked: repeat the same call after they agreed.", mcp.Schema.parse(run)?)
             .with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false), destructive_hint: .Some(true), open_world_hint: .Some(false) }),
     ]
 }
 
+/// How long an action that only looks has to answer. Not less than an agent waits for most tools, and not for ever.
+priv const LOOK_MS: i64 = 30_000
+/// More at a time than an agent ever asks for.
+priv const MAX_AT_ONCE: u64 = 16
+/// How long the tools have that still run when the agent has gone. A script sends its calls, ends, and reads the answers.
+priv const LAST_ANSWERS_MS: i64 = 2_000
+
+/// What the one task that has the session waits for.
+priv enum Heard {
+    Line { text: std.bytes.Bytes },
+    TooLong,
+    Answered { call: mcp.CallId, answer: Result<str, action.Error> },
+    /// The agent has gone.
+    End,
+}
+
+/// A tool that runs. `closer` ends its connection, and with it the call, once there is one.
+priv struct Turn { priv call: mcp.CallId, priv until: Option<i64>, priv closer: Option<socket.Closer>, priv is_late: bool = false, priv is_stopped: bool = false }
+
+/// The tools of this agent, for those who run them and the one who answers.
+priv struct Turns { priv all: std.sync.Mutex<Vec<Turn>>, priv calls: std.sync.Channel<mcp.Tool.Call>, priv threads: hands.Hands, priv heard: std.sync.Channel<Heard> }
+
+/// One task reads, one has the session and writes, and each tool runs on its own. So a cancel, a ping and the end of the
+/// agent count at once, however long a tool takes.
 pub fn serve_agent(home: str) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks }
 {
-    try {
-        let config = mcp.Session.Config { instructions: .Some(INSTRUCTIONS), ..mcp.Session.Config.new("ultimate", VERSION.clone()) }
-        let session = mcp.Session.new(move config, mcp.Catalog.new(tools: tools()?)?)?
-        let runner = mcp.stdio.Runner.new()
-        while runner.next(mut session)? is .Some(event) {
-            if move event is .CallTool(call) {
-                let result = match try use_tool(home, call) {
-                    .Ok(text) => mcp.Tool.Result.text(shorten_answer(text))
-                    .Err(e) => mcp.Tool.Result.error(if e.next == "" { e.message.clone() } else { "${e.message}. Next: ${e.next}" })
-                }
-                let _ = session.reply_tool(call.id, move result)
+    let turns = Turns { all: std.sync.Mutex.new(Vec.new_linear<Turn>()), calls: std.sync.Channel.unbounded<mcp.Tool.Call>(), threads: hands.Hands.new(MAX_AT_ONCE, 0), heard: std.sync.Channel.unbounded<Heard>() }
+    let _ = all { listen_to_agent(turns.heard), run_tools(home, turns), answer_agent(turns) }
+    drop_turns(move turns)
+    0
+}
+
+priv fn drop_turns(move turns: Turns) {
+    let Turns { all, calls, threads, heard } = move turns
+    Vec.drain_with(std.sync.Mutex.into_inner(move all)) { move turn => release_turn(move turn) }
+    std.sync.Channel.release(move calls)
+    threads.release()
+    std.sync.Channel.release(move heard)
+}
+
+priv fn release_turn(move turn: Turn) {
+    let Turn { closer, .. } = move turn
+    match move closer { .Some(c) => c.release(), .None => {} }
+}
+
+priv fn listen_to_agent(heard: std.sync.Channel<Heard>) needs { std.sys.Stdio } {
+    defer { let _ = heard.try_send(.End) }
+    let framer = mcp.LineFramer.new(mcp.DEFAULT_MAX_MESSAGE_BYTES) ?? return
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        if (std.sys.Stdio.read_in_max(mut chunk, READ_AT_ONCE) ?? 0) == 0 { return }
+        let at: u64 = 0
+        while at < chunk.len() {
+            let text = std.bytes.Bytes.new()
+            match framer.feed(chunk.view_range(at, chunk.len()), mut text) {
+                .Line { consumed } => { at += consumed; let _ = heard.try_send(.Line { text }) }
+                .TooLong { consumed } => { at += consumed; let _ = heard.try_send(.TooLong) }
+                .NeedMore => break
             }
         }
-        0
-    } catch {
-        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("error: $message"); 1 }
-        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("error: $message"); 1 }
     }
 }
 
-priv fn use_tool(home: str, call: mcp.Tool.Call) -> str
+/// Ends the process once the agent has gone: what still runs for it is of no use to anybody.
+priv fn answer_agent(turns: Turns) needs { std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let why = try {
+        let config = mcp.Session.Config { instructions: .Some(INSTRUCTIONS), ..mcp.Session.Config.new("ultimate", VERSION.clone()) }
+        let session = mcp.Session.new(move config, mcp.Catalog.new(tools: tools()?)?)?
+        let runner = mcp.stdio.Runner.new()
+        let end: Option<i64> = .None
+        loop {
+            if end is .Some(at) && (host.now_ms() >= at || turns.all.with({ mut all => all.len_linear() }) == 0) { break }
+            match turns.heard.recv_timeout(until_next(turns, end)) {
+                .Ok(.Line { text }) => match session.feed(text.view_of()) {
+                    .Some(.CallTool { call }) => begin_turn(turns, call)
+                    .Some(.Cancelled { call: .Some(id), .. }) => turns.all.with { mut all => end_turns(mut all) { t => t.call == id } }
+                    _ => {}
+                }
+                .Ok(.TooLong) => session.reject_oversized()
+                .Ok(.Answered { call, answer }) => { let _ = session.reply_tool(call, end_turn(turns, call, answer)) }
+                .Ok(.End) => { end = .Some(host.now_ms() + LAST_ANSWERS_MS) }
+                .Err(.Timeout) => end_late(turns)
+                .Err(.Closed) => break
+            }
+            if !runner.flush(mut session)? { break }
+        }
+        ""
+    } catch {
+        mcp.Error { message, .. } => message
+        mcp.stdio.Error { message, .. } => message
+    }
+    if why != "" { std.sys.Stdio.eprintln("error: $why") }
+    std.sys.Process.exit(if why == "" { 0 } else { 1 })
+}
+
+priv fn begin_turn(turns: Turns, call: mcp.Tool.Call) needs { std.sys.Clock } {
+    let until: Option<i64> = if call.name == "look" { .Some(host.now_ms() + LOOK_MS) } else { .None }
+    turns.all.with { mut all => all.push_linear(Turn { call: call.id, until, closer: .None }) }
+    turns.threads.book()
+    let _ = turns.calls.try_send(call.clone())
+}
+
+/// Nanoseconds until the next tool has had its time, or `end`, or very long.
+priv fn until_next(turns: Turns, end: Option<i64>) -> u64 needs { std.sys.Clock } {
+    let now = host.now_ms()
+    let next: i64 = match end { .Some(at) => at - now, .None => 3_600_000 }
+    turns.all.with { mut all => for i in 0..all.len_linear() { if all[i].until is .Some(until) && !all[i].is_late { next = std.num.min(next, until - now) } } }
+    std.num.max(next, 0).to_u64() * 1_000_000
+}
+
+priv fn end_late(turns: Turns) needs { std.sys.Clock } {
+    let now = host.now_ms()
+    turns.all.with { mut all =>
+        for i in 0..all.len_linear() { if all[i].until is .Some(until) && until <= now { all[i].is_late = true } }
+        end_turns(mut all) { t => t.is_late }
+    }
+}
+
+priv fn end_turns(mut all: Vec<Turn>, which: |Turn| -> bool) {
+    for i in 0..all.len_linear() {
+        if !which(all[i]) { continue }
+        all[i].is_stopped = true
+        if all[i].closer is .Some(closer) { closer.end() }
+    }
+}
+
+priv fn run_tools(home: str, turns: Turns)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks }
+{
+    scope {
+        let team = hands.Team.new()
+        defer team.join()
+        while turns.threads.wanted() is .Some(number) {
+            team.let_go(turns.threads.gone())
+            team.add(number, fork {
+                defer turns.threads.leave(number)
+                while turns.threads.next(turns.calls) is .Some(call) {
+                    let _ = turns.heard.try_send(.Answered { call: call.id, answer: try use_tool(home, turns, call) })
+                    turns.threads.done()
+                }
+            })
+        }
+    }
+}
+
+priv fn end_turn(turns: Turns, call: mcp.CallId, answer: Result<str, action.Error>) -> mcp.Tool.Result {
+    let is_late = turns.all.with { mut all =>
+        let at = for i in 0..all.len_linear() { if all[i].call == call { break i } } else { return false }
+        let is_late = all[at].is_late
+        match move all.try_remove(at) { .Some(turn) => release_turn(move turn), .None => {} }
+        is_late
+    }
+    match answer {
+        .Ok(text) => mcp.Tool.Result.text(shorten_answer(text))
+        .Err(_) if is_late => mcp.Tool.Result.error("Nothing came within ${LOOK_MS / 1000} seconds. Next: go on with something else, and look again later if it matters")
+        .Err(e) => mcp.Tool.Result.error(if e.next == "" { e.message.clone() } else { "${e.message}. Next: ${e.next}" })
+    }
+}
+
+/// Lets the connection of this tool be ended from outside, also when that was wanted before it was there.
+priv fn note_closer(turns: Turns, call: mcp.CallId, line: Line) {
+    turns.all.with { mut all =>
+        for i in 0..all.len_linear() {
+            if all[i].call != call { continue }
+            if all[i].is_stopped { line.socket.end() }
+            match move std.mem.replace(mut all[i].closer, .Some(line.closer())) { .Some(before) => before.release(), .None => {} }
+        }
+    }
+}
+
+priv fn use_tool(home: str, turns: Turns, call: mcp.Tool.Call) -> str
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { action.Error }
 {
     match call.name {
         "find_actions" => found_text(all_apps(), read_arguments<Find>(call)?)
-        "look" => run_tool(home, read_arguments<RunAction>(call)?, true)?
-        "act" => run_tool(home, read_arguments<RunAction>(call)?, false)?
+        "look" | "act" => {
+            let wanted = read_arguments<RunAction>(call)?
+            let about = check_tool(wanted, call.name == "look")?
+            if wanted.dry_run { return std.json.encode(Trial { action: about.name.clone(), input: wanted.input.clone(), needs: agreement(about) }) }
+            let line = connect(home, .Mcp, own_contract(), true)? ?? return "{}"
+            defer line.close()
+            note_closer(turns, call.id, line)
+            run_tool(mut line, about, wanted.input)?
+        }
         name => fail action.Error { reason: .NotFound, message: "there is no tool `$name`" }
     }
 }
@@ -109,21 +267,20 @@ priv fn fits(about: action.About, words: Vec<str>) -> bool {
     true
 }
 
-priv fn run_tool(home: str, wanted: RunAction, only_look: bool) -> str
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { action.Error }
-{
+priv fn check_tool(wanted: RunAction, only_look: bool) -> action.About fails { action.Error } {
     let about = find_action(wanted.action, all_apps()) catch { e => fail action.Error { next: "use find_actions", ..e } }
     if only_look && !(about.danger is .Read) {
         fail action.Error { reason: .Denied, message: "`${about.name}` changes something", next: "use the tool act" }
     }
     check_input(about.name, wanted.input) catch { e => fail action.Error { next: "its input schema is ${about.input}", ..e } }
-    if wanted.dry_run {
-        return std.json.encode(Trial { action: about.name.clone(), input: wanted.input.clone(), needs: agreement(about) })
-    }
-    let line = connect(home, .Mcp, own_contract(), true)? ?? return "{}"
-    defer line.close()
+    about
+}
+
+priv fn run_tool(mut line: Line, about: action.About, input: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { action.Error }
+{
     let last = ""
-    let output = line.run(about, wanted.input) { item => last = item.clone(); !(about.danger is .Read) }?
+    let output = line.run(about, input) { item => last = item.clone(); !(about.danger is .Read) }?
     if about.streams { last } else { output }
 }
 
