@@ -14,6 +14,8 @@ priv enum TokenKind {
     Text
     /// Text that stands for itself: a character behind a `\`.
     Literal
+    /// Where a tag such as `<p>` starts a new line, if there is none yet; see `settle_breaks`.
+    BlockBreak
     Piece(PieceKind)
 }
 
@@ -38,30 +40,33 @@ pub struct Inline {
     priv last_ticks: Vec<u64>
     /// Whether a label was looked up, so that other definitions could change the result.
     priv asks: bool
-    /// No mathematics starts before this place.
-    priv no_math_before: u64
+    /// No mathematics between one or two signs starts before these places.
+    priv no_math_before: [u64; 2]
     /// Where the last closing tag of each name ends, as far as it was looked up.
     priv last_tags: Vec<(str, u64)>
     priv has_no_comment_end: bool
+    /// Between HTML tags no tag shows as text; see `read_layout_tag`.
+    priv is_html: bool
 }
 
 priv const MAX_INLINE_DEPTH: u64 = 100
 
-pub fn Inline.new(text: [u16]) -> Inline {
+pub fn Inline.new(text: [u16], is_html: bool) -> Inline {
     Inline {
         tokens: [], at: 0, end: text.len(), pending: 0, pending_to: 0, waiting: 0, depth: 0, is_in_link: false, signs: [Vec.new<Sign>()],
-        current: 0, ends: [], last_ticks: [], asks: false, no_math_before: 0, last_tags: [], has_no_comment_end: false,
+        current: 0, ends: [], last_ticks: [], asks: false, no_math_before: [0, 0], last_tags: [], has_no_comment_end: false, is_html,
     }
 }
 
-/// The tokens of `text`, with every mark in its place.
-priv fn read_inline(text: [u16], definitions: Definitions, mut asks: bool) -> Vec<Token> {
-    let s = Inline.new(text)
+/// The tokens of `text`, with every mark in its place. `is_html` for the words of an HTML table.
+priv fn read_inline(text: [u16], definitions: Definitions, mut asks: bool, is_html: bool = false) -> Vec<Token> {
+    let s = Inline.new(text, is_html)
     s.read(text, definitions)
     for list in 0..s.signs.len() { s.pair_signs(list) }
     for list in 0..s.signs.len() { s.mark_pairs(text, list) }
     for list in 0..s.signs.len() { s.mark_emphasis(list) }
     if s.asks { asks = true }
+    if is_html { settle_breaks(text, mut s.tokens) }
     with_addresses(text, move s.tokens)
 }
 
@@ -80,7 +85,7 @@ pub fn Inline.read(mut s: Inline, text: [u16], definitions: Definitions) {
 pub fn Inline.read_token(mut s: Inline, text: [u16], definitions: Definitions, is_dry: bool) -> bool {
     let unit = text[s.at]
     if !is_special(unit) { return s.read_text(text, is_dry) }
-    if definitions.dialect == .Full && s.read_added(text, definitions, is_dry) { return true }
+    if s.read_added(text, definitions, is_dry) { return true }
     match unit {
         ':' => s.read_address(text, is_dry)
         '\n' => s.read_line_break(text, is_dry)
@@ -189,22 +194,29 @@ pub fn Inline.read_escape(mut s: Inline, text: [u16], is_dry: bool) -> bool {
 pub fn Inline.read_code(mut s: Inline, text: [u16], is_dry: bool) -> bool {
     let start = s.at
     let from = skip_units(text[0..s.end], start, '`')
-    let count = from - start
-    if s.last_ticks.is_empty() { s.last_ticks = last_ticks_of(text) }
-    if count < s.last_ticks.len() && s.last_ticks[count] > from {
-        let at = from
-        while js.index_of_unit(text[0..s.end], '`', at) is .Some(to) {
-            at = skip_units(text, to, '`')
-            if at > s.end { break }
-            if at - to != count { continue }
-            if !is_dry { s.push_code(text, start, from, to, at) }
-            s.at = at
-            return true
-        }
+    if s.code_end(text, start) is .Some(end) {
+        if !is_dry { s.push_code(text, start, from, end - (from - start), end) }
+        s.at = end
+        return true
     }
     if !is_dry { s.wait(from) }
     s.at = from
     true
+}
+
+/// Behind the backticks that end the code which starts with the ones at `start`.
+pub fn Inline.code_end(mut s: Inline, text: [u16], start: u64) -> Option<u64> {
+    let from = skip_units(text[0..s.end], start, '`')
+    let count = from - start
+    if s.last_ticks.is_empty() { s.last_ticks = last_ticks_of(text) }
+    if count >= s.last_ticks.len() || s.last_ticks[count] <= from { return .None }
+    let at = from
+    while js.index_of_unit(text[0..s.end], '`', at) is .Some(to) {
+        at = skip_units(text, to, '`')
+        if at > s.end { break }
+        if at - to == count { return .Some(at) }
+    }
+    .None
 }
 
 /// For each number of backticks, the place behind the start of the last run that long.

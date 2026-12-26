@@ -1,24 +1,95 @@
 /// `<details>` with a `<summary>`, as blocks of their own lines.
 namespace markdown
 
-/// For each line with `<details>` the line that ends it, and 0 for all others. Empty for a text without any. Found once,
-/// so that lines without an end cost nothing more.
-priv fn details_ends(text: [u16], lines: Vec<Line>) -> Vec<u64> {
-    let ends: Vec<u64> = []
-    let open: Vec<u64> = []
-    for i in 0..lines.len() {
-        let from = lines[i].from + lines[i].lead
-        if unit_at(text, from) != '<' { continue }
-        let .Some(tag) = tag_at(text, from, lines[i].to) else { continue }
-        if tag.name != "details" { continue }
-        if !tag.is_closing {
-            open.push(i)
-            if ends.is_empty() { ends = Vec.filled<u64>(lines.len(), 0) }
-        } else if js.trim(text[tag.to..lines[i].to]).is_empty() {
-            if open.try_pop() is .Some(first) { ends[first] = i }
-        }
+/// Which line ends the `<details>` at each line, found when somebody asks. Every search also keeps what it finds for the
+/// ones behind: a search from any of them would find the same, so many without an end cost only one search.
+pub struct DetailsEnds {
+    /// As they stand in the text, before quotes and lists take their signs. Empty without any `<details>`.
+    priv lines: Vec<Line>
+    priv ends: Vec<DetailsEnd>
+}
+
+@derive(Copy)
+priv enum DetailsEnd { Unknown, Missing, At(DetailsLine) }
+
+@derive(Copy)
+priv struct DetailsLine {
+    line: u64
+    /// A fence inside has no end. One typed behind the details would make their end part of the code.
+    has_open_fence: bool
+}
+
+pub fn DetailsEnds.new(text: [u16], lines: Vec<Line>) -> DetailsEnds {
+    for line in lines {
+        if details_tag(text, line) is .None { continue }
+        return DetailsEnds { lines: lines.clone(), ends: Vec.filled<DetailsEnd>(lines.len(), .Unknown) }
     }
-    ends
+    DetailsEnds { lines: [], ends: [] }
+}
+
+/// `<details>` or `</details>` at the start of a line.
+priv fn details_tag(text: [u16], line: Line) -> Option<HtmlTag> {
+    let from = line.from + line.lead
+    if unit_at(text, from) != '<' { return .None }
+    let .Some(tag) = tag_at(text, from, line.to) else { return .None }
+    if tag.name == "details" { .Some(tag) } else { .None }
+}
+
+pub fn DetailsEnds.end_of(mut d: DetailsEnds, text: [u16], line: u64) -> Option<DetailsLine> {
+    if line >= d.lines.len() { return .None }
+    if d.ends[line] is .Unknown { d.search(text, line) }
+    if d.ends[line] is .At(end) { .Some(end) } else { .None }
+}
+
+priv fn DetailsEnds.search(mut d: DetailsEnds, text: [u16], line: u64) {
+    let open: Vec<DetailsLine> = []
+    let fences = FenceSearch { missing: [std.u64.MAX, std.u64.MAX] }
+    let i = line
+    d.ends[line] = .Missing
+    while i < d.lines.len() {
+        if fences.end_of_code(text, d.lines, i) is .Some(behind) {
+            i = behind
+            continue
+        }
+        if !open.is_empty() && fence_at(text, d.lines[i].from + d.lines[i].lead, d.lines[i].to).is_some() {
+            open[open.len() - 1].has_open_fence = true
+        }
+        if details_tag(text, d.lines[i]) is .Some(tag) {
+            if !tag.is_closing {
+                open.push(DetailsLine { line: i, has_open_fence: false })
+                d.ends[i] = .Missing
+            } else if js.trim(text[tag.to..d.lines[i].to]).is_empty() {
+                if open.try_pop() is .Some(first) {
+                    d.ends[first.line] = .At(DetailsLine { line: i, ..first })
+                    if first.has_open_fence && !open.is_empty() { open[open.len() - 1].has_open_fence = true }
+                }
+            }
+        }
+        if open.is_empty() { return }
+        i += 1
+    }
+}
+
+/// Finds the ends of fenced code before the blocks around it are known.
+@derive(Copy)
+priv struct FenceSearch {
+    /// For backticks and for `~`: fences at least this long have no end in the rest of the text.
+    missing: [u64; 2]
+}
+
+/// The line behind the code whose fence is at `line`. Without a closing fence it counts as no code here.
+pub fn FenceSearch.end_of_code(mut f: FenceSearch, text: [u16], lines: Vec<Line>, line: u64) -> Option<u64> {
+    let .Some(fence) = fence_at(text, lines[line].from + lines[line].lead, lines[line].to) else { return .None }
+    let kind: u64 = if fence.sign == '`' { 0 } else { 1 }
+    if fence.len >= f.missing[kind] { return .None }
+    for i in line + 1..lines.len() {
+        let from = lines[i].from + lines[i].lead
+        if unit_at(text, from) != fence.sign { continue }
+        let behind = skip_units(text, from, fence.sign)
+        if behind - from >= fence.len && skip_blank_units(text, behind) >= lines[i].to { return .Some(i + 1) }
+    }
+    f.missing[kind] = fence.len
+    .None
 }
 
 /// The line that closes the `<details>` at `line`.
@@ -26,12 +97,11 @@ pub fn Blocks.details_end(mut b: Blocks, text: [u16], line: u64, end: u64) -> Op
     let from = b.start_of(line)
     let .Some(tag) = tag_at(text, from, b.lines[line].to) else { return .None }
     if tag.name != "details" || tag.is_closing { return .None }
-    let last = if line < b.details.len() { b.details[line] } else { 0 }
-    if last == 0 {
-        b.look(b.lines.len() - 1)
-        return .None
-    }
-    b.look(last)
+    let found = b.details.end_of(text, line)
+    let looked = b.lines.len() - 1
+    if found is .Some(it) { if !it.has_open_fence { looked = it.line } }
+    b.look(looked)
+    let .Some(DetailsLine { line: last, .. }) = found else { return .None }
     if last < end && b.holds(line, last) { .Some(last) } else { .None }
 }
 
@@ -40,15 +110,24 @@ pub fn Blocks.read_details(mut b: Blocks, text: [u16], line: u64, end: u64) -> b
     let start = b.start_of(line)
     let .Some(tag) = tag_at(text, start, b.lines[line].to) else { return false }
     b.enter(.Details(Details { is_open: tag.attribute("open") is .Some(_) }), line, start)
-    // The rest of the first line and the summary's line take part as if they began behind the tags.
+    // The rest of the first line and of the summary's last line take part as if they began behind the tags.
     let old = b.lines[line]
     b.lines[line] = rest_of_line(text, old, tag.to, b.indent)
     let first = b.skip_blank_before(line, last)
-    if first < last { first = b.read_summary(text, first) }
+    let changed: Option<(u64, Line)> = .None
+    if first < last {
+        if b.summary_at(text, first, last) is .Some(summary) {
+            b.add_summary(text, first, summary)
+            first = summary.last
+            changed = .Some((first, b.lines[first]))
+            b.lines[first] = rest_of_line(text, b.lines[first], summary.to, b.indent)
+        }
+    }
     let count = b.count
     b.count = last
     b.read_inside(text, first, last)
     b.count = count
+    if changed is .Some(it) { b.lines[it.0] = it.1 }
     b.lines[line] = old
     b.close(last + 1, b.lines[last].to)
     b.line = last + 1
@@ -66,22 +145,32 @@ priv fn Blocks.skip_blank_before(mut b: Blocks, from: u64, end: u64) -> u64 {
     line
 }
 
-/// `<summary>words</summary>` in one line. Returns the first line behind it.
-priv fn Blocks.read_summary(mut b: Blocks, text: [u16], line: u64) -> u64 {
+/// A `<summary>` with its words between `text_from` and `text_to`; its closing tag ends at `to` in the line `last`.
+@derive(Copy)
+priv struct FoundSummary { text_from: u64, text_to: u64, to: u64, last: u64 }
+
+/// Longer ones are none, so that many without an end are read in one go.
+priv const MAX_SUMMARY: u64 = 4000
+
+/// The summary that starts at `line` and ends before the line `end`.
+priv fn Blocks.summary_at(b: Blocks, text: [u16], line: u64, end: u64) -> Option<FoundSummary> {
     let start = b.start_of(line)
-    let end = b.lines[line].to
-    if unit_at(text, start) != '<' { return line }
-    let .Some(tag) = tag_at(text, start, end) else { return line }
-    if tag.name != "summary" || tag.is_closing { return line }
-    let .Some(to) = js.last_index_of(text[0..end], js.units("</")) else { return line }
-    if to < tag.to { return line }
-    let .Some(closing) = tag_at(text, to, end) else { return line }
-    if closing.name != "summary" || !js.trim(text[closing.to..end]).is_empty() { return line }
-    let content = Content.new(tag.to)
-    content.add(text, tag.to, to)
-    content.trim()
-    b.keep(content)
-    b.enter(.Summary, line, start)
-    b.close(line + 1, end)
-    line + 1
+    let limit = std.num.min(b.lines[end - 1].to, start + MAX_SUMMARY)
+    if unit_at(text, start) != '<' { return .None }
+    let .Some(tag) = tag_at(text, start, limit) else { return .None }
+    if tag.name != "summary" || tag.is_closing { return .None }
+    let at = tag.to
+    while js.index_of(text[0..limit], js.units("</"), at) is .Some(to) {
+        at = to + 2
+        let .Some(closing) = tag_at(text, to, limit) else { continue }
+        if closing.name != "summary" { continue }
+        return .Some(FoundSummary { text_from: tag.to, text_to: to, to: closing.to, last: b.line_at(line, closing.to) })
+    }
+    .None
+}
+
+priv fn Blocks.add_summary(mut b: Blocks, text: [u16], line: u64, summary: FoundSummary) {
+    b.keep(b.text_between(text, line, summary.last, summary.text_from, summary.text_to))
+    b.enter(.Summary, line, b.start_of(line))
+    b.close(summary.last + 1, summary.to)
 }

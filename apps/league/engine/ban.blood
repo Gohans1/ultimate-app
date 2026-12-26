@@ -1,0 +1,98 @@
+namespace league.engine
+
+/// How far the ban of one champion select is.
+@derive(Copy)
+priv struct Ban {
+    /// Banned, or left to the player.
+    is_done: bool = false,
+    failures: u64 = 0,
+    pending: Option<Pending> = .None,
+}
+
+/// One round of banning `target`. It tries again without limit, until the ban holds or the pick begins.
+priv fn ban_round(mut w: Watch, run: Run, target: league.ChampionId, board: Board) needs { Watching } {
+    if w.arena.ban.is_done || confirm_late_ban(mut w, run) { return }
+
+    let waiting = board.waiting_bans()
+    for action in waiting {
+        if !action.champion.is_none() { return leave_ban_to_player(mut w, run, action.champion) }
+    }
+    if w.arena.ban.failures > 0 && board.is_pick_open() {
+        if !Switch.is_on(run) { return }
+        tell_always(.BanUnconfirmed)
+        w.arena.ban.is_done = true
+        return
+    }
+    if waiting.is_empty() {
+        if !board.has_locked_ban() { return tell(.NoAction { kind: .Ban }) }
+        if !Switch.is_on(run) { return }
+        tell(.LockedByPlayer { kind: .Ban })
+        w.arena.ban.is_done = true
+        return
+    }
+    let action = first_active(waiting) ?? return tell(.NotOpenYet { kind: .Ban })
+    let id = action.id ?? return tell(.NoActionId { kind: .Ban })
+
+    let now = read_board() ?? return tell(.ActionUnreadable { kind: .Ban })
+    let live = now.own(.Ban, id)
+    let is_ours = live is .Some(action) && action.champion.is_none()
+    if !is_ours {
+        if !Switch.is_on(run) { return }
+        tell(.ActionChanged { kind: .Ban })
+        w.arena.ban.is_done = true
+        return
+    }
+    if live is .Some(action) && !action.is_active { return tell(.ActionNotOpen { kind: .Ban }) }
+
+    let owned = fresh_owned(mut w) ?? return tell(.OwnedUnknown { kind: .Ban })
+    if !owned.contains(target) {
+        tell(.BanNotOwned { champion: name_of(w, target) })
+        raise_alarm(run, .BanGone)
+        w.arena.ban.is_done = true
+        return
+    }
+
+    tell(.Setting { kind: .Ban, champion: name_of(w, target) })
+    match set_and_check(run, .Ban, id, target, [], mut w.arena.ban.pending) {
+        .Dropped => {},
+        .Holds => { let _ = finish_ban(mut w, run, Pending { action: id, champion: target }, false) },
+        .Failed => if Switch.is_on(run) {
+            w.arena.ban.failures += 1
+            tell(.WillRetry { kind: .Ban, champion: name_of(w, target), tries: w.arena.ban.failures })
+        },
+    }
+}
+
+/// Looks whether a ban that the client accepted earlier shows now. True when that settled the round.
+priv fn confirm_late_ban(mut w: Watch, run: Run) -> bool needs { Watching } {
+    let pending = w.arena.ban.pending ?? return false
+    let board = read_board() ?? return false
+    let action = board.own(.Ban, pending.action) ?? return false
+    if !action.is_settled() || action.champion.is_none() { return false }
+    if action.champion == pending.champion { return finish_ban(mut w, run, pending, true) }
+    leave_ban_to_player(mut w, run, action.champion)
+    Switch.is_on(run)
+}
+
+/// Reports the ban as done, if it still holds.
+priv fn finish_ban(mut w: Watch, run: Run, ban: Pending, is_late: bool) -> bool needs { Watching } {
+    if !still_holds(.Ban, ban) || !Switch.is_on(run) { return false }
+    let name = name_of(w, ban.champion)
+    w.arena.ban = Ban { is_done: true }
+    tell(.BanVerified { champion: name.clone(), is_late })
+    tell_news(mut w, ban.action, .Banned { champion: name })
+    Switch.is_on(run)
+}
+
+priv fn leave_ban_to_player(mut w: Watch, run: Run, chosen: league.ChampionId) needs { Watching } {
+    if !Switch.is_on(run) { return }
+    tell(.ChosenByPlayer { kind: .Ban, champion: name_of(w, chosen) })
+    w.arena.ban = Ban { is_done: true }
+}
+
+priv fn first_active(actions: Vec<Action>) -> Option<Action> {
+    for action in actions {
+        if action.is_active { return .Some(action.clone()) }
+    }
+    .None
+}

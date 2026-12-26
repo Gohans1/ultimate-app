@@ -94,7 +94,7 @@ test "text typed on another device is no change, and its steps come along" {
     let next = js.units("one two")
     assert here.is_from_device(next, there.state())
     assert !here.is_from_device(js.units("one 2"), there.state())
-    here.take_from_device(next, there.state())
+    here.take_from_device(next, there.state(), OPENED)
     assert !here.has_changes()
     assert here.undo().is_some()
     assert text_of(here) == "one"
@@ -119,6 +119,10 @@ test "keeping the own text leaves the PC's text in undo, unread" {
     note.keep_mine(file, OPENED)
     assert text_of(note) == "my own"
     assert !note.in_conflict
+    // Opened again later, or with more typed, the steps lead back.
+    note.type_text(js.units("my own, longer"), OPENED + 5000)
+    assert note.undo().is_some()
+    assert text_of(note) == "my own"
     assert note.undo().is_some()
     assert text_of(note) == "from the PC"
     assert note.has_changes()
@@ -127,7 +131,7 @@ test "keeping the own text leaves the PC's text in undo, unread" {
 test "taking the PC's version leaves the own text in undo" {
     let note = open_note("base")
     type_into(mut note, "my own")
-    note.in_conflict = true
+    note.start_conflict(js.units("base"))
     let before = open_note("base").state()
     note.use_pc(js.units("from the PC"), .Some(before), OPENED)
     assert text_of(note) == "from the PC"
@@ -140,7 +144,7 @@ test "in a conflict the PC keeps its steps and review, and marks still go out" {
     let note = open_note("base")
     let there = note.state()
     type_into(mut note, "my own")
-    note.in_conflict = true
+    note.start_conflict(js.units("base"))
     assert note.toggle_mark(0, js.units("m"))
     let body = note.make_upload()
     assert body.reviewed == there.reviewed
@@ -183,4 +187,274 @@ test "steps kept from an older text are not used" {
     assert text_of(again) == "something else"
     assert again.undo().is_some()
     assert text_of(again) == "one two"
+}
+
+/// Sends what is new here, and gives what the PC has then.
+priv fn send(mut note: Note) -> NoteState {
+    let body = note.make_upload()
+    note.sent(note.state(), body.clone())
+    note.unsent = false
+    body
+}
+
+test "typed text that was undone outlives the steps of another device" {
+    let here = open_note("one")
+    let start = here.state()
+    type_into(mut here, "one my long paragraph")
+    assert here.undo().is_some()
+    let there = open_note("one", .Some(start))
+    type_into(mut there, "one x")
+    assert there.undo().is_some()
+    let on_pc = send(mut there)
+
+    let body = here.meet(.Some(on_pc))
+    assert body.steps == here.state().steps
+    here.sent(here.state(), body.clone())
+    assert here.redo().is_some()
+    assert text_of(here) == "one my long paragraph"
+    // The other one keeps its words too, and has nothing to send, or both would send for ever.
+    assert there.pull(body)
+    assert !there.unsent
+    assert there.redo().is_some()
+    assert text_of(there) == "one x"
+}
+
+test "undone text that the PC had once stays when another device's steps took its place there" {
+    let here = open_note("one")
+    let start = here.state()
+    type_into(mut here, "one my long paragraph")
+    let _ = send(mut here)
+    let there = open_note("one", .Some(start))
+    type_into(mut there, "one x")
+    let _ = send(mut there)
+    assert there.undo().is_some()
+    let on_pc = send(mut there)
+
+    assert here.undo().is_some()
+    here.sent(here.state(), here.meet(.Some(on_pc)))
+    assert here.redo().is_some()
+    assert text_of(here) == "one my long paragraph"
+}
+
+test "a deleted paragraph the PC never had outlives the steps of another device" {
+    let here = open_note("one")
+    let start = here.state()
+    type_into(mut here, "one my long paragraph")
+    here.type_text(js.units("one"), OPENED + 5000)
+    let there = NoteState { steps: .Some(SavedSteps { done: [], undone: [], hash: hash_text(js.units("one")) }), marks: [], ..start }
+    assert here.pull(there.clone())
+    assert here.unsent
+    assert here.undo().is_some()
+    assert text_of(here) == "one my long paragraph"
+}
+
+test "steps with text the PC never had stay below a text from another device" {
+    let here = open_note("one")
+    let start = here.state()
+    type_into(mut here, "one my long paragraph")
+    here.type_text(js.units("one"), OPENED + 5000)
+    let there = open_note("one", .Some(start))
+    type_into(mut there, "one x")
+    let on_pc = send(mut there)
+    here.take_from_device(js.units("one x"), on_pc, OPENED + 6000)
+    assert !here.has_changes()
+    assert here.undo().is_some()
+    assert here.undo().is_some()
+    assert text_of(here) == "one my long paragraph"
+}
+
+test "three devices with steps of their own come to rest" {
+    let start = open_note("one").state()
+    let devices: Vec<Note> = []
+    for name in ["a", "b", "c"] {
+        let note = open_note("one", .Some(start.clone()))
+        type_into(mut note, "one $name")
+        assert note.undo().is_some()
+        devices.push(note)
+    }
+    let on_pc = send(mut devices[0])
+    let sent_by: u64 = 0
+    let count: u64 = 0
+    // Each looks in turn, and sends when it has something new.
+    for turn in 1..30 {
+        let i = turn % 3
+        if i != sent_by { assert devices[i].pull(on_pc.clone()) }
+        if !devices[i].unsent { continue }
+        on_pc = send(mut devices[i])
+        sent_by = i
+        count += 1
+    }
+    assert count == 2
+    for i in 0..3 {
+        assert devices[i].redo().is_some()
+        assert text_of(devices[i]) == ["one a", "one b", "one c"][i]
+    }
+}
+
+test "undo steps that do not fit their text are not used" {
+    let note = open_note("one")
+    type_into(mut note, "one two")
+    let state = note.state()
+    let .Some(steps) = state.steps.clone() else { return std.test.fail_msg("no steps") }
+    steps.done[0].edit.inserted = js.units("other")
+    let other = open_note("one two", .Some(NoteState { steps: .Some(steps), ..state }))
+    assert other.undo().is_none()
+}
+
+test "damaged steps from the PC leave the own ones alone" {
+    let here = open_note("one")
+    type_into(mut here, "one two")
+    let on_pc = send(mut here)
+    let .Some(steps) = on_pc.steps.clone() else { return std.test.fail_msg("no steps") }
+    steps.done[0].edit.start = 1
+    let damaged = NoteState { steps: .Some(steps), ..on_pc }
+    assert here.pull(damaged.clone())
+    assert here.history.done.len() == 1
+    here.take_from_device(js.units("one two"), damaged, OPENED + 5000)
+    assert here.undo().is_some()
+    assert text_of(here) == "one"
+}
+
+test "a deleted paragraph outlives a program's write that a second device saw first" {
+    let here = open_note("one")
+    let start = here.state()
+    type_into(mut here, "one my long paragraph")
+    here.type_text(js.units("one"), OPENED + 5000)
+    let next = js.units("one, from the program")
+    let there = Note.open(next, next, .Some(start), .None, false, OPENED + 9000)
+    let on_pc = send(mut there)
+    // Both devices make the same step of their own for that write.
+    here.unsent = false
+    here.take_from_device(next, on_pc.clone(), OPENED + 9000)
+    assert here.pull(on_pc)
+    assert here.undo().is_some()
+    assert here.undo().is_some()
+    assert text_of(here) == "one my long paragraph"
+}
+
+test "steps that went on another device because its history is full do not count as text to keep" {
+    let here = open_note("one")
+    for i in 0..100 { here.type_text(js.units("one $i"), OPENED + i.to_i64() * 5000) }
+    assert here.history.done.len() == 100
+    let there = open_note("one 99", .Some(send(mut here)))
+    there.type_text(js.units("one 99!"), OPENED)
+    there.type_text(js.units("one 99"), OPENED + 5000)
+    let on_pc = send(mut there)
+    assert here.pull(on_pc.clone())
+    assert !here.unsent
+    assert here.state().steps == on_pc.steps
+}
+
+test "deleted text can be undone after a program wrote while the note was closed" {
+    let note = open_note("one")
+    let start = note.synced.clone()
+    type_into(mut note, "one my long paragraph")
+    note.type_text(js.units("one"), OPENED + 5000)
+    let pending = Pending { synced: start.clone(), mine: note.state() }
+    let next = js.units("one, from the program")
+    let old: Option<NoteState> = if start is .Some(last) { .Some(last.remote.clone()) } else { .None }
+    // Once with steps the PC has, once with steps that never left the device.
+    for is_unsent in [false, true] {
+        let again = if is_unsent {
+            Note.open(next, next, old, .Some(pending.clone()), false, OPENED + 9000)
+        } else {
+            Note.open(next, next, .Some(note.state()), .None, false, OPENED + 9000)
+        }
+        assert text_of(again) == "one, from the program"
+        assert again.has_changes()
+        assert again.undo().is_some()
+        assert again.undo().is_some()
+        assert text_of(again) == "one my long paragraph"
+    }
+}
+
+test "steps go on under a second write while the first one is still unread" {
+    let note = open_note("one\ntwo")
+    type_into(mut note, "one\ntwo typed here")
+    note.take_from_pc(js.units("ONE\ntwo"), OPENED + 5000)
+    let on_pc = NoteState.from_json(note.state().to_json())
+    for next in ["ONE\nTWO", "one\ntwo typed here"] {
+        let text = js.units(next)
+        let again = Note.open(text, text, on_pc, .None, false, OPENED + 9000)
+        assert text_of(again) == next
+        assert again.undo().is_some()
+        assert text_of(again) == "ONE\ntwo"
+        assert again.undo().is_some()
+        assert text_of(again) == "one\ntwo typed here"
+        assert again.undo().is_some()
+        assert text_of(again) == "one\ntwo"
+    }
+}
+
+test "a device with an older text does not put its steps in the place of newer ones" {
+    let late = open_note("one\ntwo")
+    let start = late.state()
+    let here = open_note("one\ntwo", .Some(start))
+    type_into(mut here, "one\ntwo and three")
+    let on_pc = send(mut here)
+
+    // The other device is not told of the text yet.
+    type_into(mut late, "one!\ntwo")
+    let body = late.meet(.Some(on_pc.clone()))
+    assert body.steps == on_pc.steps && body.reviewed == on_pc.reviewed
+    late.sent(late.state(), body)
+    late.type_text(js.units("one!!\ntwo"), OPENED + 5000)
+    assert late.make_upload().steps == on_pc.steps
+    late.mark_reviewed()
+    assert late.make_upload().reviewed == on_pc.reviewed
+
+    // The PC took its text all the same: the other one was never saved.
+    late.text_saved()
+    assert late.unsent
+    assert late.make_upload().steps == late.state().steps
+    assert late.make_upload().reviewed == late.state().reviewed
+}
+
+test "a device that missed a text goes on with the steps of that one" {
+    let late = open_note("one")
+    let here = open_note("one", .Some(late.state()))
+    type_into(mut here, "one typed here")
+    let on_pc = send(mut here)
+    assert late.toggle_mark(0, js.units("m"))
+    late.sent(late.state(), late.meet(.Some(on_pc)))
+    late.unsent = false
+
+    late.take_from_pc(js.units("one!"), OPENED + 5000)
+    assert late.make_upload().steps == late.state().steps
+    assert late.undo().is_some()
+    assert text_of(late) == "one typed here"
+    assert !late.has_changes()
+    assert late.undo().is_some()
+    assert text_of(late) == "one"
+}
+
+test "a review of an older text does not mix with the steps of a newer one" {
+    let late = open_note("one\ntwo")
+    late.take_from_pc(js.units("one\nTWO"), OPENED)
+    let here = open_note("one\nTWO", .Some(send(mut late)))
+    here.discard_changes(OPENED)
+    let on_pc = send(mut here)
+    late.mark_reviewed()
+    // The reviewed copy on the PC is the same as before, but it belongs to another text by now.
+    assert late.meet(.Some(on_pc.clone())).text() == on_pc.text()
+    assert on_pc.text() == .Some(js.units("one\ntwo"))
+}
+
+test "steps that could not go to the PC outlive closing" {
+    let here = open_note("one")
+    let there = open_note("one", .Some(here.state()))
+    type_into(mut there, "one, but never saved")
+    let on_pc = send(mut there)
+    assert here.pending() == .None
+
+    type_into(mut here, "one my long paragraph")
+    here.type_text(js.units("one"), OPENED + 5000)
+    here.sent(here.state(), here.meet(.Some(on_pc.clone())))
+    here.unsent = false
+    let kept = here.pending()
+    assert kept.is_some()
+    let text = js.units("one")
+    let again = Note.open(text, text, .Some(on_pc), kept, false, OPENED + 9000)
+    assert again.undo().is_some()
+    assert text_of(again) == "one my long paragraph"
 }

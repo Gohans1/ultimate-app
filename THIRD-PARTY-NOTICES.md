@@ -1,10 +1,10 @@
 # Third-party notices
 
-All of these have to come with every copy of the app: this file and the texts in `licenses/`.
+All of these have to come with every copy of the app: this file, the texts in `licenses/` and the notices it points to.
 
 ## Unicode License V3
 
-`core/js/unicode_data.blood` is derived from the Unicode Character Database.
+`core/js/unicode_data.blood` and `core/markdown/unicode_data.blood` are derived from the Unicode Character Database.
 So are the classes of text direction in `vendor/ui/tokens/bidi.blood`, which came with Blood.
 Copyright © 1991-2026 Unicode, Inc. The full text is in [licenses/unicode.txt](licenses/unicode.txt).
 
@@ -32,3 +32,12 @@ The themes in `ui/theme/gallery.blood` use the colours of these palettes.
 - Flexoki, Copyright (c) 2023 Steph Ango, MIT License: [licenses/flexoki.txt](licenses/flexoki.txt).
 - GitHub's Primer, Catppuccin, Everforest, Dracula, Nord and Rosé Pine, MIT License, and Tokyo Night by Folke Lemaitre, Apache License 2.0, after the theme of Enkia: [licenses/themes.txt](licenses/themes.txt).
 - Gruvbox by Pavel Pertsev, MIT/X11 as its readme says. Its repository has no text of the licence.
+
+## jsdiff 9.0.0 (BSD 3-Clause)
+
+`apps/notes/rules/compare.blood` and `apps/notes/rules/words.blood` follow [jsdiff](https://github.com/kpdecker/jsdiff).
+Copyright (c) 2009-2015, Kevin Decker. The full text is in [licenses/jsdiff.txt](licenses/jsdiff.txt).
+
+## markdown-it, linkify-it, mdurl, punycode.js, uc.micro and gemoji (MIT)
+
+`core/markdown` follows them. Their notices are in [core/markdown/NOTICES.md](core/markdown/NOTICES.md).
