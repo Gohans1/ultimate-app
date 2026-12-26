@@ -1,0 +1,65 @@
+namespace bench
+
+priv const LONGEST_START_NS: u64 = 60_000_000_000
+/// A window that has not changed for so long is finished.
+priv const UNCHANGED_NS: u64 = 3_000_000_000
+
+/// Looks in the same way for every program, and says when it saw the sign.
+pub fn wait_until_ready(tree: bench.tree.Tree, subject: Subject, output: str) -> Vec<Value> needs { Machine } fails { std.sys.IoError, win.sys.OsError, Trouble } {
+    if subject.sign is .Window { return watch_window(tree, subject)? }
+    loop {
+        let now = std.sys.Clock.now()
+        let is_ready = match subject.sign {
+            .File { name } => std.sys.Fs.exists(std.path.join(subject.folder, name))?
+            _ => (std.sys.Fs.read_text(output) ?? "").contains("\n")
+        }
+        if is_ready { return [milliseconds("start.ready", tree, now)] }
+        check_alive(tree, subject, "no sign of it")?
+        std.sys.Clock.sleep(std.time.nanos(500_000))
+    }
+}
+
+priv const LONGEST_WORK_MS: u32 = 1_200_000
+
+/// The whole life of a program that ends by itself. What it needed of everything comes from Windows' own books.
+pub fn watch_to_end(tree: bench.tree.Tree, subject: Subject) -> (Vec<Value>, bool) needs { Machine } fails { win.sys.OsError, Trouble } {
+    let is_normal_priority = tree.cost()?.is_normal_priority
+    let code = tree.wait(LONGEST_WORK_MS)
+    let ended_ns = std.sys.Clock.now()
+    if code != .Some(0) { fail Trouble { subject: subject.name.clone(), what: "it did not end well: ${code}" } }
+    let cost = tree.cost()?
+    let values: Vec<Value> = [milliseconds("work.time", tree, ended_ns)]
+    add(mut values, "work.processor_time", cost.processor_ns.to_f64() / 1e6, "ms")
+    add(mut values, "work.highest_committed", cost.highest_committed.to_f64(), "bytes")
+    add(mut values, "work.written", cost.written_bytes.to_f64(), "bytes")
+    (values, is_normal_priority)
+}
+
+/// What the sign says.
+pub fn read_sign(subject: Subject, output: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = match subject.sign { .File { name } => std.path.join(subject.folder, name), _ => output.clone() }
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+/// Two moments: a window can be seen, and it shows what it goes on showing.
+priv fn watch_window(tree: bench.tree.Tree, subject: Subject) -> Vec<Value> needs { Machine } fails { win.sys.OsError, Trouble } {
+    let looks: Vec<bench.tree.Look> = []
+    loop {
+        if tree.look()? is .Some(look) { looks.push(look) }
+        if bench.tree.finished_at(looks) is .Some(finished) && std.sys.Clock.now() - finished > UNCHANGED_NS {
+            return [milliseconds("start.window_visible", tree, looks[0].at_ns), milliseconds("start.window_finished", tree, finished)]
+        }
+        let state = if looks.is_empty() { "no window came" } else if looks[looks.len() - 1].is_empty() { "its window stayed empty" } else { "its window kept changing" }
+        check_alive(tree, subject, state)?
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+priv fn milliseconds(measure: str, tree: bench.tree.Tree, at_ns: u64) -> Value {
+    Value { measure: measure.clone(), value: (at_ns - tree.started_ns).to_f64() / 1e6, unit: "ms" }
+}
+
+priv fn check_alive(tree: bench.tree.Tree, subject: Subject, state: str) needs { Machine } fails { Trouble } {
+    if tree.wait(0) is .Some(code) { fail Trouble { subject: subject.name.clone(), what: "it ended with code $code before it was ready" } }
+    if std.sys.Clock.now() - tree.started_ns > LONGEST_START_NS { fail Trouble { subject: subject.name.clone(), what: "it was not ready after a minute: $state" } }
+}

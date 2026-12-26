@@ -22,17 +22,18 @@ test "one run at another priority marks the whole row" {
 
 test "a line that was cut off is measured again, whole ones stay" {
     provide { std.sys.MemFs } {
-        add_life("s", life(1.0, false))?
-        let whole = std.sys.Fs.read_text("s")?
-        std.sys.write_text("s", "$whole{\"measure\":\"sta")?
-        std.test.assert_eq("lives", read_lives("s")?, [life(1.0, false)])
-        std.test.assert_eq("file", std.sys.Fs.read_text("s")?, whole)
+        std.sys.Fs.make_dir_all("f")?
+        add_life("f", life(1.0, false))?
+        let whole = std.sys.Fs.read_text("f/lives.jsonl")?
+        std.sys.write_text("f/lives.jsonl", "$whole{\"measure\":\"sta")?
+        std.test.assert_eq("lives", read_lives("f")?, [life(1.0, false)])
+        std.test.assert_eq("file", std.sys.Fs.read_text("f/lives.jsonl")?, whole)
         assert read_lives("none")?.is_empty()
     }
 }
 
 test "every program has one turn in each round, in an order that can be repeated" {
-    let plan = Plan { seed: 7, commit: "", subjects: [Subject { name: name.clone(), args: [], folder: "" } for name in ["a", "b", "c"]] }
+    let plan = Plan { seed: 7, commit: "", built_with: "", subjects: [Subject { name: name.clone(), args: [], folder: "", sign: .Line } for name in ["a", "b", "c"]] }
     let differs = false
     for round in 0..20 {
         let order = turns(plan, round)
@@ -44,35 +45,41 @@ test "every program has one turn in each round, in an order that can be repeated
     assert differs
 }
 
-priv bundle Real = { std.sys.Host, win.sys.Kernel, bench.tree.Calls }
+priv bundle Real = { std.sys.Host, win.sys.Kernel, bench.tree.Calls, bench.tree.Screen, bench.computer.Questions }
 
 @timeout(ms: 60000) test "a real program is measured once a round, and a second run adds only what is missing" {
     provide { Real } {
         let folder = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move folder)?
-        let path = folder.join("lives.jsonl")?
         let subject = Subject {
-            name: "waits", folder: folder.path(),
+            name: "waits", folder: folder.path(), sign: .Line, has_console: true,
             args: ["C:\\Windows\\System32\\cmd.exe", "/d", "/c", "echo ready & ping.exe -n 30 127.0.0.1"],
         }
-        let plan = Plan { seed: 1, commit: "", rounds: 1, warm_up: 1, settle_ms: 100, rest_ms: 100, subjects: [subject] }
-        run(plan, path)?
-        let first = read_lives(path)?
+        let plan = Plan { seed: 1, commit: "", built_with: "", rounds: 1, warm_up: 1, settle_ms: 100, rest_ms: 100, subjects: [subject] }
+        run(plan, folder.path())?
+        let first = read_lives(folder.path())?
         std.test.assert_eq("rounds", [(l.round, l.is_warm_up) for l in first], [(0u64, true), (1, false)])
-        plan.rounds = 2
-        run(plan, path)?
-        let all = read_lives(path)?
-        std.test.assert_eq("lives", all.len(), 3)
-        std.test.assert_eq("kept", all[..2].to_vec(), first)
+        // As if the first run had been stopped in the second round
+        let lives = folder.join("lives.jsonl")?
+        let line = std.json.encode(first[0])
+        std.sys.write_text(lives, "$line\n${line[..20]}")?
+        run(plan, folder.path())?
+        let all = read_lives(folder.path())?
+        std.test.assert_eq("rounds again", [l.round for l in all], [0u64, 1])
+        std.test.assert_eq("kept", all[0], first[0])
+        std.test.assert_eq("sittings", read_sittings(folder.path())?.len(), 2)
         for row in summaries(all) {
             if row.measure.starts_with("memory.") || row.measure == "start.ready" { assert row.best > 0.0 }
-            std.test.assert_eq("count", row.count, 2)
+            std.test.assert_eq("count", row.count, 1)
         }
+        plan.settle_ms = 101
+        let mixed: Option<()> = try run(plan, folder.path())
+        assert mixed is .None
     }
 }
 
 test "a plan names only what differs from the usual, and a wrong name in it is refused" {
-    let text = r#"{"seed":1,"commit":"abc","subjects":[{"name":"a","args":["a.exe"],"folder":"f","environment":["HOME_OF_A=f"]}]}"#
+    let text = r#"{"seed":1,"commit":"abc","built_with":"0.0.23","subjects":[{"name":"a","args":["a.exe"],"folder":"f","sign":{"File":{"name":"host.json"}},"environment":["HOME_OF_A=f"]}]}"#
     provide { std.sys.MemFs } {
         std.sys.write_text("plan", text)?
         let plan = read_plan("plan")?
@@ -80,5 +87,67 @@ test "a plan names only what differs from the usual, and a wrong name in it is r
         std.sys.write_text("plan", text.replace("commit", "comit"))?
         let refused: Option<Plan> = try read_plan("plan")
         assert refused is .None
+    }
+}
+
+test "a port is found in every kind of sign, and a key in JSON" {
+    std.test.assert_eq("address", port_in("http://127.0.0.1:50123"), .Some(50123))
+    std.test.assert_eq("line", port_in("8123\r\n"), .Some(8123))
+    std.test.assert_eq("json", port_in(r#"{"port":4827,"version":"0.1"}"#), .Some(4827))
+    std.test.assert_eq("too large", port_in("99999"), .None)
+    std.test.assert_eq("none", port_in("ready"), .None)
+    std.test.assert_eq("key", field_in(r#"{"port":4827,"mcp":"abc"}"#, "mcp"), "abc")
+    std.test.assert_eq("no key", field_in("no json", "mcp"), "")
+}
+
+test "the head of an answer is read whole or not at all" {
+    std.test.assert_eq("part", read_head("HTTP/1.1 200 OK\r\nContent-Le")?, .None)
+    let head = read_head("HTTP/1.1 200 OK\r\nETag: \"a:b\"\r\ncontent-length: 12\r\n\r\nabc")?
+    std.test.assert_eq("whole", head, .Some(Head { status: 200, version: "\"a:b\"", size: 12, starts_at: 52 }))
+    assert (try read_head("HTTP/1.1 200 OK\r\n\r\n")) is .Err(_)
+}
+
+@timeout(ms: 60000) test "work that ends is timed to its end, on a source that grew by one line, and a failure is no result" {
+    provide { Real } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        std.sys.write_text(folder.join("a.blood")?, "namespace a\n")?
+        let subject = Subject {
+            name: "work", folder: folder.path(), sign: .End, grows: "a.blood",
+            args: ["C:\\Windows\\System32\\ping.exe", "-n", "2", "127.0.0.1"],
+        }
+        let plan = Plan { seed: 1, commit: "", built_with: "", rounds: 1, warm_up: 0, subjects: [subject] }
+        run(plan, folder.path())?
+        let time = summaries(read_lives(folder.path())?)[0]
+        assert time.measure == "work.time" && time.best > 900.0 && time.best < 20000.0
+        std.test.assert_eq("source", std.sys.Fs.read_text(folder.join("a.blood")?)?, "namespace a\npriv const BENCH_1: u64 = 1\n")
+        plan.subjects[0].args = ["C:\\Windows\\System32\\cmd.exe", "/d", "/c", "exit 3"]
+        plan.rounds = 1
+        let again = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move again)?
+        let failed: Option<()> = try run(plan, again.path())
+        assert failed is .None && read_lives(again.path())?.is_empty()
+    }
+}
+
+test "values are said with three digits and a fitting unit" {
+    let cases: Vec<(f64, str, str)> = [
+        (0.0384, "ms", "38.4 µs"), (1.5, "ms", "1.50 ms"), (9.996, "ms", "10.0 ms"), (99.96, "ms", "100 ms"), (2345.0, "ms", "2.35 s"),
+        (2_049_000.0, "bytes", "2.05 MB"), (720_896.0, "bytes", "721 kB"), (3.0, "threads", "3.00 threads"),
+    ]
+    for (value, unit, said) in cases { std.test.assert_eq(said, spoken_value(value, unit), said) }
+}
+
+test "a picture needs two programs with numbers, and names those it lacks" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("runs/notes")?
+        std.sys.Fs.make_dir_all("to")?
+        let sides: Vec<(str, f64)> = [("notes-new", 4.0), ("notes-old", 2.0)]
+        for (subject, value) in sides {
+            add_life("runs/notes", Life { subject: subject.clone(), round: 0, is_warm_up: false, is_normal_priority: true, values: [Value { measure: "call.save_small.median", value, unit: "ms" }] })?
+        }
+        let missing = draw_pictures("runs", "to")?
+        assert missing.contains("notes-open") && !missing.contains("notes-save")
+        assert std.sys.Fs.read_text("to/notes-save-dark.svg")?.contains("4.00 ms")
     }
 }

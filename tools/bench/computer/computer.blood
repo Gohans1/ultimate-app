@@ -1,0 +1,95 @@
+namespace bench.computer
+
+pub shareable extern service Questions {
+    fn memory(@ptr mut status: [u8]) -> i32 = "GlobalMemoryStatusEx";
+    fn times(@ptr mut idle: [u64], @ptr mut kernel: [u64], @ptr mut user: [u64]) -> i32 = "GetSystemTimes";
+    fn processors(group: u16) -> u32 = "GetActiveProcessorCount";
+    fn registry(root: u64, @ptr key: [u16], @ptr name: [u16], flags: u32, kind: u64, @ptr mut data: [u16], @ptr mut size: [u32]) -> u32 = "RegGetValueW";
+    fn power_plan(root: u64, @ptr mut plan: [u64]) -> u32 = "PowerGetActiveScheme";
+    fn power_plan_name(root: u64, plan: u64, group: u64, setting: u64, @ptr mut name: [u8], @ptr mut size: [u32]) -> u32 = "PowerReadFriendlyName";
+    fn screen(device: u64, mode: u32, @ptr mut settings: [u8]) -> i32 = "EnumDisplaySettingsW";
+    fn dots_per_inch() -> u32 = "GetDpiForSystem";
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Computer {
+    pub processor: str,
+    /// Threads that can run at the same time.
+    pub processors: u32,
+    pub memory: u64,
+    pub graphics: str,
+    pub graphics_driver: str,
+    pub windows_build: str,
+    pub power_plan: str,
+    pub screen: str,
+}
+
+priv const LOCAL_MACHINE: u64 = 0xFFFFFFFF80000002
+priv const DISPLAY: str = "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000"
+
+pub fn Computer.this() -> Computer needs { Questions, win.sys.Kernel } {
+    Computer {
+        processor: registry_text("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "ProcessorNameString"),
+        processors: Questions.processors(0xFFFF), // ALL_PROCESSOR_GROUPS
+        memory: memory_status(8),
+        graphics: registry_text(DISPLAY, "DriverDesc"),
+        graphics_driver: registry_text(DISPLAY, "DriverVersion"),
+        windows_build: registry_text("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "CurrentBuildNumber"),
+        power_plan: power_plan(),
+        screen: screen(),
+    }
+}
+
+/// Memory that programs could have at once.
+pub fn free_memory() -> u64 needs { Questions } { memory_status(16) }
+
+/// How long all processors together have worked and rested since Windows started, in steps of 100 ns.
+@derive(Copy, Eq, Show)
+pub struct Work { pub busy: u64, pub all: u64 }
+
+pub fn Work.now() -> Work needs { Questions } {
+    let (idle, kernel, user) = ([0u64], [0u64], [0u64])
+    let _ = Questions.times(mut idle, mut kernel, mut user)
+    // The time of the kernel holds the idle time too
+    Work { busy: kernel[0] + user[0] - idle[0], all: kernel[0] + user[0] }
+}
+
+/// From 0 to 100 for all processors together.
+pub fn Work.percent_since(now: Work, before: Work) -> f64 {
+    if now.all <= before.all || now.busy < before.busy { return 0.0 }
+    (now.busy - before.busy).to_f64() * 100.0 / (now.all - before.all).to_f64()
+}
+
+priv fn memory_status(at: u64) -> u64 needs { Questions } {
+    let status: Vec<u8> = Vec.filled(64, 0u8)
+    std.bytes.store_u32_le_slice(mut status, 0, 64)
+    let _ = Questions.memory(mut status)
+    std.bytes.load_u64_le(status, at)
+}
+
+/// Empty when it is not there.
+priv fn registry_text(key: str, name: str) -> str needs { Questions } {
+    let data: Vec<u16> = Vec.filled(256, 0u16)
+    let size = [512u32]
+    if Questions.registry(LOCAL_MACHINE, win.sys.wide(key), win.sys.wide(name), 0x2, 0, mut data, mut size) != 0 { return "" } // RRF_RT_REG_SZ
+    win.sys.from_wide(data).trim()
+}
+
+priv fn power_plan() -> str needs { Questions, win.sys.Kernel } {
+    let plan = [0u64]
+    if Questions.power_plan(0, mut plan) != 0 { return "" }
+    let name: Vec<u8> = Vec.filled(512, 0u8)
+    let size = [512u32]
+    let answer = Questions.power_plan_name(0, plan[0], 0, 0, mut name, mut size)
+    let _ = win.sys.Kernel.free(plan[0])
+    if answer == 0 { win.sys.from_wide(win.sys.units_of(name)) } else { "" }
+}
+
+priv fn screen() -> str needs { Questions } {
+    // DEVMODEW: its own size at 68, then width, height and rate from 172
+    let settings: Vec<u8> = Vec.filled(220, 0u8)
+    settings[68] = 220
+    if Questions.screen(0, 0xFFFFFFFF, mut settings) == 0 { return "" } // ENUM_CURRENT_SETTINGS
+    let (width, height, rate) = (std.bytes.load_u32_le(settings, 172), std.bytes.load_u32_le(settings, 176), std.bytes.load_u32_le(settings, 184))
+    "${width}x$height at $rate Hz, ${Questions.dots_per_inch() * 100 / 96} %"
+}

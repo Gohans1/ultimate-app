@@ -1,0 +1,71 @@
+namespace bench
+
+/// Asks everything that the plan names. The first answer of all is timed from the start of the program.
+pub fn time_calls(tree: bench.tree.Tree, subject: Subject, sign: str) -> Vec<Value> needs { Machine } fails { std.sys.IoError, Trouble } {
+    let port = port_in(sign) ?? fail Trouble { subject: subject.name.clone(), what: "its sign names no port" }
+    let headers: Vec<(str, str)> = if subject.key_field == "" { [] } else { [("Authorization", "Bearer ${field_in(sign, subject.key_field)}"), ("Content-Type", "application/json")] }
+    let line = Line.open(port)?
+    let values = try { ask_all(tree, subject, headers, mut line)? } catch {
+        NoAnswer { why } => { line.close(); fail Trouble { subject: subject.name.clone(), what: why } }
+        Trouble { subject, what } => { line.close(); fail Trouble { subject, what } }
+        std.sys.IoError { path, kind, .. } => { line.close(); fail Trouble { subject: subject.name.clone(), what: "$path: $kind" } }
+    }
+    line.close()
+    values
+}
+
+priv fn ask_all(tree: bench.tree.Tree, subject: Subject, headers: Vec<(str, str)>, mut line: Line) -> Vec<Value> needs { Machine } fails { std.sys.IoError, NoAnswer, Trouble } {
+    let values: Vec<Value> = []
+    for call in subject.calls {
+        let bodies = [call.body.repeat(call.body_repeats), "${call.body.repeat(call.body_repeats)} "]
+        let version = if call.is_save { check_answer(subject, call, line.ask("GET", call.path, headers, "")?)?.version } else { "" }
+        let times: Vec<f64> = []
+        for i in 0..call.times {
+            let own = headers.clone()
+            if call.is_save { own.push(("If-Match", version.clone())) }
+            let answer = check_answer(subject, call, line.ask(call.method, call.path, own, bodies[i % 2])?)?
+            version = answer.version.clone()
+            if values.is_empty() && i == 0 { add(mut values, "start.first_answer", (std.sys.Clock.now() - tree.started_ns).to_f64() / 1e6, "ms") }
+            times.push(answer.took_ns.to_f64() / 1e6)
+            if i == 0 {
+                add(mut values, "call.${call.name}.size", answer.size.to_f64(), "bytes")
+                add(mut values, "call.${call.name}.first", times[0], "ms")
+            }
+        }
+        let later = times[1..].to_vec()
+        if later.is_empty() { continue }
+        std.perf.stats.sort_f64(mut later)
+        add(mut values, "call.${call.name}.median", std.perf.stats.median_sorted(later), "ms")
+        add(mut values, "call.${call.name}.near_worst", nearest_rank(later, 95), "ms")
+        add(mut values, "call.${call.name}.worst", later[later.len() - 1], "ms")
+    }
+    values
+}
+
+/// A refusal is fast, and must never look like good work.
+priv fn check_answer(subject: Subject, call: Call, move answer: Answer) -> Answer fails { Trouble } {
+    if answer.status < 200 || answer.status > 299 { fail Trouble { subject: subject.name.clone(), what: "it answered ${call.name} with ${answer.status}" } }
+    answer
+}
+
+/// The first number of four or five digits that stands alone: `http://127.0.0.1:50123`, `{"port":50123}` or `50123`.
+pub fn port_in(sign: str) -> Option<u16> {
+    let digits = ""
+    for c in "$sign ".chars() {
+        if c >= '0' && c <= '9' { digits.push_char(c); continue }
+        if digits.len() == 4 || digits.len() == 5 {
+            let port = std.num.parse_u64(digits) ?? 0
+            return if port <= 65535 { .Some(port.to_u16()) } else { .None }
+        }
+        digits = ""
+    }
+    .None
+}
+
+/// The text of one field in the flat JSON of a sign, or nothing.
+pub fn field_in(sign: str, name: str) -> str {
+    let start = "\"$name\":\""
+    let at = sign.find(start) ?? return ""
+    let rest = sign[at + start.len()..]
+    "${rest[..rest.find("\"") ?? 0]}"
+}

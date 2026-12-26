@@ -1,0 +1,64 @@
+/// Just enough of HTTP to time a call: one connection, one call at a time, answers with a length.
+namespace bench
+
+pub linear struct Line { priv socket: std.os.Fd, priv port: u16, priv came: std.bytes.Bytes }
+
+@derive(Eq, Show)
+pub struct Answer { pub status: u64, pub version: str, pub size: u64, pub took_ns: u64 }
+
+pub fn Line.open(port: u16) -> Line needs { std.sys.Net } fails { std.sys.IoError } {
+    Line { socket: std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?, port, came: std.bytes.Bytes.with_capacity(1 << 20) }
+}
+
+pub fn Line.close(move line: Line) needs { std.sys.Net } {
+    let Line { socket, port: _, came: _ } = move line
+    std.sys.Net.close(move socket) ?? ()
+}
+
+/// A `GET` has no body, whatever is given. The time runs from before the first byte leaves until the last one is here.
+pub fn Line.ask(mut line: Line, method: str, path: str, headers: Vec<(str, str)>, body: str) -> Answer needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, NoAnswer } {
+    let request = "$method $path HTTP/1.1\r\nHost: 127.0.0.1:${line.port}\r\n"
+    for (name, value) in headers { request.push("$name: $value\r\n") }
+    if method != "GET" { request.push("Content-Length: ${body.len()}\r\n") }
+    request.push("\r\n")
+    if method != "GET" { request.push(body) }
+    line.came.clear()
+    let started_ns = std.sys.Clock.now()
+    std.sys.Net.send(line.socket, request)?
+    let head: Option<Head> = .None
+    loop {
+        if std.sys.Net.recv_upto(line.socket, mut line.came, 1 << 20)? == 0 { fail NoAnswer { why: "the program hung up" } }
+        if head is .None { head = read_head(line.came.view_of())? }
+        if head is .Some(h) && line.came.len() >= h.starts_at + h.size {
+            return Answer { status: h.status, version: h.version.clone(), size: h.size, took_ns: std.sys.Clock.now() - started_ns }
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct NoAnswer { pub why: str }
+
+@derive(Eq, Show)
+priv struct Head { priv status: u64, priv version: str, priv size: u64, priv starts_at: u64 }
+
+/// None while it is not whole.
+priv fn read_head(came: [u8]) -> Option<Head> fails { NoAnswer } {
+    let end: u64 = 0
+    while end + 4 <= came.len && !(came[end] == 13 && came[end + 1] == 10 && came[end + 2] == 13 && came[end + 3] == 10) { end += 1 }
+    if end + 4 > came.len { return .None }
+    let lines = std.text.from_utf8_lossy(came[..end]).lines()
+    let words = lines[0].split(" ")
+    let head = Head { status: if words.len() > 1 { std.num.parse_u64(words[1]) ?? 0 } else { 0 }, version: "", size: 0, starts_at: end + 4 }
+    let has_size = head.status == 204 || head.status == 304
+    for line in lines[1..] {
+        let at = line.find(":") ?? continue
+        let value = line[at + 1..].trim()
+        match line[..at].lower() {
+            "etag" => head.version = "$value"
+            "content-length" => { head.size = std.num.parse_u64(value) ?? fail NoAnswer { why: "a length that is no number" }; has_size = true }
+            _ => {}
+        }
+    }
+    if !has_size { fail NoAnswer { why: "an answer without a length, which this cannot time" } }
+    .Some(head)
+}

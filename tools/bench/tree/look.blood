@@ -1,0 +1,125 @@
+/// When a window stands, seen from outside and in the same way for every program, whatever draws it.
+namespace bench.tree
+
+pub shareable extern service Screen {
+    fn next_window(parent: u64, after: u64, class: u64, title: u64) -> u64 = "FindWindowExW";
+    fn window_process(window: u64, @ptr mut process: [u32]) -> u32 = "GetWindowThreadProcessId";
+    fn is_visible(window: u64) -> i32 = "IsWindowVisible";
+    fn attribute(window: u64, kind: u32, @ptr mut value: [u32], size: u32) -> i32 = "DwmGetWindowAttribute";
+    fn client_area(window: u64, @ptr mut area: [i32]) -> i32 = "GetClientRect";
+    fn canvas(window: u64) -> u64 = "GetDC";
+    fn free_canvas(window: u64, canvas: u64) -> i32 = "ReleaseDC";
+    fn draw_into(window: u64, canvas: u64, flags: u32) -> i32 = "PrintWindow";
+    fn memory_canvas(like: u64) -> u64 = "CreateCompatibleDC";
+    fn delete_canvas(canvas: u64) -> i32 = "DeleteDC";
+    fn picture(like: u64, width: i32, height: i32) -> u64 = "CreateCompatibleBitmap";
+    fn choose(canvas: u64, object: u64) -> u64 = "SelectObject";
+    fn delete(object: u64) -> i32 = "DeleteObject";
+    fn pixels(canvas: u64, picture: u64, first: u32, count: u32, @ptr mut to: [u8], @ptr mut form: [u8], colours: u32) -> i32 = "GetDIBits";
+}
+
+/// The picture of a window, made small enough to keep hundreds: the mean brightness of each tile, 0 to 65,280.
+@derive(Eq, Show)
+pub struct Look { pub at_ns: u64, pub width: u64, pub height: u64, pub tiles: Vec<u32> }
+
+priv const ACROSS: u64 = 32
+priv const DOWN: u64 = 20
+/// Smaller ones are helpers that the programs hide behind their window.
+priv const LEAST_WIDTH: i32 = 200
+priv const LEAST_HEIGHT: i32 = 150
+
+/// The largest window of the tree that a person could see now, or None.
+pub fn Tree.look(tree: Tree) -> Option<Look> needs { Calls, Screen, win.sys.Kernel, std.sys.Clock } fails { win.sys.OsError } {
+    let ids = tree.ids()?
+    let best: u64 = 0
+    let (width, height) = (0i32, 0i32)
+    let window = Screen.next_window(0, 0, 0, 0)
+    while window != 0 {
+        let process = [0u32]
+        let _ = Screen.window_process(window, mut process)
+        if ids.contains(process[0]) && Screen.is_visible(window) != 0 && !is_cloaked(window) {
+            let area = [0i32, 0, 0, 0]
+            let _ = Screen.client_area(window, mut area)
+            if area[2] >= LEAST_WIDTH && area[3] >= LEAST_HEIGHT && area[2].to_i64() * area[3].to_i64() > width.to_i64() * height.to_i64() {
+                best = window
+                width = area[2]
+                height = area[3]
+            }
+        }
+        window = Screen.next_window(0, window, 0, 0)
+    }
+    if best == 0 { return .None }
+    let pixels = photograph(best, width, height)
+    // After the picture, so that what it shows was there at this time
+    let at_ns = std.sys.Clock.now()
+    .Some(Look { at_ns, width: width.to_u64(), height: height.to_u64(), tiles: tiles_of(pixels, width.to_u64(), height.to_u64()) })
+}
+
+/// Windows keeps such a window but shows it to nobody.
+priv fn is_cloaked(window: u64) -> bool needs { Screen } {
+    let value = [0u32]
+    Screen.attribute(window, 14, mut value, 4) == 0 && value[0] != 0 // DWMWA_CLOAKED
+}
+
+/// 4 bytes a pixel, blue first, from the top left.
+priv fn photograph(window: u64, width: i32, height: i32) -> Vec<u8> needs { Screen } {
+    let screen = Screen.canvas(0)
+    let canvas = Screen.memory_canvas(screen)
+    let picture = Screen.picture(screen, width, height)
+    let before = Screen.choose(canvas, picture)
+    let _ = Screen.draw_into(window, canvas, 0x1 | 0x2) // PW_CLIENTONLY, PW_RENDERFULLCONTENT
+    let _ = Screen.choose(canvas, before)
+    // BITMAPINFOHEADER; a height below zero puts the first row on top
+    let form: Vec<u8> = Vec.filled(40, 0u8)
+    std.bytes.store_u32_le_slice(mut form, 0, 40)
+    std.bytes.store_u32_le_slice(mut form, 4, width.to_u32())
+    std.bytes.store_u32_le_slice(mut form, 8, 0u32.wrapping_sub(height.to_u32()))
+    std.bytes.store_u32_le_slice(mut form, 12, 32 << 16 | 1)
+    let pixels: Vec<u8> = Vec.filled(width.to_u64() * height.to_u64() * 4, 0u8)
+    let _ = Screen.pixels(canvas, picture, 0, height.to_u32(), mut pixels, mut form, 0)
+    let _ = Screen.delete(picture)
+    let _ = Screen.delete_canvas(canvas)
+    let _ = Screen.free_canvas(0, screen)
+    pixels
+}
+
+/// Green stands for brightness: it is most of what an eye sees.
+priv fn tiles_of(pixels: [u8], width: u64, height: u64) -> Vec<u32> {
+    let sums: Vec<u64> = Vec.filled(ACROSS * DOWN, 0u64)
+    let counts: Vec<u64> = Vec.filled(ACROSS * DOWN, 0u64)
+    for y in 0..height {
+        let row = y * DOWN / height * ACROSS
+        for x in 0..width {
+            let tile = row + x * ACROSS / width
+            sums[tile] += pixels[(y * width + x) * 4 + 1].to_u64()
+            counts[tile] += 1
+        }
+    }
+    [(sums[i] * 256 / counts[i]).to_u32() for i in 0..sums.len()]
+}
+
+/// Two tiles differ from half a step of brightness on. One line of small text in a tile makes several steps.
+priv const SAME: u32 = 128
+/// A blinking caret and a clock in a corner stay below this.
+priv const TILES_THAT_MAY_DIFFER: u64 = 6
+
+pub fn Look.is_like(look: Look, other: Look) -> bool {
+    if look.width != other.width || look.height != other.height { return false }
+    let differ: u64 = 0
+    for i in 0..look.tiles.len() {
+        let (a, b) = (look.tiles[i], other.tiles[i])
+        if (if a > b { a - b } else { b - a }) >= SAME { differ += 1 }
+    }
+    differ <= TILES_THAT_MAY_DIFFER
+}
+
+/// One colour from edge to edge: nothing is drawn yet, or Windows gives no picture, as behind a locked screen.
+pub fn Look.is_empty(look: Look) -> bool { look.tiles.all { t => t == look.tiles[0] } }
+
+/// The first look from which the window stayed as it was in the last one.
+pub fn finished_at(looks: Vec<Look>) -> Option<u64> {
+    if looks.is_empty() || looks[looks.len() - 1].is_empty() { return .None }
+    let first = looks.len() - 1
+    while first > 0 && looks[first - 1].is_like(looks[looks.len() - 1]) { first -= 1 }
+    .Some(looks[first].at_ns)
+}
