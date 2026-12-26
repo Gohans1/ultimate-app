@@ -5,7 +5,14 @@ All of these have to come with every copy of the app: this file, the texts in `l
 ## Unicode License V3
 
 `core/js/unicode_data.blood` and `core/markdown/unicode_data.blood` are derived from the Unicode Character Database.
+So are the classes of text direction in `vendor/ui/tokens/bidi.blood`, which came with Blood.
 Copyright © 1991-2026 Unicode, Inc. The full text is in [licenses/unicode.txt](licenses/unicode.txt).
+
+## Blood 0.0.23 (MIT)
+
+`vendor/ui` is the package `ui` of [Blood](https://github.com/anomalyco/blood). We have changed it;
+[vendor/ui/PATCHES.md](vendor/ui/PATCHES.md) says what. Blood's standard library is compiled into the app as well, unchanged.
+Copyright (c) 2026 Anomaly. The full text is in [licenses/blood.txt](licenses/blood.txt).
 
 ## jsdiff 9.0.0 (BSD 3-Clause)
 
