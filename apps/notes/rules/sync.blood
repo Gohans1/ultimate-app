@@ -32,51 +32,78 @@ pub fn Synced.new(local: NoteState, move remote: NoteState) -> Synced {
 }
 
 /// What both have together. Marks merge one by one. The review and the undo steps belong to one version of the text and
-/// cannot be mixed: this device's only win when nothing changed on the PC, or when text typed here would go with its steps, and never while its text is in conflict.
+/// cannot be mixed: this device's only win when nothing changed on the PC and it has the PC's text, or when text typed here
+/// would go with its steps, and never while its text is in conflict.
 pub fn merge_state(synced: Option<Synced>, local: NoteState, remote: Option<NoteState>, in_conflict: bool) -> NoteState {
     let .Some(there) = remote else { return local.clone() }
     let .Some(last) = synced else {
         let merged = merge_marks([], local, there)
         merged.reviewed = there.reviewed.clone()
         merged.review_confirmed = there.review_confirmed
-        merged.steps = if must_stay(local.steps, there.steps) { local.steps.clone() } else { there.steps.clone() }
+        let stays = must_stay(local.steps, there.steps, .None)
+        merged.steps = if stays { local.steps.clone() } else { there.steps.clone() }
+        merged.unread = if stays { local.unread.clone() } else { there.unread.clone() }
         return merged
     }
     let merged = merge_marks(last.marks, local, there)
-    let mine = !in_conflict && last.reviewed != Agreed.Was(local.reviewed.clone()) && there.reviewed == last.remote.reviewed
+    let has_text = !are_for_two_texts(local.steps, there.steps)
+        || !is_behind(last) && !are_for_two_texts(last.remote.steps, there.steps)
+    let may_win = !in_conflict && has_text
+    let mine = may_win && last.reviewed != Agreed.Was(local.reviewed.clone()) && there.reviewed == last.remote.reviewed
     merged.reviewed = if mine { local.reviewed.clone() } else { there.reviewed.clone() }
-    mine = !in_conflict && last.review_confirmed != Agreed.Was(local.review_confirmed)
+    mine = may_win && last.review_confirmed != Agreed.Was(local.review_confirmed)
         && there.review_confirmed == last.remote.review_confirmed
     merged.review_confirmed = if mine { local.review_confirmed } else { there.review_confirmed }
-    mine = !in_conflict && (last.steps != Agreed.Was(local.steps.clone()) && there.steps == last.remote.steps
-        || must_stay(local.steps, there.steps))
+    mine = may_win && last.steps != Agreed.Was(local.steps.clone()) && there.steps == last.remote.steps
+        || !in_conflict && must_stay(local.steps, there.steps, last.remote.steps)
     merged.steps = if mine { local.steps.clone() } else { there.steps.clone() }
+    merged.unread = if mine { local.unread.clone() } else { there.unread.clone() }
     merged
 }
 
-/// Whether the steps `mine` stay although `theirs` are for the same text: those would lose something typed here.
-priv fn must_stay(mine: Option<SavedSteps>, theirs: Option<SavedSteps>) -> bool {
-    let .Some(own) = mine else { return false }
-    fits(theirs, own.hash) && has_unsent_text(own.done, own.undone, theirs, .None)
+/// Whether the PC had the steps of a text that this device had not seen when both last met. Its own ones would take their
+/// place and then belong to a text that is not even in the file.
+priv fn is_behind(last: Synced) -> bool {
+    if last.steps is .Was(own) { are_for_two_texts(own, last.remote.steps) } else { false }
 }
 
-/// Whether these steps hold text, deleted or typed and undone, that is in none of `theirs` and `known`, so it may be
-/// nowhere else.
-priv fn has_unsent_text(done: Vec<edits.Step>, undone: Vec<edits.Step>, theirs: Option<SavedSteps>, known: Option<SavedSteps>) -> bool {
-    for i in first_shared(done, theirs)..done.len() {
-        if !done[i].edit.removed.is_empty() && !is_step_of(theirs, done[i]) && !is_step_of(known, done[i]) { return true }
+priv fn are_for_two_texts(a: Option<SavedSteps>, b: Option<SavedSteps>) -> bool {
+    let .Some(one) = a else { return false }
+    let .Some(other) = b else { return false }
+    one.hash != other.hash
+}
+
+/// Whether something typed here is among the steps `mine` that never was on the PC.
+priv fn has_unsent_typing(mine: SavedSteps, on_pc: Option<SavedSteps>, last: Option<SavedSteps>) -> bool {
+    mine.done.any({ step => step.origin == .Typed && !is_step_of(on_pc, step) && !is_step_of(last, step) })
+}
+
+/// Whether the steps `mine` stay although `theirs` are for the same text: those would lose something typed here.
+priv fn must_stay(mine: Option<SavedSteps>, theirs: Option<SavedSteps>, last: Option<SavedSteps>) -> bool {
+    let .Some(own) = mine else { return false }
+    fits(theirs, own.hash) && would_lose(own.done, own.undone, theirs, last, false)
+}
+
+/// Whether these steps hold text, deleted or typed and undone, that is in none of `theirs`, so it may be nowhere else.
+/// `last` are the steps of this device that the PC once had. With `only_unsent` only text that is not in those
+/// counts either.
+priv fn would_lose(done: Vec<edits.Step>, undone: Vec<edits.Step>, theirs: Option<SavedSteps>, last: Option<SavedSteps>, only_unsent: bool) -> bool {
+    for i in 0..done.len() {
+        if done[i].edit.removed.is_empty() || is_step_of(theirs, done[i]) { continue }
+        if !is_step_of(last, done[i]) || !(only_unsent || was_dropped(done, i, theirs)) { return true }
     }
     for step in undone {
-        if step.origin != .Outside && !step.edit.inserted.is_empty() && !is_step_of(theirs, step) && !is_step_of(known, step) { return true }
+        if step.origin == .Outside || step.edit.inserted.is_empty() || is_step_of(theirs, step) { continue }
+        if !(only_unsent && is_step_of(last, step)) { return true }
     }
     false
 }
 
-/// Where the oldest of `theirs` is in `done`. The steps before it went there because a history has a limit.
-priv fn first_shared(done: Vec<edits.Step>, theirs: Option<SavedSteps>) -> u64 {
-    let .Some(saved) = theirs else { return 0 }
-    if saved.done.is_empty() { return 0 }
-    done.find_index({ step => step == saved.done[0] }) ?? 0
+/// Whether the other device had the step `done[i]` too, and lost it only because a history has a limit.
+priv fn was_dropped(done: Vec<edits.Step>, i: u64, theirs: Option<SavedSteps>) -> bool {
+    let .Some(saved) = theirs else { return false }
+    if saved.done.is_empty() || !edits.can_have_dropped(saved.done, saved.undone, done[i]) { return false }
+    if done.find_index({ step => step == saved.done[0] }) is .Some(oldest) { i < oldest } else { false }
 }
 
 priv fn is_step_of(steps: Option<SavedSteps>, step: edits.Step) -> bool {
@@ -104,7 +131,7 @@ priv fn merge_marks(last: Vec<Mark>, local: NoteState, remote: NoteState) -> Not
         let key = here[i]
         if !known.contains(key) && !there.contains(key) && !removed.contains(key) { marks.push(local.marks[i].clone()) }
     }
-    NoteState { marks, removed_marks: removed, reviewed: .None, review_confirmed: false, steps: .None }
+    NoteState { marks, removed_marks: removed, reviewed: .None, review_confirmed: false, steps: .None, unread: .None }
 }
 
 priv fn keys_of(marks: Vec<Mark>) -> Vec<Vec<u16>> { marks.map { mark => mark.key() } }
@@ -174,5 +201,6 @@ priv fn read_mine(value: js.Json) -> Option<NoteState> {
         reviewed: read_text(value.get("reviewed"))
         review_confirmed: read_flag(value.get("reviewConfirmed"))
         steps: read_steps(value.get("history"))
+        unread: read_edit(value.get("unread"))
     })
 }
