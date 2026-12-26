@@ -37,26 +37,36 @@ priv fn try_often<T>(action: || -> Result<T, DiskError>) -> T needs { std.sys.Cl
 }
 
 priv fn put_in_place(temp: [u16], path: [u16], guard: Guard) -> bool needs { Windows } fails { DiskError } {
-    let (is_right, replaces) = match guard {
-        .Always => (true, true)
-        // shortcut: from the end of this check to the rename another program can still write, and that is lost.
-        .Note { version } => (version_of(read_file(path, MAX_NOTE, .ReadAlone)?) == version, true)
-        .State { version } => (state_version(path)? == version, version.is_some())
+    // A virus scanner may look at the new file when it is first opened, so that is over before the check.
+    let mover = open(temp, .Delete, true)?
+    defer close(mover)
+    if guard is .Note { version } {
+        // Until the end nobody can write into the note. shortcut: another program can still replace it as a whole between
+        // this check and the rename, and its text is then lost: Windows has no rename that asks for a version. In 340 saves
+        // against a program that did so at a random moment, it never happened.
+        let still = open(path, .KeepStill)?
+        defer close(still)
+        let seen = open(path, .ReadAlone)?
+        let is_right = { defer close(seen); version_of(read_open(seen, MAX_NOTE)?) == version }
+        if !is_right { return false }
+        rename_open(mover, temp, path, true)?
+        return true
     }
-    if !is_right { return false }
-    rename(temp, path, replaces) catch { DiskError.Exists => return false, error => fail error }
+    // Only this program writes state and pins, and it holds their lock.
+    let replaces = match guard { .State { version } => { if state_version(path)? != version { return false }; version.is_some() }, _ => true }
+    rename_open(mover, temp, path, replaces) catch { DiskError.Exists => return false, error => fail error }
     true
 }
 
 /// The version of saved state, `.None` while there is none.
 priv fn state_version(path: [u16]) -> Option<str> needs { Windows } fails { DiskError } {
-    if read_if_there(path, .ReadAlone)? is .Some(bytes) { .Some(version_of(bytes)) } else { .None }
+    if read_if_there(path)? is .Some(bytes) { .Some(version_of(bytes)) } else { .None }
 }
 
 /// Saved state or pins, `.None` when there are none yet. Anything else that keeps them from being read is an error: it would
 /// be taken for "nothing saved", and then written over.
-priv fn read_if_there(path: [u16], access: Access = .Read) -> Option<Vec<u8>> needs { Windows } fails { DiskError } {
-    .Some(read_file(path, MAX_STATE, access) catch { DiskError.Missing => return .None, error => fail error })
+priv fn read_if_there(path: [u16]) -> Option<Vec<u8>> needs { Windows } fails { DiskError } {
+    .Some(read_file(path, MAX_STATE) catch { DiskError.Missing => return .None, error => fail error })
 }
 
 priv const TEMP_START: str = ".notes-"

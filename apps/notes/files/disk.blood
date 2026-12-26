@@ -51,6 +51,8 @@ priv enum Access {
     Read
     /// Nobody else can write, delete or rename the file meanwhile, and who already has it open for writing is waited for.
     ReadAlone
+    /// Nobody else can write into the file meanwhile, but it can be replaced.
+    KeepStill
     List
     CreateNew
     Delete
@@ -58,6 +60,7 @@ priv enum Access {
 
 priv const NO_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFF
 priv const SHARE_READING: u32 = 1
+priv const SHARE_READING_AND_DELETING: u32 = 5
 priv const SHARE_ALL: u32 = 7
 priv const OPEN_FOLDERS_TOO: u32 = 0x0200_0000
 priv const OPEN_LINK_ITSELF: u32 = 0x0020_0000
@@ -100,14 +103,14 @@ priv fn wide(path: [u16]) -> Vec<u16> fails { DiskError } {
 priv fn open(path: [u16], access: Access, link_itself: bool = false) -> u64 needs { Windows } fails { DiskError } {
     let rights: u32 = match access {
         .Look => 0x80
-        .Read | .ReadAlone => 0x8000_0000
+        .Read | .ReadAlone | .KeepStill => 0x8000_0000
         .List => 0x0010_0001
         .CreateNew => 0x4000_0000
         .Delete => 0x0001_0080
     }
     // CREATE_NEW or OPEN_EXISTING
     let disposition: u32 = if access is .CreateNew { 1 } else { 3 }
-    let share = if access is .ReadAlone { SHARE_READING } else { SHARE_ALL }
+    let share = match access { .ReadAlone => SHARE_READING, .KeepStill => SHARE_READING_AND_DELETING, _ => SHARE_ALL }
     let flags = OPEN_FOLDERS_TOO | (if link_itself { OPEN_LINK_ITSELF } else { 0 })
     let name = wide(path)?
     let handle = Windows.create_file(name, rights, share, 0, disposition, flags, 0)
@@ -156,12 +159,6 @@ priv fn is_link(handle: u64) -> bool needs { Windows } {
     std.bytes.load_u32_le(bytes, 0) & ATTRIBUTE_LINK != 0 && (tag == 0xA000_000C || tag == 0xA000_0003)
 }
 
-/// Whether there is something of this name. What can't be looked at is an error and not "nothing".
-priv fn exists(path: [u16]) -> bool needs { Windows } fails { DiskError } {
-    let _ = stat(path) catch { DiskError.Missing => return false, error => fail error }
-    true
-}
-
 /// `realpath(path)`: every link followed, in the letter case the disk has.
 priv fn real_path(path: [u16]) -> Vec<u16> needs { Windows } fails { DiskError } {
     let handle = open(path, .Look)?
@@ -185,9 +182,14 @@ priv fn real_path(path: [u16]) -> Vec<u16> needs { Windows } fails { DiskError }
 }
 
 /// The whole file, if it has at most `limit` bytes. That is asked before any memory is.
-priv fn read_file(path: [u16], limit: u64, access: Access = .Read) -> Vec<u8> needs { Windows } fails { DiskError } {
-    let handle = open(path, access)?
+priv fn read_file(path: [u16], limit: u64) -> Vec<u8> needs { Windows } fails { DiskError } {
+    let handle = open(path, .Read)?
     defer close(handle)
+    read_open(handle, limit)?
+}
+
+/// The same for a file that is open already.
+priv fn read_open(handle: u64, limit: u64) -> Vec<u8> needs { Windows } fails { DiskError } {
     let found = stat_of(handle)?
     if found.is_folder { fail .IsFolder }
     if found.stamp.size > limit { fail .TooBig { limit } }
@@ -236,6 +238,13 @@ priv fn write_all(handle: u64, bytes: [u8]) needs { Windows } fails { DiskError 
 ///
 /// Who reads the replaced file goes on reading the old text, if it was opened with FILE_SHARE_DELETE.
 priv fn rename(from: [u16], to: [u16], replaces: bool = false) needs { Windows } fails { DiskError } {
+    let handle = open(from, .Delete, true)?
+    defer close(handle)
+    rename_open(handle, from, to, replaces)?
+}
+
+/// The same for a file that is open already.
+priv fn rename_open(handle: u64, from: [u16], to: [u16], replaces: bool) needs { Windows } fails { DiskError } {
     let name = wide(to)?
     let len = (name.len() - 1) * 2
     // FILE_RENAME_INFO: the flags, a folder that is not used, the length of the name in bytes, the name.
@@ -247,10 +256,8 @@ priv fn rename(from: [u16], to: [u16], replaces: bool = false) needs { Windows }
         info[20 + 2 * i] = (name[i] & 255).to_u8()
         info[21 + 2 * i] = (name[i] >> 8).to_u8()
     }
-    let handle = open(from, .Delete, true)?
     // FileRenameInfoEx
     let code: u32 = if Windows.set_handle_info(handle, 22, info, info.len().to_u32()) != 0 { 0 } else { Windows.last_error() }
-    close(handle)
     match code {
         0 => {}
         // INVALID_FUNCTION, NOT_SUPPORTED or INVALID_PARAMETER: a disk without it, such as a network share.
@@ -273,7 +280,7 @@ priv fn remove_file(path: [u16]) needs { Windows } fails { DiskError } {
 }
 
 priv fn remove_if_there(path: [u16]) needs { Windows } fails { DiskError } {
-    remove_file(path) catch { DiskError.Missing => {}, error => fail error }
+    match try remove_file(path) { .Err(.Missing) => {}, removed => removed? }
 }
 
 /// `mkdir(path, { recursive: true })`
