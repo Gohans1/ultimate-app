@@ -1,0 +1,113 @@
+namespace hands
+
+/// How long somebody without work waits for the next job before going.
+priv const IDLE_NS: u64 = 10_000_000_000
+
+/// Who works through a channel of jobs. Whoever puts a job into it calls [[Hands.book]] first. [[Team]] has the tasks.
+pub struct Hands {
+    priv most: u64
+    priv kept: u64
+    priv count: std.sync.Mutex<Count>
+    /// The numbers of those who are needed and not there yet.
+    priv wanted: std.sync.Channel<u64>
+}
+
+/// `free`: who waits for a job, less the jobs that are on their way. Below zero jobs wait for somebody.
+priv struct Count { priv free: i64 = 0, priv there: u64 = 0, priv last: u64 = 0, priv gone: Vec<u64> = [] }
+
+/// At most `most` work at a time, and further jobs wait. `kept` of them stay for the next job, however long it takes.
+pub fn Hands.new(most: u64, kept: u64) -> Hands {
+    Hands { most, kept, count: std.sync.Mutex.new(Count {}), wanted: std.sync.Channel.unbounded<u64>() }
+}
+
+pub fn Hands.release(move hands: Hands) {
+    let Hands { count, wanted, .. } = move hands
+    let _ = std.sync.Mutex.into_inner(move count)
+    std.sync.Channel.release(move wanted)
+}
+
+/// Somebody for one more job.
+pub fn Hands.book(hands: Hands) {
+    hands.count.with { mut c =>
+        if c.free > 0 || c.there >= hands.most { c.free -= 1; return }
+        c.there += 1
+        c.last += 1
+        let _ = hands.wanted.try_send(c.last)
+    }
+}
+
+/// The next job, for one of the team. None: go, there is nothing to do.
+pub fn Hands.next<T: ?Discard + std.Portable>(hands: Hands, jobs: std.sync.Channel<T>) -> Option<T> {
+    match move jobs.recv_timeout(IDLE_NS) {
+        .Ok(job) => return .Some(job)
+        .Err(.Closed) => return .None
+        .Err(.Timeout) => {}
+    }
+    if hands.count.with({ mut c => leaves(mut c, hands.kept) }) { return .None }
+    match move try jobs.recv() { .Ok(job) => .Some(job), .Err(_) => .None }
+}
+
+priv fn leaves(mut c: Count, kept: u64) -> bool {
+    if c.free <= kept.to_i64() { return false }
+    c.free -= 1
+    c.there -= 1
+    true
+}
+
+/// The job is done.
+pub fn Hands.done(hands: Hands) { hands.count.with { mut c => c.free += 1 } }
+
+/// Waits until one more is needed, and gives the number for [[Team.add]]. None once closed.
+pub fn Hands.wanted(hands: Hands) -> Option<u64> { (try hands.wanted.recv()).ok() }
+
+/// The last thing that one of the team does.
+pub fn Hands.leave(hands: Hands, number: u64) { hands.count.with { mut c => c.gone.push(number) } }
+
+/// Who left since the last time, for [[Team.let_go]].
+pub fn Hands.gone(hands: Hands) -> Vec<u64> { hands.count.with { mut c => std.mem.take(mut c.gone) } }
+
+/// Nobody new comes. Close the channel of jobs too, so that the others go.
+pub fn Hands.close(hands: Hands) { hands.wanted.close() }
+
+/// How many are there, whether they work or wait.
+pub fn Hands.there(hands: Hands) -> u64 { hands.count.with { mut c => c.there } }
+
+/// The tasks:
+///
+///     scope {
+///         let team = hands.Team.new()
+///         defer team.join()
+///         while crew.wanted() is .Some(number) {
+///             team.let_go(crew.gone())
+///             team.add(number, fork {
+///                 defer crew.leave(number)
+///                 while move crew.next(jobs) is .Some(job) { ..; crew.done() }
+///             })
+///         }
+///     }
+pub linear struct Team { priv members: Vec<Member> }
+
+priv linear struct Member { priv number: u64, priv task: std.tasks.Task<(), std.tasks.NoError> }
+
+pub fn Team.new() -> Team { Team { members: Vec.new_linear<Member>() } }
+
+pub fn Team.add(mut team: Team, number: u64, move task: std.tasks.Task<(), std.tasks.NoError>) { team.members.push_linear(Member { number, task }) }
+
+/// Forgets those who left.
+pub fn Team.let_go(mut team: Team, gone: [u64]) needs { std.tasks.Tasks } {
+    for number in gone {
+        let at = for i in 0..team.members.len_linear() { if team.members[i].number == number { break i } } else { continue }
+        match move team.members.try_remove(at) { .Some(member) => end_member(move member), .None => {} }
+    }
+}
+
+/// Waits for all.
+pub fn Team.join(move team: Team) needs { std.tasks.Tasks } {
+    let Team { members } = move team
+    Vec.drain_with(move members) { move member => end_member(move member) }
+}
+
+priv fn end_member(move member: Member) needs { std.tasks.Tasks } {
+    let Member { task, .. } = move member
+    task.join_ok()
+}

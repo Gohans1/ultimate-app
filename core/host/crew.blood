@@ -18,7 +18,7 @@ pub shareable service MiniApps {
     fn restore(app: str, left: str) fails { action.Error }
 }
 
-/// Runs things on tasks of their own. Tasks are made when all are busy, and stay for the next.
+/// Runs things on tasks of their own, see [[hands.Hands]].
 pub shareable service Crew {
     /// The action with this name, also of a mini app that is off.
     fn about(name: str) -> Option<action.About>
@@ -40,6 +40,8 @@ pub shareable service Crew {
     /// See [[action.Host.start]] and [[action.Host.stop]].
     fn start(work: str)
     fn stop(work: str)
+    /// [[start]], and waits a moment for the end. False when it goes on.
+    fn try_work(work: str) -> bool
     /// What a mini app may do from now on. Ends nothing: see [[finish]].
     fn allow(app: str, what: Allowed)
     /// Ends all calls, or all background work, of a mini app. False when some still run after a while.
@@ -49,9 +51,12 @@ pub shareable service Crew {
     /// The names of what runs, for the log when something does not end.
     fn running() -> Vec<str>
     fn is_closed() -> bool
-    /// For [[run_crew]]: true each time one more task is needed, false once closed.
-    fn is_wanted() -> bool
-    /// For the tasks of [[run_crew]].
+    /// For [[run_crew]], as in [[hands.Hands]].
+    fn wanted() -> Option<u64>
+    fn gone() -> Vec<u64>
+    fn leave(task: u64)
+    /// How many tasks there are, busy or not.
+    fn there() -> u64
     fn next() -> Option<Job>
     fn done(number: u64)
 }
@@ -74,11 +79,22 @@ pub linear enum Job {
     Restore { number: u64, app: str, left: str, line: action.Line },
 }
 
-/// Far more than one person's clients need. It stops a client gone wild from taking every thread: Blood's
-/// pool has about 250, and connections and background work need theirs too.
-priv const MAX_CALLS: u64 = 128
-/// So many of them are for the window alone. The person can always look, stop things and quit.
-priv const FOR_WINDOW: u64 = 16
+/// How many calls of one mini app run at a time. One that hangs keeps their threads, so no other mini app can take
+/// the first `OWN` of them, and it can take no more than `MOST` itself. What lies between comes out of `COMMON`,
+/// for all of them together. All of it is far more than one person's clients need, and bounded: Blood's pool has
+/// about 250 threads, and connections and background work need theirs too.
+priv const OWN: u64 = 8
+priv const MOST: u64 = 32
+priv const COMMON: u64 = 48
+/// So many of `OWN` and of `MOST` are for the window alone. The person can always look, stop things and quit.
+priv const FOR_WINDOW: u64 = 2
+/// Tasks that stay when there is nothing to do, so that the next call finds one.
+priv const KEPT_TASKS: u64 = 2
+/// More are never needed at a time, by the numbers above.
+priv const MAX_TASKS: u64 = 1000
+/// How long [[Crew.try_work]] waits, in steps of `LOOK_MS`.
+priv const LOOKS: u32 = 10
+priv const LOOK_MS: i64 = 5
 /// So many subjects of one mini app may go on after nobody waits for them any more. Each holds a thread, and an
 /// agent that asks again and again would take them all.
 priv const MAX_LATE: u64 = 4
@@ -100,8 +116,6 @@ priv linear struct Running {
 }
 
 priv linear struct Rota {
-    /// Tasks that wait for a job, less the jobs that are on their way to them.
-    priv free: u64,
     priv last: u64,
     priv running: Vec<Running>,
     /// The mini apps that may not do everything.
@@ -112,12 +126,12 @@ priv linear struct Rota {
 /// `apps`: all of them, the program itself too.
 pub layer Crew.Live(apps: Vec<action.App>): Crew needs { std.sys.Clock, std.tasks.Tasks } {
     let forms: str = contract_of(apps)
-    let rota: std.sync.Mutex<Rota> = std.sync.Mutex.new(Rota { free: 0, last: 0, running: [], limits: [], is_closed: false })
+    let rota: std.sync.Mutex<Rota> = std.sync.Mutex.new(Rota { last: 0, running: [], limits: [], is_closed: false })
     defer close_rota(move rota)
     let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded<Job>()
     defer close_jobs(move jobs)
-    let wanted: std.sync.Channel<bool> = std.sync.Channel.unbounded<bool>()
-    defer close_wanted(move wanted)
+    let tasks: hands.Hands = hands.Hands.new(MAX_TASKS, KEPT_TASKS)
+    defer hands.Hands.release(move tasks)
 
     fn about(name: str) -> Option<action.About> {
         let app = action.app_of(name)
@@ -129,25 +143,25 @@ pub layer Crew.Live(apps: Vec<action.App>): Crew needs { std.sys.Clock, std.task
         if rota.with({ mut r => off_error(r, action.app_of(name)) }) is .Some(why) { fail why }
     }
     fn call(name: str, input: str, by: action.Caller, move line: action.Line) {
-        match rota.with({ mut r => admit_call(mut r, wanted, name, by, line, false) }) {
+        match rota.with({ mut r => admit_call(mut r, tasks, name, by, line, false) }) {
             .Ok(number) => push(jobs, .Call { number, name: name.clone(), input: input.clone(), line })
             .Err(why) => refuse(move line, why)
         }
     }
     fn find_subject(name: str, input: str, by: action.Caller, move line: action.Line) {
-        match rota.with({ mut r => admit_call(mut r, wanted, name, by, line, true) }) {
+        match rota.with({ mut r => admit_call(mut r, tasks, name, by, line, true) }) {
             .Ok(number) => push(jobs, .Subject { number, name: name.clone(), input: input.clone(), line })
             .Err(why) => refuse(move line, why)
         }
     }
     fn end_app(app: str, move line: action.Line) {
-        match rota.with({ mut r => admit_switch(mut r, wanted, app, line) }) {
+        match rota.with({ mut r => admit_switch(mut r, tasks, app, line) }) {
             .Ok(number) => push(jobs, .Off { number, app: app.clone(), line })
             .Err(why) => refuse(move line, why)
         }
     }
     fn restore_app(app: str, left: str, move line: action.Line) {
-        match rota.with({ mut r => admit_switch(mut r, wanted, app, line) }) {
+        match rota.with({ mut r => admit_switch(mut r, tasks, app, line) }) {
             .Ok(number) => push(jobs, .Restore { number, app: app.clone(), left: left.clone(), line })
             .Err(why) => refuse(move line, why)
         }
@@ -155,7 +169,7 @@ pub layer Crew.Live(apps: Vec<action.App>): Crew needs { std.sys.Clock, std.task
     fn end_calls(name: str, by: action.Caller) {
         rota.with { mut r => for i in 0..r.running.len() { if r.running[i].name == name && r.running[i].by == .Some(by) { r.running[i].stop.cancel() } } }
     }
-    fn start(work: str) { rota.with { mut r => start_work(mut r, jobs, wanted, work) } }
+    fn start(work: str) { rota.with { mut r => start_work(mut r, jobs, tasks, work) } }
     fn stop(work: str) {
         rota.with { mut r =>
             if place(r, work) is .Some(i) {
@@ -163,6 +177,14 @@ pub layer Crew.Live(apps: Vec<action.App>): Crew needs { std.sys.Clock, std.task
                 r.running[i].stop.cancel()
             }
         }
+    }
+    fn try_work(work: str) -> bool {
+        rota.with { mut r => start_work(mut r, jobs, tasks, work) }
+        for _ in 0..LOOKS {
+            if rota.with({ mut r => place(r, work) }) is .None { return true }
+            std.time.sleep(std.time.millis(LOOK_MS))
+        }
+        false
     }
     fn allow(app: str, what: Allowed) {
         rota.with { mut r =>
@@ -182,16 +204,17 @@ pub layer Crew.Live(apps: Vec<action.App>): Crew needs { std.sys.Clock, std.task
             r.is_closed = true
             for i in 0..r.running.len() { r.running[i].stop.cancel() }
         }
-        wanted.close()
+        tasks.close()
         jobs.close()
     }
     fn running() -> Vec<str> { rota.with { mut r => [r.running[i].name.clone() for i in 0..r.running.len()] } }
     fn is_closed() -> bool { rota.with { mut r => r.is_closed } }
-    fn is_wanted() -> bool { wanted.recv() ?? false }
-    fn next() -> Option<Job> {
-        match move try jobs.recv() { .Ok(job) => .Some(job), .Err(_) => .None }
-    }
-    fn done(number: u64) { rota.with { mut r => end_job(mut r, jobs, wanted, number) } }
+    fn wanted() -> Option<u64> { tasks.wanted() }
+    fn gone() -> Vec<u64> { tasks.gone() }
+    fn leave(task: u64) { tasks.leave(task) }
+    fn there() -> u64 { tasks.there() }
+    fn next() -> Option<Job> { tasks.next(jobs) }
+    fn done(number: u64) { rota.with { mut r => end_job(mut r, jobs, tasks, number) } }
 }
 
 pub fn refuse(move line: action.Line, why: action.Error) {
@@ -212,8 +235,6 @@ priv fn close_rota(move rota: std.sync.Mutex<Rota>) {
 
 priv fn close_jobs(move jobs: std.sync.Channel<Job>) { std.sync.Channel.close_drain(move jobs) { move job => job_drop(move job) } }
 
-priv fn close_wanted(move wanted: std.sync.Channel<bool>) { std.sync.Channel.release(move wanted) }
-
 priv fn push(jobs: std.sync.Channel<Job>, move job: Job) {
     match move jobs.try_send(move job) { .Ok(_) => {}, .Err(.Full { item } | .Closed { item }) => job_drop(move item) }
 }
@@ -227,11 +248,6 @@ priv fn job_drop(move job: Job) {
 
 pub fn closing() -> action.Error { action.Error { reason: .Cancelled, message: "the program is closing", next: "start it again" } }
 
-/// A task for one more job, whether a free one or a new one.
-priv fn book_task(mut r: Rota, wanted: std.sync.Channel<bool>) {
-    if r.free > 0 { r.free -= 1 } else { let _ = wanted.try_send(true) }
-}
-
 priv fn off_error(r: Rota, app: str) -> Option<action.Error> {
     match allowed(r, app) {
         .Everything => .None
@@ -240,33 +256,47 @@ priv fn off_error(r: Rota, app: str) -> Option<action.Error> {
     }
 }
 
-priv fn admit_call(mut r: Rota, wanted: std.sync.Channel<bool>, name: str, by: action.Caller, line: action.Line, is_subject: bool) -> Result<u64, action.Error> {
+priv fn admit_call(mut r: Rota, tasks: hands.Hands, name: str, by: action.Caller, line: action.Line, is_subject: bool) -> Result<u64, action.Error> {
     if r.is_closed { return .Err(closing()) }
     if off_error(r, action.app_of(name)) is .Some(why) { return .Err(why) }
-    let (calls, late): (u64, u64) = (0, 0)
-    for i in 0..r.running.len() {
-        if r.running[i].by is .Some(_) { calls += 1 }
-        if r.running[i].is_subject && r.running[i].stop.is_cancelled() && action.app_of(r.running[i].name) == action.app_of(name) { late += 1 }
-    }
+    let app = action.app_of(name)
+    let late: u64 = 0
+    for i in 0..r.running.len() { if r.running[i].is_subject && r.running[i].stop.is_cancelled() && action.app_of(r.running[i].name) == app { late += 1 } }
     if is_subject && late >= MAX_LATE { return .Err(no_subject(name)) }
-    let most = if by is .Window { MAX_CALLS } else { MAX_CALLS - FOR_WINDOW }
-    if calls >= most {
-        return .Err(action.Error { reason: .Unavailable, message: "$most calls run already", next: "stop some, or try again later", code: "app.busy" })
+    if !has_room(r, app, if by is .Window { 0 } else { FOR_WINDOW }) {
+        return .Err(action.Error { reason: .Unavailable, message: "too many calls of `$app` run already", next: "stop some, or try again later", code: "app.busy" })
     }
-    book_task(mut r, wanted)
+    tasks.book()
     r.last += 1
     r.running.push(Running { number: r.last, name: name.clone(), by: .Some(by), stop: line.stopper(), is_subject })
     .Ok(r.last)
 }
 
+/// Whether one more call of this mini app fits, with `kept` places left over.
+priv fn has_room(r: Rota, app: str, kept: u64) -> bool {
+    let calls: Vec<(str, u64)> = []
+    for i in 0..r.running.len() {
+        if r.running[i].by is .None { continue }
+        let name = action.app_of(r.running[i].name)
+        let at = for n in 0..calls.len() { if calls[n].0 == name { break n } } else { calls.push((name.clone(), 0)); calls.len() - 1 }
+        calls[at].1 += 1
+    }
+    let (own, common): (u64, u64) = (0, 0)
+    for (name, n) in calls {
+        if name == app { own = n }
+        common += std.num.max(n, OWN) - OWN
+    }
+    own + kept < OWN || (own + kept < MOST && common < COMMON)
+}
+
 /// The name it runs under is none that an operation can have.
-priv fn admit_switch(mut r: Rota, wanted: std.sync.Channel<bool>, app: str, line: action.Line) -> Result<u64, action.Error> {
+priv fn admit_switch(mut r: Rota, tasks: hands.Hands, app: str, line: action.Line) -> Result<u64, action.Error> {
     if r.is_closed { return .Err(closing()) }
     let name = "$app.@switch"
     if place(r, name) is .Some(_) {
         return .Err(action.Error { reason: .Unavailable, message: "`$app` is still busy with the last time it was switched off or on", next: "try again in a moment", code: "app.busy" })
     }
-    book_task(mut r, wanted)
+    tasks.book()
     r.last += 1
     r.running.push(Running { number: r.last, name, by: .None, stop: line.stopper() })
     .Ok(r.last)
@@ -295,28 +325,28 @@ priv fn stop_all(mut r: Rota, app: str, calls: bool) -> u64 {
     left
 }
 
-priv fn start_work(mut r: Rota, jobs: std.sync.Channel<Job>, wanted: std.sync.Channel<bool>, work: str) {
+priv fn start_work(mut r: Rota, jobs: std.sync.Channel<Job>, tasks: hands.Hands, work: str) {
     if r.is_closed || (allowed(r, action.app_of(work)) is .Nothing | .Unknown) { return }
     if place(r, work) is .Some(i) {
         // Also when it was not told to stop: it may have had its last look, and be about to return.
         r.running[i].again = true
         return
     }
-    book_task(mut r, wanted)
+    tasks.book()
     let stop = std.tasks.CancelSource.new()
     r.last += 1
     push(jobs, .Work { number: r.last, name: work.clone(), stop: stop.share() })
     r.running.push(Running { number: r.last, name: work.clone(), by: .None, stop })
 }
 
-priv fn end_job(mut r: Rota, jobs: std.sync.Channel<Job>, wanted: std.sync.Channel<bool>, number: u64) {
-    r.free += 1
+priv fn end_job(mut r: Rota, jobs: std.sync.Channel<Job>, tasks: hands.Hands, number: u64) {
+    tasks.done()
     let i = for i in 0..r.running.len() { if r.running[i].number == number { break i } } else { return }
     match move r.running.try_remove(i) {
         .Some(ended) => {
             let Running { name, stop, again, .. } = move ended
             std.tasks.CancelSource.close(move stop)
-            if again { start_work(mut r, jobs, wanted, name) }
+            if again { start_work(mut r, jobs, tasks, name) }
         }
         .None => {}
     }
@@ -330,9 +360,15 @@ pub fn run_crew() needs { Crew, Apps, MiniApps, Switches, action.Orders, std.tas
 
 priv fn hire() needs { Crew, Apps, MiniApps, action.Orders, std.tasks.Tasks } {
     scope {
-        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-        defer std.Vec.drain_with(move tasks) { move t => t.join_ok() }
-        while Crew.is_wanted() { tasks.push(fork { work_through() }) }
+        let team = hands.Team.new()
+        defer team.join()
+        while Crew.wanted() is .Some(number) {
+            team.let_go(Crew.gone())
+            team.add(number, fork {
+                defer Crew.leave(number)
+                work_through()
+            })
+        }
     }
     // Orders come from engines, and none runs any more.
     action.Orders.end()
