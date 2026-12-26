@@ -2,18 +2,29 @@
 namespace power.engine
 
 priv const SETTINGS: store.Kept<power.Settings> = store.Kept { name: "power.settings" }
+priv const STATUS: str = "power.countdown"
 priv const KEPT: store.Kept<Saved> = store.Kept { name: "power.plan" }
 
 /// What outlives the program. The last end stays too: from it a cancelled plan can be made again.
-@derive(Eq, std.Json, std.Default)
-priv struct Saved { plan: Option<power.Plan> = .None, ended: Option<power.Ended> = .None }
+@derive(Eq, Clone, std.Json, std.Default)
+priv struct Saved {
+    /// Tells a plan that no longer reads as one from no plan.
+    has_plan: bool = false,
+    plan: Option<power.Plan> = .None,
+    ended: Option<power.Ended> = .None,
+}
 
 priv bundle Around = { action.Host, store.Store, win.power.Power, std.sys.Clock, std.tasks.Tasks, std.Log }
 
+/// Empty until somebody needs it: making the engine reads no file and asks Windows nothing.
 priv struct Desk {
-    can_sleep: bool,
+    can_sleep: Option<bool> = .None,
     /// Whether the plan of the last run of the program was looked up.
     is_loaded: bool = false,
+    /// The plan is of the last run and was not checked yet.
+    is_old: bool = false,
+    /// What was stored could not be read.
+    has_lost: bool = false,
     /// Whether the store holds the same.
     is_saved: bool = true,
     plan: Option<power.Plan> = .None,
@@ -28,21 +39,29 @@ priv struct Desk {
 }
 
 /// The order that Windows got, or is just getting.
-priv struct Going { plan: power.Plan, since: u64 }
-
-priv fn state_of(d: Desk, here: Here) -> power.State {
-    power.State { plan: d.plan.clone(), ended: d.ended.clone(), is_going: d.going is .Some(_), can_sleep: d.can_sleep, zone: here.zone, now: here.now }
+priv struct Going {
+    plan: power.Plan,
+    since: u64,
+    /// The plan that stood when somebody did it at once. It stands again when Windows refuses.
+    before: Option<power.Plan> = .None,
 }
 
-priv fn Desk.saved(d: Desk) -> Saved { Saved { plan: d.plan.clone(), ended: d.ended.clone() } }
+priv fn state_of(d: Desk, here: Here) -> power.State {
+    power.State { plan: d.plan.clone(), ended: d.ended.clone(), is_going: d.going is .Some(_), can_sleep: d.can_sleep ?? false, has_lost: d.has_lost, zone: here.zone, now: here.now }
+}
+
+priv fn Desk.saved(d: Desk) -> Saved { Saved { has_plan: d.plan is .Some(_), plan: d.plan.clone(), ended: d.ended.clone() } }
 
 /// Everybody hears of the change. Called under the lock, so that news comes in the order of the changes.
 priv fn tell(d: Desk, here: Here) needs { action.Host } {
     power.CHANGES.publish(state_of(d, here))
-    if d.plan is .Some(plan) { action.Host.show(status(plan, here)) } else { action.Host.clear("power.countdown") }
+    if d.plan is .Some(plan) { action.Host.show(status(plan, here)) } else { action.Host.clear(STATUS) }
 }
 
 priv fn put_plan(mut d: Desk, plan: power.Plan, here: Here) needs { action.Host } {
+    // The same name rings again only after it was gone.
+    if d.is_alarm { action.Host.clear(STATUS) }
+    d.has_lost = false
     d.due = here.steady + (std.num.max(plan.at - here.now, 0) * 1_000_000).to_u64()
     d.slept_ms = here.slept_ms
     d.plan = .Some(plan.clone())
@@ -76,9 +95,10 @@ priv fn check_free(d: Desk) fails { action.Error } {
     }
 }
 
+/// Whoever planned it expects the computer to be off by now.
 priv fn notify(ended: power.Ended, here: Here) needs { action.Host } {
     let mood: action.Mood = if ended.how is .Held | .Refused { .Alert } else { .Quiet }
-    action.NOTICES.publish(action.Notice { app: "power", text: ended.words(here.zone), mood })
+    action.NOTICES.publish(action.Notice { app: "power", text: ended.words(here.zone), mood, reaches: true })
 }
 
 priv fn status(plan: power.Plan, here: Here) -> action.Status {
@@ -88,52 +108,84 @@ priv fn status(plan: power.Plan, here: Here) -> action.Status {
         action.Words { en: "${fact.en} at $clock. Save your work now.", vi: "${fact.vi} lúc $clock. Hãy lưu công việc ngay." }
     } else { action.Words { en: "${fact.en} at $clock", vi: "${fact.vi} lúc $clock" } }
     action.Status {
-        name: "power.countdown",
+        name: STATUS,
         text,
         mood: if is_alarm { .Alert } else { .Working },
         since: plan.since,
         until: .Some(plan.at),
         offers: [
             power.Actions.Api.cancel().offer(action.Words { en: "Cancel", vi: "Huỷ" }),
-            power.Actions.Api.later().offer(action.Words { en: "30 min later", vi: "Lùi 30 phút" }),
+            power.Actions.Api.later().offer(action.Words { en: "Delay 30 min", vi: "Lùi 30 phút" }),
         ],
-        alarm: is_alarm,
+        alarm: if is_alarm { .Some(.Once) } else { .None },
     }
 }
 
-/// Looks up what was planned when the program last ran, once. Every action does that first.
-priv fn load(desk: std.sync.Mutex<Desk>, here: Here) needs { Around } fails { action.Error } {
+/// Looks up what was planned when the program last ran, once, and asks Windows nothing.
+priv fn load(desk: std.sync.Mutex<Desk>) needs { Around } fails { action.Error } {
     if desk.with({ mut d => d.is_loaded }) { return }
-    // `get` cannot tell "nothing planned" from "cannot be read now".
-    let _ = store.Store.load(KEPT.name)?
-    let saved = KEPT.get()
+    // Damaged: nothing can tell any more whether something was planned. Held by another program: try again.
+    let found: Option<Saved> = try { .Some(KEPT.get()?) } catch { e => if e.code == store.DAMAGED { .None } else { fail e } }
     desk.with { mut d =>
         if d.is_loaded { return }
         d.is_loaded = true
+        let saved = found ?? Saved { has_plan: true }
         d.ended = saved.ended.clone()
-        let plan = saved.plan ?? return
-        if plan.at < 0 || plan.at > here.now + FARTHEST_MS {
-            // Nobody could plan that: the file is damaged.
-            d.is_saved = false
-            return
-        }
-        put_plan(mut d, plan, here)
-        // With less than the last minute left the person would hardly see it, as after waking.
-        if plan.at - here.now < power.ALARM_MS {
-            if end_plan(mut d, .NotRunning, here) is .Some(ended) { notify(ended, here) }
-        }
+        d.plan = saved.plan.clone()
+        d.is_old = d.plan is .Some(_)
+        if saved.has_plan && d.plan is .None { lose(mut d) }
     }
 }
 
-/// Brings the store up to date. When that fails, the countdown tries again: a cancelled plan must not come
-/// back with the next start.
-priv fn save(desk: std.sync.Mutex<Desk>) needs { Around } {
+/// What was stored cannot be read as a plan. Nothing is shut down because of it.
+priv fn lose(mut d: Desk) needs { action.Host } {
+    d.plan = .None
+    d.is_old = false
+    d.is_saved = false
+    d.has_lost = true
+    action.NOTICES.publish(action.Notice { app: "power", text: power.lost_words(), mood: .Alert, reaches: true })
+}
+
+/// Decides, when the first look at the clocks is taken, whether the plan of the last run still holds.
+priv fn settle(mut d: Desk, here: Here) needs { action.Host } {
+    if !d.is_old { return }
+    d.is_old = false
+    let plan = d.plan.clone() ?? return
+    // Nobody can plan that.
+    if plan.at < 0 || plan.at > here.now + FARTHEST_MS { lose(mut d); return }
+    put_plan(mut d, plan, here)
+    // With less than the last minute left the person would hardly see it, as after waking.
+    if plan.at - here.now < power.ALARM_MS {
+        if end_plan(mut d, .NotRunning, here) is .Some(ended) { notify(ended, here) }
+    }
+}
+
+/// Before every action: what is planned, the time zone, and whether the computer can sleep.
+priv fn open(desk: std.sync.Mutex<Desk>) -> power.Zone needs { Around } fails { action.Error } {
+    load(desk)?
+    if desk.with({ mut d => d.can_sleep is .None }) {
+        let can_sleep = win.power.Power.can_sleep()
+        desk.with { mut d => d.can_sleep = .Some(can_sleep) }
+    }
+    zone_now()?
+}
+
+/// Under the lock, before anything is changed.
+priv fn begin(mut d: Desk, zone: power.Zone) -> Here needs { Around } {
+    let here = clocks(zone)
+    settle(mut d, here)
+    here
+}
+
+/// Brings the store up to date, and says whether it is. When it is not, the countdown tries again: a cancelled
+/// plan must not come back with the next start of the program.
+priv fn save(desk: std.sync.Mutex<Desk>) -> bool needs { Around } {
     loop {
         let now = desk.with { mut d => d.saved() }
-        try { let _ = KEPT.edit { mut kept => kept = Saved { plan: now.plan.clone(), ended: now.ended.clone() } }? } catch {
+        try { let _ = KEPT.edit { mut kept => kept = now.clone() }? } catch {
             e => {
                 std.Log.log(.Warn, "power", "cannot keep the plan", [.Str("error", e.message)])
-                return
+                return false
             }
         }
         // Somebody may have changed it meanwhile, and saved before this did.
@@ -142,6 +194,6 @@ priv fn save(desk: std.sync.Mutex<Desk>) needs { Around } {
             if is_same { d.is_saved = true }
             is_same
         }
-        if is_same { return }
+        if is_same { return true }
     }
 }

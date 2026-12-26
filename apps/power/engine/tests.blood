@@ -6,10 +6,12 @@ priv shareable service Hands {
     fn pass(ms: i64)
     /// Somebody sets the clock on the wall.
     fn set_wall(by_ms: i64)
+    /// How often the time zone was asked for.
+    fn zones() -> u64
 }
 
 @derive(Copy)
-priv struct Clocks { wall: i64, steady: u64 }
+priv struct Clocks { wall: i64, steady: u64, zones: u64 = 0 }
 
 /// 1 December 2026, 22:30 in a zone 7 hours ahead of UTC.
 priv const START: i64 = 1_796_139_000_000
@@ -18,10 +20,11 @@ priv layer TestClock: std.sys.Clock, Hands {
     let clocks: std.sync.Mutex<Clocks> = std.sync.Mutex.new(Clocks { wall: START, steady: 5_000_000_000 })
 
     fn pass(ms: i64) { clocks.with { mut c => c.wall += ms; c.steady += (ms * 1_000_000).to_u64() } }
+    fn zones() -> u64 { clocks.with { mut c => c.zones } }
     fn set_wall(by_ms: i64) { clocks.with { mut c => c.wall += by_ms } }
     fn now() -> u64 { clocks.with { mut c => c.steady } }
     fn wall() -> std.time.Timestamp { clocks.with { mut c => std.time.Timestamp { ns: c.wall * 1_000_000 } } }
-    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 25_200 }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { clocks.with { mut c => c.zones += 1 }; 25_200 }
     fn sleep(_d: std.time.Duration) {}
 }
 
@@ -48,7 +51,7 @@ priv fn code_of<T>(result: Result<T, action.Error>) -> str { match result { .Ok(
 priv fn need<T>(move value: Option<T>) -> T fails { std.NotFound } { value ?? fail std.NotFound {} }
 
 /// What was kept, as the next start of the program finds it.
-priv fn kept() -> Option<power.Plan> needs { store.Store } { KEPT.get().plan }
+priv fn kept() -> Option<power.Plan> needs { store.Store } { KEPT.or_default().plan }
 
 /// How the last plan ended. Only right when nothing is planned.
 priv fn end() -> Option<power.How> needs { power.Actions } fails { action.Error } {
@@ -64,11 +67,11 @@ test "a plan runs once at its time, after a minute of alarm" {
         look_once()
         let shown = action.Host.statuses()[0]
         std.test.assert_eq("status", shown.text.vi, "Tắt máy lúc 00:00")
-        assert !shown.alarm && shown.until == .Some(planned.plan.at)
+        assert shown.alarm is .None && shown.until == .Some(planned.plan.at)
         std.test.assert_eq("offers", [o.action.clone() for o in shown.offers], ["power.cancel", "power.later"])
         Hands.pass(89 * MINUTE + 1000)
         look_once()
-        assert action.Host.statuses()[0].alarm
+        assert action.Host.statuses()[0].alarm is .Some(.Once)
         assert runs().is_empty()
         Hands.pass(59_000)
         look_once()
@@ -165,7 +168,7 @@ test "setting the clock moves a span and not a clock time" {
         let _ = power.Actions.plan(order("23:30"))?
         Hands.set_wall(59 * MINUTE)
         look_once()
-        assert action.Host.statuses()[0].alarm
+        assert action.Host.statuses()[0].alarm is .Some(.Once)
         Hands.pass(MINUTE)
         look_once()
         std.test.assert_eq("runs", runs().len(), 1)
@@ -223,7 +226,7 @@ test "30 minutes later, and nothing to move" {
         look_once()
         std.test.assert_eq("later", power.Actions.later()?.plan.at, START + 90 * MINUTE)
         look_once()
-        assert !action.Host.statuses()[0].alarm
+        assert action.Host.statuses()[0].alarm is .None
         Hands.pass(30 * MINUTE + 30_000)
         look_once()
         std.test.assert_eq("runs", runs().len(), 1)
@@ -336,7 +339,7 @@ test "switched off, the settings stay, and the plan can be made again from its e
             let _ = power.Actions.off()?
         }
         provide { Live } {
-            assert SETTINGS.get().closes_unsaved
+            assert SETTINGS.get()?.closes_unsaved
             let ended = need(power.Actions.cancel()?.ended.clone())?
             std.test.assert_eq("how", ended.how, power.How.Cancelled)
             let again = power.Actions.plan(power.Order { what: ended.plan.what, at: .Some(ended.plan.at), by: ended.plan.by })?.plan
@@ -359,10 +362,203 @@ test "a disk that is full keeps nobody from planning or cancelling" {
 test "a damaged file plans nothing" {
     for at in ["9223372036854775807", "-9223372036854775808", "\"x\""] {
         provide { Fakes } {
-            let _ = store.Store.save("power.plan", "{\"plan\":{\"what\":\"shut_down\",\"at\":$at,\"kind\":\"clock\",\"since\":0,\"by\":\"\"}}", 0)?
-            provide { Live } { look_once(); assert runs().is_empty() && action.Host.statuses().is_empty() }
+            let _ = store.Store.save("power.plan", "{\"has_plan\":true,\"plan\":{\"what\":\"shut_down\",\"at\":$at,\"kind\":\"clock\",\"since\":0,\"by\":\"\"}}", 0)?
+            provide { Live } { look_once(); assert runs().is_empty() && action.Host.statuses().is_empty() && power.Actions.cancel()?.has_lost }
+            // Told once, and begun anew.
+            provide { Live } { look_once(); assert !power.Actions.cancel()?.has_lost }
         }
     }
+}
+
+test "without a plan nobody asks Windows or the time zone, and the countdown ends" {
+    provide { Fakes } {
+        provide { Live } { look_once(); let _ = power.Actions.off()? }
+        std.test.assert_eq("questions", win.power.Power.TestControl.questions(), 0)
+        std.test.assert_eq("zones", Hands.zones(), 0)
+        std.test.assert_eq("stored", store.Store.names("power.")?.len(), 0)
+    }
+}
+
+/// A store that is held, damaged, full or slow when a test says so.
+priv shareable service Trouble {
+    fn begin(kind: Kind)
+}
+
+@derive(Copy, Eq)
+priv enum Kind { None, Held, Damaged, Full, SleepsWhileSaving }
+
+priv layer Shaky: store.Store, Trouble needs { store.Store, win.power.Power.TestControl } {
+    let kind: std.sync.Mutex<Kind> = std.sync.Mutex.new<Kind>(.None)
+    fn begin(kind_now: Kind) { kind.with { mut k => k = kind_now } }
+    fn load(name: str) -> Option<store.Entry> fails { action.Error } {
+        match kind.with({ mut k => k }) {
+            .Held => fail action.Error { reason: .Unavailable, message: "held", code: "store.disk" },
+            .Damaged => fail action.Error { reason: .Broken, message: "damaged", code: store.DAMAGED },
+            _ => store.Store.load(name)?,
+        }
+    }
+    fn save_then(name: str, text: str, seen: u64, then: || -> ()) -> bool fails { action.Error } {
+        match kind.with({ mut k => k }) {
+            .Held | .Full => fail action.Error { reason: .Unavailable, message: "no", code: "store.save" },
+            .SleepsWhileSaving => win.power.Power.TestControl.add_sleep(5000),
+            // What is damaged counts as none, and is whole once something is saved.
+            .Damaged => kind.with { mut k => k = .None },
+            .None => {},
+        }
+        store.Store.save_then(name, text, seen, then)?
+    }
+    fn remove(name: str) fails { action.Error } { store.Store.remove(name)? }
+    fn names(prefix: str) -> Vec<str> fails { action.Error } { store.Store.names(prefix)? }
+}
+
+test "a store that is held is waited for, and the plan still runs" {
+    provide { Fakes } { provide { Shaky } {
+        provide { Live } { let _ = power.Actions.plan(order("1 tiếng"))? }
+        Trouble.begin(.Held)
+        provide { Live } {
+            look_once()
+            std.test.assert_eq("cancel", code_of(try power.Actions.cancel()), "store.disk")
+            std.test.assert_eq("plan", code_of(try power.Actions.plan(order("2 tiếng"))), "store.disk")
+            std.test.assert_eq("off", code_of(try power.Actions.off()), "store.disk")
+            Trouble.begin(.None)
+            look_once()
+            std.test.assert_eq("found", action.Host.statuses().len(), 1)
+            Hands.pass(60 * MINUTE)
+            look_once()
+            std.test.assert_eq("runs", runs().len(), 1)
+        }
+    } }
+}
+
+test "a damaged store shuts nothing down, and the next plan is as good as any" {
+    provide { Fakes } { provide { Shaky } {
+        provide { Live } { let _ = power.Actions.plan(order("1 tiếng"))? }
+        // What was there is of no use any more.
+        store.Store.remove("power.plan")?
+        Trouble.begin(.Damaged)
+        provide { Live } {
+            look_once()
+            Hands.pass(60 * MINUTE)
+            look_once()
+            assert runs().is_empty() && power.Actions.cancel()?.has_lost
+            let _ = power.Actions.plan(order("1 tiếng"))?
+            assert kept() is .Some(_)
+        }
+    } }
+}
+
+test "asleep while the plan was put away: nothing happens on waking" {
+    provide { Fakes } { provide { Shaky } { provide { Live } {
+        let _ = power.Actions.plan(order("1 tiếng"))?
+        Hands.pass(60 * MINUTE)
+        Trouble.begin(.SleepsWhileSaving)
+        look_once()
+        assert runs().is_empty()
+        std.test.assert_eq("end", end()?, .Some(power.How.Asleep))
+        std.test.assert_eq("now", code_of(try power.Actions.shut_down_now()), "power.slept")
+        assert runs().is_empty()
+    } } }
+}
+
+test "switching off fails when the disk would bring the plan back, and the plan stands" {
+    provide { Fakes } { provide { Shaky } { provide { Live } {
+        let _ = power.Actions.plan(order("1 tiếng"))?
+        Trouble.begin(.Full)
+        std.test.assert_eq("off", code_of(try power.Actions.off()), "power.not_saved")
+        std.test.assert_eq("shown", action.Host.statuses().len(), 1)
+        Trouble.begin(.None)
+        look_once()
+        std.test.assert_eq("kept", need(kept())?.at, START + 60 * MINUTE)
+        Hands.pass(60 * MINUTE)
+        look_once()
+        std.test.assert_eq("runs", runs().len(), 1)
+    } } }
+}
+
+test "soon means the next two minutes and not a moment more" {
+    for (time, code) in [("2 min", ""), ("22:32", ""), ("3 min", "power.not_soon"), ("22:33", "power.not_soon"), ("22:29", "power.not_soon")] {
+        provide { Fakes } { provide { Live } {
+            std.test.assert_eq(time, code_of(try power.Actions.sleep_soon(power.Soon { time: time.clone() })), code)
+        } }
+    }
+    // The yes came after the moment it was given for.
+    provide { Fakes } { provide { Live } {
+        Hands.pass(3 * MINUTE)
+        std.test.assert_eq("late yes", code_of(try power.Actions.shut_down_soon(power.Soon { time: "22:32" })), "power.not_soon")
+        assert kept() is .None && runs().is_empty()
+    } }
+}
+
+test "what was planned stands again when Windows refuses to do it now" {
+    provide { Fakes } { provide { Live } {
+        let _ = power.Actions.plan(order("1 tiếng"))?
+        win.power.Power.TestControl.set_broken(.Some(win.sys.OsError { code: 1314, message: "no right" }))
+        std.test.assert_eq("now", code_of(try power.Actions.restart_now()), "power.refused")
+        std.test.assert_eq("stands", need(kept())?.at, START + 60 * MINUTE)
+    } }
+}
+
+test "the bell rings again for a plan that took the place of a ringing one" {
+    provide { Fakes } { provide { Live } {
+        let _ = power.Actions.shut_down_soon(power.Soon { time: "1 min" })?
+        look_once()
+        std.test.assert_eq("first", action.Orders.next_ring(), .Some(STATUS))
+        look_once()
+        assert action.Orders.next_ring() is .None
+        Hands.pass(10_000)
+        let _ = power.Actions.shut_down_soon(power.Soon { time: "1 min" })?
+        look_once()
+        std.test.assert_eq("again", action.Orders.next_ring(), .Some(STATUS))
+    } }
+}
+
+/// The real clock.
+priv layer MovedClock: std.sys.Clock, Hands needs { std.sys.Clock } {
+    let moved: std.sync.Mutex<i64> = std.sync.Mutex.new<i64>(0)
+    fn pass(ms: i64) { moved.with { mut m => m += ms } }
+    fn set_wall(_by_ms: i64) {}
+    fn zones() -> u64 { 0 }
+    fn now() -> u64 { std.sys.Clock.now() + (moved.with({ mut m => m }) * 1_000_000).to_u64() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sys.Clock.wall().ns + moved.with({ mut m => m }) * 1_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+/// Lets the real countdown wait, and ends it 400 ms after it began, or sooner once something ran.
+priv fn wait_for_real() needs { power.Actions, win.power.Power.TestControl, std.tasks.Tasks } {
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    let stop = source.share()
+    defer std.tasks.CancelSource.close(move stop)
+    fork {
+        let work = fork { power.Actions.countdown(action.Stop.of(stop)) }
+        for _ in 0..80 {
+            if !runs().is_empty() { break }
+            let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+        }
+        source.cancel()
+        work
+    }
+}
+
+test "the countdown itself waits, fires on time, and ends when it is told to" {
+    provide { store.Store.Memory, win.power.Power.Test, std.tasks.PoolTasks, std.sys.Clock.Live, std.Log.Null, action.Host.Live } { provide { MovedClock } { provide { Live } {
+        let _ = power.Actions.shut_down_soon(power.Soon { time: "1 min" })?
+        Hands.pass(59_850)
+        wait_for_real()
+        std.test.assert_eq("runs", runs().len(), 1)
+        wait_for_real()
+        std.test.assert_eq("runs once", runs().len(), 1)
+    } } }
+}
+
+test "a countdown that was stopped in its wait fires nothing" {
+    provide { store.Store.Memory, win.power.Power.Test, std.tasks.PoolTasks, std.sys.Clock.Live, std.Log.Null, action.Host.Live } { provide { MovedClock } { provide { Live } {
+        let _ = power.Actions.shut_down_soon(power.Soon { time: "1 min" })?
+        Hands.pass(59_000)
+        wait_for_real()
+        assert runs().is_empty() && kept() is .Some(_)
+    } } }
 }
 
 test "agents know what is dangerous and what is not theirs" {
@@ -372,7 +568,7 @@ test "agents know what is dangerous and what is not theirs" {
     std.test.assert_eq("ask first", [a.name.clone() for a in app.actions if a.danger is .Dangerous], [
         "power.shut_down_soon", "power.restart_soon", "power.sleep_soon", "power.shut_down_now", "power.restart_now", "power.sleep_now",
     ])
-    std.test.assert_eq("not for agents", [a.name.clone() for a in app.actions if !(a.who is .Anyone)], ["power.set"])
+    std.test.assert_eq("not for agents", [a.name.clone() for a in app.actions if !(a.who is .Anyone)], ["power.shut_down_now", "power.restart_now", "power.sleep_now", "power.set"])
 }
 
 /// A zone that goes from 1 hour ahead of UTC to 2 at the moment `START` + 3 days, 1 hour and 20 minutes.

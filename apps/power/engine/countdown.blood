@@ -7,32 +7,40 @@ priv const LATE_MS: i64 = 10_000
 /// So long a computer may take to go down before it counts as held.
 priv const HELD_NS: u64 = 60_000_000_000
 
+/// The clocks of Windows disagree by some milliseconds without any sleep.
+priv const SLEPT_MS: i64 = 1000
+
 priv enum Next { Nothing, Wait(i64), Run(power.Plan) }
 
-/// Does what is due. Answers how long there is nothing to do, or nothing when all is over.
+/// Does what is due. Answers how long there is nothing to do, or nothing when all is over. Without a plan it
+/// asks Windows nothing.
 priv fn step(desk: std.sync.Mutex<Desk>) -> Option<std.time.Duration> needs { Around } {
+    let again = Option.Some(std.time.millis(LOOK_MS))
     loop {
-        let here = look(desk) catch {
+        let zone = try {
+            load(desk)?
+            if desk.with({ mut d => d.plan is .None && d.going is .None }) {
+                return if desk.with({ mut d => d.is_saved }) || save(desk) { .None } else { again }
+            }
+            zone_now()?
+        } catch {
             e => {
                 std.Log.log(.Warn, "power", "cannot look at the plan", [.Str("error", e.message)])
-                return .Some(std.time.millis(LOOK_MS))
+                return again
             }
         }
-        let next = desk.with { mut d => decide(mut d, here) }
-        if desk.with({ mut d => !d.is_saved }) { save(desk) }
+        let (next, here) = desk.with { mut d =>
+            let here = begin(mut d, zone)
+            (decide(mut d, here), here)
+        }
+        if desk.with({ mut d => !d.is_saved }) { let _ = save(desk) }
         match next {
             // A refusal is in the news and the log by then.
-            .Run(plan) => carry_out(desk, plan, here) catch { action.Error { .. } => {} },
+            .Run(plan) => carry_out(desk, plan, here, true) catch { action.Error { .. } => {} },
             .Wait(ms) => return .Some(std.time.millis(ms)),
-            .Nothing => return if desk.with({ mut d => d.is_saved }) { .None } else { .Some(std.time.millis(LOOK_MS)) },
+            .Nothing => {},
         }
     }
-}
-
-priv fn look(desk: std.sync.Mutex<Desk>) -> Here needs { Around } fails { action.Error } {
-    let here = look_around()?
-    load(desk, here)?
-    here
 }
 
 priv fn decide(mut d: Desk, here: Here) -> Next needs { action.Host } {
@@ -57,7 +65,7 @@ priv fn decide(mut d: Desk, here: Here) -> Next needs { action.Host } {
             mark_changed(mut d, here)
         }
     }
-    let has_slept = here.slept_ms - d.slept_ms > 1000
+    let has_slept = here.slept_ms - d.slept_ms > SLEPT_MS
     d.slept_ms = here.slept_ms
     let left = plan.at - here.now
     let missed: Option<power.How> = if has_slept && left < power.ALARM_MS { .Some(.Asleep) } else if left < -LATE_MS { .Some(.Passed) } else { .None }
@@ -80,21 +88,45 @@ priv fn decide(mut d: Desk, here: Here) -> Next needs { action.Host } {
 }
 
 /// Gives Windows the order. The plan is out of the desk and the store by now, so it cannot happen twice.
-priv fn carry_out(desk: std.sync.Mutex<Desk>, plan: power.Plan, before: Here) needs { Around } fails { action.Error } {
+/// `seen` is when it was decided.
+priv fn carry_out(desk: std.sync.Mutex<Desk>, plan: power.Plan, seen: Here, is_planned: bool) needs { Around } fails { action.Error } {
+    // Saving takes a moment, and the computer may have slept in it. Nothing ever happens on waking.
+    if clocks(seen.zone).slept_ms - seen.slept_ms > SLEPT_MS {
+        finish(desk, plan, seen.zone, .Asleep)
+        fail action.Error { reason: .Conflict, message: "the computer slept meanwhile, so nothing was done", next: "ask again", code: "power.slept" }
+    }
+    if desk.with({ mut d => d.going is .None }) {
+        fail action.Error { reason: .Conflict, message: "Power was switched off meanwhile, so nothing was done", next: "switch it on, then ask again", code: "power.off" }
+    }
+    if is_planned { action.NOTICES.publish(action.Notice { app: "power", text: plan.going_words(seen.zone), reaches: true }) }
     let order: win.power.Step = match plan.what { .ShutDown => .ShutDown, .Restart => .Restart, .Sleep => .Sleep }
-    let refusal: Option<str> = try { win.power.Power.run(order, SETTINGS.get().closes_unsaved)?; .None } catch { e => .Some("$e") }
-    // Whatever happens, the order has to come off the desk.
-    let here = look_around() catch { action.Error { .. } => before }
+    // Without the setting nobody's unsaved work is closed.
+    let closes_unsaved = try { SETTINGS.get()?.closes_unsaved } catch { action.Error { .. } => false }
+    try { win.power.Power.run(order, closes_unsaved)? } catch {
+        e => {
+            finish(desk, plan, seen.zone, .Refused)
+            std.Log.log(.Warn, "power", "Windows refused", [.Str("error", "$e")])
+            fail action.Error { reason: .Unavailable, message: "Windows refused: $e", next: "do it from the Start menu", code: "power.refused" }
+        }
+    }
+    finish(desk, plan, seen.zone, .Done)
+}
+
+/// What became of the order. One to shut down stays on the desk until it is clear that nothing holds it up.
+priv fn finish(desk: std.sync.Mutex<Desk>, plan: power.Plan, zone: power.Zone, how: power.How) needs { Around } {
     desk.with { mut d =>
-        let ended = power.Ended { plan: plan.clone(), how: if refusal is .Some(_) { .Refused } else { .Done } }
+        let here = clocks(zone)
+        let ended = power.Ended { plan: plan.clone(), how }
         d.ended = .Some(ended.clone())
-        if refusal is .Some(_) || plan.what == .Sleep { d.going = .None }
+        let before = if d.going is .Some(going) && how != .Done { going.before.clone() } else { .None }
+        if how != .Done || plan.what == .Sleep { d.going = .None }
         mark_changed(mut d, here)
-        if refusal is .Some(_) { notify(ended, here) }
+        if how != .Done { notify(ended, here) }
+        if before is .Some(old) && old.at >= here.now + power.ALARM_MS {
+            // Only an action gets here, for the countdown has no plan before the one it carries out.
+            put_plan(mut d, old, here)
+            restart_countdown()
+        }
     }
-    save(desk)
-    if refusal is .Some(why) {
-        std.Log.log(.Warn, "power", "Windows refused", [.Str("error", why)])
-        fail action.Error { reason: .Unavailable, message: "Windows refused: $why", next: "do it from the Start menu", code: "power.refused" }
-    }
+    let _ = save(desk)
 }
