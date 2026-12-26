@@ -1,0 +1,190 @@
+/// What this mini app asks Windows. Nothing here changes anything.
+namespace local.engine
+
+/// One port that a program listens on.
+@derive(Eq, Show)
+pub struct Listener {
+    pub port: u32,
+    /// The own address: `127.0.0.1` and `::1` for this computer alone, `0.0.0.0` and `::` for all of them.
+    pub own: str,
+    pub process: u32,
+}
+
+@derive(Eq, Show)
+pub struct Process {
+    pub id: u32,
+    /// In milliseconds since 1970.
+    pub started: i64,
+    /// The file name.
+    pub name: str,
+}
+
+/// Windows itself passes on what comes to `own` and `port` (`netsh interface portproxy`).
+@derive(Eq, Show)
+pub struct Forward {
+    pub own: str,
+    pub port: u32,
+    pub to_own: str,
+    pub to_port: u32,
+}
+
+pub shareable service Machine {
+    /// None when Windows does not say.
+    fn listeners() -> Option<Vec<Listener>>
+    /// None when Windows does not say.
+    fn processes() -> Option<Vec<Process>>
+    /// Can hold passwords: only [[recognise]] sees it, and it is never kept, logged or sent.
+    /// None when Windows does not show it to this user.
+    fn command_line(process: u32) -> Option<str>
+    /// Whether a file or folder is there. It only looks.
+    fn exists(path: str) -> bool
+    /// Whether a drive such as `C:` is a disk in this computer. One over the network can hold a question for a minute.
+    fn has_disk(drive: str) -> bool
+    /// Every address of this computer in a network. Empty when Windows does not say.
+    fn addresses() -> Vec<str>
+    /// What Windows was told to forward. It does so only while its service listens at that port.
+    fn forwards() -> Vec<Forward>
+    /// The folder of the person, such as `C:\Users\someone`. Empty when Windows does not say.
+    fn home() -> str
+    /// The process of this program.
+    fn own_process() -> u32
+}
+
+pub layer Machine.Live: Machine needs { win.sensors.Raw, std.sys.Fs } {
+    fn listeners() -> Option<Vec<Listener>> {
+        let all = win.sensors.connections() ?? return .None
+        .Some([Listener { port: c.port.to_u32(), own: c.own.clone(), process: c.process } for c in all if c.is_tcp && c.state is .Listening && c.port != 0])
+    }
+    fn processes() -> Option<Vec<Process>> {
+        let all = win.sensors.processes() ?? return .None
+        .Some([Process { id: p.id, started: unix_ms(p.started), name: p.name.clone() } for p in all])
+    }
+    fn command_line(process: u32) -> Option<str> { win.sensors.command_line(process) }
+    fn exists(path: str) -> bool { std.sys.Fs.exists(path) ?? false }
+    fn has_disk(drive: str) -> bool { win.sensors.Raw.drive_kind("$drive\\") == 3 }
+    fn addresses() -> Vec<str> {
+        let all: Vec<str> = []
+        for card in win.sensors.addresses() { for own in card.own { all.push(own.clone()) } }
+        all
+    }
+    fn forwards() -> Vec<Forward> {
+        let all: Vec<Forward> = []
+        for kind in ["v4tov4", "v4tov6", "v6tov4", "v6tov6"] {
+            for v in win.sensors.Raw.values(.Computer, "SYSTEM\\CurrentControlSet\\Services\\PortProxy\\$kind\\tcp") {
+                if forward_of(v.name, v.to_text(), kind.starts_with("v6")) is .Some(f) { all.push(f.clone()) }
+            }
+        }
+        all
+    }
+    fn home() -> str { win.sensors.text_value(win.sensors.Raw.values(.Person, "Volatile Environment"), "USERPROFILE") }
+    fn own_process() -> u32 { win.sensors.Raw.own_process() }
+}
+
+/// One value of the registry: `0.0.0.0/8080` with `127.0.0.1/3000`. A `*` is every address.
+priv fn forward_of(name: str, data: str, is_v6: bool) -> Option<Forward> {
+    let from = (try std.text.rsplit_once(name, "/")).ok() ?? return .None
+    let to = (try std.text.rsplit_once(data, "/")).ok() ?? return .None
+    let (port, to_port) = (port_of(from.after), port_of(to.after))
+    if port == 0 || to_port == 0 || to.before == "" { return .None }
+    let own: str = if from.before != "*" { from.before.clone() } else if is_v6 { "::" } else { "0.0.0.0" }
+    .Some(Forward { own, port, to_own: own_of(to.before), to_port })
+}
+
+/// Windows counts 100 ns since 1601.
+priv fn unix_ms(time: u64) -> i64 { (time / 10_000).to_i64() - 11_644_473_600_000 }
+
+/// Changes a [[Machine.Fixed]].
+pub shareable service Machine.Control {
+    /// Starts a program that listens on `port` at each address of `own`. Without any it only runs.
+    fn run(process: Process, command_line: Option<str>, port: u32, own: [str])
+    fn end(process: u32)
+    /// Puts a file on the disk.
+    fn put_file(path: str)
+    /// This drive is one over the network.
+    fn put_far(drive: str)
+    /// Tells Windows to forward a port. Its service, process 4 here, listens there from then on.
+    fn put_forward(forward: Forward)
+    /// Whether Windows says which ports are in use, and which programs run.
+    fn answer(ports: bool, programs: bool)
+    /// How often the ports were read.
+    fn looks() -> u64
+    /// How often somebody asked whether a file is there.
+    fn searches() -> u64
+}
+
+priv struct Pretended {
+    pub listeners: Vec<Listener> = []
+    pub processes: Vec<Process> = []
+    pub lines: Vec<(u32, str)> = []
+    pub tells_ports: bool = true
+    pub tells_programs: bool = true
+    pub looks: u64 = 0
+    pub files: Vec<str> = []
+    pub far: Vec<str> = []
+    pub forwards: Vec<Forward> = []
+    pub searches: u64 = 0
+}
+
+/// A made-up computer on which nothing listens yet. This program is its process 1.
+pub layer Machine.Fixed: Machine, Machine.Control {
+    let m: std.sync.Mutex<Pretended> = std.sync.Mutex.new<Pretended>(Pretended {})
+    defer forget(move m)
+
+    fn listeners() -> Option<Vec<Listener>> {
+        m.with { mut p =>
+            p.looks += 1
+            if p.tells_ports { .Some(p.listeners.clone()) } else { .None }
+        }
+    }
+    fn processes() -> Option<Vec<Process>> { m.with { mut p => if p.tells_programs { .Some(p.processes.clone()) } else { .None } } }
+    fn command_line(process: u32) -> Option<str> {
+        m.with { mut p => for (id, line) in p.lines { if id == process { break .Some(line.clone()) } } else { .None } }
+    }
+    fn exists(path: str) -> bool {
+        m.with { mut p =>
+            p.searches += 1
+            p.files.contains(path)
+        }
+    }
+    fn has_disk(drive: str) -> bool { m.with { mut p => !p.far.contains(drive) } }
+    fn addresses() -> Vec<str> { ["192.168.1.5"] }
+    fn forwards() -> Vec<Forward> { m.with { mut p => p.forwards.clone() } }
+    fn home() -> str { r"C:\Users\someone" }
+    fn own_process() -> u32 { 1 }
+
+    fn run(process: Process, command_line: Option<str>, port: u32, own: [str]) {
+        m.with { mut p =>
+            p.processes.retain { old => old.id != process.id }
+            p.lines.retain { old => old.0 != process.id }
+            p.processes.push(process.clone())
+            if command_line is .Some(line) { p.lines.push((process.id, line.clone())) }
+            for address in own { p.listeners.push(Listener { port, own: address.clone(), process: process.id }) }
+        }
+    }
+    fn end(process: u32) {
+        m.with { mut p =>
+            p.processes.retain { old => old.id != process }
+            p.listeners.retain { old => old.process != process }
+            p.lines.retain { old => old.0 != process }
+        }
+    }
+    fn answer(ports: bool, programs: bool) {
+        m.with { mut p =>
+            p.tells_ports = ports
+            p.tells_programs = programs
+        }
+    }
+    fn looks() -> u64 { m.with { mut p => p.looks } }
+    fn put_far(drive: str) { m.with { mut p => p.far.push(drive.clone()) } }
+    fn put_forward(forward: Forward) {
+        m.with { mut p =>
+            p.forwards.push(forward.clone())
+            p.processes.push(Process { id: 4, started: 4000, name: "svchost.exe" })
+            p.listeners.push(Listener { port: forward.port, own: forward.own.clone(), process: 4 })
+        }
+    }
+    fn put_file(path: str) { m.with { mut p => p.files.push(path.clone()) } }
+    fn searches() -> u64 { m.with { mut p => p.searches } }
+}
+
+priv fn forget(move m: std.sync.Mutex<Pretended>) { let _ = std.sync.Mutex.into_inner(move m) }

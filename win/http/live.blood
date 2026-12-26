@@ -1,4 +1,4 @@
-/// The live layer, on WinHTTP in its asynchronous mode: only there does a time limit hold for a step that
+/// The live layers, on WinHTTP in its asynchronous mode: only there does a time limit hold for a step that
 /// hangs inside a TLS handshake.
 namespace win.http
 
@@ -8,6 +8,7 @@ priv shareable extern service HttpApi {
     fn set_timeouts(session: u64, resolve: i32, connect: i32, send: i32, receive: i32) -> i32 = "WinHttpSetTimeouts";
     fn set_number(handle: u64, option: u32, @ptr value: [u32], size: u32) -> i32 = "WinHttpSetOption";
     fn set_context(handle: u64, option: u32, @ptr value: [u64], size: u32) -> i32 = "WinHttpSetOption";
+    fn number_option(handle: u64, option: u32, @ptr mut value: [u32], @ptr mut size: [u32]) -> i32 = "WinHttpQueryOption";
     fn set_callback(handle: u64, callback: std.ffi.CFn<fn(u64, u64, u32, u64, u32)>, notifications: u32, reserved: u64) -> u64 = "WinHttpSetStatusCallback";
     @c_symbol("win_http_progress")
     fn progress() -> std.ffi.CFn<fn(u64, u64, u32, u64, u32)>;
@@ -27,11 +28,36 @@ priv shareable extern service HttpApi {
 
 priv bundle Windows = { HttpApi, win.sys.Kernel }
 
-/// What a program provides to get [[win.http.LocalHttp]] on the real Windows, beside [[win.sys.Kernel]].
-pub bundle Live = { HttpApi, LocalHttp.Live }
+/// What a program provides to get [[win.http.LocalHttp]] and [[win.http.Web]] on the real Windows, beside [[win.sys.Kernel]].
+pub bundle Live = { HttpApi, LocalHttp.Live, Web.Live }
 
-priv const STEP_MILLISECONDS: u64 = 3000
-priv const WHOLE_MILLISECONDS: u64 = 10000
+@derive(Copy)
+priv enum Proxy {
+    /// For this computer: any machine behind a proxy could answer for the local server.
+    None,
+    /// For the internet: the proxy that Windows is set to, if any.
+    OfWindows,
+    /// Only for tests: one on this computer.
+    Local { port: u16 },
+}
+
+/// Where a request goes, and what holds on the way. The services decide it, never the caller of `LocalHttp`.
+priv struct Route {
+    host: str,
+    port: u16,
+    proxy: Proxy,
+    is_secure: bool,
+    /// Takes any certificate. Only for this computer.
+    is_trusting: bool = false,
+    /// Without it the answer is its status and headers.
+    has_body: bool = false,
+    step_seconds: u64,
+    whole_seconds: u64,
+}
+
+priv struct Question { method: str, path: str, headers: str, body: Vec<u8> }
+priv struct Answer { status: u16, retry_after: Option<str>, body: Vec<u8> = [] }
+
 priv const READ_SIZE: u64 = 65536
 /// Far more than any answer of a local server that this program asks.
 priv const MOST_BYTES: u64 = 16_777_216
@@ -43,13 +69,16 @@ priv const DATA_AVAILABLE: u32 = 0x40000
 priv const NOTIFICATIONS: u32 = 0x6E0800
 
 // What a request shares with WinHTTP's threads lies in one block: the event of a finished step, the event of
-// the closed request, the kind of the last notification, its number, when the time is up, and the read buffer.
+// the closed request, the kind of the last notification, its number, when the time is up, the seconds for a step
+// and for the whole, and the read buffer.
 priv const STEP_EVENT: u64 = 0
 priv const CLOSED_EVENT: u64 = 8
 priv const KIND: u64 = 16
 priv const NUMBER: u64 = 24
 priv const TIME_UP: u64 = 32
-priv const BUFFER: u64 = 40
+priv const STEP_SECONDS: u64 = 40
+priv const WHOLE_SECONDS: u64 = 48
+priv const BUFFER: u64 = 56
 
 /// Called on a thread of WinHTTP.
 @c_fn("win_http_progress")
@@ -72,8 +101,10 @@ priv fn http_progress(_request: u64, shared: u64, kind: u32, info: u64, size: u3
 priv fn finish_step(shared: u64, started: i32) -> u64 needs { Windows } fails { HttpError } {
     if started == 0 { fail failure(win.sys.Kernel.last_error()) }
     let left = std.u64.saturating_sub(win.sys.load_u64(shared + TIME_UP), HttpApi.now())
-    if HttpApi.wait(win.sys.load_u64(shared + STEP_EVENT), std.num.min(left, STEP_MILLISECONDS).to_u32()) != 0 {
-        fail .Failed { text: if left < STEP_MILLISECONDS { "no whole answer within 10 seconds" } else { "no answer within 3 seconds" } }
+    let step = win.sys.load_u64(shared + STEP_SECONDS)
+    if HttpApi.wait(win.sys.load_u64(shared + STEP_EVENT), std.num.min(left, step * 1000).to_u32()) != 0 {
+        let whole = win.sys.load_u64(shared + WHOLE_SECONDS)
+        fail .Failed { text: if left < step * 1000 { "no whole answer within $whole seconds" } else { "no answer within $step seconds" } }
     }
     let number = win.sys.load_u64(shared + NUMBER)
     if win.sys.load_u64(shared + KIND) == REQUEST_ERROR.to_u64() { fail failure(number.to_u32()) }
@@ -83,9 +114,11 @@ priv fn finish_step(shared: u64, started: i32) -> u64 needs { Windows } fails { 
 /// Short words for what happens often. `FormatMessage` finds those of WinHTTP only in its own library.
 priv fn failure(code: u32) -> HttpError needs { win.sys.Kernel } {
     .Failed { text: match code {
+        12007 => "there is no server of this name",
         12029 => "no server listens",
         12030 => "the server closed the connection",
         12152 => "the server broke off, or speaks no HTTP",
+        12175 => "the certificate of the server is not trusted",
         x if x >= 12000 && x < 13000 => "WinHTTP error $code",
         _ => "${win.sys.OsError.of(code)}",
     } }
@@ -97,12 +130,18 @@ priv fn query_status(request: u64) -> u16 needs { HttpApi } {
     value[0].to_u16()
 }
 
+/// A header of the answer, if it is there and has at most 63 characters.
+priv fn query_header(request: u64, what: u32) -> Option<str> needs { HttpApi } {
+    let text: Vec<u16> = Vec.filled(64, 0u16)
+    let size = [128u32]
+    if HttpApi.query_text(request, what, 0, mut text, mut size, 0) == 0 { return .None }
+    .Some(win.sys.from_wide(text))
+}
+
 /// The size of the body as the server announced it.
 priv fn query_length(request: u64) -> Option<u64> needs { HttpApi } {
-    let text: Vec<u16> = Vec.filled(32, 0u16)
-    let size = [64u32]
-    if HttpApi.query_text(request, 5, 0, mut text, mut size, 0) == 0 { return .None } // WINHTTP_QUERY_CONTENT_LENGTH
-    (try std.num.parse_u64(win.sys.from_wide(text))).ok()
+    let .Some(text) = query_header(request, 5) else { return .None } // WINHTTP_QUERY_CONTENT_LENGTH
+    (try std.num.parse_u64(text)).ok()
 }
 
 /// Fills the buffer with what has arrived. A read alone would wait until the buffer is full.
@@ -131,9 +170,19 @@ priv fn read_body(request: u64, shared: u64) -> Vec<u8> needs { Windows } fails 
     body
 }
 
-priv fn open_session() -> u64 needs { Windows } fails { win.sys.OsError } {
-    // Never a proxy: any machine behind it could answer for the local server. WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_ASYNC
-    let session = win.sys.check_handle(HttpApi.open(win.sys.wide("ultimate"), 1, 0, 0, 0x10000000))?
+priv fn open_session(proxy: Proxy) -> u64 needs { Windows } fails { win.sys.OsError } {
+    let name = win.sys.Block.new(64)
+    defer win.sys.Block.free(move name)
+    // WINHTTP_ACCESS_TYPE_NO_PROXY, _AUTOMATIC_PROXY and _NAMED_PROXY
+    let (access, address): (u32, u64) = match proxy {
+        .None => (1, 0),
+        .OfWindows => (4, 0),
+        .Local { port } => {
+            win.sys.store_text(name.address, "127.0.0.1:$port")
+            (3, name.address)
+        },
+    }
+    let session = win.sys.check_handle(HttpApi.open(win.sys.wide("ultimate"), access, address, 0, 0x10000000))? // WINHTTP_FLAG_ASYNC
     errdefer HttpApi.close(session)
     win.sys.check(HttpApi.set_timeouts(session, 0, 0, 0, 0))? // none: `finish_step` has the limit
     session
@@ -142,20 +191,32 @@ priv fn open_session() -> u64 needs { Windows } fails { win.sys.OsError } {
 /// One session serves all requests: each would leave handles behind that Windows closes only a minute later.
 /// It stays open until the program ends. A `defer` in the layer could close it, but Blood 0.0.23 then rejects
 /// every `provide` of the layer (`service_wiring`).
-priv fn shared_session(session: std.sync.Mutex<Option<u64>>) -> u64 needs { Windows } fails { win.sys.OsError } {
+priv fn shared_session(session: std.sync.Mutex<Option<u64>>, proxy: Proxy) -> u64 needs { Windows } fails { win.sys.OsError } {
     session.with { mut s =>
         if s is .Some(open) { return open }
-        let new = open_session()?
+        let new = open_session(proxy)?
         s = .Some(new)
         new
     }
 }
 
-priv fn exchange(session: u64, request: HttpRequest) -> Vec<u8> needs { Windows } fails { win.sys.OsError, HttpError } {
-    let connection = win.sys.check_handle(HttpApi.connect(session, win.sys.wide("127.0.0.1"), request.port, 0))?
+priv fn query_option(request: u64, option: u32) -> Option<u32> needs { HttpApi } {
+    let (value, size) = ([0u32], [4u32])
+    if HttpApi.number_option(request, option, mut value, mut size) == 0 { .None } else { .Some(value[0]) }
+}
+
+/// Whether the answer came over TLS from the server. WinHTTP shows the status of a proxy that refuses the way to the
+/// server as if it were the server's. The TLS alone could be that with an HTTPS proxy.
+priv fn is_from_server(request: u64) -> bool needs { HttpApi } {
+    // WINHTTP_OPTION_SECURITY_KEY_BITNESS, WINHTTP_OPTION_IS_PROXY_CONNECT_RESPONSE
+    (query_option(request, 36) ?? 0) > 0 && query_option(request, 104) == .Some(0)
+}
+
+priv fn exchange(session: u64, route: Route, question: Question) -> Answer needs { Windows } fails { win.sys.OsError, HttpError } {
+    let connection = win.sys.check_handle(HttpApi.connect(session, win.sys.wide(route.host), route.port, 0))?
     defer HttpApi.close(connection)
 
-    let body = win.sys.Block.of_bytes(std.bytes.of_str(request.json ?? ""))
+    let body = win.sys.Block.of_bytes(question.body)
     defer win.sys.Block.free(move body)
     let shared = win.sys.Block.new(BUFFER + READ_SIZE)
     defer win.sys.Block.free(move shared)
@@ -165,11 +226,13 @@ priv fn exchange(session: u64, request: HttpRequest) -> Vec<u8> needs { Windows 
     defer win.sys.Kernel.close_handle(closed_event)
     win.sys.store_u64(shared.address + STEP_EVENT, step_event)
     win.sys.store_u64(shared.address + CLOSED_EVENT, closed_event)
-    win.sys.store_u64(shared.address + TIME_UP, HttpApi.now() + WHOLE_MILLISECONDS)
+    win.sys.store_u64(shared.address + TIME_UP, HttpApi.now() + route.whole_seconds * 1000)
+    win.sys.store_u64(shared.address + STEP_SECONDS, route.step_seconds)
+    win.sys.store_u64(shared.address + WHOLE_SECONDS, route.whole_seconds)
 
     // WINHTTP_FLAG_ESCAPE_DISABLE, WINHTTP_FLAG_SECURE
-    let flags: u32 = if request.secure { 0x800040 } else { 0x40 }
-    let call = win.sys.check_handle(HttpApi.open_request(connection, win.sys.wide(request.method), win.sys.wide(request.path), 0, 0, 0, flags))?
+    let flags: u32 = if route.is_secure { 0x800040 } else { 0x40 }
+    let call = win.sys.check_handle(HttpApi.open_request(connection, win.sys.wide(question.method), win.sys.wide(question.path), 0, 0, 0, flags))?
     let is_listening = HttpApi.set_context(call, 45, [shared.address], 8) != 0 && HttpApi.set_callback(call, HttpApi.progress(), NOTIFICATIONS, 0) != 0xFFFFFFFFFFFFFFFF
     if !is_listening {
         let error = win.sys.OsError.of(win.sys.Kernel.last_error())
@@ -180,18 +243,18 @@ priv fn exchange(session: u64, request: HttpRequest) -> Vec<u8> needs { Windows 
     defer HttpApi.wait(closed_event, 0xFFFFFFFF)
     defer HttpApi.close(call)
     win.sys.check(HttpApi.set_number(call, 63, [15], 4))? // WINHTTP_OPTION_DISABLE_FEATURE: cookies, redirects, authentication, keep-alive
-    // Any certificate will do, which is safe only because the host above is this computer.
-    if request.secure { win.sys.check(HttpApi.set_number(call, 31, [0x3300], 4))? } // WINHTTP_OPTION_SECURITY_FLAGS
+    if route.is_trusting { win.sys.check(HttpApi.set_number(call, 31, [0x3300], 4))? } // WINHTTP_OPTION_SECURITY_FLAGS
 
-    let headers = if request.authorization == "" { "" } else { "Authorization: ${request.authorization}\r\n" }
-    if request.json.is_some() { headers.push("Content-Type: application/json\r\n") }
     let size = body.size.to_u32()
-    let _ = finish_step(shared.address, HttpApi.send(call, win.sys.wide(headers), 0xFFFFFFFF, body.address, size, size, shared.address))?
+    let _ = finish_step(shared.address, HttpApi.send(call, win.sys.wide(question.headers), 0xFFFFFFFF, body.address, size, size, shared.address))?
     let _ = finish_step(shared.address, HttpApi.receive(call, 0))?
-    let status = query_status(call)
-    if status < 200 || status > 299 { fail .Status { code: status } }
-    read_body(call, shared.address)?
+    if route.is_secure && !is_from_server(call) { fail .Status { code: query_status(call) } }
+    let answer = Answer { status: query_status(call), retry_after: query_header(call, 36) } // WINHTTP_QUERY_RETRY_AFTER
+    if route.has_body && is_fine(answer.status) { answer.body = read_body(call, shared.address)? }
+    answer
 }
+
+priv fn is_fine(status: u16) -> bool { status >= 200 && status <= 299 }
 
 /// In a request line or a header such a character would start another one.
 priv fn has_control(text: str) -> bool {
@@ -199,8 +262,13 @@ priv fn has_control(text: str) -> bool {
     false
 }
 
-priv fn exchange_shared(session: std.sync.Mutex<Option<u64>>, request: HttpRequest) -> Vec<u8> needs { Windows } fails { win.sys.OsError, HttpError } {
-    exchange(shared_session(session)?, request)?
+/// `exchange` with every error of Windows put into words.
+priv fn ask_server(session: std.sync.Mutex<Option<u64>>, route: Route, question: Question) -> Answer needs { Windows } fails { HttpError } {
+    try { exchange(shared_session(session, route.proxy)?, route, question)? } catch {
+        win.sys.OsError { code, message } => fail .Failed { text: "$message (Windows error $code)" },
+        HttpError.Status { code } => fail .Status { code },
+        HttpError.Failed { text } => fail .Failed { text },
+    }
 }
 
 pub layer LocalHttp.Live: LocalHttp needs { Windows } {
@@ -210,12 +278,62 @@ pub layer LocalHttp.Live: LocalHttp needs { Windows } {
         // To WinHTTP it would mean port 80 or 443.
         if request.port == 0 { fail .Failed { text: "0 is no port" } }
         if request.method == "" || has_control(request.method) || request.method.contains(" ") { fail .Failed { text: "this is no method" } }
-        if has_control(request.path) || request.path.contains(" ") { fail .Failed { text: "the path has a character that is not allowed" } }
+        check_path(request.path)?
         if has_control(request.authorization) { fail .Failed { text: "the authorization has a character that is not allowed" } }
-        exchange_shared(session, request) catch {
-            win.sys.OsError { code, message } => fail .Failed { text: "$message (Windows error $code)" },
-            HttpError.Status { code } => fail .Status { code },
-            HttpError.Failed { text } => fail .Failed { text },
-        }
+        let headers = if request.authorization == "" { "" } else { "Authorization: ${request.authorization}\r\n" }
+        if request.json.is_some() { headers.push("Content-Type: application/json\r\n") }
+        // Any certificate will do, which is safe only because the host is this computer.
+        let route = Route { host: "127.0.0.1", port: request.port, proxy: .None, is_secure: request.secure, is_trusting: request.secure, has_body: true, step_seconds: 3, whole_seconds: 10 }
+        let question = Question { method: request.method.clone(), path: request.path.clone(), headers, body: std.bytes.of_str(request.json ?? "") }
+        let answer = ask_server(session, route, question)?
+        if !is_fine(answer.status) { fail .Status { code: answer.status } }
+        answer.body
+    }
+}
+
+priv fn check_path(path: str) fails { HttpError } {
+    if has_control(path) || path.contains(" ") { fail .Failed { text: "the path has a character that is not allowed" } }
+}
+
+priv fn post(session: std.sync.Mutex<Option<u64>>, route: Route, request: WebPost) -> WebReply needs { Windows } fails { HttpError } {
+    check_path(request.path)?
+    let headers = ""
+    for header in request.headers {
+        if has_control(header) { fail .Failed { text: "a header has a character that is not allowed" } }
+        headers.push("$header\r\n")
+    }
+    let answer = ask_server(session, route, Question { method: "POST", path: request.path.clone(), headers, body: request.body.clone() })?
+    WebReply { status: answer.status, retry_after: answer.retry_after }
+}
+
+priv fn web_route(host: str) -> Route {
+    Route { host: host.clone(), port: 443, proxy: .OfWindows, is_secure: true, step_seconds: 10, whole_seconds: 20 }
+}
+
+pub layer Web.Live: Web needs { Windows } {
+    let session: std.sync.Mutex<Option<u64>> = std.sync.Mutex.new<Option<u64>>(.None)
+
+    fn send(request: WebPost) -> WebReply fails { HttpError } {
+        post(session, web_route(request.host), request)?
+    }
+}
+
+/// For tests of other packages: whatever the host of a request, it goes to `port` of this computer, without HTTPS.
+/// The same code as [[win.http.Web.Live]] otherwise. No program provides it.
+pub layer Web.Loopback(port: u16): Web needs { Windows } {
+    let session: std.sync.Mutex<Option<u64>> = std.sync.Mutex.new<Option<u64>>(.None)
+
+    fn send(request: WebPost) -> WebReply fails { HttpError } {
+        post(session, Route { host: "127.0.0.1", port, proxy: .None, is_secure: false, ..web_route("") }, request)?
+    }
+}
+
+/// For tests of other packages: the way of [[win.http.Web.Live]], but through a proxy at `port` of this computer. That
+/// proxy looks up the name, so nothing else leaves the computer. No program provides it.
+pub layer Web.LoopbackProxy(port: u16): Web needs { Windows } {
+    let session: std.sync.Mutex<Option<u64>> = std.sync.Mutex.new<Option<u64>>(.None)
+
+    fn send(request: WebPost) -> WebReply fails { HttpError } {
+        post(session, Route { proxy: .Local { port }, ..web_route(request.host) }, request)?
     }
 }

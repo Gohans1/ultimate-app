@@ -1,0 +1,260 @@
+/// Reads the text of one paragraph, heading or cell. The rules are those of markdown-it 15.0.3.
+namespace markdown
+
+/// What a stretch of content is. Tokens follow each other without gaps, so together they are the content.
+priv struct Token {
+    kind: TokenKind
+    from: u64
+    to: u64
+}
+
+@derive(Eq)
+priv enum TokenKind {
+    /// Plain text; several in a row are one.
+    Text
+    /// Text that stands for itself: a character behind a `\`.
+    Literal
+    /// Where a tag such as `<p>` starts a new line, if there is none yet; see `settle_breaks`.
+    BlockBreak
+    Piece(PieceKind)
+}
+
+pub struct Inline {
+    priv tokens: Vec<Token>
+    priv at: u64
+    /// Where the text ends that is read at the moment: inside a link that is its label.
+    priv end: u64
+    /// Text read but not yet a token is `pending..pending_to`.
+    priv pending: u64
+    priv pending_to: u64
+    /// How much of it there was when the current token began.
+    priv waiting: u64
+    priv depth: u64
+    priv is_in_link: bool
+    /// The signs that may open or close something; each link has a list of its own.
+    priv signs: Vec<Vec<Sign>>
+    priv current: u64
+    /// Where the token at a place ends, or 0, as found while looking for the end of a label.
+    priv ends: Vec<u32>
+    /// Behind the last run of each number of backticks, or 0. Empty until there was a backtick.
+    priv last_ticks: Vec<u64>
+    /// Whether a label was looked up, so that other definitions could change the result.
+    priv asks: bool
+    /// No mathematics between one or two signs starts before these places.
+    priv no_math_before: [u64; 2]
+    /// Where the last closing tag of each name ends, as far as it was looked up.
+    priv last_tags: Vec<(str, u64)>
+    priv has_no_comment_end: bool
+    /// Between HTML tags no tag shows as text; see `read_layout_tag`.
+    priv is_html: bool
+}
+
+priv const MAX_INLINE_DEPTH: u64 = 100
+
+pub fn Inline.new(text: [u16], is_html: bool) -> Inline {
+    Inline {
+        tokens: [], at: 0, end: text.len(), pending: 0, pending_to: 0, waiting: 0, depth: 0, is_in_link: false, signs: [Vec.new<Sign>()],
+        current: 0, ends: [], last_ticks: [], asks: false, no_math_before: [0, 0], last_tags: [], has_no_comment_end: false, is_html,
+    }
+}
+
+/// The tokens of `text`, with every mark in its place. `is_html` for the words of an HTML table.
+priv fn read_inline(text: [u16], definitions: Definitions, mut asks: bool, is_html: bool = false) -> Vec<Token> {
+    let s = Inline.new(text, is_html)
+    s.read(text, definitions)
+    for list in 0..s.signs.len() { s.pair_signs(list) }
+    for list in 0..s.signs.len() { s.mark_pairs(text, list) }
+    for list in 0..s.signs.len() { s.mark_emphasis(list) }
+    if s.asks { asks = true }
+    if is_html { settle_breaks(text, mut s.tokens) }
+    with_addresses(text, move s.tokens)
+}
+
+pub fn Inline.read(mut s: Inline, text: [u16], definitions: Definitions) {
+    let end = s.end
+    while s.at < end {
+        s.waiting = s.pending_to - s.pending
+        if s.depth < MAX_INLINE_DEPTH && s.read_token(text, definitions, false) { continue }
+        s.wait(s.at + 1)
+        s.at += 1
+    }
+    s.flush(s.pending_to)
+}
+
+/// Reads the token at `s.at`, if one of the rules knows it. Only looks where it ends if `is_dry`.
+pub fn Inline.read_token(mut s: Inline, text: [u16], definitions: Definitions, is_dry: bool) -> bool {
+    let unit = text[s.at]
+    if !is_special(unit) { return s.read_text(text, is_dry) }
+    if s.read_added(text, definitions, is_dry) { return true }
+    match unit {
+        ':' => s.read_address(text, is_dry)
+        '\n' => s.read_line_break(text, is_dry)
+        '\\' => s.read_escape(text, is_dry)
+        '`' => s.read_code(text, is_dry)
+        '~' => !is_dry && s.read_tildes(text)
+        '*' | '_' => !is_dry && s.read_stars(text)
+        '[' => s.read_link(text, definitions, is_dry)
+        '!' => s.read_image(text, definitions, is_dry)
+        '<' => s.read_bracketed_address(text, is_dry)
+        '&' => s.read_entity(text, is_dry)
+        _ => false
+    }
+}
+
+/// Signs that end a stretch of plain text.
+priv fn is_special(unit: u16) -> bool {
+    match unit {
+        '\n' | '!' | '#' | '$' | '%' | '&' | '*' | '+' | '-' | ':' | '<' | '=' | '>' | '@' | '[' | '\\' | ']' | '^' | '_' | '`'
+            | '{' | '}' | '~' => true
+        _ => false
+    }
+}
+
+/// Whether no rule finds anything in `text`, which is so for most cells and items.
+priv fn is_plain(text: [u16]) -> bool {
+    for unit in text {
+        match unit {
+            '\n' | '!' | '$' | '&' | '*' | '/' | ':' | '<' | '=' | '@' | '[' | '\\' | '_' | '`' | '~' => return false
+            _ => {}
+        }
+    }
+    true
+}
+
+pub fn Inline.read_text(mut s: Inline, text: [u16], is_dry: bool) -> bool {
+    let to = s.at
+    while to < s.end && !is_special(text[to]) { to += 1 }
+    if !is_dry { s.wait(to) }
+    s.at = to
+    true
+}
+
+/// Keeps `s.at..to` as text that may still grow.
+pub fn Inline.wait(mut s: Inline, to: u64) {
+    if s.pending == s.pending_to { s.pending = s.at }
+    s.pending_to = to
+}
+
+/// Makes a token of the text kept before `to`.
+priv fn Inline.flush(mut s: Inline, to: u64) {
+    if s.pending < to && s.pending < s.pending_to { s.tokens.push(Token { kind: .Text, from: s.pending, to }) }
+    s.pending = 0
+    s.pending_to = 0
+}
+
+pub fn Inline.push(mut s: Inline, move kind: TokenKind, from: u64, to: u64) {
+    s.flush(from)
+    s.tokens.push(Token { kind, from, to })
+}
+
+pub fn Inline.push_piece(mut s: Inline, move kind: PieceKind, from: u64, to: u64) { s.push(.Piece(move kind), from, to) }
+
+pub fn Inline.read_line_break(mut s: Inline, text: [u16], is_dry: bool) -> bool {
+    let from = s.at
+    let to = skip_blank_units(text[0..s.end], s.at + 1)
+    if !is_dry {
+        if s.pending < s.pending_to {
+            while from > s.pending && text[from - 1] == ' ' { from -= 1 }
+        }
+        s.push_piece(if s.at - from >= 2 { PieceKind.HardBreak } else { PieceKind.SoftBreak }, from, to)
+    }
+    s.at = to
+    true
+}
+
+pub fn Inline.read_escape(mut s: Inline, text: [u16], is_dry: bool) -> bool {
+    let from = s.at
+    if from + 1 >= s.end { return false }
+    let unit = text[from + 1]
+    if unit == '\n' {
+        let to = skip_blank_units(text[0..s.end], from + 2)
+        if !is_dry { s.push_piece(.HardBreak, from, to) }
+        s.at = to
+        return true
+    }
+    if unit == ' ' {
+        if !is_dry { s.push(.Literal, from, from + 1) }
+        s.at = from + 1
+        return true
+    }
+    let to = from + 2
+    if unit >= 0xD800 && unit <= 0xDBFF && to < s.end && text[to] >= 0xDC00 && text[to] <= 0xDFFF { to += 1 }
+    if !is_dry {
+        if is_ascii_sign(unit) {
+            s.push_piece(.Hidden, from, from + 1)
+            s.push(.Literal, from + 1, to)
+        } else {
+            s.push(.Literal, from, to)
+        }
+    }
+    s.at = to
+    true
+}
+
+pub fn Inline.read_code(mut s: Inline, text: [u16], is_dry: bool) -> bool {
+    let start = s.at
+    let from = skip_units(text[0..s.end], start, '`')
+    if s.code_end(text, start) is .Some(end) {
+        if !is_dry { s.push_code(text, start, from, end - (from - start), end) }
+        s.at = end
+        return true
+    }
+    if !is_dry { s.wait(from) }
+    s.at = from
+    true
+}
+
+/// Behind the backticks that end the code which starts with the ones at `start`.
+pub fn Inline.code_end(mut s: Inline, text: [u16], start: u64) -> Option<u64> {
+    let from = skip_units(text[0..s.end], start, '`')
+    let count = from - start
+    if s.last_ticks.is_empty() { s.last_ticks = last_ticks_of(text) }
+    if count >= s.last_ticks.len() || s.last_ticks[count] <= from { return .None }
+    let at = from
+    while js.index_of_unit(text[0..s.end], '`', at) is .Some(to) {
+        at = skip_units(text, to, '`')
+        if at > s.end { break }
+        if at - to == count { return .Some(at) }
+    }
+    .None
+}
+
+/// For each number of backticks, the place behind the start of the last run that long.
+priv fn last_ticks_of(text: [u16]) -> Vec<u64> {
+    let last: Vec<u64> = [0]
+    let at: u64 = 0
+    while js.index_of_unit(text, '`', at) is .Some(from) {
+        at = skip_units(text, from, '`')
+        last.reserve((at - from + 1).saturating_sub(last.len()))
+        while last.len() <= at - from { last.push(0) }
+        last[at - from] = from + 1
+    }
+    last
+}
+
+/// The code `from..to` between signs that start at `start` and end at `end`.
+pub fn Inline.push_code(mut s: Inline, text: [u16], start: u64, from: u64, to: u64, end: u64) {
+    let is_padded = to - from >= 2 && is_code_space(text[from]) && is_code_space(text[to - 1])
+        && text[from..to].any({ unit => !is_code_space(unit) })
+    let first = if is_padded { from + 1 } else { from }
+    let last = if is_padded { to - 1 } else { to }
+    s.push_piece(.Open(.Code), start, first)
+    let at = first
+    for i in first..last {
+        if text[i] != '\n' { continue }
+        if i > at { s.push(.Literal, at, i) }
+        s.push_piece(.Swapped([' ']), i, i + 1)
+        at = i + 1
+    }
+    if last > at { s.push(.Literal, at, last) }
+    s.push_piece(.Close(.Code), last, end)
+}
+
+priv fn is_code_space(unit: u16) -> bool { unit == ' ' || unit == '\n' }
+
+pub fn Inline.read_entity(mut s: Inline, text: [u16], is_dry: bool) -> bool {
+    let .Some(entity) = entity_at(text, s.at) else { return false }
+    if !is_dry { s.push_piece(.Swapped(entity.text), s.at, entity.to) }
+    s.at = entity.to
+    true
+}

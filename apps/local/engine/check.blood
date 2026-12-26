@@ -1,0 +1,111 @@
+/// Asks a server on this computer for its start page, to learn whether it is a web server.
+namespace local.engine
+
+priv const CHECK_NS: u64 = 3_000_000_000
+/// Enough for the title of nearly every page.
+priv const MOST: u64 = 65_536
+
+/// Asks a server, and when it is shared at `address` also by that name. Tailscale passes on the name that a
+/// browser asked for, and servers for developers often accept only names they know.
+priv fn ask_shared(port: local.Port, own: str, address: Option<str>) -> local.Answer needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let first = ask(port, own, "${if own == "::1" { "[::1]" } else { own }}:${local.number(port)}")
+    let .Some(url) = address else { return first }
+    let .WebPage { title, code, .. } = first else { return first }
+    let name = (url.strip_prefix("https://") ?? url).split("/")[0].clone()
+    let is_refused = match ask(port, own, name) { .WebPage { code: other, .. } => code < 400 && other >= 400, _ => true }
+    .WebPage { title: title.clone(), code, refuses_address: is_refused }
+}
+
+/// One request at `own`, `127.0.0.1` or `::1`, that names the server `host`. Three seconds in all.
+priv fn ask(port: local.Port, own: str, host: str) -> local.Answer needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + CHECK_NS
+    let request = "GET / HTTP/1.1\r\nHost: $host\r\nAccept: text/html,*/*;q=0.5\r\nUser-Agent: ultimate\r\nConnection: close\r\n\r\n"
+    let heard = talk(port, own, std.bytes.of_str(request), deadline) ?? return .NoAnswer
+    if heard.bytes.len() > 0 { return read_answer(heard.bytes.view_of()) }
+    if !heard.has_ended { return .NoAnswer }
+    // Node hangs up without a word when it is asked without TLS.
+    let greeted = talk(port, own, HELLO, deadline) ?? return .NoWebServer
+    if is_tls(greeted.bytes.view_of()) { .NeedsHttps } else { .NoWebServer }
+}
+
+/// The first message of TLS 1.2 with the usual ciphers and curves. Whoever speaks TLS answers it, one that allows
+/// only 1.3 with an alert. Nothing follows it, so no certificate matters.
+priv const HELLO: [u8; 92] = [
+    22, 3, 1, 0, 87, 1, 0, 0, 83, 3, 3,
+    7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    0, 0, 12, 0xC0, 0x2B, 0xC0, 0x2F, 0xC0, 0x2C, 0xC0, 0x30, 0, 0x9C, 0, 0x2F, 1, 0,
+    0, 30, 0, 10, 0, 6, 0, 4, 0, 29, 0, 23, 0, 11, 0, 2, 1, 0, 0, 13, 0, 10, 0, 8, 4, 3, 8, 4, 4, 1, 2, 1,
+]
+
+priv struct Heard {
+    pub bytes: std.bytes.Bytes
+    /// The server closed the connection.
+    pub has_ended: bool
+}
+
+/// Sends `request` and listens until enough was said, the server hangs up or the time is over. None when nobody is there.
+priv fn talk(port: local.Port, own: str, request: [u8], deadline: u64) -> Option<Heard> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let number = local.number(port).to_u16()
+    let place = if own == "::1" { std.sys.SocketAddr.localhost_v6(number) } else { std.sys.SocketAddr.localhost(number) }
+    let connection = match try std.sys.Net.connect(place, .Some(std.os.Timespec { sec: 3, nsec: 0 })) {
+        .Ok(open) => open,
+        .Err(_) => return .None,
+    }
+    defer std.sys.Net.close_quiet(move connection)
+    let bytes = std.bytes.Bytes.new()
+    if (try std.sys.Net.send(connection, request)) is .Err(_) { return .Some(Heard { bytes, has_ended: true }) }
+    if (try std.sys.Net.set_nonblocking(connection, true)) is .Err(_) { return .None }
+    let has_ended = false
+    while !has_ended && bytes.len() < MOST && !is_enough(bytes.view_of()) && std.sys.Clock.now() < deadline {
+        match try std.sys.Net.recv_upto(connection, mut bytes, MOST - bytes.len()) {
+            .Ok(count) => has_ended = count == 0,
+            .Err(e) => if e.kind is .WouldBlock {
+                if (try std.tasks.sleep(std.time.millis(20))) is .Err(_) { break }
+            } else { has_ended = true },
+        }
+    }
+    .Some(Heard { bytes, has_ended })
+}
+
+/// The start of a TLS alert or handshake: 21 or 22, then version 3.x.
+priv fn is_tls(bytes: [u8]) -> bool { bytes.len >= 2 && (bytes[0] == 21 || bytes[0] == 22) && bytes[1] == 3 }
+
+/// Whether nothing that comes later could matter.
+priv fn is_enough(bytes: [u8]) -> bool {
+    if bytes.len >= 5 && !starts_as_http(bytes) { return true }
+    std.text.ascii_lower_str(std.text.from_utf8_lossy(bytes)).contains("</title>")
+}
+
+priv fn starts_as_http(bytes: [u8]) -> bool { bytes.len >= 5 && bytes[..5] == b"HTTP/" }
+
+/// What the first bytes of an answer say.
+priv fn read_answer(bytes: [u8]) -> local.Answer {
+    if is_tls(bytes) { return .NeedsHttps }
+    if !starts_as_http(bytes) { return .NoWebServer }
+    let text = std.text.from_utf8_lossy(bytes)
+    let words = text.lines()[0].split_whitespace()
+    let code = if words.len() > 1 { three_digits(words[1]) } else { 0 }
+    if code == 0 { return .NoWebServer }
+    let (head, body) = match try std.text.split_once(text, "\r\n\r\n") { .Ok(pair) => (pair.before, pair.after), .Err(_) => (text.clone(), "") }
+    // Go, nginx, Apache and Tomcat say so in words when they are asked without TLS.
+    let said = std.text.ascii_lower_str(body)
+    if code == 400 && (said.contains("https") || said.contains("requires tls")) { return .NeedsHttps }
+    .WebPage { title: if std.text.ascii_lower_str(head).contains("content-type: text/html") { title_of(body) } else { "" }, code }
+}
+
+priv fn three_digits(word: str) -> u32 {
+    let code = port_of(word)
+    if word.len == 3 && 100 <= code && code <= 599 { code } else { 0 }
+}
+
+/// The text of `<title>`, on one line and not too long.
+priv fn title_of(page: str) -> str {
+    let low = std.text.ascii_lower_str(page) // as long as `page`
+    let from = std.text.find_sub_in(low, 0, low.len, "<title") ?? return ""
+    let open = std.text.find_sub_in(low, from, low.len, ">") ?? return ""
+    let to = std.text.find_sub_in(low, open, low.len, "</title") ?? return ""
+    let words = std.text.join(page[open + 1..to].split_whitespace(), " ")
+    for (code, sign) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&amp;", "&")] { words = std.text.join(words.split(code), sign) }
+    words = plain(words)
+    words[0..words.floor_char_boundary(std.num.min(words.len, 200))].clone()
+}

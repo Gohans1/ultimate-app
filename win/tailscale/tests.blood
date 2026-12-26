@@ -1,0 +1,227 @@
+namespace win.tailscale
+
+priv fn mappings_of(text: str) -> Vec<Mapping> fails { TailError } { mappings_in(parse_config(text)?) }
+
+test "the stored addresses are read with their targets" {
+    let list = mappings_of(r#"{
+        "TCP": {"443": {"HTTPS": true}, "9119": {"HTTPS": true}, "80": {"HTTP": true}, "22": {"TCPForward": "127.0.0.1:22"}},
+        "Web": {
+            "my-pc.example.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:3000"}, "/files": {"Path": "C:\\Users\\someone\\x"}}},
+            "my-pc.example.ts.net:9119": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:9119"}}},
+            "my-pc.example.ts.net:80": {"Handlers": {"/": {"Text": "secret"}}}
+        },
+        "AllowFunnel": {"my-pc.example.ts.net:443": true}
+    }"#)?
+    std.test.assert_eq("list", list, [
+        Mapping { port: 22, path: "/", url: "", target: .Tcp { to: "127.0.0.1:22" }, public: false },
+        Mapping { port: 80, path: "/", url: "http://my-pc.example.ts.net/", target: .Served { what: "a text" }, public: false },
+        Mapping { port: 443, path: "/", url: "https://my-pc.example.ts.net/", target: .Proxy { url: "http://127.0.0.1:3000" }, public: true },
+        Mapping { port: 443, path: "/files", url: "https://my-pc.example.ts.net/files", target: .Served { what: "files" }, public: true },
+        pretended(9119, 9119),
+    ])
+}
+
+test "nothing stored is an empty list, and nonsense is an error" {
+    assert mappings_of("null")?.is_empty() && mappings_of("{}\n")?.is_empty()
+    for bad in ["", "{", "[]", "3", "\"x\"", "{}{}", "warning: hello", "[".repeat(100_000)] {
+        assert (try mappings_of(bad)) is .Err(_)
+    }
+}
+
+test "what this program does not know keeps its port" {
+    let other = [m.port for m in mappings_of(r#"{
+        "TCP": {"5000": {"NewThing": 1}, "x": {}, "70000": {}},
+        "Web": {"h:6000": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:1", "New": true}}}, "[::1]:6001": {"Handlers": {"/": 5}}, "h:6002": null},
+        "Foreground": {"a": {"TCP": {"7000": {"HTTPS": true}}, "Web": {"h:7000": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:2"}}}}}},
+        "Services": {"svc:a": {"TCP": {"8000": {"HTTPS": true}}}, "svc:b": {}},
+        "AllowFunnel": {"h:9000": true, "h:9001": false},
+        "Later": {"a": 1}
+    }"#)?]
+    std.test.assert_eq("ports", other, [0, 0, 0, 0, 0, 5000, 6000, 6001, 6002, 7000, 9000])
+    for m in mappings_of(r#"{"TCP":[],"Web":"x","Services":4,"AllowFunnel":[true],"Foreground":{"a":null}}"#)? { assert m.port == 0 }
+    let odd = mappings_of(r#"{"Web": {"h:6000": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:1", "New": true}}}}}"#)?
+    assert odd[0].target == .Proxy { url: "http://127.0.0.1:1" }
+    assert mappings_of(r#"{"Web": {"h:6000": {"Handlers": {"/": {"New": true}}}}}"#)?[0].target == .Unknown { what: "something new" }
+}
+
+test "a password in a target is not shown" {
+    for (stored, shown) in [
+        ("http://me:secret@127.0.0.1:80/a@b", "http://127.0.0.1:80/a@b"),
+        ("me:secret@127.0.0.1:80", "127.0.0.1:80"),
+        ("http://127.0.0.1:80", "http://127.0.0.1:80"),
+    ] { std.test.assert_eq("url", without_user(stored), shown) }
+}
+
+test "every state of Tailscale is told apart" {
+    for (word, state) in [
+        ("Running", State.On), ("Stopped", .Off), ("NeedsLogin", .SignedOut), ("NeedsMachineAuth", .Unapproved),
+        ("InUseOtherUser", .OtherUser), ("NoState", .Starting), ("Starting", .Starting),
+    ] {
+        assert parse_status("{\"BackendState\":\"$word\",\"Self\":null,\"CertDomains\":null}")? == Status { state, me: .None }
+    }
+    for bad in ["", "null", "{}", r#"{"BackendState":5}"#, r#"{"BackendState":"Dancing"}"#] { assert (try parse_status(bad)) is .Err(_) }
+    provide { std.sys.Clock.Live, Test } {
+        let me = Me { name: "my-pc.example.ts.net", addresses: ["100.64.0.1", "fd7a:115c:a1e0::1"], https: true }
+        assert Tailscale.status() == Status { state: .On, me: .Some(me) }
+        Program.Control.allow_https(false)
+        assert Tailscale.status().me is .Some(now) && !now.https
+        for state in [State.Missing, .Silent, .SignedOut, .Unapproved, .OtherUser, .Off, .Starting] {
+            Program.Control.become(state)
+            assert Tailscale.status().state == state
+        }
+    }
+}
+
+test "a program that hangs, floods or talks nonsense is a Tailscale that does not answer" {
+    provide { std.sys.Clock.Live, Test } {
+        for odd in [
+            Printed { out: "", errors: "", code: .None, cut: false },
+            Printed { out: "{\"BackendState\":\"Run", errors: "", code: .None, cut: true },
+            Printed { out: "hello", errors: "", code: .Some(0), cut: false },
+        ] {
+            Program.Control.answer("status", odd)
+            assert Tailscale.status().state is .Silent
+            Program.Control.answer("serve status", odd)
+            assert (try Tailscale.mappings()) is .Err(_)
+        }
+        Program.Control.become(.Missing)
+        assert Tailscale.mappings()?.is_empty()
+    }
+}
+
+test "sharing and stopping leaves everything else as it was" {
+    provide { std.sys.Clock.Live, Test } {
+        let old = Mapping { port: 443, path: "/", url: "https://my-pc.example.ts.net/", target: .Proxy { url: "http://127.0.0.1:1" }, public: true }
+        Program.Control.put(old)
+        let done = Tailscale.share(3000, .V4, 3000)?
+        assert done == Done { mapping: pretended(3000, 3000), disturbed: false }
+        assert Tailscale.mappings()? == [old.clone(), pretended(3000, 3000)]
+        assert !Tailscale.unshare(done.mapping)?.disturbed
+        assert Tailscale.mappings()? == [old]
+        std.test.assert_eq("commands", Program.Control.changes(), ["serve --bg --https=3000 http://127.0.0.1:3000", "serve --https=3000 --set-path=/ off"])
+    }
+}
+
+priv fn share_error(port: Port) -> str needs { Tailscale } {
+    try { let _ = Tailscale.share(port, .V4, 3000)?; "shared" } catch {
+        Taken { by } => "taken by ${by.port} ${by.target}",
+        NeedsConsent { url } => "consent $url",
+        Unsure {} => "unsure",
+        TailError { message } => message,
+    }
+}
+
+test "a server at ::1 is given to Tailscale as such" {
+    provide { std.sys.Clock.Live, Test } {
+        assert Tailscale.share(3000, .V6, 5173)?.mapping.target == .Proxy { url: "http://[::1]:5173" }
+        std.test.assert_eq("command", Program.Control.changes(), ["serve --bg --https=3000 http://[::1]:5173"])
+    }
+}
+
+test "after the command, what cannot be read or looks different may be shared" {
+    provide { std.sys.Clock.Live, Test } {
+        Program.Control.answer("serve status", Printed { out: "{}", errors: "", code: .Some(0), cut: false })
+        Program.Control.answer("serve status", Printed { out: "hello", errors: "", code: .Some(0), cut: false })
+        std.test.assert_eq("unread", share_error(3000), "unsure")
+        Program.Control.answer("serve status", Printed { out: "{}", errors: "", code: .Some(0), cut: false })
+        Program.Control.answer("serve --bg", Printed { out: "", errors: "", code: .Some(0), cut: false })
+        Program.Control.put(pretended(3000, 7777))
+        std.test.assert_eq("another", share_error(3000), "unsure")
+        // Ours is there, and somebody added a path at the same port.
+        Program.Control.put_before_change(Mapping { port: 4000, path: "/sub", url: "", target: .Served { what: "a text" }, public: false })
+        std.test.assert_eq("both", share_error(4000), "shared")
+    }
+}
+
+test "while Tailscale is off nothing changes" {
+    provide { std.sys.Clock.Live, Test } {
+        Program.Control.put(pretended(3000, 3000))
+        Program.Control.become(.Off)
+        std.test.assert_eq("share", share_error(4000), "Tailscale is stopped.")
+        let said = try { let _ = Tailscale.unshare(pretended(3000, 3000))?; "removed" } catch { Changed {} => "changed", TailError { message } => message }
+        std.test.assert_eq("unshare", said, "Tailscale is stopped.")
+        assert Tailscale.mappings()? == [pretended(3000, 3000)]
+    }
+}
+
+test "a port in use is never written to" {
+    provide { std.sys.Clock.Live, Test } {
+        Program.Control.put(pretended(3000, 3000))
+        assert share_error(3000).starts_with("taken by 3000")
+        for port in [Port(443), Port(8443), Port(10000)] { assert share_error(port).contains("internet") }
+        assert Program.Control.changes().is_empty()
+    }
+}
+
+test "sharing says why it did not work" {
+    provide { std.sys.Clock.Live, Test } {
+        Program.Control.allow_https(false)
+        std.test.assert_eq("consent", share_error(3000), "consent https://login.tailscale.com/f/serve?node=example")
+        Program.Control.answer("serve --bg", Printed { out: "To enable, visit:\n  https://login.tailscale.com/f/x\n", errors: "", code: .None, cut: false })
+        std.test.assert_eq("waiting", share_error(3000), "consent https://login.tailscale.com/f/x")
+        Program.Control.answer("serve --bg", Printed { out: "", errors: "\n  Another client is changing the serve config; please try again.\n", code: .Some(1), cut: false })
+        std.test.assert_eq("busy", share_error(3000), "Another client is changing the serve config; please try again.")
+        Program.Control.answer("serve --bg", Printed { out: "", errors: "", code: .Some(0), cut: false })
+        std.test.assert_eq("lie", share_error(3000), "Tailscale refused and gave no reason")
+        Program.Control.answer("serve --bg", Printed { out: "é".repeat(400), errors: "", code: .None, cut: false })
+        assert share_error(3000).len == 300
+        Program.Control.become(.Missing)
+        std.test.assert_eq("missing", share_error(3000), "Tailscale is not installed")
+        assert Tailscale.status().state is .Missing
+    }
+}
+
+test "a change of another program in the gap before ours is noticed" {
+    provide { std.sys.Clock.Live, Test } {
+        Program.Control.put_before_change(pretended(5000, 5000))
+        assert Tailscale.share(3000, .V4, 3000)?.disturbed
+        Program.Control.answer("serve --bg", Printed { out: "", errors: "busy", code: .Some(1), cut: false })
+        Program.Control.put_before_change(pretended(6000, 6000))
+        assert Tailscale.unshare(pretended(3000, 3000))?.disturbed
+        assert [m.port for m in Tailscale.mappings()?] == [5000, 6000]
+    }
+}
+
+test "only exactly the given address is removed" {
+    provide { std.sys.Clock.Live, Test } {
+        Program.Control.put(pretended(3000, 4000))
+        Program.Control.put(Mapping { port: 3000, path: "/sub", url: "https://my-pc.example.ts.net:3000/sub", target: .Served { what: "a text" }, public: false })
+        for wrong in [pretended(3000, 3000), pretended(4000, 4000), pretended(0, 0)] {
+            let refused = try { let _ = Tailscale.unshare(wrong)?; false } catch { Changed {} => true, TailError { message: _ } => false }
+            assert refused
+        }
+        assert Program.Control.changes().is_empty()
+        let _ = Tailscale.unshare(pretended(3000, 4000))?
+        assert [m.path.clone() for m in Tailscale.mappings()?] == ["/sub"]
+    }
+}
+
+test "turning on is believed only when Tailscale says so" {
+    provide { std.sys.Clock.Live, Test } {
+        Program.Control.become(.Off)
+        Tailscale.turn_on()?
+        assert Tailscale.status().state is .On
+        Program.Control.become(.SignedOut)
+        assert (try Tailscale.turn_on()) is .Err(_)
+        Program.Control.become(.Missing)
+        assert (try Tailscale.turn_on()) is .Err(_)
+    }
+}
+
+priv bundle Real = { std.sys.Host }
+
+@timeout(ms: 60000) test "a real program is read, ended in time and cut when it floods" {
+    provide { Real } {
+        let cmd = r"C:\Windows\System32\cmd.exe"
+        let long = std.time.seconds(20)
+        assert run_program(r"C:\no\such\program.exe", ["x"], long)? is .None
+        let said = run_program(cmd, ["/d", "/c", "echo out& echo bad 1>&2& exit 3"], long)? ?? return assert false
+        assert said.out.trim() == "out" && said.errors.trim() == "bad" && said.code == .Some(3) && !said.cut
+        let start = std.sys.Clock.now()
+        let slow = run_program(cmd, ["/d", "/c", "echo https://example.com& ping.exe -n 30 127.0.0.1 >nul"], std.time.seconds(2))? ?? return assert false
+        assert slow.out.trim() == "https://example.com" && slow.code is .None
+        let flood = run_program(cmd, ["/d", "/c", "for /l %i in (1,0,2) do @echo ${"x".repeat(4000)}"], long)? ?? return assert false
+        assert flood.cut || flood.code is .None
+        assert std.sys.Clock.now() - start < 30_000_000_000
+    }
+}

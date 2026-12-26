@@ -1,0 +1,125 @@
+/// The calls to the League client. All of them go to this computer only.
+namespace league.engine
+
+pub bundle Client = { Connection, win.http.LocalHttp, std.Log }
+
+/// Why a call got no answer.
+priv enum CallError { NoClient, Status { code: u16 }, Failed { text: str } }
+
+impl std.Show for CallError {
+    fn show(e: CallError, mut out: str) {
+        match e {
+            .NoClient => out.push(" unavailable"),
+            .Status { code } => out.push(" -> HTTP $code"),
+            .Failed { text } => out.push(" failed: $text"),
+        }
+    }
+}
+
+/// Sends one request. `Null` stands for an empty answer.
+priv fn call(method: str, path: str, json: Option<str>) -> std.json.Value needs { Client } fails { CallError } {
+    let link = Connection.link() ?? fail .NoClient
+    let request = win.http.HttpRequest {
+        method: method.clone(),
+        secure: link.secure,
+        port: link.port,
+        path: path.clone(),
+        authorization: link.authorization.clone(),
+        json: json.clone(),
+    }
+    let body = win.http.LocalHttp.send(request) catch {
+        win.http.HttpError.Status { code } => {
+            if code == 401 {
+                Connection.lost(link)
+                std.Log.warn("LCU $method $path -> HTTP 401 (auth stale) - reconnecting...")
+            }
+            fail .Status { code }
+        },
+        win.http.HttpError.Failed { text } => {
+            Connection.lost(link)
+            fail .Failed { text }
+        },
+    }
+    if body.is_empty() { return .Null }
+    std.json.Value.parse_bytes(body.view_of()) catch { _ => {
+        Connection.lost(link)
+        fail .Failed { text: "the answer is not JSON" }
+    } }
+}
+
+/// Reads one address. `Null` when there is nothing or it cannot be read; the log says which.
+priv fn read(path: str) -> std.json.Value needs { Client } {
+    call("GET", path, .None) catch {
+        CallError.NoClient | CallError.Status { code: 404 } => .Null,
+        CallError.Status { code } => {
+            std.Log.error("LCU GET $path -> HTTP $code")
+            .Null
+        },
+        CallError.Failed { text } => {
+            if Connection.may_complain() { std.Log.warn("LCU GET $path failed: $text") }
+            .Null
+        },
+    }
+}
+
+/// What the client is doing: `Lobby`, `Matchmaking`, `ReadyCheck`, `ChampSelect`, `GameStart`, `InProgress`
+/// and others. `.None` when it does not run.
+pub fn read_phase() -> Option<str> needs { Client } { read("/lol-gameflow/v1/gameflow-phase").as_str() }
+
+/// Whether the player is in the queue, `.None` when unknown.
+pub fn read_searching() -> Option<bool> needs { Client } { bool_at(read("/lol-matchmaking/v1/search"), "isCurrentlyInQueue") }
+
+/// The question whether to take a found match.
+@derive(Copy, Eq, Show)
+pub struct ReadyCheck {
+    /// A match waits for answers.
+    pub is_open: bool,
+    /// This player has not answered yet.
+    pub is_unanswered: bool,
+}
+
+pub fn read_ready_check() -> ReadyCheck needs { Client } {
+    let check = read("/lol-matchmaking/v1/ready-check")
+    ReadyCheck {
+        is_open: text_at(check, "state") == .Some("InProgress"),
+        is_unanswered: (text_at(check, "playerResponse") ?? "").trim().lower() == "none",
+    }
+}
+
+/// Takes the found match. False when the client refused or did not answer.
+pub fn accept_match() -> bool needs { Client } {
+    (try call("POST", "/lol-matchmaking/v1/ready-check/accept", .None)).is_ok()
+}
+
+pub fn read_game_mode() -> Option<str> needs { Client } { game_mode_of(read("/lol-gameflow/v1/session")) }
+
+/// The champion select as it is now, `.None` when there is none or it cannot be read.
+pub fn read_board() -> Option<Board> needs { Client } { Board.from_json(read("/lol-champ-select/v1/session")) }
+
+/// Shows `champion` in one ban or pick of the player. It never locks: that stays the player's choice.
+pub fn set_champion(action: u64, champion: league.ChampionId) -> bool needs { Client } {
+    let path = "/lol-champ-select/v1/session/actions/$action"
+    try {
+        call("PATCH", path, .Some("{\"championId\": $champion}"))?
+        true
+    } catch { e => {
+        std.Log.warn("LCU PATCH $path rejected: LCU PATCH $path$e")
+        false
+    } }
+}
+
+/// Brings the client's window to the front. False when the client refused or did not answer.
+pub fn show_client() -> bool needs { Client } { (try call("POST", "/riotclient/ux-show", .None)).is_ok() }
+
+/// The champions the player owns, `.None` when the client does not say.
+pub fn read_owned() -> Option<Vec<league.Champion>> needs { Client } {
+    let .List { items } = read("/lol-champions/v1/owned-champions-minimal") else { return .None }
+    let owned: Vec<league.Champion> = []
+    for i in 0..items.len() {
+        let id = items.get(i).get_view("id") ?? continue
+        let name = text_at(items.get(i), "name") ?? continue
+        if !id.is_number() || league.ChampionId.from_json(id).is_none() || name == "" { continue }
+        owned.push(league.Champion { id: league.ChampionId.from_json(id), name: name.trim() })
+    }
+    .Some(owned)
+}

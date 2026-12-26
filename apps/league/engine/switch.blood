@@ -1,0 +1,106 @@
+/// START and STOP of the automation, and the promise that nothing is sent to League after STOP.
+namespace league.engine
+
+/// One stretch from START to STOP. What a task began under an ended run is dropped.
+@derive(Copy, Eq, Show)
+pub struct Run { priv number: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Position {
+    Off,
+    On { run: Run },
+    /// STOP came, but the work of the run has not ended yet.
+    Stopping { run: Run },
+}
+
+/// The run before has not ended yet. It does within seconds, at the latest when a hanging request gives up.
+@derive(Copy, Eq, Show)
+pub struct StillStopping {}
+
+pub shareable service Switch {
+    fn position() -> Position;
+    fn start() -> Run fails { StillStopping };
+    /// False when there was nothing to stop. The work may go on resting until `interrupt`.
+    fn stop() -> bool;
+    /// Ends the rest of the run that was stopped.
+    fn interrupt();
+    /// The work of `run`, which was stopped, is over.
+    fn ended(run: Run);
+    /// The run ends by itself. False when STOP was faster; then `interrupt` still comes.
+    fn give_up(run: Run) -> bool;
+    /// Rests for `time`. False as soon as the run is stopped.
+    fn rest(time: std.time.Duration) -> bool;
+    /// Asks to change something in League. After `true`, `sent` must follow; `false` means the run is over.
+    fn may_send(run: Run) -> bool;
+    fn sent();
+    /// Waits until no change is on its way to League any more.
+    fn settle();
+}
+
+pub fn Switch.run() -> Option<Run> needs { Switch } { if Switch.position() is .On { run } { .Some(run) } else { .None } }
+
+pub fn Switch.is_on(run: Run) -> bool needs { Switch } { Switch.position() == .On { run } }
+
+@derive(Copy)
+priv struct SwitchState { position: Position = .Off, runs: u64 = 0 }
+
+/// The two tasks that change something in League: accepting, and the bans and picks.
+priv const SENDERS: u64 = 2
+
+priv fn new_switch_state() -> std.sync.Mutex<SwitchState> { std.sync.Mutex.new(SwitchState {}) }
+priv fn new_stops() -> std.sync.Channel<bool> { std.sync.Channel.unbounded<bool>() }
+priv fn release_stops(move stops: std.sync.Channel<bool>) { std.sync.Channel.release(move stops) }
+
+pub layer Switch.Live: Switch {
+    let state: std.sync.Mutex<SwitchState> = new_switch_state()
+    // One message for each run that was stopped. The run takes it before it ends.
+    let stops: std.sync.Channel<bool> = new_stops()
+    defer release_stops(move stops)
+    let senders: std.sync.Semaphore = std.sync.Semaphore.new(SENDERS)
+
+    fn position() -> Position { state.with { mut s => s.position } }
+    fn start() -> Run fails { StillStopping } {
+        state.with { mut s =>
+            match s.position {
+                .Stopping { .. } => fail StillStopping {},
+                .On { run } => run,
+                .Off => {
+                    s.runs += 1
+                    let run = Run { number: s.runs }
+                    s.position = .On { run }
+                    run
+                },
+            }
+        }
+    }
+    fn stop() -> bool {
+        state.with { mut s =>
+            let .On { run } = s.position else { return false }
+            s.position = .Stopping { run }
+            true
+        }
+    }
+    fn interrupt() { let _ = stops.send(true) }
+    fn ended(run: Run) {
+        state.with { mut s => if s.position == (.Stopping { run }) { s.position = .Off } }
+    }
+    fn give_up(run: Run) -> bool {
+        state.with { mut s =>
+            if s.position != (.On { run }) { return false }
+            s.position = .Off
+            true
+        }
+    }
+    fn rest(time: std.time.Duration) -> bool { stops.recv_timeout(time.ns.to_u64()) is .Err(.Timeout) }
+    fn may_send(run: Run) -> bool {
+        senders.acquire(1)
+        let is_on = state.with { mut s => s.position == .On { run } }
+        if !is_on { senders.release(1) }
+        is_on
+    }
+    fn sent() { senders.release(1) }
+    fn settle() {
+        senders.acquire(SENDERS)
+        senders.release(SENDERS)
+    }
+}

@@ -1,0 +1,333 @@
+namespace system.engine
+
+priv const OWN: str = r"C:\Ultimate\ultimate.exe"
+/// The first moment that Windows' clock and ours both know.
+priv const BIRTH: u64 = 116_444_736_000_000_000
+
+priv fn record_own() needs { win.sensors.Recorded } {
+    win.sensors.Recorded.put_number("own", 5000)
+    win.sensors.Recorded.put_text("path 5000", OWN)
+}
+
+priv fn code_of<T>(move r: Result<T, action.Error>) -> str { match r { .Ok(_) => "", .Err(e) => e.code.clone() } }
+
+/// Processes that Windows lists and that this person may end.
+priv fn put_processes(ids: [u32]) needs { win.sensors.Recorded } {
+    let rows: Vec<win.sensors.Process> = []
+    for id in ids {
+        rows.push(win.sensors.Process { started: BIRTH, ..process(id, "a.exe", 0, 1) })
+        win.sensors.Recorded.put_text("path $id", r"C:\Apps\a.exe")
+        for what in ["critical", "protected", "elevated"] { win.sensors.Recorded.put_number("$what $id", 0) }
+    }
+    win.sensors.Recorded.put_processes(rows)
+}
+
+test "ending answers what happened, and names the reason when it did not" {
+    provide { win.sensors.Raw.Test, win.control.Power.Test } {
+        record_own()
+        win.sensors.Recorded.put_services([])
+        win.control.Desk.add(win.control.FakeProcess { id: 12, started: BIRTH })
+        win.control.Desk.add(win.control.FakeProcess { id: 13, started: BIRTH, is_foreign: true })
+        win.control.Desk.add(win.control.FakeProcess { id: 14, started: BIRTH, path: OWN })
+        let one = system.Target { id: 12, started: 0 }
+        let gone = system.Target { id: 12, started: 7 }
+        assert code_of(try end_all(system.Targets { processes: [] })) == "system.how_many"
+        assert end_all(system.Targets { processes: [gone] })? == system.Ended { ended: 0, gone: 1 }
+        assert code_of(try end_all(system.Targets { processes: [one, system.Target { id: 13, started: 0 }] })) == "system.needs_administrator"
+        assert code_of(try end_all(system.Targets { processes: [one, system.Target { id: 14, started: 0 }] })) == "system.protected"
+        assert win.control.Desk.done().is_empty()
+        assert end_all(system.Targets { processes: [one, one, gone] })? == system.Ended { ended: 1, gone: 1 }
+        assert end_all(system.Targets { processes: [one] })? == system.Ended { ended: 0, gone: 1 }
+    }
+}
+
+/// The word that the second program was started with, after the fakes noted it.
+priv fn sent_word() -> str needs { win.control.Desk } {
+    let done = win.control.Desk.done()
+    let words = done[done.len() - 1].split(" ")
+    assert words[0] == "raise" && words[1] == RAISED && words.len() == 3
+    words[2].clone()
+}
+
+priv fn hex_word(errand: Errand) -> str { std.enc.hex_str(std.bytes.of_str(std.json.encode(errand))) }
+
+priv const KEY: str = "0123"
+
+priv fn startup_rows(key: str) -> Vec<system.StartupEntry> needs { win.sensors.Raw } { [startup_row(e, e.words(), key) for e in win.sensors.startup_entries()] }
+
+test "an errand for an administrator arrives whole and is checked again" {
+    provide { win.sensors.Raw.Test, win.control.Power.Test, std.sys.Clock.Test, std.Log.Null } {
+        record_own()
+        win.sensors.Recorded.put_services([])
+        put_processes([20, 21])
+        win.control.Desk.add(win.control.FakeProcess { id: 20, started: BIRTH })
+        win.control.Desk.add(win.control.FakeProcess { id: 21, started: BIRTH, is_protected: .Some(true) })
+        ask_administrator(.End { processes: [system.Target { id: 20, started: 0 }] }, .None)?
+        let word = sent_word()
+        assert raised([word.clone()]) == 0
+        assert win.control.Desk.done()[1] == "end 20"
+        put_processes([21])
+        assert raised([word.clone()]) == GONE
+
+        // What looks free from outside, and is not for whoever may open it.
+        let errand = Errand.End { processes: [system.Target { id: 21, started: 0 }] }
+        assert raised([hex_word(errand)]) == GUARDED
+        for bad in ["", "zz", "7b7d", word[2..].clone()] { assert raised([bad.clone()]) == NOT_AN_ERRAND }
+        assert raised([]) == NOT_AN_ERRAND && raised([word.clone(), word.clone()]) == NOT_AN_ERRAND
+        assert win.control.Desk.done().len() == 2 && win.control.Desk.open_handles() == 0
+    }
+}
+
+test "nobody is asked for what nobody may do" {
+    provide { win.sensors.Raw.Test, win.control.Power.Test, std.sys.Clock.Test, std.Log.Null } {
+        record_own()
+        put_printer(.Running)
+        put_processes([20, 22])
+        win.sensors.Recorded.put_number("protected 20", 1)
+        for (errand, code) in [
+            (Errand.End { processes: [system.Target { id: 20, started: 0 }, system.Target { id: 22, started: 0 }] }, "system.protected")
+            (.End { processes: [system.Target { id: 23, started: 0 }] }, "system.gone")
+            (.Startup { entry: system.StartupName { place: .SharedRegistry, name: "Nobody", mark: "1" }, on: false, key: KEY.clone() }, "system.gone")
+            (.StartService { name: "Nobody" }, "system.gone")
+            (.StopService { name: "Scanner" }, "system.protected")
+            (.RestartService { name: "Driver" }, "system.gone")
+        ] {
+            std.test.assert_eq("$errand", code_of(try ask_administrator(errand, .None)), code)
+            let answer = raised([hex_word(errand)])
+            assert answer == GONE || answer == GUARDED
+        }
+        assert win.control.Desk.done().is_empty()
+    }
+}
+
+/// A printer service with one that needs it, and a scanner that Windows guards.
+priv fn put_printer(fax: win.sensors.ServiceState) needs { win.sensors.Recorded, win.control.Desk } {
+    let rows: Vec<win.sensors.Service> = []
+    for (name, state) in [("Spooler", win.sensors.ServiceState.Running), ("Fax", fax), ("Scanner", .Running)] {
+        rows.push(win.sensors.Service { name: name.clone(), title: "The $name", state, process: .None, can_stop: true })
+    }
+    win.sensors.Recorded.put_services(rows)
+    for (name, level) in [("Spooler", 0u8), ("Fax", 0), ("Scanner", 3)] { win.sensors.Recorded.put("service $name 12", [level, 0, 0, 0]) }
+    win.control.Desk.set_dependents("Spooler", ["Fax"])
+    for name in ["Spooler", "Fax"] { win.control.Desk.add_service(name, true) }
+}
+
+test "one refused right makes one value missing" {
+    provide { win.sensors.Raw.Test, win.control.Power.Test } {
+        put_printer(.Running)
+        win.sensors.Recorded.put("service Spooler", Vec.filled<u8>(64, 0))
+        std.test.assert_eq("told", service_facts("spooler")?.needed_by, .Some(["Fax"]))
+        win.control.Desk.refuse_one("dependents Spooler", 5)
+        let facts = service_facts("spooler")?
+        assert facts.needed_by is .None && facts.start is .Some(_) && facts.service.name == "Spooler" && facts.service.stopping == .Never
+        // One of 318 here does not even tell its settings to this person.
+        let hidden = service_facts("fax")?
+        assert hidden.start is .None && hidden.needs is .None && hidden.service.title == "The Fax"
+    }
+}
+
+test "what the second program answers reaches the caller" {
+    provide { win.sensors.Raw.Test, win.control.Power.Test, std.Log.Null } {
+        put_printer(.Running)
+        let errand = Errand.RestartService { name: "spooler" }
+        for (answer, code, words) in [
+            (GONE, "system.gone", ""), (GUARDED, "system.protected", ""), (STILL_RUNS, "system.not_yet", ""), (WINDOWS + 1053, "system.refused", "error 1053"), (WINDOWS + 1058, "system.turned_off", "")
+            (NOT_AN_ERRAND, "system.broke_off", ""), (3221225477, "system.broke_off", "")
+        ] {
+            win.control.Desk.answer_raised(answer)
+            match try ask_administrator(errand, .None) {
+                .Ok(_) => assert false
+                .Err(e) => {
+                    std.test.assert_eq("answer $answer", e.code, code)
+                    assert e.message.contains(words)
+                }
+            }
+        }
+        win.control.Desk.refuse(.Some(win.control.SAID_NO))
+        assert code_of(try ask_administrator(errand, .None)) == "system.said_no"
+    }
+}
+
+test "after a restart that failed the person reads which services are off" {
+    provide { win.sensors.Raw.Test, win.control.Power.Test, std.Log.Null } {
+        put_printer(.Running)
+        std.test.assert_eq("at risk", services_at_risk(.RestartService { name: "Spooler" }), ["Fax", "Spooler"])
+        put_printer(.Stopped)
+        std.test.assert_eq("one was off before", services_at_risk(.RestartService { name: "Spooler" }), ["Spooler"])
+        std.test.assert_eq("off", [s.title.clone() for s in stopped_of(["fax", "Spooler"])], ["The Fax"])
+        let told = left_off(move told(.Failed { code: 1053 }), ["The Fax"])
+        assert told.code == "system.left_off" && told.message.contains("1053") && told.message.ends_with("Now off: The Fax")
+    }
+}
+
+test "a program that does not know its job never starts itself again" {
+    provide { win.sensors.Raw.Test, win.control.Power.Test, std.Log.Null } {
+        put_printer(.Running)
+        for role in [NVIDIA, RAISED] { assert code_of(try ask_administrator(.StopService { name: "Fax" }, .Some(role.clone()))) == "system.protected" && !may_start_copy(.Some(role.clone())) }
+        assert win.control.Desk.done().is_empty() && may_start_copy(.None) && may_start_copy(.Some("guard-screen"))
+    }
+}
+
+test "only an entry that is there is switched" {
+    provide { win.sensors.Raw.Test, win.control.Power.Test, std.sys.Clock.Test } {
+        win.sensors.Recorded.put_value(.Person, r"Software\Microsoft\Windows\CurrentVersion\Run", "Chat", 1, [67, 0, 0, 0])
+        let entry = startup_rows(KEY)[0].entry.clone()
+        assert entry.name == "Chat" && entry.mark != ""
+        switch_startup(system.StartupSwitch { entry: entry.clone(), on: false }, KEY)?
+        assert win.control.Desk.done().len() == 1
+        let other = system.StartupName { place: .OwnFolder, ..entry.clone() }
+        assert code_of(try switch_startup(system.StartupSwitch { entry: other, on: false }, KEY)) == "system.gone"
+        // A letter with an accent right behind the colon: no path, and no reason to end.
+        for (name, command) in [("Odd", "C:é.exe"), ("Quoted", "\"é"), ("Colons", "é:\\é é"), ("Long", "ééé.EXE é")] {
+            win.sensors.Recorded.put_value(.Person, r"Software\Microsoft\Windows\CurrentVersion\Run", name, 1, win.sensors.utf16_bytes(command))
+        }
+        assert startup_rows(KEY).len() == 5
+        win.sensors.Recorded.put_text("path 1", "C:é.exe")
+        let book = Book.new()
+        let list = book.update([process(1, "é", 0, 1)], .None, 1, QUIET)
+        book.learn_names(mut list)
+        std.test.assert_eq("list", [(e.entry.name.clone(), e.file.clone()) for e in startup_rows(KEY) if e.entry.name == "Chat"], [("Chat", "C")])
+    }
+}
+
+test "a yes for one program never counts for another under the same name" {
+    provide { win.sensors.Raw.Test, win.control.Power.Test, std.sys.Clock.Test, std.Log.Null } {
+        record_own()
+        let run = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        for place in [win.sensors.Place.Person, .Computer] { win.sensors.Recorded.put_value(place, run, "Chat", 1, win.sensors.utf16_bytes(r"C:\Apps\chat.exe")) }
+        let entries = [e.entry.clone() for e in startup_rows(KEY)]
+        for place in [win.sensors.Place.Person, .Computer] { win.sensors.Recorded.put_value(place, run, "Chat", 1, win.sensors.utf16_bytes(r"C:\Apps\else.exe")) }
+        assert code_of(try switch_startup(system.StartupSwitch { entry: entries[0].clone(), on: false }, KEY)) == "system.gone"
+        let errand = Errand.Startup { entry: entries[1].clone(), on: false, key: KEY.clone() }
+        assert code_of(try ask_administrator(errand, .None)) == "system.gone"
+        // Changed while Windows was asking.
+        assert raised([hex_word(errand)]) == GONE && win.control.Desk.done().is_empty()
+    }
+}
+
+test "a yes for three processes ends no fourth that came later" {
+    provide { win.sensors.Raw.Test, win.control.Power.Test } {
+        record_own()
+        win.sensors.Recorded.put_services([])
+        put_processes([20, 21, 22, 23])
+        for id in [20u32, 21, 22, 23] { win.control.Desk.add(win.control.FakeProcess { id, started: BIRTH }) }
+        let _ = win.control.end_all([win.control.Target { id, started: 0 } for id in [20u32, 21, 22]], own_path())?
+        std.test.assert_eq("done", win.control.Desk.done(), ["end 20", "end 21", "end 22"])
+    }
+}
+
+test "a folder does not tell whose it is or what they work on" {
+    for (path, folder) in [(r"C:\Users\somebody\AppData\a.exe", ""), (r"D:\Customers\ACME\a.exe", ""), (r"C:\Program Files\Fox\a.exe", r"C:\Program Files\Fox"), (r"C:\Windows\a.exe", r"C:\Windows"), ("", ""), ("System", ""), (r"C:\a.exe", "")] {
+        std.test.assert_eq(path, folder_of(path), folder)
+    }
+}
+
+priv layer Before1970: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: -3_600_000_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+test "a clock that stands before 1970 ends nothing" {
+    provide { Before1970 } { assert since_1601() == 116_444_700_000_000_000 }
+}
+
+test "the list of startup entries does not tell the name of the person" {
+    provide { win.sensors.Raw.Test, win.control.Power.Test, std.sys.Clock.Test } {
+        let run = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        for (name, command) in [("Sync", r"C:\Users\Anna Berg\tools\sync.cmd /q"), ("Bare", r"C:\Users\Anna Berg\tools\sync /q"), ("Quoted", r#""C:\Users\Anna Berg""#)] {
+            win.sensors.Recorded.put_value(.Person, run, name, 1, win.sensors.utf16_bytes(command))
+        }
+        let list = startup_rows(KEY)
+        std.test.assert_eq("files", [e.file.clone() for e in list], ["sync.cmd", "", ""])
+        assert !std.json.encode(list).contains("Anna")
+        // Whoever guesses the command cannot check the guess without the key.
+        let other = startup_rows("4567")
+        assert list[0].entry.mark != "" && list[0].entry.mark != other[0].entry.mark && !list[0].entry.mark.contains(win.sensors.startup_entries()[0].mark ?? "none")
+        // An old page, after this program was started anew.
+        assert code_of(try switch_startup(system.StartupSwitch { entry: list[0].entry.clone(), on: false }, "4567")) == "system.gone"
+        // Without a key nothing can be told apart, and nothing is offered.
+        assert startup_rows("")[0].switching == .Never && startup_rows("")[0].entry.mark == ""
+        assert code_of(try switch_startup(system.StartupSwitch { entry: startup_rows("")[0].entry.clone(), on: false }, "")) == "system.gone"
+    }
+    let first = provide { std.sys.Random.Live } { startup_key() }
+    assert first.len() == 32 && first != provide { std.sys.Random.Live } { startup_key() }
+}
+
+test "startup entries come at once, and their titles after them" {
+    let items = std.sync.Channel.new<action.Message>(8)
+    defer std.sync.Channel.release(move items)
+    let line = action.Line.new(1, items.sink(), std.tasks.CancelSource.new())
+    defer action.Line.close(move line)
+    let state = std.sync.Mutex.new<State>(State {})
+    defer drop_state(move state)
+    provide { action.Host.Live, win.sensors.Raw.Test, std.tasks.PoolTasks } {
+        win.sensors.Recorded.put_value(.Person, r"Software\Microsoft\Windows\CurrentVersion\Run", "Chat", 1, win.sensors.utf16_bytes(r"C:\Apps\chat.exe"))
+        win.sensors.Recorded.put_number("kind C:\\", 3)
+        win.sensors.Recorded.put_text(r"description C:\Apps\chat.exe", "Chat and Talk")
+        tell_startup(state, KEY, action.Stream.of<Vec<system.StartupEntry>>(line))
+        let pieces = received(items)
+        assert pieces.len() == 2 && pieces[0].contains("\"title\":\"Chat\"") && pieces[1].contains("Chat and Talk")
+        tell_startup(state, KEY, action.Stream.of<Vec<system.StartupEntry>>(line))
+        let again = received(items)
+        assert again.len() == 1 && again[0].contains("Chat and Talk")
+    }
+}
+
+test "processes that hold services have a question of their own" {
+    provide { win.sensors.Raw.Test, win.control.Power.Test, std.Log.Null } {
+        record_own()
+        put_processes([30, 31, 32])
+        win.sensors.Recorded.put_services([win.sensors.Service { name: "Audio", title: "Windows Audio", state: .Running, process: .Some(id), can_stop: true } for id in [30u32, 31]])
+        win.sensors.Recorded.put("service Audio 12", [0, 0, 0, 0])
+        win.control.Desk.add(win.control.FakeProcess { id: 30, started: BIRTH })
+        win.control.Desk.add(win.control.FakeProcess { id: 31, started: BIRTH, is_foreign: true })
+        win.control.Desk.add(win.control.FakeProcess { id: 32, started: BIRTH })
+        let host = system.Targets { processes: [system.Target { id: 30, started: 0 }] }
+        let program = system.Targets { processes: [system.Target { id: 32, started: 0 }] }
+        let both = system.Targets { processes: [host.processes[0], program.processes[0]] }
+        for input in [host.clone(), both.clone()] {
+            assert code_of(try end_all(input)) == "system.holds_services" && code_of(try ask_ending(input, .None)) == "system.holds_services"
+            assert name_to_end(input, false) is .None
+        }
+        for input in [program.clone(), both] { assert code_of(try end_hosts(input, .None)) == "system.holds_none" && name_to_end(input, true) is .None }
+        assert name_to_end(host, true) == .Some("Windows Audio") && name_to_end(program, false) == .Some("a.exe")
+        assert win.control.Desk.done().is_empty()
+        end_hosts(host, .None)?
+        std.test.assert_eq("without an administrator", win.control.Desk.done(), ["end 30"])
+        end_hosts(system.Targets { processes: [system.Target { id: 31, started: 0 }] }, .None)?
+        assert win.control.Desk.done().len() == 2 && sent_word() != ""
+    }
+}
+
+test "nobody agrees to stopping what nobody can name" {
+    provide { win.sensors.Raw.Test, win.control.Power.Test, std.Log.Null } {
+        put_printer(.Running)
+        win.control.Desk.refuse_one("dependents Spooler", 5)
+        for errand in [Errand.StopService { name: "Spooler" }, .RestartService { name: "Spooler" }] { assert code_of(try ask_administrator(errand, .None)) == "system.protected" }
+        assert name_of_service(system.ServiceName { name: "Spooler" }) is .None
+        let off = Vec.filled<u8>(64, 0)
+        off[4] = 4
+        win.sensors.Recorded.put("service Fax", off)
+        for errand in [Errand.StartService { name: "Fax" }, .RestartService { name: "Fax" }] { assert code_of(try ask_administrator(errand, .None)) == "system.turned_off" }
+        assert win.control.Desk.done().is_empty()
+        let hosts = win.control.Hosts.new()
+        let groups: Map<str, str> = Map.new()
+        std.test.assert_eq("rows", [(s.name.clone(), s.stopping) for s in read_services(mut hosts, mut groups) ?? []], [("Fax", system.Right.Administrator), ("Scanner", .Never), ("Spooler", .Never)])
+    }
+}
+
+test "the window can see where a process lies, and open the folder" {
+    provide { win.sensors.Raw.Test, win.control.Power.Test } {
+        put_processes([20])
+        win.sensors.Recorded.put_text(r"expand %windir%\explorer.exe", r"C:\Windows\explorer.exe")
+        let one = system.Target { id: 20, started: 0 }
+        assert path_of(one)? == r"C:\Apps\a.exe"
+        show_in_folder(one)?
+        std.test.assert_eq("done", win.control.Desk.done(), [r#"run C:\Windows\explorer.exe /select,"C:\Apps\a.exe""#])
+        assert code_of(try path_of(system.Target { id: 20, started: 9 })) == "system.gone"
+        win.sensors.Recorded.forget("path 20")
+        assert code_of(try path_of(one)) == "system.hidden" && code_of(try show_in_folder(one)) == "system.hidden"
+    }
+}

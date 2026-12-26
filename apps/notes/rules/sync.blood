@@ -1,0 +1,206 @@
+namespace notes.rules
+
+priv const MAX_REMOVED: u64 = 200
+
+/// A part of this device's state as it was when the PC last had it.
+@derive(Copy, Eq)
+pub enum Agreed<T> {
+    Was(T)
+    /// It is this device's own by now, whatever it says.
+    Changed
+}
+
+/// This device's copy and the PC's as of the last time they agreed.
+@derive(Eq)
+pub struct Synced {
+    pub marks: Vec<Mark>
+    pub reviewed: Agreed<Option<Vec<u16>>>
+    pub review_confirmed: Agreed<bool>
+    pub steps: Agreed<Option<SavedSteps>>
+    pub remote: NoteState
+}
+
+/// `local` and `remote` agree now.
+pub fn Synced.new(local: NoteState, move remote: NoteState) -> Synced {
+    Synced {
+        marks: local.marks.clone()
+        reviewed: .Was(local.reviewed.clone())
+        review_confirmed: .Was(local.review_confirmed)
+        steps: .Was(local.steps.clone())
+        remote
+    }
+}
+
+/// What both have together. Marks merge one by one. The review and the undo steps belong to one version of the text and
+/// cannot be mixed: this device's only win when nothing changed on the PC and it has the PC's text, or when text typed here
+/// would go with its steps, and never while its text is in conflict.
+pub fn merge_state(synced: Option<Synced>, local: NoteState, remote: Option<NoteState>, in_conflict: bool) -> NoteState {
+    let .Some(there) = remote else { return local.clone() }
+    let .Some(last) = synced else {
+        let merged = merge_marks([], local, there)
+        merged.reviewed = there.reviewed.clone()
+        merged.review_confirmed = there.review_confirmed
+        let stays = must_stay(local.steps, there.steps, .None)
+        merged.steps = if stays { local.steps.clone() } else { there.steps.clone() }
+        merged.unread = if stays { local.unread.clone() } else { there.unread.clone() }
+        return merged
+    }
+    let merged = merge_marks(last.marks, local, there)
+    let has_text = !are_for_two_texts(local.steps, there.steps)
+        || !is_behind(last) && !are_for_two_texts(last.remote.steps, there.steps)
+    let may_win = !in_conflict && has_text
+    let mine = may_win && last.reviewed != Agreed.Was(local.reviewed.clone()) && there.reviewed == last.remote.reviewed
+    merged.reviewed = if mine { local.reviewed.clone() } else { there.reviewed.clone() }
+    mine = may_win && last.review_confirmed != Agreed.Was(local.review_confirmed)
+        && there.review_confirmed == last.remote.review_confirmed
+    merged.review_confirmed = if mine { local.review_confirmed } else { there.review_confirmed }
+    mine = may_win && last.steps != Agreed.Was(local.steps.clone()) && there.steps == last.remote.steps
+        || !in_conflict && must_stay(local.steps, there.steps, last.remote.steps)
+    merged.steps = if mine { local.steps.clone() } else { there.steps.clone() }
+    merged.unread = if mine { local.unread.clone() } else { there.unread.clone() }
+    merged
+}
+
+/// Whether the PC had the steps of a text that this device had not seen when both last met. Its own ones would take their
+/// place and then belong to a text that is not even in the file.
+priv fn is_behind(last: Synced) -> bool {
+    if last.steps is .Was(own) { are_for_two_texts(own, last.remote.steps) } else { false }
+}
+
+priv fn are_for_two_texts(a: Option<SavedSteps>, b: Option<SavedSteps>) -> bool {
+    let .Some(one) = a else { return false }
+    let .Some(other) = b else { return false }
+    one.hash != other.hash
+}
+
+/// Whether something typed here is among the steps `mine` that never was on the PC.
+priv fn has_unsent_typing(mine: SavedSteps, on_pc: Option<SavedSteps>, last: Option<SavedSteps>) -> bool {
+    mine.done.any({ step => step.origin == .Typed && !is_step_of(on_pc, step) && !is_step_of(last, step) })
+}
+
+/// Whether the steps `mine` stay although `theirs` are for the same text: those would lose something typed here.
+priv fn must_stay(mine: Option<SavedSteps>, theirs: Option<SavedSteps>, last: Option<SavedSteps>) -> bool {
+    let .Some(own) = mine else { return false }
+    fits(theirs, own.hash) && would_lose(own.done, own.undone, theirs, last, false)
+}
+
+/// Whether these steps hold text, deleted or typed and undone, that is in none of `theirs`, so it may be nowhere else.
+/// `last` are the steps of this device that the PC once had. With `only_unsent` only text that is not in those
+/// counts either.
+priv fn would_lose(done: Vec<edits.Step>, undone: Vec<edits.Step>, theirs: Option<SavedSteps>, last: Option<SavedSteps>, only_unsent: bool) -> bool {
+    for i in 0..done.len() {
+        if done[i].edit.removed.is_empty() || is_step_of(theirs, done[i]) { continue }
+        if !is_step_of(last, done[i]) || !(only_unsent || was_dropped(done, i, theirs)) { return true }
+    }
+    for step in undone {
+        if step.origin == .Outside || step.edit.inserted.is_empty() || is_step_of(theirs, step) { continue }
+        if !(only_unsent && is_step_of(last, step)) { return true }
+    }
+    false
+}
+
+/// Whether the other device had the step `done[i]` too, and lost it only because a history has a limit.
+priv fn was_dropped(done: Vec<edits.Step>, i: u64, theirs: Option<SavedSteps>) -> bool {
+    let .Some(saved) = theirs else { return false }
+    if saved.done.is_empty() || !edits.can_have_dropped(saved.done, saved.undone, done[i]) { return false }
+    if done.find_index({ step => step == saved.done[0] }) is .Some(oldest) { i < oldest } else { false }
+}
+
+priv fn is_step_of(steps: Option<SavedSteps>, step: edits.Step) -> bool {
+    if steps is .Some(saved) { saved.done.contains(step) || saved.undone.contains(step) } else { false }
+}
+
+/// The marks of both, less those either has removed since `last`.
+priv fn merge_marks(last: Vec<Mark>, local: NoteState, remote: NoteState) -> NoteState {
+    let known = keys_of(last)
+    let here = keys_of(local.marks)
+    let there = keys_of(remote.marks)
+    // A mark can also go by falling together with another one. That is not remembered, only marks someone removed are.
+    let removed: Vec<Vec<u16>> = []
+    for key in remote.removed_marks { if !removed.contains(key) { removed.push(key.clone()) } }
+    for key in local.removed_marks { if !removed.contains(key) { removed.push(key.clone()) } }
+    if removed.len() > MAX_REMOVED { removed.drop_front(removed.len() - MAX_REMOVED) }
+
+    let marks: Vec<Mark> = []
+    for i in 0..there.len() {
+        let key = there[i]
+        if removed.contains(key) || (known.contains(key) && !here.contains(key)) { continue }
+        marks.push(if last_place(here, key) is .Some(at) { local.marks[at].clone() } else { remote.marks[i].clone() })
+    }
+    for i in 0..here.len() {
+        let key = here[i]
+        if !known.contains(key) && !there.contains(key) && !removed.contains(key) { marks.push(local.marks[i].clone()) }
+    }
+    NoteState { marks, removed_marks: removed, reviewed: .None, review_confirmed: false, steps: .None, unread: .None }
+}
+
+priv fn keys_of(marks: Vec<Mark>) -> Vec<Vec<u16>> { marks.map { mark => mark.key() } }
+
+priv fn last_place(keys: Vec<Vec<u16>>, key: Vec<u16>) -> Option<u64> {
+    let at = keys.len()
+    while at > 0 {
+        at -= 1
+        if keys[at] == key { return .Some(at) }
+    }
+    .None
+}
+
+/// State the PC has not got yet, kept on the device until it has. See `Note.pending`.
+@derive(Eq)
+pub struct Pending { pub synced: Option<Synced>, pub mine: NoteState }
+
+pub fn Pending.to_json(pending: Pending) -> js.Json {
+    js.Json.object([
+        ("synced", if pending.synced is .Some(synced) { synced_to_json(synced) } else { .Null }),
+        ("mine", pending.mine.to_json()),
+    ])
+}
+
+/// `.None` for a damaged one, which counts as nothing pending.
+pub fn Pending.from_json(value: js.Json) -> Option<Pending> {
+    let .Some(stored) = value.get("mine") else { return .None }
+    let .Some(mine) = read_mine(stored) else { return .None }
+    let synced: Option<Synced> = .None
+    if value.get("synced") is .Some(last) { synced = read_synced(last) }
+    .Some(Pending { synced, mine })
+}
+
+priv fn synced_to_json(synced: Synced) -> js.Json {
+    let local: Vec<(str, js.Json)> = []
+    local.push(("marks", marks_to_json(synced.marks)))
+    // A part that is not there counts as changed.
+    if synced.reviewed is .Was(reviewed) { local.push(("reviewed", text_to_json(reviewed))) }
+    if synced.review_confirmed is .Was(confirmed) { local.push(("reviewConfirmed", .Bool(confirmed))) }
+    if synced.steps is .Was(steps) { local.push(("history", steps_to_json(steps))) }
+    js.Json.object([
+        ("local", js.Json.object(move local)),
+        ("remote", synced.remote.to_json()),
+    ])
+}
+
+priv fn read_synced(value: js.Json) -> Option<Synced> {
+    let .Some(local) = value.get("local") else { return .None }
+    let .Some(stored) = value.get("remote") else { return .None }
+    let .Some(remote) = NoteState.from_json(stored) else { return .None }
+    let .Some(marks) = read_marks(local.get("marks")) else { return .None }
+    let reviewed = Agreed.Changed<Option<Vec<u16>>>
+    if local.get("reviewed") is .Some(text) { reviewed = .Was(read_text(.Some(text))) }
+    let review_confirmed = Agreed.Changed<bool>
+    if local.get("reviewConfirmed") is .Some(flag) { review_confirmed = .Was(read_flag(.Some(flag))) }
+    let steps = Agreed.Changed<Option<SavedSteps>>
+    if local.get("history") is .Some(history) { steps = .Was(read_steps(.Some(history))) }
+    .Some(Synced { marks, reviewed, review_confirmed, steps, remote })
+}
+
+/// Like a stored state, but one without steps is good too.
+priv fn read_mine(value: js.Json) -> Option<NoteState> {
+    let .Some(marks) = read_marks(value.get("marks")) else { return .None }
+    .Some(NoteState {
+        marks
+        removed_marks: read_keys(value.get("removedMarks"))
+        reviewed: read_text(value.get("reviewed"))
+        review_confirmed: read_flag(value.get("reviewConfirmed"))
+        steps: read_steps(value.get("history"))
+        unread: read_edit(value.get("unread"))
+    })
+}

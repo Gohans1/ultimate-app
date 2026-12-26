@@ -1,0 +1,334 @@
+namespace win.sensors
+
+/// One SMBIOS structure with its texts.
+priv fn structure(kind: u8, size: u64, fields: [(u64, u8)], texts: [str]) -> Vec<u8> {
+    let d = blank(size)
+    d[0] = kind
+    d[1] = size.to_u8()
+    for (at, x) in fields { d[at] = x }
+    for t in texts {
+        d.push_bytes(std.bytes.of_str(t))
+        d.push(0)
+    }
+    if texts.len == 0 { d.push(0) }
+    d.push(0)
+    d
+}
+
+priv fn firmware_answer() -> Vec<u8> {
+    let d = blank(8)
+    d.push_bytes(structure(0, 24, [(5, 1), (8, 2)], ["F7", "01/02/2026"]))
+    d.push_bytes(structure(1, 27, [(4, 1), (5, 2), (7, 3)], ["ACME", "To Be Filled By O.E.M.", "SN-1"]))
+    d.push_bytes(structure(2, 15, [(4, 1), (5, 2), (7, 0)], ["ACME", "Board 9"]))
+    // 16 GB of DDR5 that could do 5600 and runs at 4800.
+    d.push_bytes(structure(17, 92, [(13, 0x40), (16, 1), (18, 34), (21, 0xE0), (22, 0x15), (23, 2), (24, 3), (26, 4), (32, 0xC0), (33, 0x12)], ["DIMM_A2", "Chips", "SN-2", "Part 5"]))
+    d.push_bytes(structure(17, 92, [], []))
+    // 64 GB do not fit into the short field.
+    let large = structure(17, 92, [(12, 0xFF), (13, 0x7F), (29, 0), (30, 1)], [])
+    d.push_bytes(large)
+    d.push_bytes(structure(127, 4, [], []))
+    d
+}
+
+test "maker, board and memory modules from the firmware" {
+    let f = parse_firmware(firmware_answer())
+    assert f.bios_version == "F7" && f.bios_date == "01/02/2026" && f.computer_maker == "ACME" && f.computer_model == "" && f.board_model == "Board 9"
+    assert f.slots == 3 && f.modules.len() == 2
+    std.test.assert_eq("module", f.modules[0], Module { slot: "DIMM_A2", size: 16 << 30, kind: "DDR5", rated: .Some(5600), running: .Some(4800), maker: "Chips", model: "Part 5" })
+    assert f.modules[1].size == 64 << 30 && f.modules[1].running is .None
+    std.test.assert_eq("serials", f.serials, [Serial { what: .Computer, serial: "SN-1" }, Serial { what: .Module, serial: "SN-2" }])
+    assert parse_firmware([]) == Firmware {}
+    torture(firmware_answer()) { d => let _ = parse_firmware(d) }
+}
+
+priv fn relation(kind: u32, size: u64, fields: [(u64, u32)]) -> Vec<u8> {
+    let d = blank(size)
+    put32(mut d, 0, kind)
+    put32(mut d, 4, size.to_u32())
+    for (at, x) in fields { put32(mut d, at, x) }
+    d
+}
+
+test "cores of two kinds and caches" {
+    let d = relation(3, 48, [])
+    d.push_bytes(relation(0, 48, [(8, 0x0100), (28, 0x10000), (32, 0b11)])) // fast, two threads
+    d.push_bytes(relation(0, 48, [(8, 0), (28, 0x10000), (32, 0b100)]))
+    d.push_bytes(relation(0, 48, [(8, 0), (28, 0x10000), (32, 0b1000)]))
+    d.push_bytes(relation(2, 56, [(8, 3), (12, 1000)]))
+    d.push_bytes(relation(2, 56, [(8, 1), (12, 10)]))
+    d.push_bytes(relation(2, 56, [(8, 1), (12, 10)]))
+    std.test.assert_eq("layout", parse_layout(d), Layout { sockets: 1, cores: 3, threads: 4, fast_cores: 1, efficient_cores: 2, cache1: 20, cache3: 1000 })
+    torture(d) { x => let _ = parse_layout(x) }
+}
+
+priv fn put_text(place: Place, path: str, name: str, text: str) needs { Recorded } {
+    let d: Vec<u8> = []
+    for unit in wide(text) { d.push_u16_le(unit) }
+    Recorded.put_value(place, path, name, 1, d)
+}
+
+priv fn put_word(place: Place, path: str, name: str, x: u32) needs { Recorded } {
+    let d: Vec<u8> = []
+    d.push_u32_le(x)
+    Recorded.put_value(place, path, name, 4, d)
+}
+
+test "Windows 11 is called so, although the registry says 10" {
+    provide { Raw.Test } {
+        std.test.assert_eq("nothing", windows(), Windows { name: "", version: "", build: "", installed: .None, secure_boot: .None })
+        let key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+        put_text(.Computer, key, "ProductName", "Windows 10 Pro")
+        put_text(.Computer, key, "CurrentBuildNumber", "26300")
+        put_text(.Computer, key, "DisplayVersion", "26H2")
+        put_word(.Computer, key, "UBR", 12)
+        put_word(.Computer, r"SYSTEM\CurrentControlSet\Control\SecureBoot\State", "UEFISecureBootEnabled", 1)
+        std.test.assert_eq("windows", windows(), Windows { name: "Windows 11 Pro", version: "26H2", build: "26300.12", installed: .None, secure_boot: .Some(true) })
+    }
+}
+
+test "screens with size, speed and colour" {
+    provide { Raw.Test } {
+        let path = blank(72)
+        put32(mut path, 12, 1)
+        put32(mut path, 48, 143_856)
+        put32(mut path, 52, 1000)
+        let modes = blank(128)
+        put32(mut modes, 64, 1)
+        put32(mut modes, 80, 2560)
+        put32(mut modes, 84, 1440)
+        Recorded.put("screens", path)
+        Recorded.put("modes", modes)
+        let words = blank(420)
+        put_wide(mut words, 36, "ACME 27")
+        Recorded.put("screen 2", words)
+        let colour = blank(32)
+        put32(mut colour, 20, 3)
+        Recorded.put("screen 9", colour)
+        std.test.assert_eq("screens", screens(), [Screen { name: "ACME 27", width: 2560, height: 1440, hertz: .Some(143.856), has_hdr_on: .Some(true) }])
+        put32(mut path, 12, std.u32.MAX) // no mode
+        put32(mut path, 52, 0)
+        Recorded.put("screens", path)
+        Recorded.forget("screen 9")
+        std.test.assert_eq("bare", screens(), [Screen { name: "ACME 27", width: 0, height: 0, hertz: .None, has_hdr_on: .None }])
+    }
+}
+
+test "a battery, and a computer without one" {
+    let none: Vec<u8> = [1, 128, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255]
+    assert parse_battery(none, []) is .None && parse_battery([], []) is .None
+    let status: Vec<u8> = [0, 0, 81, 0, 0x78, 0x2C, 0, 0, 255, 255, 255, 255]
+    let state = blank(32)
+    put32(mut state, 16, 0xFFFFDB48) // -9400 milliwatts
+    assert parse_battery(status, state) == .Some(Battery { percent: .Some(81), is_plugged_in: .Some(false), is_charging: false, seconds_left: .Some(11384), watts: .Some(-9.4) })
+    assert parse_battery(status, []) is .Some(b) && b.watts is .None
+}
+
+test "the life of a battery" {
+    provide { Raw.Test } {
+        Recorded.put_text("paths", "BAT")
+        Recorded.put("open BAT", [])
+        assert battery_health().is_empty()
+        let tag: Vec<u8> = [1, 0, 0, 0]
+        Recorded.put("ask BAT 2703424", tag)
+        let d = blank(36)
+        put32(mut d, 12, 56_000)
+        put32(mut d, 16, 51_000)
+        put32(mut d, 32, 214)
+        Recorded.put("ask BAT 2703428", d)
+        std.test.assert_eq("health", battery_health(), [BatteryHealth { new: 56.0, full: 51.0, cycles: .Some(214) }])
+        put32(mut d, 0, 0x40000000)
+        assert parse_battery_health(d) is .None && Recorded.open_handles() == 0
+    }
+}
+
+priv fn service_blob() -> Vec<u8> {
+    let d = blank(200)
+    put64(mut d, 0, BASE + 120)
+    put64(mut d, 8, BASE + 140)
+    put32(mut d, 20, 4)
+    put32(mut d, 24, 5)
+    put32(mut d, 44, 99)
+    put64(mut d, 56, BASE + 5000) // a name outside
+    put_wide(mut d, 120, "Calm")
+    put_wide(mut d, 140, "Calm Service")
+    d
+}
+
+test "services with their state" {
+    std.test.assert_eq("services", parse_services(2, Answer { base: BASE, data: service_blob() }), [
+        Service { name: "Calm", title: "Calm Service", state: .Running, process: .Some(99), can_stop: true }
+        Service { name: "", title: "", state: .Stopped, process: .None, can_stop: false }
+    ])
+    assert parse_services(std.u32.MAX, Answer { base: BASE, data: service_blob() }).len() == 3
+    torture(service_blob()) { d => let _ = parse_services(9, Answer { base: BASE, data: d.to_vec() }) }
+}
+
+test "how a service starts and what it needs" {
+    let d = blank(200)
+    put32(mut d, 4, 2)
+    put64(mut d, 40, BASE + 100)
+    put_wide(mut d, 100, "One")
+    put_wide(mut d, 108, "+Group")
+    put_wide(mut d, 122, "Two")
+    let facts = parse_service_facts(Answer { base: BASE, data: d.clone() }, "Says hello.", true)
+    assert facts == .Some(ServiceFacts { start: .AutomaticLater, needs: ["One", "Two"], description: "Says hello.", group: "" })
+    for (command, group) in [(r"C:\Windows\system32\svchost.exe -k netsvcs -p", "netsvcs"), (r"C:\Windows\SvcHost.exe -k", ""), (r"C:\Apps\a.exe -k b", ""), ("", "")] { std.test.assert_eq(command, group_of(command), group) }
+    torture(d) { x => let _ = parse_service_facts(Answer { base: BASE, data: x.to_vec() }, "", false) }
+}
+
+test "programs that start with Windows, on and off" {
+    provide { Raw.Test } {
+        put_text(.Person, RUN, "Chat", r#""C:\Apps\chat.exe" --quiet"#)
+        put_text(.Computer32, RUN, "Sound", r"C:\Program Files\Sound\s.exe /tray")
+        let off: Vec<u8> = [3, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]
+        Recorded.put_value(.Person, "$APPROVED\\Run", "Chat", 3, off)
+        let strange: Vec<u8> = [9, 0, 0, 0]
+        Recorded.put_value(.Computer, "$APPROVED\\Run32", "Sound", 3, strange)
+        put_text(.Person, FOLDERS, "Startup", r"C:\Start")
+        Recorded.put_number("kind C:\\", 3)
+        put_text(.Computer, FOLDERS, "Common Startup", r"\\far\Start") // on another computer: never asked
+        Recorded.put_text(r"files \\far\Start", "Far.lnk")
+        Recorded.put_text(r"files C:\Start", "desktop.ini|Notes.lnk")
+        let list = startup_entries()
+        std.test.assert_eq("on or off", [(e.name.clone(), e.is_on) for e in list], [("Chat", .Some(false)), ("Sound", .None), ("Notes.lnk", .Some(true))])
+        std.test.assert_eq("programs", [e.program.clone() for e in list], [r"C:\Apps\chat.exe", r"C:\Program Files\Sound\s.exe", r"C:\Start\Notes.lnk"])
+        Recorded.put(r"file C:\Start\Notes.lnk", shortcut(true))
+        Recorded.put_text(r"files C:\Start", r"My Notes.txt|Notes.lnk")
+        Recorded.put_value(.Person, RUN, "Tray", 2, utf16_bytes(r"%windir%\tray.exe"))
+        Recorded.put_text(r"expand %windir%\tray.exe", r"C:\Windows\tray.exe")
+        let marks = [e.mark.clone() for e in startup_entries()]
+        assert marks[3] is .None // a file that nobody could read
+        Recorded.put(r"file C:\Start\My Notes.txt", [])
+        assert startup_entries()[3].mark is .Some(_)
+        Recorded.forget(r"file C:\Start\My Notes.txt")
+        put_text(.Person, RUN, "Chat", r#""C:\Apps\chat.exe" --loud"#)
+        Recorded.put(r"file C:\Start\Notes.lnk", shortcut(false))
+        let now = [e.mark.clone() for e in startup_entries()]
+        std.test.assert_eq("same mark", [marks[i] == now[i] for i in 0..marks.len()], [false, true, true, true, false])
+        Recorded.put(r"file C:\Start\Notes.lnk", shortcut(true))
+        std.test.assert_eq("programs", [e.program.clone() for e in startup_entries()], [
+            r"C:\Apps\chat.exe", r"C:\Windows\tray.exe", r"C:\Program Files\Sound\s.exe", r"C:\Start\My Notes.txt", r"C:\Apps\Grüße.exe"
+        ])
+    }
+}
+
+priv fn put_state(app: str, state: u8) needs { Recorded } {
+    let data: Vec<u8> = [state, 0, 0, 0]
+    Recorded.put_value(.Person, "$STORE\\$app\\Start", "State", 4, data)
+}
+
+test "apps of the Store that start with Windows" {
+    provide { Raw.Test } {
+        put_state("Maker.Fox_abc", 2)
+        put_state("Maker.Notes_abc", 1)
+        put_state("Maker.Work_abc", 4)
+        put_state("Maker.New_abc", 9)
+        Recorded.put_value(.Person, "$STORE\\Maker.Calm_abc\\Schemas", "Version", 4, [1, 0, 0, 0])
+        put_state("Maker.Phone_abc", 2)
+        put_state("Maker.Far_abc", 2)
+        put_text(.Person, "$PACKAGES\\Maker.Phone_1.2_x64__abc", "DisplayName", "ms-resource:AppName")
+        put_text(.Person, "$PACKAGES\\Maker.Far_1.2_x64__abc", "DisplayName", r"@\\far\share\a.dll,-1")
+        Recorded.put_text("resource @{Maker.Phone_1.2_x64__abc?ms-resource://Maker.Phone/Resources/AppName}", "Phone Link")
+        Recorded.put_text(r"resource @\\far\share\a.dll,-1", "From another computer")
+        put_text(.Person, "$PACKAGES\\Maker.Fox_1.2_x64__abc", "DisplayName", "@{Maker.Fox?ms-resource://name}")
+        put_text(.Person, "$PACKAGES\\Maker.Notes_1.2_x64__abc", "DisplayName", "My Notes")
+        put_text(.Person, "$PACKAGES\\Maker.Work_1.2_x64__other", "DisplayName", "Of somebody else")
+        Recorded.put_text("resource @{Maker.Fox?ms-resource://name}", "Fox Browser")
+        std.test.assert_eq("entries", [(e.name.clone(), e.words().0.clone(), e.is_on, e.is_fixed) for e in startup_entries()], [
+            (r"Maker.Fox_abc\Start", "Fox Browser", .Some(true), false), (r"Maker.Notes_abc\Start", "My Notes", .Some(false), false)
+            (r"Maker.Work_abc\Start", "Work", .Some(true), true), (r"Maker.New_abc\Start", "New", .None, false)
+            (r"Maker.Phone_abc\Start", "Phone Link", .Some(true), false), (r"Maker.Far_abc\Start", "Far", .Some(true), false)
+        ])
+    }
+}
+
+test "how Windows is asked for the title of an app" {
+    for (name, title) in [
+        ("Fox", "Fox"), ("ms-resource:AppName", "@{A.Fox_1_x64__b?ms-resource://A.Fox/Resources/AppName}"), ("ms-resource:Texts/Name", "@{A.Fox_1_x64__b?ms-resource://A.Fox/Texts/Name}")
+        ("ms-resource:/Texts/Name", "@{A.Fox_1_x64__b?ms-resource://A.Fox/Texts/Name}"), ("ms-resource://A.Fox/Resources/Name", "@{A.Fox_1_x64__b?ms-resource://A.Fox/Resources/Name}")
+        ("@{A.Fox_1_x64__b?ms-resource://A.Fox/x}", "@{A.Fox_1_x64__b?ms-resource://A.Fox/x}")
+        (r"@{\\far\share\a.pri?ms-resource://x/y}", ""), ("@{//far/share/a.pri?ms-resource://x/y}", ""), (r"@C:\a.dll,-1", ""), ("@", ""), ("", "")
+    ] { std.test.assert_eq(name, title_name("A.Fox_1_x64__b", name), title) }
+}
+
+/// A shortcut to `C:\Apps\Grüße.exe`, or without UTF-16 to `C:\Apps\a.exe`.
+priv fn shortcut(is_wide: bool) -> Vec<u8> {
+    let d = blank(400)
+    put32(mut d, 0, 76)
+    put32(mut d, 20, 3)
+    put16(mut d, 76, 10) // folders, which are passed over
+    let at: u64 = 88
+    put32(mut d, at + 4, if is_wide { 36 } else { 28 })
+    put32(mut d, at + 8, 1)
+    put32(mut d, at + 16, 60)
+    put_bytes(mut d, at + 60, std.bytes.of_str(r"C:\Apps\"))
+    put32(mut d, at + 24, 80)
+    put_bytes(mut d, at + 80, std.bytes.of_str("a.exe"))
+    if is_wide {
+        put32(mut d, at + 28, 100)
+        put_wide(mut d, at + 100, r"C:\Apps\")
+        put32(mut d, at + 32, 160)
+        put_wide(mut d, at + 160, "Grüße.exe")
+    }
+    d
+}
+
+test "where a shortcut leads" {
+    assert parse_shortcut(shortcut(true)) == .Some(r"C:\Apps\Grüße.exe") && parse_shortcut(shortcut(false)) == .Some(r"C:\Apps\a.exe")
+    let store = shortcut(true)
+    put32(mut store, 20, 1)
+    assert parse_shortcut(store) is .None && parse_shortcut([]) is .None
+    let folder = shortcut(true)
+    put32(mut folder, 24, 0x10) // its last part can be the name of a person
+    assert parse_shortcut(folder) is .None
+    let foreign = shortcut(false)
+    foreign[88 + 63] = 0xFC // a letter in the code of the country
+    assert parse_shortcut(foreign) is .None
+    for is_wide in [true, false] { torture(shortcut(is_wide)) { d => let _ = parse_shortcut(d) } }
+}
+
+test "the file of a process that belongs to somebody else" {
+    provide { Raw.Test } {
+        Recorded.put_number("drives", 0b1100)
+        Recorded.put_text("device C:", r"\Device\HarddiskVolume1")
+        Recorded.put_text("device D:", r"\Device\HarddiskVolume12")
+        Recorded.put_text("image 7", r"\Device\HarddiskVolume12\Größe\a.exe")
+        Recorded.put_text("image 8", r"\Device\Mup\far\a.exe")
+        assert process_file(7) == .Some(r"D:\Größe\a.exe") && process_file(8) is .None && process_file(9) is .None
+    }
+}
+
+@target(os: "windows")
+test "Windows itself: the file of a process that nobody may open" {
+    provide { Live } {
+        for p in processes() ?? [] {
+            if p.name == "services.exe" { std.test.assert_eq("file", std.text.lower(file_of(process_file(p.id) ?? "")), "services.exe") }
+        }
+        assert process_file(Raw.own_process()) == Raw.process_path(Raw.own_process())
+    }
+}
+
+test "names go out without e-mail addresses" {
+    for (text, clean) in [
+        ("somebody@example.com - Google Drive", "Google Drive"), ("Drive (some.body@example.com)", "Drive"), ("Mail for a@b.de on this PC", "Mail for on this PC")
+        ("a@b.de", ""), ("@home", "@home"), ("Fox @ Work", "Fox @ Work"), ("Größe - a@é.de", "Größe"), ("Data", "Data"), ("", "")
+    ] { std.test.assert_eq(text, without_addresses(text), clean) }
+}
+
+test "virtual computers can run, also when Windows itself is one" {
+    provide { Raw.Test } {
+        assert !has_virtualisation()
+        Recorded.put("system 91", [1, 0, 1, 0, 0, 0, 0, 0])
+        assert has_virtualisation()
+        Recorded.put("system 91", [])
+        assert !has_virtualisation()
+    }
+}
+
+test "the program in strange commands" {
+    for (command, program) in [("", ""), ("\"", ""), ("\"a b", "a b"), (r#""C:\Users\Anna Berg""#, ""), (r#""C:\Users\Anna Berg\a.exe" /q"#, r"C:\Users\Anna Berg\a.exe"), ("run dll32", "run"), ("  X.EXE  ", "X.EXE"), ("\"é", "é"), ("ééé.EXE é", "ééé.EXE"), ("é é", "é")
+        (r"C:\Users\Anna Berg\tools\sync.cmd /q", r"C:\Users\Anna Berg\tools\sync.cmd"), (r"C:\Users\Anna Berg\tools\sync /q", ""), (r"D:\Customers\ACME Ltd\run.bat", r"D:\Customers\ACME Ltd\run.bat")
+        (r"C:\my.exe.files\a.com x.exe", r"C:\my.exe.files\a.com"), (r"tools\Anna Berg\x", ""), ("D:Anna Berg", "")] {
+        std.test.assert_eq(command, program_of(command), program)
+    }
+}

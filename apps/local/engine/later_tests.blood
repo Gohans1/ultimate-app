@@ -1,0 +1,85 @@
+/// What the tests in `claims_tests` could not ask of the code before them, since the names are new.
+namespace local.engine
+
+test "a bad answer to a check counts for a minute, a good one stays" {
+    for (answer, later) in [(local.Answer.NoWebServer, false), (.NoAnswer, false), (.NeedsHttps, true), (.WebPage { title: "", code: 200 }, true)] {
+        let check = Check { which: SHOP, answer: answer.clone(), at: 5 }
+        assert is_current(check, 5) && is_current(check, BAD_ANSWER_NS) && is_current(check, BAD_ANSWER_NS + 6) == later
+    }
+}
+
+test "nobody looks for a project on a drive over the network" {
+    provide { Around } { provide { Live } {
+        Machine.Control.put_far("Z:")
+        Machine.Control.run(Process { id: 2, started: 2000, name: "node.exe" }, .Some(r"node Z:\work\shop\server.js"), 3000, ["127.0.0.1"])
+        std.test.assert_eq("name", one(SHOP)?.name, "shop, server.js")
+        std.test.assert_eq("searches", Machine.Control.searches(), 0)
+    } }
+}
+
+test "records that were never read are not called those of others" {
+    provide { Around } {
+        provide { Live } { let _ = local.Actions.servers() }
+        provide { Held } { provide { Live } { assert local.Actions.servers().records is .Held } }
+        provide { Live } { assert local.Actions.servers().records is .Read }
+    }
+}
+
+test "only what surely leads elsewhere is said to be no server here" {
+    for (target, state) in [
+        (win.tailscale.Target.Tcp { to: "nas.local:3000" }, local.AddressState.Unclear), (.Tcp { to: "127.1:3000" }, .Unclear), (.Unknown { what: "something new" }, .Unclear),
+        (.Tcp { to: "192.168.1.9:3000" }, .NoServer), (.Served { what: "files" }, .NoServer),
+    ] {
+        let l = look(listens(2, 3000, ["127.0.0.1"]), tail(.On, [win.tailscale.Mapping { port: 443, path: "/", url: "", target: target.clone(), public: false }]))
+        std.test.assert_eq("$target", overview_of(l).loose[0].state, state)
+    }
+}
+
+test "a port that Windows forwards opens the server behind it" {
+    provide { Around } { provide { Live } {
+        shop(2, 3000)
+        Machine.Control.put_forward(Forward { own: "0.0.0.0", port: 8080, to_own: "127.0.0.1", to_port: 3000 })
+        let o = local.Actions.servers()
+        std.test.assert_eq("server", reach_of(o.servers[0]), "home_network, tailscale")
+        std.test.assert_eq("title", o.servers[1].title().en, "Windows forwards to shop, server.js, port 3000")
+        // A tunnel to the forwarded port opens the server too.
+        std.test.assert_eq("tunnel", told("{}", "cloudflared tunnel --url http://localhost:8080"), "home_network, tailscale, internet")
+    } }
+    // Its service does not listen, so nothing is forwarded.
+    let l = look(listens(2, 3000, ["127.0.0.1"]), tail(.On, []))
+    l.forwards.push(Forward { own: "0.0.0.0", port: 8080, to_own: "127.0.0.1", to_port: 3000 })
+    std.test.assert_eq("asleep", reach_of(overview_of(l).servers[0]), ALONE)
+}
+
+test "forwarded ports are read as Windows keeps them" {
+    std.test.assert_eq("four", forward_of("0.0.0.0/8080", "127.0.0.1/3000", false), .Some(Forward { own: "0.0.0.0", port: 8080, to_own: "127.0.0.1", to_port: 3000 }))
+    std.test.assert_eq("all", forward_of("*/80", "localhost/3000", false), .Some(Forward { own: "0.0.0.0", port: 80, to_own: "localhost", to_port: 3000 }))
+    std.test.assert_eq("six", forward_of("*/80", "::1/3000", true), .Some(Forward { own: "::", port: 80, to_own: "::1", to_port: 3000 }))
+    for (name, data) in [("", ""), ("0.0.0.0", "127.0.0.1/3000"), ("0.0.0.0/8080", "3000"), ("0.0.0.0/99999", "127.0.0.1/3000"), ("0.0.0.0/8080", "/3000")] { assert forward_of(name, data, false) is .None }
+}
+
+test "the head says what nobody can know, and what to do" {
+    provide { Around } { provide { Live } {
+        assert local.Actions.servers().doubts().is_empty()
+        let _ = told("{}", "frpc -c frpc.toml")
+        let lines = [d.en.clone() for d in local.Actions.servers().doubts()]
+        std.test.assert_eq("one", lines, ["The tunnel frpc (7) does not show what it opens. It may open servers on this PC to the internet. To be sure, check its settings or close it."])
+        for s in local.Actions.servers().servers { if s.which.process == 7 { assert s.who() is .None && s.title().en == "frpc, does not show what it opens" } }
+        Machine.Control.run(Process { id: 8, started: 8000, name: "ngrok.exe" }, .Some("ngrok start --all"), 4040, ["127.0.0.1"])
+        win.tailscale.Program.Control.answer("serve status", says("hello"))
+        let both = local.Actions.servers().doubts()
+        assert both.len() == 2 && both[0].en.starts_with("2 tunnels do not show") && both[1].en.starts_with("Tailscale does not show")
+    } }
+}
+
+test "a damaged record is told, and the next address begins a new one" {
+    provide { Around } { provide { Shelved } { provide { Live } {
+        Shelf.damage()
+        shop(2, 3000)
+        let o = local.Actions.servers()
+        assert o.records is .Lost && o.doubts().len() == 1 && o.doubts()[0].en.contains("is damaged")
+        std.test.assert_eq("share", shared(3000), "https://my-pc.example.ts.net:3000/")
+        assert local.Actions.servers().records is .Read
+        std.test.assert_eq("stop", stopped(3000), "stopped")
+    } } }
+}
