@@ -10,21 +10,25 @@ namespace store.disk
 ///
 /// `apps` are the names of the mini apps. Each has a lock of its own, so that none waits for the files of another.
 pub layer Live(move folder: str, move apps: Vec<str>): store.Store needs { std.sys.Fs, std.Log } {
-    /// The last one is for names of no mini app. Each holds the names of the damaged files that the log has a line about.
-    let shards: Vec<std.sync.Mutex<Vec<str>>> = new_shards(apps)
+    /// The last one is for names of no mini app. Each holds what the log has said about its files.
+    let shards: Vec<std.sync.Mutex<Vec<Trouble>>> = new_shards(apps)
     defer close_shards(move shards)
 
     fn load(name: str) -> Option<store.Entry> fails { action.Error } {
         store.check_name(name)?
-        shards[shard_of(apps, name)].with { mut told => load_file(folder, name) catch { e => { tell_damage(mut told, name, e); fail e } } }
+        shards[shard_of(apps, name)].with { mut told =>
+            let found = load_file(folder, name) catch { e => { tell_trouble(mut told, name, e); fail e } }
+            told.retain { t => t.name != name }
+            found
+        }
     }
     fn save_then(name: str, text: str, seen: u64, then: || -> ()) -> bool fails { action.Error } {
         store.check_name(name)?
         store.check_text(name, text)?
-        shards[shard_of(apps, name)].with { _ =>
+        shards[shard_of(apps, name)].with { mut told =>
             let is_damaged = false
             let found = load_file(folder, name) catch { e => {
-                if e.code != store.DAMAGED { fail e }
+                if e.code != store.DAMAGED { tell_trouble(mut told, name, e); fail e }
                 is_damaged = true
                 .None
             } }
@@ -32,6 +36,7 @@ pub layer Live(move folder: str, move apps: Vec<str>): store.Store needs { std.s
             if now != seen { return false }
             if is_damaged { keep_copy(folder, name)? }
             write_file(folder, name, text)?
+            told.retain { t => t.name != name }
             then()
             true
         }
@@ -60,9 +65,12 @@ pub layer Live(move folder: str, move apps: Vec<str>): store.Store needs { std.s
     }
 }
 
-priv fn new_shards(apps: Vec<str>) -> Vec<std.sync.Mutex<Vec<str>>> { [std.sync.Mutex.new<Vec<str>>([]) for _ in 0..apps.len() + 1] }
+/// A file that could not be read, and why, as the log has it.
+priv struct Trouble { priv name: str, priv code: str }
 
-priv fn close_shards(move shards: Vec<std.sync.Mutex<Vec<str>>>) {
+priv fn new_shards(apps: Vec<str>) -> Vec<std.sync.Mutex<Vec<Trouble>>> { [std.sync.Mutex.new<Vec<Trouble>>([]) for _ in 0..apps.len() + 1] }
+
+priv fn close_shards(move shards: Vec<std.sync.Mutex<Vec<Trouble>>>) {
     std.Vec.drain_with(move shards) { move m => { let _ = std.sync.Mutex.into_inner(move m) } }
 }
 
@@ -71,25 +79,22 @@ priv fn shard_of(apps: Vec<str>, name: str) -> u64 {
     for i in 0..apps.len() { if apps[i] == app { break i } } else { apps.len() }
 }
 
-/// Once for each file: it is read again and again, and stays damaged until something new is saved.
-priv fn tell_damage(mut told: Vec<str>, name: str, error: action.Error) needs { std.Log } {
-    if error.code != store.DAMAGED { return }
-    for t in told { if t == name { return } }
-    told.push(name.clone())
-    std.Log.log(.Error, "store", "a file is damaged", [.Str("name", name)])
+/// Once, until the file can be read again: some are read ten times a second.
+priv fn tell_trouble(mut told: Vec<Trouble>, name: str, error: action.Error) needs { std.Log } {
+    for t in told { if t.name == name && t.code == error.code { return } }
+    told.retain { t => t.name != name }
+    told.push(Trouble { name: name.clone(), code: error.code.clone() })
+    std.Log.log(.Error, "store", if error.code == store.DAMAGED { "a file is damaged" } else { "a file cannot be read" }, [.Str("name", name)])
 }
 
 priv fn path_of(folder: str, name: str) -> str { std.path.join(folder, "$name.json") }
 
-priv fn load_file(folder: str, name: str) -> Option<store.Entry> needs { std.sys.Fs, std.Log } fails { action.Error } {
+priv fn load_file(folder: str, name: str) -> Option<store.Entry> needs { std.sys.Fs } fails { action.Error } {
     let path = path_of(folder, name)
     let read = try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { kind: .NotFound, .. } => return .None
         std.Malformed { .. } => fail damaged(name)
-        std.sys.IoError { kind, .. } => {
-            std.Log.log(.Error, "store", "a file cannot be read", [.Str("name", name)])
-            fail failed("read", name, kind)
-        }
+        std.sys.IoError { kind, .. } => fail failed("read", name, kind)
     }
     // Some editors of Windows put a mark in front.
     let text = if read.starts_with("\u{feff}") { read[3..].clone() } else { read }
