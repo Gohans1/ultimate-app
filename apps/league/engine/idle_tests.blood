@@ -130,6 +130,106 @@ test "each time the work is woken its first look tells how things stand, and its
     } }
 }
 
+/// Screen's part: follows the match, and wakes League when nothing is known.
+priv fn follow_as_screen(stop: action.Stop) needs { action.Host, Notes, std.tasks.Tasks } {
+    league.MATCH.each(stop) { now =>
+        match now.is_on {
+            .Some(is_on) => Notes.add("screen $is_on"),
+            .None => {
+                Notes.add("screen unknown")
+                wake()
+            },
+        }
+    }
+}
+
+/// The host's part: the first run at the start of the program, and one more after it when it was asked for.
+priv fn follow_when_asked() needs { Engine, action.Host, action.Orders, Notes, std.sys.Clock.TestControl, std.tasks.Tasks } {
+    let is_due = true
+    while count_notes("over") == 0 {
+        if is_due {
+            Notes.add("run")
+            run_engine { time =>
+                pause()
+                if time.ns >= ROUND.ns {
+                    Notes.add("second")
+                    std.sys.Clock.Test.advance(time)
+                }
+                count_notes("over") == 0
+            }
+            Notes.add("ended")
+        }
+        is_due = asked_for().contains(league.Actions.Api.follow())
+    }
+}
+
+/// With the note "slow end", the work waits at its end, after its last look for a reason, until somebody follows.
+priv layer SlowEnd: Connection needs { Connection, Notes, action.Host, std.tasks.Tasks } {
+    fn link() -> Option<Link> { Connection.link() }
+    fn is_closed() -> bool { Connection.is_closed() }
+    fn lost(link: Link) { Connection.lost(link) }
+    fn may_complain() -> bool { Connection.may_complain() }
+    fn forget() {
+        Connection.forget()
+        if count_notes("slow end") == 0 { return }
+        Notes.add("ending")
+        for _ in 0..5000 {
+            if action.Host.is_followed(league.MATCH.name) { return }
+            pause()
+        }
+    }
+}
+
+priv fn wait_for(note: str, count: u64) needs { Notes, std.tasks.Tasks } {
+    for _ in 0..5000 {
+        if count_notes(note) >= count { return }
+        pause()
+    }
+    Notes.add("no $note")
+}
+
+@timeout(ms: 60000) test "whoever follows the match wakes League by what it hears first, whenever it begins to" {
+    let cases: Vec<(str, u64, Vec<str>)> = [
+        ("before the first run", 1, ["screen true"]),
+        ("after it", 2, ["screen unknown", "screen true"]),
+        ("while it ends", 2, ["screen unknown", "screen true"]),
+    ]
+    for (begins, runs, heard) in cases {
+        provide { EveningAround } { provide { Evening, CountedProcesses } { provide { SlowEnd } {
+            make_lockfile()?
+            StandIn.play(bans_open([0, 2, 4]))
+            let source = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move source)
+            if begins == "while it ends" { Notes.add("slow end") }
+            if begins == "before the first run" { Notes.add("start") }
+            scope {
+                let screen = fork {
+                    wait_for("start", 1)
+                    follow_as_screen(action.Stop.of(source))
+                }
+                let host = fork {
+                    if begins == "before the first run" { while !action.Host.is_followed(league.MATCH.name) { pause() } }
+                    follow_when_asked()
+                }
+                if begins == "after it" { wait_for("ended", 1) }
+                if begins == "while it ends" { wait_for("ending", 1) }
+                Notes.add("start")
+                wait_for("second", 20)
+                std.test.assert_eq("$begins: runs", count_notes("run"), runs)
+                std.test.assert_eq("$begins: League is asked", count_requests() >= 20, true)
+                source.cancel()
+                screen.join()
+                wait_for("ended", runs)
+                for _ in 0..20 { pause() }
+                Notes.add("over")
+                host.join()
+            }
+            std.test.assert_eq("$begins: runs in all", count_notes("run"), runs)
+            std.test.assert_eq("$begins: heard", [note.clone() for note in Notes.all() if note.starts_with("screen ")], heard)
+        } } }
+    }
+}
+
 test "a client that does not answer yet is not taken for no match" {
     let items = std.sync.Channel.unbounded<action.Message>()
     defer std.sync.Channel.release(move items)
