@@ -23,6 +23,10 @@ No argument makes any of these trap: an offset past the end counts as the end, a
 around a mark sometimes start or end with; `std.json` would turn that half into U+FFFD and the mark would lose its place.
 Actions, settings, MCP and everything new use `@derive(std.Json)`.
 
+Nesting has no limit, but it costs memory: a million levels, a text of 2 to 6 million units, take up to 560 MB in wasm,
+which never gives memory back. Whoever reads JSON from outside limits its size before parsing, and says so when it
+refuses one.
+
 ## Names of files
 
 Nothing here sorts names. The engine of Notes does, and clients keep its order.
@@ -44,4 +48,5 @@ as unknown, so Bun 1.4.5 and Chrome 158, which have 17, give the same results fo
 ## Tests
 
 `wide_tests.blood` checks each loop that takes 16 units at a time against one that takes one. `vectors_tests.blood` holds
-answers of Bun; the title of a test is the JavaScript that gives them.
+answers of Bun; the title of a test is the JavaScript that gives them. `letters_tests.blood` has one checksum over every
+code point, which a new Unicode version changes.

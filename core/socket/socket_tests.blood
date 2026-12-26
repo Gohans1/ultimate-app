@@ -1,0 +1,297 @@
+namespace socket
+
+priv const MAX: u64 = 32 << 20
+
+/// Two connected ends, without a handshake.
+priv fn pair() -> (Socket, Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let (near, far) = wires()?
+    let here = {
+        errdefer std.sys.Net.close_quiet(move far)
+        socket_of(state_for(move near, .None))?
+    }
+    errdefer here.close()
+    (here, socket_of(state_for(move far, .Some(std.rand.seeded(1))))?)
+}
+
+priv fn wires() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let far = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    errdefer std.sys.Net.close_quiet(move far)
+    std.sys.Net.set_nonblocking(far, true)?
+    (std.sys.Net.accept_nonblocking(listener)?, far)
+}
+
+priv fn state_for(move fd: std.os.Fd, move masks: Option<std.rand.Rng>) -> State needs { std.sys.Clock } {
+    State { fd, masks, max: MAX, post: parcel.Post.new(MAX), came: std.bytes.Bytes.new(), heard: std.sys.Clock.now() }
+}
+
+/// Answers every message until the other end is gone.
+priv fn echo(end: Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while end.receive() is .Some(text) { if !end.send(1, text) { return } }
+}
+
+priv fn long_text(seed: u64, len: u64) -> str {
+    let random = std.rand.seeded(seed)
+    let bytes: Vec<u8> = [(random.below(90) + 33).to_u8() for _ in 0..len]
+    std.text.from_utf8_lossy(bytes)
+}
+
+test "messages of all sizes go there and back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (here, there) = pair()?
+        scope {
+            let echoing = fork { echo(here) }
+            for len in [0u64, 1, 125, 126, 16_384, 16_385, 65_535, 65_536, 1_000_000, 5_000_000] {
+                let text = long_text(len, len)
+                assert there.send(1, text)
+                assert there.receive() == .Some(text)
+            }
+            there.close()
+            echoing.join_ok()
+        }
+        here.close()
+    }
+}
+
+test "a short message passes a long one that is under way" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (here, there) = pair()?
+        let long = long_text(1, 4_000_000)
+        scope {
+            // Who receives also sends the rest.
+            let sending = fork { here.receive() }
+            assert here.send(1, long)
+            assert here.send(2, "short")
+            assert there.receive() == .Some("short")
+            assert there.receive() == .Some(long)
+            there.end()
+            assert there.receive() == .None
+            there.close()
+            assert sending.join_ok() == .None
+        }
+        here.close()
+    }
+}
+
+test "many tasks send at once, and nothing is lost or out of order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (here, there) = pair()?
+        scope {
+            let sending = fork { here.receive() }
+            let writers = fork {
+                std.tasks.parallel_for(8) { lane => for i in 0..200 { let _ = here.send(lane, "$lane $i") } }
+            }
+            let next: Vec<u64> = Vec.filled(8, 0)
+            for _ in 0..1600 {
+                let words = std.text.split(there.receive() ?? "9 0", " ")
+                let lane = std.num.parse_u64(words[0]) ?? 9
+                assert lane < 8
+                if lane >= 8 { break }
+                assert words[1] == "${next[lane]}"
+                next[lane] += 1
+            }
+            writers.join_ok()
+            there.close()
+            assert sending.join_ok() == .None
+        }
+        here.close()
+    }
+}
+
+test "ending wakes who waits, at both ends" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (here, there) = pair()?
+        let closer = here.closer()
+        scope {
+            let far = fork { there.receive() }
+            let near = fork { here.receive() }
+            closer.end()
+            assert near.join_ok() == .None
+            assert !here.send(1, "too late")
+            here.close()
+            assert far.join_ok() == .None
+        }
+        there.close()
+        closer.release()
+    }
+}
+
+test "who sends too much waits, and is let go when the connection ends" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (here, there) = pair()?
+        let long = long_text(3, 9_000_000)
+        scope {
+            assert here.send(1, long)
+            assert here.send(1, long)
+            // Nobody takes anything, so this one waits.
+            let third = fork { here.send(1, long) }
+            here.end()
+            assert !third.join_ok()
+        }
+        here.close()
+        there.close()
+    }
+}
+
+test "a slow reader gets everything in the end" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (here, there) = pair()?
+        let long = long_text(4, 9_000_000)
+        scope {
+            let answering = fork { here.receive() }
+            let sending = fork { [here.send(1, long) for _ in 0..4].all { sent => sent } }
+            for _ in 0..4 { assert there.receive() == .Some(long.clone()) }
+            assert sending.join_ok()
+            there.close()
+            assert answering.join_ok() == .None
+        }
+        here.close()
+    }
+}
+
+test "one task that answers what it gets is never stuck, however much both ends send" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (here, there) = pair()?
+        let long = long_text(5, 9_000_000)
+        scope {
+            let answering = fork { echo(here) }
+            let sending = fork { [there.send(1, long) for _ in 0..5].all { sent => sent } }
+            for _ in 0..5 { assert there.receive() == .Some(long.clone()) }
+            assert sending.join_ok()
+            there.close()
+            answering.join_ok()
+        }
+        here.close()
+    }
+}
+
+/// Returns once so many tasks wait in `send`.
+priv fn wait_for_crowd(end: Socket, count: u64) {
+    let pause = std.sync.WaitFlag.new()
+    while (end.state.with { mut state => state.crowd < count }) { let _ = pause.wait_timeout(1_000_000) }
+}
+
+/// Whether a `send` that has to wait answers false once `ends` has run. Nobody is in `receive`.
+priv fn is_let_go(ends: |Socket, std.os.Fd| -> ()) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let (near, far) = wires()?
+    let here = {
+        errdefer std.sys.Net.close_quiet(move far)
+        socket_of(state_for(move near, .None))?
+    }
+    let long = long_text(3, 9_000_000)
+    let _ = here.send(1, long) && here.send(1, long)
+    let is_sent = scope {
+        let two = fork { std.tasks.par_map([1u64, 2]) { lane => here.send(lane, long) } }
+        wait_for_crowd(here, 2)
+        ends(here, far)
+        two.join_ok()
+    }
+    std.sys.Net.close_quiet(move far)
+    here.close()
+    is_sent == [false, false]
+}
+
+test "who waits in send is let go when the connection is lost or ended, though nobody receives" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert is_let_go(|_, far| { std.sys.Net.shutdown_write(far) ?? () })?
+        assert is_let_go(|here, _| { here.end() })?
+        assert is_let_go(|here, _| { let closer = here.closer(); closer.end(); closer.release() })?
+    }
+}
+
+test "a stop is received while another task waits in send" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (here, there) = pair()?
+        let long = long_text(6, 9_000_000)
+        scope {
+            let sending = fork { while here.send(1, long) {} }
+            wait_for_crowd(here, 1)
+            assert there.send(1, "stop")
+            assert here.receive() == .Some("stop")
+            here.end()
+            sending.join_ok()
+        }
+        here.close()
+        there.close()
+    }
+}
+
+/// A server's end, and what it makes of raw bytes.
+priv fn received(sent: [u8]) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let (near, far) = wires()?
+    defer std.sys.Net.close_quiet(move far)
+    let end = socket_of(state_for(move near, .None))?
+    defer end.close()
+    std.sys.Net.send(far, sent)?
+    std.sys.Net.shutdown_write(far)?
+    let got: Vec<str> = []
+    while end.receive() is .Some(text) { got.push(text) }
+    got
+}
+
+priv fn frame(is_last: bool, kind: u8, payload: [u8]) -> Vec<u8> {
+    http.ws_encode_frame(is_last, kind, payload, .Some([1, 2, 3, 4])).view_of().to_vec()
+}
+
+priv fn joined(frames: [Vec<u8>]) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for one in frames { all.push_bytes(one) }
+    all
+}
+
+test "takes a message in several frames, with a question between them" {
+    provide { std.sys.Host } {
+        let bytes = std.bytes.of_str("đẹp")
+        let got = received(joined([frame(false, 1, bytes.view_of()[..1]), frame(true, 9, b"?"), frame(false, 0, bytes.view_of()[1..4]), frame(true, 0, bytes.view_of()[4..]), frame(true, 1, "next")]))?
+        assert got == ["đẹp", "next"]
+    }
+}
+
+test "stops listening to who breaks the rules" {
+    provide { std.sys.Host } {
+        let good = frame(true, 1, "good")
+        let bad: Vec<Vec<u8>> = [
+            http.ws_encode_frame(true, 1, "not masked", .None).view_of().to_vec()
+            frame(true, 0, "goes on with nothing")
+            joined([frame(false, 1, "a"), frame(true, 1, "b")])
+            joined([frame(false, 1, b"\xc3"), frame(true, 0, b"\xc3")])
+            frame(true, 2, "no piece")
+            frame(true, 3, "unknown kind")
+            [0x81, 0xff, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+        ]
+        for bytes in bad { assert received(joined([good.clone(), bytes.clone(), good.clone()]))? == ["good"] }
+    }
+}
+
+test "random bytes never break it" {
+    provide { std.sys.Host } {
+        let random = std.rand.seeded(5)
+        for _ in 0..200 {
+            let bytes: Vec<u8> = [random.below(256).to_u8() for _ in 0..random.below(200)]
+            assert received(bytes)?.len() <= 100
+        }
+    }
+}
+
+test "asks after a minute of silence, and gives up when no answer comes" {
+    provide { std.sys.Host } {
+        let (near, far) = wires()?
+        defer std.sys.Net.close_quiet(move far)
+        let state = state_for(move near, .None)
+        defer close_state(move state)
+        let start = state.heard
+        assert step(mut state, start) is .Wait { time, .. } && time == .Some(QUIET)
+        assert state.asked is .None
+        // A computer that slept for a day still asks first.
+        let day = start + 86_400_000_000_000
+        assert step(mut state, day) is .Wait { time, .. } && time == .Some(PATIENCE)
+        std.sys.Net.send(far, frame(true, 10, b""))?
+        assert !state.is_over
+        while state.asked is .Some(_) { let _ = step(mut state, day + 1) }
+        assert step(mut state, day + QUIET + 1) is .Wait { .. }
+        assert step(mut state, day + QUIET + PATIENCE + 1) is .Over
+    }
+}

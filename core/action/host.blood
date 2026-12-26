@@ -23,6 +23,16 @@ pub enum Mood {
     Alert,
 }
 
+/// The person has to act soon: clients put the status in the alarm place, and the program rings on this computer.
+@derive(Copy, Eq, Show, std.Json, std.Name, Schema)
+@std.Json(rename_all: "snake_case")
+pub enum Alarm {
+    /// Rings once: the last minute of a countdown.
+    Once,
+    /// Rings three times: something elsewhere needs the person at once.
+    Thrice,
+}
+
 /// What a person can do about a status with one press.
 @derive(Eq, Show, std.Json, Schema)
 pub struct Offer {
@@ -32,6 +42,9 @@ pub struct Offer {
     /// Its input.
     @std.Json(raw)
     pub input: str = "{}",
+    /// Only the window may press it. A phone leaves the button out, and when none is left it says that this
+    /// waits for a yes on the computer.
+    pub at_computer: bool = false,
 }
 
 pub fn Request.offer<T>(request: Request<T>, label: Words) -> Offer {
@@ -52,8 +65,12 @@ pub struct Status {
     pub until: Option<i64> = .None,
     /// Clients show the first two.
     pub offers: Vec<Offer> = [],
-    /// There are only seconds to act: clients come to the front and may make a sound.
-    pub alarm: bool = false,
+    /// The program rings when this begins, not when the text or the countdown changes. Leave it out, or clear
+    /// the status, before the same name rings again. An engine never makes a sound itself.
+    pub alarm: Option<Alarm> = .None,
+    /// Somebody has seen the alarm, on any device: it is quiet and leaves the alarm place, and the status stays
+    /// as it is until its reason is gone. Only the program sets this.
+    pub is_seen: bool = false,
 }
 
 /// News of one kind under a name such as `notes.changes`. Each piece is a `T`.
@@ -64,7 +81,8 @@ pub struct Topic<T> {
     pub keeps: bool = false,
 }
 
-/// Every status there is, sent whole whenever one changes.
+/// Every status there is, sent whole whenever one changes. Agents and phones see them without asking, and
+/// so they see every [[Notice]]: put no titles, names or contents in either.
 pub const STATUSES: Topic<Vec<Status>> = Topic { name: "app.statuses" }
 
 /// A few words that show for a moment and are gone, such as the result of something that nobody is
@@ -82,7 +100,8 @@ pub const NOTICES: Topic<Notice> = Topic { name: "app.notices" }
 /// The program, as an engine sees it. [[Host.Live]] is the one implementation, in tests too.
 pub shareable service Host {
     /// Sends `item`, which is JSON, to everybody who follows `topic`. Never waits: whoever cannot keep up
-    /// is cut off, and asks again.
+    /// is cut off, and asks again. So publish while you still hold the lock under which the change was made:
+    /// then the order of the news is the order of the changes, and the last news is what is true.
     /// With `keep`, whoever follows later gets it first.
     fn publish(topic: str, item: str, keep: bool)
     /// Whether anybody follows. Saves the work for news that nobody reads.
@@ -97,6 +116,11 @@ pub shareable service Host {
     fn statuses() -> Vec<Status>
     /// Runs work of a service (`@action.background`) by its name, such as `power.countdown`. When it runs
     /// already, nothing happens; when it was told to stop and has not ended yet, it runs again after that.
+    ///
+    /// It never fails, and there is no limit to how much runs. While the mini app is off, being switched off, or
+    /// not known to be on, nothing begins. All its background work begins once it is on. So the work takes nothing
+    /// with it but its name: first put down what it is to do, then start it, and let it read that when it begins.
+    /// What must outlive the program belongs in the store.
     fn start(work: str)
     /// Asks it to end, and does not wait for that.
     fn stop(work: str)
@@ -109,7 +133,17 @@ pub fn Topic.publish<T: std.Json>(topic: Topic<T>, item: T) needs { Host } {
 /// The whole body of an action that sends `topic` to its caller until the caller has enough. `first` gives
 /// what the caller starts from. News that comes while `first` works follows after it, so nothing is
 /// missed, and something may come twice.
-pub fn Stream.follow<T: std.Json>(out: Stream<T>, topic: Topic<T>, first: || -> T fails E) needs { Host, std.tasks.Tasks } fails E {
+pub fn Stream.follow<T: std.Json>(out: Stream<T>, topic: Topic<T>, first: || -> T) needs { Host, std.tasks.Tasks } {
+    let follower = Host.follow(topic.name, out.line)
+    defer Host.unfollow(follower)
+    if out.send(first()) {
+        Host.begin(follower)
+        out.line.stop.token().wait()
+    }
+}
+
+/// [[Stream.follow]] when the present may be impossible to tell. Then the call ends with that error.
+pub fn Stream.follow_or_fail<T: std.Json>(out: Stream<T>, topic: Topic<T>, first: || -> Result<T, Error>) needs { Host, std.tasks.Tasks } fails { Error } {
     let follower = Host.follow(topic.name, out.line)
     defer Host.unfollow(follower)
     if out.send(first()?) {
@@ -118,13 +152,24 @@ pub fn Stream.follow<T: std.Json>(out: Stream<T>, topic: Topic<T>, first: || -> 
     }
 }
 
+/// [[Stream.follow]] for news that has no present, such as [[NOTICES]]: only what comes from now on.
+pub fn Stream.pass_on<T>(out: Stream<T>, topic: Topic<T>) needs { Host, std.tasks.Tasks } {
+    let follower = Host.follow(topic.name, out.line)
+    defer Host.unfollow(follower)
+    Host.begin(follower)
+    out.line.stop.token().wait()
+}
+
 /// Runs `body` for every piece of news until `stop`: how the engine of one mini app listens to another.
 /// It only needs the other's `api` package. A topic that keeps gives its newest piece first.
+///
+/// For what is true now, not for counting: when `body` is more than some hundred pieces behind, those in
+/// between are left out, and a topic that keeps goes on with its newest.
 ///
 ///     @action.background
 ///     fn dim(stop: action.Stop)      // in the service
 ///     fn dim(stop: action.Stop) {    // in the engine
-///         if SETTINGS.get().follows_matches { league.MATCH.each(stop) { m => .. } }
+///         if SETTINGS.get()?.follows_matches { league.MATCH.each(stop) { m => .. } }
 ///     }
 pub fn Topic.each<T: std.Json>(topic: Topic<T>, stop: Stop, body: |T| -> ()) needs { Host, std.tasks.Tasks } {
     let items = std.sync.Channel.new<Message>(MAX_HELD)
@@ -150,6 +195,7 @@ priv fn Topic.listen<T: std.Json>(topic: Topic<T>, stop: Stop, items: std.sync.C
         // A line that fell behind is stopped with its last items still in the channel.
         while !(line.is_stopped() && items.len() == 0) {
             let message = items.recv() ?? return
+            if stop.source.is_cancelled() { return }
             if message is .Item { item, .. } {
                 let piece: Option<T> = try std.json.decode<T>(item)
                 if piece is .Some(p) { body(p) }
