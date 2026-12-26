@@ -2,41 +2,43 @@ namespace power.engine
 
 /// Between two looks at the clocks: somebody may set one, and the computer may have slept.
 priv const LOOK_MS: i64 = 30_000
-/// Later than this, something kept the program from running, and nobody saw the last minute.
+/// Later than this, something kept the program from running, and nobody expects the plan any more.
 priv const LATE_MS: i64 = 10_000
-/// So long a computer may take to go down before it counts as held.
-priv const HELD_NS: u64 = 60_000_000_000
-
+/// So long Windows may take to do what it was told.
+priv const ANSWER_MS: i64 = 60_000
 /// The clocks of Windows disagree by some milliseconds without any sleep.
 priv const SLEPT_MS: i64 = 1000
+/// So many looks at a store that cannot be read before the person hears of it.
+priv const QUIET_LOOKS: u32 = 4
 
-priv enum Next { Nothing, Wait(i64), Run(power.Plan) }
+priv enum Next { Nothing, Wait(i64), Run(Going) }
 
 /// Does what is due. Answers how long there is nothing to do, or nothing when all is over. Without a plan it
 /// asks Windows nothing.
 priv fn step(desk: std.sync.Mutex<Desk>) -> Option<std.time.Duration> needs { Around } {
     let again = Option.Some(std.time.millis(LOOK_MS))
     loop {
-        let zone = try {
-            load(desk)?
-            if desk.with({ mut d => d.plan is .None && d.going is .None }) {
-                return if desk.with({ mut d => d.is_saved }) || save(desk) { .None } else { again }
-            }
-            zone_now()?
-        } catch {
+        try { load(desk)? } catch {
             e => {
                 std.Log.log(.Warn, "power", "cannot look at the plan", [.Str("error", e.message)])
+                if desk.with({ mut d => d.failed_looks += 1; d.failed_looks }) == QUIET_LOOKS {
+                    show(UNREAD, still(UNREAD, power.unread_words(), std.time.wall_ns() / 1_000_000, []))
+                }
                 return again
             }
         }
-        let (next, here) = desk.with { mut d =>
+        if desk.with({ mut d => d.failed_looks }) > 0 { action.Host.clear(UNREAD) }
+        if desk.with({ mut d => !d.is_old && d.plan is .None && d.going is .None }) {
+            return if desk.with({ mut d => d.is_saved }) || save(desk) { .None } else { again }
+        }
+        let zone = zone_of(desk)
+        let next = desk.with { mut d =>
             let here = begin(mut d, zone)
-            (decide(mut d, here), here)
+            decide(mut d, here)
         }
         if desk.with({ mut d => !d.is_saved }) { let _ = save(desk) }
         match next {
-            // The person knows by then.
-            .Run(plan) => carry_out(desk, plan, here, true) catch {
+            .Run(going) => carry_out(desk, going) catch {
                 e => std.Log.log(.Warn, "power", "the plan was not carried out", [.Str("error", e.message)])
             },
             .Wait(ms) => return .Some(std.time.millis(ms)),
@@ -45,89 +47,102 @@ priv fn step(desk: std.sync.Mutex<Desk>) -> Option<std.time.Duration> needs { Ar
     }
 }
 
-priv fn decide(mut d: Desk, here: Here) -> Next needs { action.Host } {
+priv fn decide(mut d: Desk, here: Here) -> Next needs { action.Host, win.power.Power } {
     if d.going is .Some(going) {
-        // The order to sleep comes back by itself, after waking.
-        if going.plan.what == .Sleep { return .Wait(LOOK_MS) }
-        let gone = here.steady.saturating_sub(going.since)
-        if gone < HELD_NS { return .Wait(((HELD_NS - gone) / 1_000_000).to_i64() + 1) }
-        let ended = power.Ended { plan: going.plan.clone(), how: .Held }
-        d.ended = .Some(ended.clone())
-        d.going = .None
-        mark_changed(mut d, here)
-        notify(ended, here)
+        if going.given.plan.what == .Sleep { return .Wait(LOOK_MS) }
+        let gone = ms_between(going.since, here.steady)
+        if gone < ANSWER_MS { return .Wait(ANSWER_MS - gone) }
+        hold(mut d, going.given.clone(), here)
     }
     let plan = d.plan.clone() ?? return .Nothing
-    if plan.kind == .Span {
-        // "In 1 hour" stays an hour when somebody sets the clock.
-        let at = here.now + (d.due.to_i64() - here.steady.to_i64()) / 1_000_000
-        if at - plan.at > 1000 || plan.at - at > 1000 {
-            plan.at = at
-            d.plan = .Some(plan.clone())
-            mark_changed(mut d, here)
-        }
-    }
     let has_slept = here.slept_ms - d.slept_ms > SLEPT_MS
     d.slept_ms = here.slept_ms
     let left = plan.at - here.now
-    let missed: Option<power.How> = if has_slept && left < power.ALARM_MS { .Some(.Asleep) } else if left < -LATE_MS { .Some(.Passed) } else { .None }
-    if missed is .Some(how) {
-        if end_plan(mut d, how, here) is .Some(ended) { notify(ended, here) }
+    if has_slept && left < power.ALARM_MS {
+        end_plan(mut d, .Asleep, here)
         return .Nothing
+    }
+    if left < -LATE_MS {
+        end_plan(mut d, .Passed, here)
+        return .Nothing
+    }
+    if left > power.ALARM_MS {
+        if d.alarm_from is .Some(_) {
+            d.alarm_from = .None
+            tell(d, here)
+        }
+        return .Wait(std.num.min(LOOK_MS, left - power.ALARM_MS))
+    }
+    let is_new = d.alarm_from is .None
+    let from = d.alarm_from ?? here.steady
+    d.alarm_from = .Some(from)
+    // Somebody may have set the clock to a moment within the last minute, or past its end.
+    let missing = power.ALARM_MS - ms_between(from, here.steady)
+    if left < missing - 1000 {
+        plan.at = here.now + missing
+        set_plan(mut d, plan, here)
+        mark_changed(mut d, here)
+        return .Wait(std.num.min(LOOK_MS, missing))
     }
     if left <= 0 {
         d.plan = .None
-        d.going = .Some(Going { plan: plan.clone(), since: here.steady })
-        mark_changed(mut d, here)
-        return .Run(plan)
+        d.alarm_from = .None
+        return .Run(give_order(mut d, plan, true, here))
     }
-    let is_alarm = left <= power.ALARM_MS
-    if is_alarm != d.is_alarm {
-        d.is_alarm = is_alarm
-        tell(d, here)
-    }
-    .Wait(std.num.min(LOOK_MS, if is_alarm { left } else { left - power.ALARM_MS }))
+    if is_new { tell(d, here) }
+    .Wait(std.num.min(LOOK_MS, left))
 }
 
-/// Gives Windows the order. The plan is out of the desk and the store by now, so it cannot happen twice.
-/// `seen` is when it was decided.
-priv fn carry_out(desk: std.sync.Mutex<Desk>, plan: power.Plan, seen: Here, is_planned: bool) needs { Around } fails { action.Error } {
-    // Saving takes a moment, and the computer may have slept in it. Nothing ever happens on waking.
-    if clocks(seen.zone).slept_ms - seen.slept_ms > SLEPT_MS {
-        finish(desk, plan, seen.zone, .Asleep)
+/// The program is about to tell Windows. Written down first, so that a new start of the program knows of it.
+priv fn give_order(mut d: Desk, plan: power.Plan, is_planned: bool, here: Here) -> Going needs { action.Host, win.power.Power } {
+    let given = Given { plan: plan.clone(), at: here.now, up_ms: win.power.Power.up_ms() }
+    let going = Going { given, since: here.steady, slept_ms: here.slept_ms, is_planned }
+    d.going = .Some(going.clone())
+    mark_changed(mut d, here)
+    going
+}
+
+priv fn ms_between(from: u64, to: u64) -> i64 { (to.saturating_sub(from) / 1_000_000).to_i64() }
+
+/// Tells Windows. A plan is out of the desk and the store by now, so it cannot happen twice.
+priv fn carry_out(desk: std.sync.Mutex<Desk>, going: Going) needs { Around } fails { action.Error } {
+    let what = going.given.plan.what
+    let zone = desk.with({ mut d => d.zone }) ?? power.Zone {}
+    // Writing it down takes a moment, or many on a slow disk, and the computer may have slept in it.
+    let here = clocks(zone)
+    if here.slept_ms - going.slept_ms > SLEPT_MS {
+        finish(desk, going, zone, .Asleep)
         fail action.Error { reason: .Conflict, message: "the computer slept meanwhile, so nothing was done", next: "ask again", code: "power.slept" }
     }
-    if desk.with({ mut d => d.going is .None }) {
-        fail action.Error { reason: .Conflict, message: "Power was switched off meanwhile, so nothing was done", next: "switch it on, then ask again", code: "power.off" }
+    if ms_between(going.since, here.steady) > LATE_MS {
+        finish(desk, going, zone, .Passed)
+        fail action.Error { reason: .Unavailable, message: "the disk was too slow, so nothing was done", next: "ask again", code: "power.late" }
     }
-    if is_planned { action.NOTICES.publish(action.Notice { app: "power", text: plan.going_words(seen.zone), reaches: true }) }
-    let order: win.power.Step = match plan.what { .ShutDown => .ShutDown, .Restart => .Restart, .Sleep => .Sleep }
+    if going.is_planned { action.NOTICES.publish(action.Notice { app: "power", text: going.given.plan.going_words(zone), reaches: true }) }
+    let order: win.power.Step = match what { .ShutDown => .ShutDown, .Restart => .Restart, .Sleep => .Sleep }
     // Without the setting nobody's unsaved work is closed.
     let closes_unsaved = try { SETTINGS.get()?.closes_unsaved } catch { action.Error { .. } => false }
     try { win.power.Power.run(order, closes_unsaved)? } catch {
         e => {
-            finish(desk, plan, seen.zone, .Refused)
+            finish(desk, going, zone, .Refused)
             fail action.Error { reason: .Unavailable, message: "Windows refused: $e", next: "do it from the Start menu", code: "power.refused" }
         }
     }
-    finish(desk, plan, seen.zone, .Done)
+    // For the other two the answer means only that Windows took the order.
+    if what == .Sleep { finish(desk, going, zone, .Done) }
 }
 
-/// What became of the order. One to shut down stays on the desk until it is clear that nothing holds it up.
-priv fn finish(desk: std.sync.Mutex<Desk>, plan: power.Plan, zone: power.Zone, how: power.How) needs { Around } {
-    desk.with { mut d =>
-        let here = clocks(zone)
-        let ended = power.Ended { plan: plan.clone(), how }
-        d.ended = .Some(ended.clone())
-        let before: Option<power.Plan> = if d.going is .Some(going) && how != .Done { going.before.clone() } else { .None }
-        if how != .Done || plan.what == .Sleep { d.going = .None }
-        mark_changed(mut d, here)
-        if how != .Done { notify(ended, here) }
-        if before is .Some(old) && old.at >= here.now + power.ALARM_MS {
-            // Only an action gets here, for the countdown has no plan before the one it carries out.
-            put_plan(mut d, old, here)
-            restart_countdown()
-        }
+/// What became of the order, unless it was put away by now.
+priv fn finish(desk: std.sync.Mutex<Desk>, going: Going, zone: power.Zone, how: power.How) needs { Around } {
+    let is_mine = desk.with { mut d =>
+        let is_going = d.going is .Some(g) && g.since == going.since
+        let is_held = d.held is .Some(h) && h == going.given
+        if is_going { d.going = .None }
+        if is_held { d.held = .None }
+        if is_going || is_held { set_ended(mut d, going.given.plan, how, clocks(zone)) }
+        is_going || is_held
     }
+    if !is_mine { return }
+    if !going.is_planned { restart_countdown() }
     let _ = save(desk)
 }

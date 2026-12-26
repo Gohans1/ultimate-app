@@ -12,42 +12,46 @@ pub layer Live: power.Actions needs { Around } {
     fn watch(out: action.Stream<power.State>) fails { action.Error } {
         out.follow_or_fail(power.CHANGES) { try state(desk) }?
     }
-    fn read(input: power.Typed) -> Vec<power.Reading> fails { action.Error } { readings(input.time, clocks(zone_now()?))? }
+    fn read(input: power.Typed) -> Vec<power.Reading> fails { action.Error } { readings(input.time, clocks(zone_of(desk) ?? fail no_zone()))? }
     fn plan(input: power.Order) -> power.Planned fails { action.Error } { make(desk, input, false)? }
     fn shut_down_soon(input: power.Soon) -> power.Planned fails { action.Error } { make(desk, input.order(.ShutDown), true)? }
     fn restart_soon(input: power.Soon) -> power.Planned fails { action.Error } { make(desk, input.order(.Restart), true)? }
     fn sleep_soon(input: power.Soon) -> power.Planned fails { action.Error } { make(desk, input.order(.Sleep), true)? }
-    fn later() -> power.Planned fails { action.Error } {
+    fn later(input: power.Shown) -> power.Planned fails { action.Error } { delay(desk, input)? }
+    fn cancel(input: power.Shown) -> power.State fails { action.Error } { drop_plan(desk, input)? }
+    fn dismiss() -> power.State fails { action.Error } {
         let zone = open(desk)?
-        let planned = desk.with { mut d =>
+        desk.with { mut d =>
             let here = begin(mut d, zone)
-            check_free(d)?
-            let before = d.plan.clone() ?? fail action.Error {
-                reason: .Conflict, message: "nothing is planned", next: "plan something with `power.plan`", code: "power.none"
-            }
-            let plan = power.Plan { at: before.at + LATER_MS, ..before.clone() }
-            check_moment(plan.at, here)?
-            put_plan(mut d, plan, here)
+            d.is_dismissed = true
+            d.has_lost = false
+            mark_changed(mut d, here)
             restart_countdown()
-            planned(plan, .Some(before), [], here)
         }
-        let _ = save(desk)
-        planned
+        saved_state(desk)
     }
-    fn cancel() -> power.State fails { action.Error } {
+    fn settle() -> power.State fails { action.Error } {
         let zone = open(desk)?
-        let state = desk.with { mut d =>
+        desk.with { mut d =>
             let here = begin(mut d, zone)
-            check_free(d)?
-            if end_plan(mut d, .Cancelled, here) is .Some(_) { restart_countdown() }
-            state_of(d, here)
+            if d.held is .Some(held) {
+                // That one ends only with the answer of Windows: until then the countdown waits for it.
+                if held.plan.what == .Sleep { fail still_held(.Sleep) }
+                d.held = .None
+                d.ended = .Some(power.Ended { plan: held.plan.clone(), how: .Held })
+                d.is_dismissed = true
+                mark_changed(mut d, here)
+                restart_countdown()
+            }
         }
-        let _ = save(desk)
-        state
+        saved_state(desk)
     }
     fn shut_down_now() fails { action.Error } { run_now(desk, .ShutDown)? }
     fn restart_now() fails { action.Error } { run_now(desk, .Restart)? }
     fn sleep_now() fails { action.Error } { run_now(desk, .Sleep)? }
+    fn shut_down_now_subject() -> Option<str> fails { action.Error } { .Some(standing(desk)?) }
+    fn restart_now_subject() -> Option<str> fails { action.Error } { .Some(standing(desk)?) }
+    fn sleep_now_subject() -> Option<str> fails { action.Error } { .Some(standing(desk)?) }
 
     fn settings(out: action.Stream<power.Settings>) fails { action.Error } { SETTINGS.watch(out)? }
     fn set(input: action.Patch<power.Settings>) -> power.Settings fails { action.Error } { SETTINGS.change(input)? }
@@ -56,31 +60,7 @@ pub layer Live: power.Actions needs { Around } {
         while step(desk) is .Some(time) { if !stop.wait(time) { return } }
     }
 
-    fn off() -> power.Left fails { action.Error } {
-        load(desk)?
-        if desk.with({ mut d => d.plan is .None && d.going is .None }) {
-            if desk.with({ mut d => d.is_saved }) || save(desk) { return power.Left {} }
-            fail not_saved()
-        }
-        let zone = zone_now()?
-        let (left, ended) = desk.with { mut d =>
-            let here = begin(mut d, zone)
-            let before = (power.Left { plan: d.plan.clone() }, d.ended.clone())
-            if d.going is .Some(_) { d.going = .None; mark_changed(mut d, here) }
-            let _ = end_plan(mut d, .Cancelled, here)
-            before
-        }
-        if save(desk) { return left }
-        // In the store it still stands, and would come back when the app is switched on after a new start.
-        desk.with { mut d =>
-            if left.plan is .Some(plan) && d.plan is .None {
-                d.ended = ended.clone()
-                put_plan(mut d, plan, clocks(zone))
-                restart_countdown()
-            }
-        }
-        fail not_saved()
-    }
+    fn off() -> power.Left fails { action.Error } { switch_off(desk)? }
     fn restore(left: power.Left) fails { action.Error } {
         let plan = left.plan ?? return
         let zone = open(desk)?
@@ -90,27 +70,103 @@ pub layer Live: power.Actions needs { Around } {
             if plan.at < here.now + power.ALARM_MS { fail passed() }
             put_plan(mut d, plan, here)
         }
+        // The host starts it too, but not when this answers too late.
+        restart_countdown()
         let _ = save(desk)
     }
 }
 
 priv fn close(move desk: std.sync.Mutex<Desk>) { let _ = std.sync.Mutex.into_inner(move desk) }
 
+priv fn delay(desk: std.sync.Mutex<Desk>, input: power.Shown) -> power.Planned needs { Around } fails { action.Error } {
+    let zone = open(desk)?
+    let answer = desk.with { mut d =>
+        let here = begin(mut d, zone)
+        check_not_going(d)?
+        let before = d.plan.clone() ?? fail action.Error {
+            reason: .Conflict, message: "nothing is planned", next: "plan something with `power.plan`", code: "power.none"
+        }
+        // Pressed on two devices, or again after a lost answer.
+        if input.at is .Some(at) && is_same(at, before.at - LATER_MS) { planned(before, .None, [], here) } else {
+            check_shown(input, before)?
+            let plan = power.Plan { at: before.at + LATER_MS, ..before.clone() }
+            check_moment(plan.at, here)?
+            put_plan(mut d, plan, here)
+            restart_countdown()
+            planned(plan, .Some(before), [], here)
+        }
+    }
+    power.Planned { is_unsaved: !save(desk), ..answer }
+}
+
+priv fn drop_plan(desk: std.sync.Mutex<Desk>, input: power.Shown) -> power.State needs { Around } fails { action.Error } {
+    let zone = open(desk)?
+    let failure: Option<action.Error> = desk.with { mut d =>
+        let here = begin(mut d, zone)
+        check_not_going(d)?
+        let had_plan = d.plan is .Some(_)
+        if d.plan is .Some(plan) {
+            check_shown(input, plan)?
+            end_plan(mut d, .Cancelled, here)
+            restart_countdown()
+        }
+        // Whoever names no plan wants the computer to stay on, and that is not in the hand of this program.
+        if d.held is .Some(held) && (input.at is .None || !had_plan) {
+            let error = still_held(held.plan.what)
+            .Some(if had_plan { action.Error { message: "the plan was cancelled, but ${error.message}", ..error } } else { error })
+        } else { .None }
+    }
+    let state = saved_state(desk)
+    if failure is .Some(error) { fail error }
+    state
+}
+
+/// The plan that stands stays: after sleep, a new start or a refusal it goes on while its moment leaves a minute.
 priv fn run_now(desk: std.sync.Mutex<Desk>, what: power.What) needs { Around } fails { action.Error } {
     let zone = open(desk)?
-    let (plan, here) = desk.with { mut d =>
+    let going = desk.with { mut d =>
         let here = begin(mut d, zone)
         check_free(d)?
         check_sleep(d, what)?
-        let plan = power.Plan { what, at: here.now, kind: .Span, since: here.now, by: "" }
-        d.going = .Some(Going { plan: plan.clone(), since: here.steady, before: d.plan.clone() })
-        d.plan = .None
-        mark_changed(mut d, here)
         restart_countdown()
-        (plan, here)
+        give_order(mut d, power.Plan { what, at: here.now, kind: .Span, since: here.now }, false, here)
     }
     let _ = save(desk)
-    carry_out(desk, plan, here, false)?
+    carry_out(desk, going)?
+}
+
+/// How many plans stand, and for when. The same in every language.
+priv fn standing(desk: std.sync.Mutex<Desk>) -> str needs { Around } fails { action.Error } {
+    let seen = state(desk)?
+    if seen.plan is .Some(plan) { "1 (${power.clock_text(seen.zone.wall(plan.at))})" } else { "0" }
+}
+
+priv fn switch_off(desk: std.sync.Mutex<Desk>) -> power.Left needs { Around } fails { action.Error } {
+    load(desk)?
+    if desk.with({ mut d => d.is_saved && !d.is_old && d.plan is .None && d.going is .None && d.held is .None && missed(d) is .None && !d.has_lost }) {
+        return power.Left {}
+    }
+    let zone = zone_of(desk)
+    let (left, before) = desk.with { mut d =>
+        let here = begin(mut d, zone)
+        // Switched off, the app could not say that the computer goes down.
+        check_free(d)?
+        let before = d.clone()
+        end_plan(mut d, .Cancelled, here)
+        d.is_dismissed = true
+        d.has_lost = false
+        mark_changed(mut d, here)
+        (power.Left { plan: before.plan.clone() }, before)
+    }
+    if save(desk) || (before.is_saved && left.plan is .None) { return left }
+    // In the store it still stands, and would come back when the app is switched on after a new start.
+    desk.with { mut d =>
+        d = before.clone()
+        d.is_saved = false
+        tell(d, clocks(zone ?? power.Zone {}))
+    }
+    restart_countdown()
+    fail action.Error { reason: .Unavailable, message: "the disk does not take the change, so the plan would come back later", next: "make room on the disk, then try again", code: "power.not_saved" }
 }
 
 priv fn state(desk: std.sync.Mutex<Desk>) -> power.State needs { Around } fails { action.Error } {
@@ -119,6 +175,12 @@ priv fn state(desk: std.sync.Mutex<Desk>) -> power.State needs { Around } fails 
         let here = begin(mut d, zone)
         state_of(d, here)
     }
+}
+
+/// After a change. It says whether that was stored.
+priv fn saved_state(desk: std.sync.Mutex<Desk>) -> power.State needs { Around } {
+    let _ = save(desk)
+    desk.with { mut d => state_of(d, clocks(d.zone ?? power.Zone {})) }
 }
 
 priv fn readings(time: str, here: Here) -> Vec<power.Reading> fails { action.Error } {
@@ -131,21 +193,22 @@ priv fn readings(time: str, here: Here) -> Vec<power.Reading> fails { action.Err
 }
 
 priv fn make(desk: std.sync.Mutex<Desk>, input: power.Order, may_be_soon: bool) -> power.Planned needs { Around } fails { action.Error } {
-    if input.by.len() > 60 { fail action.Error { reason: .Invalid, message: "`by` is too long", next: "give a name of at most 60 bytes" } }
     let zone = open(desk)?
+    if zone is .None { fail no_zone() }
     let answer = desk.with { mut d =>
         let here = begin(mut d, zone)
         check_free(d)?
         check_sleep(d, input.what)?
         let (plan, found) = read_order(input, here)?
         check_soon(plan.at, may_be_soon, here)?
+        // Nothing happens without a whole minute of alarm.
+        plan.at = std.num.max(plan.at, here.now + power.ALARM_MS)
         let before = d.plan.clone()
         put_plan(mut d, plan, here)
         restart_countdown()
         planned(plan, before, found, here)
     }
-    let _ = save(desk)
-    answer
+    power.Planned { is_unsaved: !save(desk), ..answer }
 }
 
 /// The plan that is meant, and everything the time can mean.
@@ -156,24 +219,9 @@ priv fn read_order(input: power.Order, here: Here) -> (power.Plan, Vec<power.Rea
         let at = input.at ?? fail action.Error {
             reason: .Invalid, message: "no time was chosen", next: "give `time`, such as “1h30”, “23:30” or “tomorrow 7am”", code: "power.no_time"
         }
-        (at, power.Kind.Clock)
+        (at, input.kind ?? power.Kind.Clock)
     } else { choose(found, input.at)? }
-    (power.Plan { what: input.what, at, kind, since: here.now, by: input.by.clone() }, found)
-}
-
-/// The question of the actions that ask says "in less than two minutes". A yes may come ten minutes later, and
-/// it was given to nothing else.
-priv fn check_soon(at: i64, may_be_soon: bool, here: Here) fails { action.Error } {
-    if !may_be_soon && at < here.now + power.SOON_MS {
-        fail action.Error {
-            reason: .Invalid, message: "that is less than two minutes ahead", next: "plan it later, or use the action that asks, such as `power.shut_down_soon`", code: "power.too_soon"
-        }
-    }
-    if may_be_soon && at > here.now + power.SOON_MS {
-        fail action.Error {
-            reason: .Invalid, message: "that is more than two minutes ahead, or has passed", next: "use `power.plan`, which does not ask", code: "power.not_soon"
-        }
-    }
+    (power.Plan { what: input.what, at, kind, since: here.now }, found)
 }
 
 /// The nearest reading, or the one that is meant by `at`.
@@ -190,26 +238,7 @@ priv fn choose(found: Vec<power.Reading>, at: Option<i64>) -> (i64, power.Kind) 
 }
 
 priv fn planned(plan: power.Plan, before: Option<power.Plan>, readings: Vec<power.Reading>, here: Here) -> power.Planned {
-    power.Planned { plan: plan.clone(), text: power.written(plan.at, here.now, here.zone), before: before.clone(), readings: readings.clone() }
-}
-
-priv fn check_moment(at: i64, here: Here) fails { action.Error } {
-    if at <= here.now { fail passed() }
-    if at > here.now + FARTHEST_MS {
-        fail action.Error { reason: .Invalid, message: "that is more than 7 days ahead", next: "plan it nearer", code: "power.too_far" }
+    power.Planned {
+        plan: plan.clone(), text: power.written(plan.at, here.now, here.zone), before: before.clone(), readings: readings.clone(), is_unsaved: false
     }
-}
-
-priv fn passed() -> action.Error {
-    action.Error { reason: .Conflict, message: "that moment has passed", next: "plan a later one", code: "power.passed" }
-}
-
-priv fn check_sleep(d: Desk, what: power.What) fails { action.Error } {
-    if what == .Sleep && !(d.can_sleep ?? false) {
-        fail action.Error { reason: .Unavailable, message: "this computer has no sleep mode that a program may use", next: "shut it down instead", code: "power.no_sleep" }
-    }
-}
-
-priv fn not_saved() -> action.Error {
-    action.Error { reason: .Unavailable, message: "the disk does not take the change, so the plan would come back later", next: "make room on the disk, then try again", code: "power.not_saved" }
 }
