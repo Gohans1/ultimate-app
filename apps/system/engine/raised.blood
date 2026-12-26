@@ -9,37 +9,55 @@ namespace system.engine
 @derive(Eq, Show, std.Json)
 priv enum Errand {
     End { processes: Vec<system.Target> }
-    Startup { entry: system.StartupName, on: bool }
+    /// The key belongs to the mark in the entry, see [[mark_for_callers]].
+    Startup { entry: system.StartupName, on: bool, key: str }
     StartService { name: str }
     StopService { name: str }
     RestartService { name: str }
 }
 
-/// The first word on the command line of the second program. [[raised]] takes the word after it.
+/// The first argument with which this program does an errand as administrator: then its whole work is [[raised]].
 pub const RAISED: str = "system-as-administrator"
 
-/// Answers of the second program. 0 means done.
+/// Answers of the second program. 0 means done, and `WINDOWS` with Windows' own number behind it that Windows
+/// refused. What Windows itself answers for a program that crashed is larger.
 priv const GONE: u32 = 10
 priv const GUARDED: u32 = 11
 priv const STILL_RUNS: u32 = 12
-priv const FAILED: u32 = 13
-priv const NOT_AN_ERRAND: u32 = 14
+priv const NOT_AN_ERRAND: u32 = 13
+priv const WINDOWS: u32 = 0x1000_0000
 
-/// Longer than Windows takes to stop a service with others that need it.
-priv const LONGEST: u32 = 120_000
+priv fn ask_administrator(errand: Errand, role: Option<str>) needs { win.sensors.Raw, win.control.Power, std.Log } fails { action.Error } {
+    // Whoever is asked by Windows should not say yes to something that nobody may do.
+    try { check(errand)? } catch { p => fail told(p) }
+    let running = services_at_risk(errand)
+    try { send(errand, role, longest(running.len()))? } catch { e => {
+        let off = [s.title.clone() for s in stopped_of(running)]
+        fail if off.is_empty() { e } else { left_off(move e, off) }
+    } }
+}
 
-priv fn ask_administrator(errand: Errand) needs { win.sensors.Raw, win.control.Power } fails { action.Error } {
-    if errand is .End { processes } { let _ = targets_of(system.Targets { processes: processes.clone() })? }
+priv fn left_off(move e: action.Error, off: [str]) -> action.Error {
+    action.Error { message: "${e.message}. Now off: ${std.text.join(off.to_vec(), ", ")}", next: "start them again", code: "system.left_off", ..e }
+}
+
+/// Milliseconds. Windows gives a service 30 seconds to stop and we as many to start.
+priv fn longest(services: u64) -> u32 { 60_000 * (1 + std.num.min(services, 20)).to_u32() }
+
+priv fn send(errand: Errand, role: Option<str>, patience: u32) needs { win.sensors.Raw, win.control.Power, std.Log } fails { action.Error } {
+    if !may_start_copy(role) { fail told(.Guarded) }
     let words = "$RAISED ${std.enc.hex_str(std.bytes.of_str(std.json.encode(errand)))}"
     let helper = try { win.control.Power.run_raised(own_path(), words)? } catch { r => fail not_started(r.code) }
     defer win.control.Power.close(helper)
-    if !win.control.Power.has_ended(helper, LONGEST) { fail told(.StillRuns) }
+    if !win.control.Power.has_ended(helper, patience) { fail told(.StillRuns) }
     match win.control.Power.result(helper) {
         0 => {}
         GONE => fail told(.Gone)
         GUARDED => fail told(.Guarded)
         STILL_RUNS => fail told(.StillRuns)
-        code => fail action.Error { reason: .Unavailable, message: "it did not work as administrator either ($code)", code: "system.refused" }
+        code => fail if code & WINDOWS != 0 && code < 2 * WINDOWS { told(.Failed { code: code - WINDOWS }) } else {
+            action.Error { reason: .Broken, message: "the program that should do it as administrator broke off ($code)", code: "system.broke_off" }
+        }
     }
 }
 
@@ -48,19 +66,35 @@ priv fn not_started(code: u32) -> action.Error {
     action.Error { reason: .Cancelled, message: "the question of Windows was answered with no", code: "system.said_no" }
 }
 
-/// The whole work of the second program, and its exit code. Trusts nothing it is told: every rule is
-/// checked again here.
-pub fn raised(word: str) -> u32 needs { win.sensors.Raw, win.control.Power, std.sys.Clock } {
-    let errand = read_errand(word) ?? return NOT_AN_ERRAND
+/// The services that run now and that the errand stops, as far as Windows tells: a failure can leave them off.
+priv fn services_at_risk(errand: Errand) -> Vec<str> needs { win.sensors.Raw, win.control.Power } {
+    let name = match errand { .StopService { name } | .RestartService { name } => name.clone(), _ => return [] }
+    let names = (try win.control.dependents(name)).ok() ?? []
+    names.push(name)
+    let off = stopped_of(names)
+    [n.clone() for n in names if off.find_index({ s => std.text.lower(s.name) == std.text.lower(n) }) is .None]
+}
+
+priv fn stopped_of(names: [str]) -> Vec<win.sensors.Service> needs { win.sensors.Raw } {
+    let list = win.sensors.services() ?? return []
+    [s.clone() for s in list if s.state != .Running && names.find_index({ n => std.text.lower(n) == std.text.lower(s.name) }) is .Some(_)]
+}
+
+/// The whole work of the second program, with the arguments behind [[RAISED]], and its exit code. Trusts
+/// nothing it is told: every rule is checked again here.
+pub fn raised(arguments: [str]) -> u32 needs { win.sensors.Raw, win.control.Power, std.sys.Clock } {
+    if arguments.len != 1 { return NOT_AN_ERRAND }
+    let errand = read_errand(arguments[0]) ?? return NOT_AN_ERRAND
     try {
+        check(errand)?
         do_errand(errand)?
         0
     } catch { p => match p {
         .Gone => GONE
         // To an administrator Windows says no only for what it guards.
-        .Guarded | .NeedsAdministrator => GUARDED
+        .Guarded | .NeedsAdministrator | .Held => GUARDED
         .StillRuns => STILL_RUNS
-        .Failed { .. } => FAILED
+        .Failed { code } => WINDOWS + code % WINDOWS
     } }
 }
 
@@ -69,20 +103,50 @@ priv fn read_errand(word: str) -> Option<Errand> {
     (try std.json.decode<Errand>(std.text.from_utf8_lossy(bytes))).ok()
 }
 
+/// The rules, as far as they can be seen without doing anything.
+priv fn check(errand: Errand) needs { win.sensors.Raw, win.control.Power } fails { win.control.Problem } {
+    match errand {
+        .End { processes } => check_ending(processes)?
+        .Startup { entry, key, .. } => if entry_name(entry, key) is .None { fail .Gone }
+        .StartService { name } => {
+            let _ = win.control.find_service(win.sensors.services() ?? [], name)?
+            win.control.may_start([name.clone()])?
+        }
+        .StopService { name } => { let _ = check_stop(name)? }
+        .RestartService { name } => win.control.may_start(check_stop(name)?)?
+    }
+}
+
+/// Gives back everything that would stop.
+priv fn check_stop(name: str) -> Vec<str> needs { win.sensors.Raw, win.control.Power } fails { win.control.Problem } {
+    win.control.may_stop([name.clone()])?
+    // Nobody could tell the person what they agree to.
+    let all = (try win.control.dependents(name)).ok() ?? fail .Guarded
+    all.push(name.clone())
+    win.control.may_stop(all)?
+    all
+}
+
+priv fn check_ending(targets: Vec<system.Target>) needs { win.sensors.Raw, win.control.Power } fails { win.control.Problem } {
+    let hosts = win.control.Hosts.new()
+    let _ = hosts.look()
+    let own = own_path()
+    let shell = win.control.Power.shell()
+    let is_there = false
+    for p in win.sensors.processes() ?? [] {
+        if !targets.contains(system.Target { id: p.id, started: win.control.unix_ms(p.started) }) { continue }
+        is_there = true
+        if shell == .Some(p.id) || !hosts.may_end(p.id, p.name) || win.control.ending(p.id, p.name, own) is .Never { fail .Guarded }
+    }
+    if !is_there { fail .Gone }
+}
+
 priv fn do_errand(errand: Errand) needs { win.sensors.Raw, win.control.Power, std.sys.Clock } fails { win.control.Problem } {
     match errand {
         .End { processes } => { let _ = win.control.end_all([target_of(t) for t in processes], own_path())? }
-        .Startup { entry, on } => win.control.set_startup(place_in_windows(entry.place), entry.name, on, since_1601())?
+        .Startup { entry, on, key } => win.control.set_startup(place_in_windows(entry.place), entry_name(entry, key) ?? fail .Gone, on, since_1601())?
         .StartService { name } => win.control.start_service(name)?
         .StopService { name } => { let _ = win.control.stop_service(name)? }
-        .RestartService { name } => {
-            let others = win.control.stop_service(name)?
-            win.control.start_service(name)?
-            let i = others.len()
-            while i > 0 {
-                i -= 1
-                win.control.start_service(others[i])?
-            }
-        }
+        .RestartService { name } => win.control.restart_service(name)?
     }
 }

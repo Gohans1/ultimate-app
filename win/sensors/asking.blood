@@ -180,6 +180,32 @@ priv fn service_answer(name: str, level: Option<u32>) -> Option<Answer> needs { 
     if done == 0 { .None } else { .Some(Answer { base, data }) }
 }
 
+/// `SYSTEM_PROCESS_ID_INFORMATION`: the number, then a `UNICODE_STRING` with our buffer. Microsoft describes
+/// it nowhere.
+priv fn image_of(id: u32) -> Option<str> needs { Calls } {
+    let text = Vec.filled<u8>(2048, 0)
+    let ask: Vec<u8> = []
+    ask.push_u64_le(id.to_u64())
+    ask.push_u32_le(2048 << 16) // no text yet, and room for so many bytes
+    ask.push_u32_le(0)
+    ask.push_u64_le(address_of(mut text))
+    let needed: u32 = 0
+    let status = Calls.system(88, mut ask, 24, mut needed)
+    let image = text_at(text, 0, 1024)
+    if status != 0 || image == "" { .None } else { .Some(image) }
+}
+
+priv fn read_start(path: str, bytes: u32) -> Option<Vec<u8>> needs { Calls } {
+    let file = Calls.open_file(wide(path), 0x80000000, 7, 0, 3, 0, 0)
+    if file == std.u64.MAX { return .None }
+    let data = Vec.filled<u8>(bytes.to_u64(), 0)
+    let got: u32 = 0
+    let is_read = Calls.read_file(file, mut data, bytes, mut got, 0) != 0
+    let _ = Calls.close(file)
+    data.truncate(std.num.min(got, bytes).to_u64())
+    if is_read { .Some(data) } else { .None }
+}
+
 priv fn path_of(id: u32) -> Option<str> needs { Calls } {
     let process = Calls.process_open(LOOK, 0, id)
     if process == 0 { return .None }
@@ -201,18 +227,57 @@ priv fn command_line_of(id: u32) -> Option<Answer> needs { Calls } {
     if status != 0 { .None } else { .Some(Answer { base, data }) }
 }
 
-priv fn is_elevated(id: u32) -> Option<bool> needs { Calls } {
+/// `GetTokenInformation`, by its class, for the token of a process. Some classes refuse a buffer that is
+/// larger than their answer.
+priv fn token_answer(id: u32, class: u32, bytes: u32) -> Option<Answer> needs { Calls } {
     let process = Calls.process_open(LOOK, 0, id)
     if process == 0 { return .None }
     let token: u64 = 0
     let opened = Calls.process_token(process, 8, mut token) != 0
     let _ = Calls.close(process)
     if !opened { return .None }
-    let data = Vec.filled<u8>(4, 0)
+    let data = Vec.filled<u8>(bytes.to_u64(), 0)
     let needed: u32 = 0
-    let known = Calls.token_information(token, 20, mut data, 4, mut needed) != 0 // TokenElevation
+    let known = Calls.token_information(token, class, mut data, bytes, mut needed) != 0
     let _ = Calls.close(token)
-    if known { .Some(u32_at(data, 0) != 0) } else { .None }
+    let base = address_of(mut data)
+    if known { .Some(Answer { base, data }) } else { .None }
+}
+
+/// `TOKEN_ELEVATION`.
+priv fn is_elevated(id: u32) -> Option<bool> needs { Calls } { .Some(u32_at((token_answer(id, 20, 4) ?? return .None).data, 0) != 0) }
+
+/// `TOKEN_USER`: the address of the account's number, whose second byte tells how many parts it has.
+priv fn account_of(id: u32) -> Option<Vec<u8>> needs { Calls } {
+    let a = token_answer(id, 1, 256) ?? return .None
+    let at = a.place(u64_at(a.data, 0)) ?? return .None
+    let bytes = 8 + u8_at(a.data, at + 1).to_u64() * 4
+    if holds(a.data, at, bytes) { .Some(a.data[at..at + bytes].to_vec()) } else { .None }
+}
+
+/// `PROCESS_POWER_THROTTLING_STATE`: the version of the question, what is set, and to what.
+priv fn saves_power(id: u32) -> Option<bool> needs { Calls } {
+    let process = Calls.process_open(LOOK, 0, id)
+    if process == 0 { return .None }
+    let state: Vec<u8> = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let known = Calls.process_facts(process, 4, mut state, 12) != 0
+    let _ = Calls.close(process)
+    if known { .Some(u32_at(state, 4) & u32_at(state, 8) & 1 != 0) } else { .None }
+}
+
+priv fn hung_list() -> Vec<u32> needs { Calls } {
+    let list: Vec<u32> = []
+    let window = Calls.top_window(0)
+    for _ in 0..20_000 { // windows can change places while we go from one to the next
+        if window == 0 { break }
+        if Calls.window_shows(window) != 0 && Calls.window_hangs(window) != 0 {
+            let id: u32 = 0
+            let _ = Calls.window_process(window, mut id)
+            if !list.contains(id) { list.push(id) }
+        }
+        window = Calls.next_window(window, 2)
+    }
+    list
 }
 
 priv fn file_words_of(path: str) -> Option<FileWords> needs { Calls } {

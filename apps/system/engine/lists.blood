@@ -1,25 +1,34 @@
 /// Services and connections: the whole list as it is read, and the part of it that a caller asked for.
 namespace system.engine
 
-pub fn Meters.services(mut m: Meters) -> Vec<system.Service> needs { win.sensors.Raw, std.sys.Clock } {
-    m.mark(.Services)
-    let list: Vec<system.Service> = []
-    for s in win.sensors.services() ?? [] {
-        let is_guarded = m.guarded.lookup(s.name) ?? {
-            let answer = win.sensors.service_guarded(s.name)
-            m.guarded.insert(s.name.clone(), answer)
-            answer
-        }
-        list.push(service_row(s, is_guarded))
-    }
-    list.sort_by_key { s => std.text.lower(s.title) }
-    list
+/// What is known of the services, and never changes: who asks Windows for it keeps it.
+priv struct ServiceBook {
+    pub hosts: win.control.Hosts
+    /// The groups of the services by their names.
+    pub groups: Map<str, str>
 }
 
-priv fn service_row(s: win.sensors.Service, is_guarded: bool) -> system.Service {
-    let stopping: system.Ending = if is_guarded || (s.state == .Running && !s.can_stop) { .Never } else { .Administrator }
+pub fn ServiceBook.new() -> ServiceBook { ServiceBook { hosts: win.control.Hosts.new(), groups: Map.new() } }
+
+/// Every service by its title, or none when Windows does not answer.
+priv fn read_services(mut hosts: win.control.Hosts, mut groups: Map<str, str>) -> Option<Vec<system.Service>> needs { win.sensors.Raw, win.control.Power } {
+    let list: Vec<system.Service> = []
+    for s in hosts.look() ?? return .None {
+        let group = groups.lookup(s.name) ?? {
+            let answer = win.sensors.service_group(s.name)
+            groups.insert(s.name.clone(), answer.clone())
+            answer
+        }
+        list.push(service_row(s, hosts.offers_stop(s), group))
+    }
+    list.sort_by_key { s => std.text.lower(s.title) }
+    .Some(list)
+}
+
+priv fn service_row(s: win.sensors.Service, may_stop: bool, group: str) -> system.Service {
+    let stopping: system.Right = if may_stop { .Administrator } else { .Never }
     let state: system.ServiceState = match s.state { .Stopped => .Stopped, .Starting => .Starting, .Stopping => .Stopping, .Running => .Running, .Paused => .Paused }
-    system.Service { name: s.name.clone(), title: s.title.clone(), state, process: s.process, stopping }
+    system.Service { name: s.name.clone(), title: s.title.clone(), group: group.clone(), state, process: s.process, stopping }
 }
 
 priv fn new_services(state: std.sync.Mutex<State>, seen: u64, ask: system.ServiceListing) -> Option<(u64, system.Services)> {
@@ -30,16 +39,17 @@ priv fn new_services(state: std.sync.Mutex<State>, seen: u64, ask: system.Servic
 }
 
 priv fn listed_services(all: [system.Service], ask: system.ServiceListing) -> system.Services {
-    let find = std.text.lower(ask.find)
+    let find = std.text.lower(ask.find.trim())
     let hits: Vec<u64> = [i for i in 0..all.len if (!ask.only_running || all[i].state == .Running) && (std.text.lower(all[i].title).contains(find) || std.text.lower(all[i].name).contains(find))]
     system.Services { total: all.len.to_u32(), found: hits.len().to_u32(), services: [all[i].clone() for i in cut(hits, ask.skip, ask.count)] }
 }
 
-priv fn read_connections() -> Vec<system.Connection> needs { win.sensors.Raw } {
+/// None when Windows does not answer.
+priv fn read_connections(mut rows: win.sensors.Answer) -> Option<Vec<system.Connection>> needs { win.sensors.Raw } {
     let names: Map<u32, str> = Map.new()
-    for p in win.sensors.processes() ?? [] { names.insert(p.id, p.name.clone()) }
+    for p in win.sensors.processes_into(mut rows) ?? [] { names.insert(p.id, p.name.clone()) }
     let list: Vec<system.Connection> = []
-    for c in win.sensors.connections() {
+    for c in win.sensors.connections() ?? return .None {
         let state: system.ConnectionState = match c.state { .Listening => .Listening, .Opening => .Opening, .Open => .Open, .Closing => .Closing }
         let row = system.Connection { process: c.process, file: names.lookup(c.process) ?? "", is_tcp: c.is_tcp, address: c.own.clone(), port: c.port.to_u32(), state }
         if c.far is .Some(far) {
@@ -48,7 +58,7 @@ priv fn read_connections() -> Vec<system.Connection> needs { win.sensors.Raw } {
         }
         list.push(row)
     }
-    list
+    .Some(list)
 }
 
 priv fn new_connections(state: std.sync.Mutex<State>, seen: u64, ask: system.ConnectionListing) -> Option<(u64, system.Connections)> {
@@ -59,7 +69,7 @@ priv fn new_connections(state: std.sync.Mutex<State>, seen: u64, ask: system.Con
 }
 
 priv fn listed_connections(all: [system.Connection], ask: system.ConnectionListing) -> system.Connections {
-    let hits: Vec<u64> = [i for i in 0..all.len if ask.processes.is_empty() || ask.processes.contains(all[i].process)]
+    let hits: Vec<u64> = [i for i in 0..all.len if ask.processes.is_empty() || is_named(ask.processes, all[i].process)]
     system.Connections { found: hits.len().to_u32(), connections: [all[i].clone() for i in cut(hits, ask.skip, ask.count)] }
 }
 

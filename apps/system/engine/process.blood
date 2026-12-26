@@ -10,13 +10,16 @@ priv fn find_process(list: [win.sensors.Process], target: system.Target) -> u64 
 priv fn process_facts(target: system.Target) -> system.ProcessFacts needs { win.sensors.Raw, win.control.Power } fails { action.Error } {
     let list = win.sensors.processes() ?? []
     let p = list[find_process(list, target)?].clone()
-    let path = win.sensors.Raw.process_path(p.id) ?? ""
-    let (name, company) = words_of(path)
+    let path = win.sensors.process_file(p.id) ?? ""
+    let (name, company) = win.sensors.words_of(path)
+    let hosts = win.control.Hosts.new()
+    let _ = hosts.look()
+    let may_end = hosts.may_end(p.id, p.name) && win.control.Power.shell() != .Some(p.id)
     let facts = system.ProcessFacts {
         target, name: if name == "" { p.name.clone() } else { name }, file: p.name.clone(), company, folder: folder_of(path)
         is_administrator: win.sensors.Raw.process_elevated(p.id)
-        ending: if win.control.Power.shell() == .Some(p.id) { .Never } else { ending_of(win.control.ending(p.id, p.name, own_path())) }
-        services: [s.title.clone() for s in win.sensors.services() ?? [] if s.process == .Some(p.id)]
+        ending: if may_end { ending_of(win.control.ending(p.id, p.name, own_path())) } else { .Never }
+        services: hosts.titles(p.id)
     }
     if win.sensors.Raw.process_priority(p.id) is .Some(class) && win.control.Priority.of_class(class) is .Some(x) { facts.priority = .Some(priority_of(x)) }
     // A parent is older than its child; a younger one took over the number.
@@ -29,14 +32,24 @@ priv fn process_facts(target: system.Target) -> system.ProcessFacts needs { win.
     facts
 }
 
-/// The folder of a file. Folders of a person hold their name, so `C:\Users\<name>` becomes `~`.
+priv fn path_of(target: system.Target) -> str needs { win.sensors.Raw } fails { action.Error } {
+    let _ = find_process(win.sensors.processes() ?? [], target)?
+    win.sensors.process_file(target.id) ?? fail action.Error { reason: .Denied, message: "Windows does not tell the file of this process", code: "system.hidden" }
+}
+
+priv fn show_in_folder(target: system.Target) needs { win.sensors.Raw, win.control.Power } fails { action.Error } {
+    let path = path_of(target)?
+    try { win.control.show_file(path)? } catch { p => fail told(p) }
+}
+
+priv const SHARED_FOLDERS: [str; 3] = ["windows", "program files", "program files (x86)"]
+
+/// The folder of a file, or nothing when it is not one of those that are alike on every computer.
 priv fn folder_of(path: str) -> str {
     let parts = path.split("\\")
-    if parts.len() < 2 { return "" }
-    let is_personal = parts.len() > 3 && std.text.lower(parts[1]) == "users"
-    let from: u64 = if is_personal { 2 } else { 0 }
-    if is_personal { parts[2] = "~" }
-    std.text.join(parts.slice(from, parts.len() - 1), "\\")
+    if parts.len() < 3 { return "" }
+    let top = std.text.lower(parts[1])
+    for f in SHARED_FOLDERS { if f == top { break std.text.join(parts.slice(0, parts.len() - 1), "\\") } } else { "" }
 }
 
 priv fn priority_of(p: win.control.Priority) -> system.Priority {
@@ -51,10 +64,20 @@ priv fn read_command_line(target: system.Target) -> system.CommandLine needs { w
 
 priv fn service_facts(name: str) -> system.ServiceFacts needs { win.sensors.Raw, win.control.Power } fails { action.Error } {
     let nobody = action.Error { reason: .NotFound, message: "there is no service with this name", next: "take the short name from `system.services`", code: "system.no_service" }
-    let row = for s in win.sensors.services() ?? [] { if std.text.lower(s.name) == std.text.lower(name) { break s.clone() } } else { fail nobody }
-    let facts = win.sensors.service_facts(row.name) ?? fail nobody
-    let needed_by = try { win.control.dependents(row.name)? } catch { p => fail told(p) }
-    let is_guarded = win.sensors.service_guarded(row.name) || for other in needed_by { if win.sensors.service_guarded(other) { break true } } else { false }
-    let start: system.ServiceStart = match facts.start { .Automatic => .Automatic, .AutomaticLater => .AutomaticLater, .ByHand => .ByHand, .Never => .Never }
-    system.ServiceFacts { service: service_row(row, is_guarded), start, description: facts.description.clone(), needs: facts.needs.clone(), needed_by }
+    let hosts = win.control.Hosts.new()
+    let list = hosts.look() ?? []
+    let row = for s in list { if std.text.lower(s.name) == std.text.lower(name) { break s.clone() } } else { fail nobody }
+    let facts = win.sensors.service_facts(row.name)
+    let needed_by = (try win.control.dependents(row.name)).ok()
+    let all = needed_by ?? []
+    all.push(row.name.clone())
+    let may_stop = needed_by is .Some(_) && (try win.control.may_stop(all)).ok() is .Some(_)
+    let answer = system.ServiceFacts { service: service_row(row, may_stop, ""), needed_by }
+    if facts is .Some(f) {
+        answer.service.group = f.group.clone()
+        answer.start = .Some(match f.start { .Automatic => .Automatic, .AutomaticLater => .AutomaticLater, .ByHand => .ByHand, .Never => .Never })
+        answer.description = f.description.clone()
+        answer.needs = .Some(f.needs.clone())
+    }
+    answer
 }

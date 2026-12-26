@@ -6,16 +6,20 @@ pub linear struct Meters {
     /// When each group was last read, and whether the reading had one before it to compare with.
     priv read_at: Vec<Option<u64>>
     priv whole: Vec<bool>
+    /// What Windows answers about all processes, kept because it is large.
+    priv process_rows: win.sensors.Answer
     priv threads: Vec<win.sensors.ThreadTimes>
     /// None or one: opening may fail, and is then not tried again.
     priv chip: Vec<win.sensors.Counters>
     priv chip_before: Vec<win.sensors.Reading>
     priv chip_opened: bool
     priv faults: Option<u32>
+    priv compressed: Option<u64>
     priv disks: Vec<win.sensors.Disk>
-    priv disk_facts: Vec<win.sensors.DiskFacts>
+    priv disk_names: Vec<str>
+    /// The [[Found.count]] that they were opened for.
+    priv disks_from: u64
     priv disk_totals: Vec<Option<win.sensors.DiskTotals>>
-    priv drives: Vec<win.sensors.Drive>
     priv cards: Vec<win.sensors.Card>
     priv card_names: Vec<str>
     priv card_places: Vec<Option<(u32, u32)>>
@@ -26,24 +30,22 @@ pub linear struct Meters {
     priv work_before: Map<(u32, u64, u32), u64>
     /// Bytes received and sent.
     priv wires: Map<u32, (u64, u64)>
-    /// Whether Windows guards a service, by its name. That never changes.
-    priv guarded: Map<str, bool>
 }
 
-/// What is read at its own pace. Parts are the disks, drives and cards there are.
+/// What is read at its own pace. Slots are the cards there are, and waiting begins when somebody comes to watch.
 @derive(Copy, Eq)
-pub enum Group { Processor, Memory, Disks, Cards, Network, Programs, Overview, Services, Connections, Battery, Parts }
+pub enum Group { Processor, Memory, Disks, Cards, Network, Programs, Overview, Services, Connections, Battery, Slots, Compressed, Waiting }
 
 priv fn Group.place(group: Group) -> u64 {
-    match group { .Processor => 0, .Memory => 1, .Disks => 2, .Cards => 3, .Network => 4, .Programs => 5, .Overview => 6, .Services => 7, .Connections => 8, .Battery => 9, .Parts => 10 }
+    match group { .Processor => 0, .Memory => 1, .Disks => 2, .Cards => 3, .Network => 4, .Programs => 5, .Overview => 6, .Services => 7, .Connections => 8, .Battery => 9, .Slots => 10, .Compressed => 11, .Waiting => 12 }
 }
 
 pub fn Meters.new() -> Meters {
     Meters {
-        read_at: Vec.filled<Option<u64>>(11, .None), whole: Vec.filled<bool>(11, false), threads: [], chip: Vec.new_linear<win.sensors.Counters>(), chip_before: [], chip_opened: false, faults: .None
-        disks: Vec.new_linear<win.sensors.Disk>(), disk_facts: [], disk_totals: [], drives: []
+        read_at: Vec.filled<Option<u64>>(13, .None), whole: Vec.filled<bool>(13, false), process_rows: win.sensors.Answer {}, threads: [], chip: Vec.new_linear<win.sensors.Counters>(), chip_before: [], chip_opened: false, faults: .None, compressed: .None
+        disks: Vec.new_linear<win.sensors.Disk>(), disk_names: [], disks_from: 0, disk_totals: []
         cards: Vec.new_linear<win.sensors.Card>(), card_names: [], card_places: [], work: Vec.new_linear<win.sensors.Counters>(), work_opened: false
-        work_before: Map.new(), wires: Map.new(), guarded: Map.new()
+        work_before: Map.new(), wires: Map.new()
     }
 }
 
@@ -95,20 +97,38 @@ pub fn Meters.is_older(m: Meters, group: Group, seconds: f64) -> bool needs { st
     now < before || (now - before).to_f64() / 1e9 >= seconds
 }
 
-/// Looks once a minute which disks, drives and cards there are: a card is new after its driver was
-/// updated, a disk after it was plugged in.
-pub fn Meters.find_parts(mut m: Meters) needs { win.sensors.Raw, std.sys.Clock } {
-    if !m.is_older(.Parts, 60.0) { return }
-    m.mark(.Parts)
-    std.Vec.drain_with(std.mem.replace(mut m.disks, win.sensors.disks())) { move d => d.close() }
+/// Looks once a minute which cards there are: one is new after its driver was updated.
+pub fn Meters.find_cards(mut m: Meters) needs { win.sensors.Raw, std.sys.Clock } {
+    if !m.is_older(.Slots, 60.0) { return }
+    m.mark(.Slots)
     std.Vec.drain_with(std.mem.replace(mut m.cards, win.sensors.cards())) { move c => c.close() }
-    m.disk_facts = [m.disks[i].facts() for i in 0..m.disks.len()]
-    m.disk_totals = Vec.filled<Option<win.sensors.DiskTotals>>(m.disks.len(), .None)
     m.card_names = [m.cards[i].facts().name.clone() for i in 0..m.cards.len()]
     m.card_places = [m.cards[i].place() for i in 0..m.cards.len()]
-    m.drives = win.sensors.drives()
-    m.read_at[Group.place(.Disks)] = .None
 }
+
+/// Opens the disks that were found, unless that was done. False as long as nobody has found any.
+priv fn open_disks(mut m: Meters, found: Found) -> bool needs { win.sensors.Raw } {
+    if found.count == 0 { return false }
+    if found.count == m.disks_from { return true }
+    m.disks_from = found.count
+    std.Vec.drain_with(std.mem.replace(mut m.disks, Vec.new_linear<win.sensors.Disk>())) { move d => d.close() }
+    m.disk_names = []
+    for d in found.disks {
+        match win.sensors.Disk.open(d.number) {
+            .Some(disk) => {
+                m.disks.push_linear(disk)
+                m.disk_names.push(d.name.clone())
+            }
+            .None => {}
+        }
+    }
+    m.disk_totals = Vec.filled<Option<win.sensors.DiskTotals>>(m.disks.len(), .None)
+    m.read_at[Group.place(.Disks)] = .None
+    true
+}
+
+/// Whether somebody has watched for two seconds: then nobody waits any longer for what others find out.
+pub fn Meters.has_waited(m: Meters) -> bool needs { std.sys.Clock } { m.is_older(.Waiting, 2.0) }
 
 /// One digit behind the point: more is noise, and longer to send.
 priv fn short(x: f64) -> f64 { (x * 10.0).round() / 10.0 }
@@ -118,4 +138,10 @@ priv fn short_or_none(x: Option<f64>) -> Option<f64> { match x { .Some(v) => .So
 /// A second's share of what a running total gained. None when it went back.
 priv fn rate(now: u64, before: u64, seconds: f64) -> Option<u64> {
     .Some(((win.sensors.growth(now, before) ?? return .None).to_f64() / seconds).to_u64())
+}
+
+/// The list of processes tells it. Whoever has that list anyway notes it here.
+pub fn Meters.note_compressed(mut m: Meters, list: [win.sensors.Process]) needs { std.sys.Clock } {
+    m.mark(.Compressed)
+    m.compressed = win.sensors.compressed_memory(list)
 }

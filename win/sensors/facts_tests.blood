@@ -171,7 +171,8 @@ test "how a service starts and what it needs" {
     put_wide(mut d, 108, "+Group")
     put_wide(mut d, 122, "Two")
     let facts = parse_service_facts(Answer { base: BASE, data: d.clone() }, "Says hello.", true)
-    assert facts == .Some(ServiceFacts { start: .AutomaticLater, needs: ["One", "Two"], description: "Says hello." })
+    assert facts == .Some(ServiceFacts { start: .AutomaticLater, needs: ["One", "Two"], description: "Says hello.", group: "" })
+    for (command, group) in [(r"C:\Windows\system32\svchost.exe -k netsvcs -p", "netsvcs"), (r"C:\Windows\SvcHost.exe -k", ""), (r"C:\Apps\a.exe -k b", ""), ("", "")] { std.test.assert_eq(command, group_of(command), group) }
     torture(d) { x => let _ = parse_service_facts(Answer { base: BASE, data: x.to_vec() }, "", false) }
 }
 
@@ -184,16 +185,150 @@ test "programs that start with Windows, on and off" {
         let strange: Vec<u8> = [9, 0, 0, 0]
         Recorded.put_value(.Computer, "$APPROVED\\Run32", "Sound", 3, strange)
         put_text(.Person, FOLDERS, "Startup", r"C:\Start")
+        Recorded.put_number("kind C:\\", 3)
+        put_text(.Computer, FOLDERS, "Common Startup", r"\\far\Start") // on another computer: never asked
+        Recorded.put_text(r"files \\far\Start", "Far.lnk")
         Recorded.put_text(r"files C:\Start", "desktop.ini|Notes.lnk")
         let list = startup_entries()
         std.test.assert_eq("on or off", [(e.name.clone(), e.is_on) for e in list], [("Chat", .Some(false)), ("Sound", .None), ("Notes.lnk", .Some(true))])
-        assert list[2].command == r"C:\Start\Notes.lnk"
-        std.test.assert_eq("programs", [program_of(e.command) for e in list], [r"C:\Apps\chat.exe", r"C:\Program Files\Sound\s.exe", r"C:\Start\Notes.lnk"])
+        std.test.assert_eq("programs", [e.program.clone() for e in list], [r"C:\Apps\chat.exe", r"C:\Program Files\Sound\s.exe", r"C:\Start\Notes.lnk"])
+        Recorded.put(r"file C:\Start\Notes.lnk", shortcut(true))
+        Recorded.put_text(r"files C:\Start", r"My Notes.txt|Notes.lnk")
+        Recorded.put_value(.Person, RUN, "Tray", 2, utf16_bytes(r"%windir%\tray.exe"))
+        Recorded.put_text(r"expand %windir%\tray.exe", r"C:\Windows\tray.exe")
+        let marks = [e.mark.clone() for e in startup_entries()]
+        assert marks[3] is .None // a file that nobody could read
+        Recorded.put(r"file C:\Start\My Notes.txt", [])
+        assert startup_entries()[3].mark is .Some(_)
+        Recorded.forget(r"file C:\Start\My Notes.txt")
+        put_text(.Person, RUN, "Chat", r#""C:\Apps\chat.exe" --loud"#)
+        Recorded.put(r"file C:\Start\Notes.lnk", shortcut(false))
+        let now = [e.mark.clone() for e in startup_entries()]
+        std.test.assert_eq("same mark", [marks[i] == now[i] for i in 0..marks.len()], [false, true, true, true, false])
+        Recorded.put(r"file C:\Start\Notes.lnk", shortcut(true))
+        std.test.assert_eq("programs", [e.program.clone() for e in startup_entries()], [
+            r"C:\Apps\chat.exe", r"C:\Windows\tray.exe", r"C:\Program Files\Sound\s.exe", r"C:\Start\My Notes.txt", r"C:\Apps\Grüße.exe"
+        ])
+    }
+}
+
+priv fn put_state(app: str, state: u8) needs { Recorded } {
+    let data: Vec<u8> = [state, 0, 0, 0]
+    Recorded.put_value(.Person, "$STORE\\$app\\Start", "State", 4, data)
+}
+
+test "apps of the Store that start with Windows" {
+    provide { Raw.Test } {
+        put_state("Maker.Fox_abc", 2)
+        put_state("Maker.Notes_abc", 1)
+        put_state("Maker.Work_abc", 4)
+        put_state("Maker.New_abc", 9)
+        Recorded.put_value(.Person, "$STORE\\Maker.Calm_abc\\Schemas", "Version", 4, [1, 0, 0, 0])
+        put_state("Maker.Phone_abc", 2)
+        put_state("Maker.Far_abc", 2)
+        put_text(.Person, "$PACKAGES\\Maker.Phone_1.2_x64__abc", "DisplayName", "ms-resource:AppName")
+        put_text(.Person, "$PACKAGES\\Maker.Far_1.2_x64__abc", "DisplayName", r"@\\far\share\a.dll,-1")
+        Recorded.put_text("resource @{Maker.Phone_1.2_x64__abc?ms-resource://Maker.Phone/Resources/AppName}", "Phone Link")
+        Recorded.put_text(r"resource @\\far\share\a.dll,-1", "From another computer")
+        put_text(.Person, "$PACKAGES\\Maker.Fox_1.2_x64__abc", "DisplayName", "@{Maker.Fox?ms-resource://name}")
+        put_text(.Person, "$PACKAGES\\Maker.Notes_1.2_x64__abc", "DisplayName", "My Notes")
+        put_text(.Person, "$PACKAGES\\Maker.Work_1.2_x64__other", "DisplayName", "Of somebody else")
+        Recorded.put_text("resource @{Maker.Fox?ms-resource://name}", "Fox Browser")
+        std.test.assert_eq("entries", [(e.name.clone(), e.words().0.clone(), e.is_on, e.is_fixed) for e in startup_entries()], [
+            (r"Maker.Fox_abc\Start", "Fox Browser", .Some(true), false), (r"Maker.Notes_abc\Start", "My Notes", .Some(false), false)
+            (r"Maker.Work_abc\Start", "Work", .Some(true), true), (r"Maker.New_abc\Start", "New", .None, false)
+            (r"Maker.Phone_abc\Start", "Phone Link", .Some(true), false), (r"Maker.Far_abc\Start", "Far", .Some(true), false)
+        ])
+    }
+}
+
+test "how Windows is asked for the title of an app" {
+    for (name, title) in [
+        ("Fox", "Fox"), ("ms-resource:AppName", "@{A.Fox_1_x64__b?ms-resource://A.Fox/Resources/AppName}"), ("ms-resource:Texts/Name", "@{A.Fox_1_x64__b?ms-resource://A.Fox/Texts/Name}")
+        ("ms-resource:/Texts/Name", "@{A.Fox_1_x64__b?ms-resource://A.Fox/Texts/Name}"), ("ms-resource://A.Fox/Resources/Name", "@{A.Fox_1_x64__b?ms-resource://A.Fox/Resources/Name}")
+        ("@{A.Fox_1_x64__b?ms-resource://A.Fox/x}", "@{A.Fox_1_x64__b?ms-resource://A.Fox/x}")
+        (r"@{\\far\share\a.pri?ms-resource://x/y}", ""), ("@{//far/share/a.pri?ms-resource://x/y}", ""), (r"@C:\a.dll,-1", ""), ("@", ""), ("", "")
+    ] { std.test.assert_eq(name, title_name("A.Fox_1_x64__b", name), title) }
+}
+
+/// A shortcut to `C:\Apps\Grüße.exe`, or without UTF-16 to `C:\Apps\a.exe`.
+priv fn shortcut(is_wide: bool) -> Vec<u8> {
+    let d = blank(400)
+    put32(mut d, 0, 76)
+    put32(mut d, 20, 3)
+    put16(mut d, 76, 10) // folders, which are passed over
+    let at: u64 = 88
+    put32(mut d, at + 4, if is_wide { 36 } else { 28 })
+    put32(mut d, at + 8, 1)
+    put32(mut d, at + 16, 60)
+    put_bytes(mut d, at + 60, std.bytes.of_str(r"C:\Apps\"))
+    put32(mut d, at + 24, 80)
+    put_bytes(mut d, at + 80, std.bytes.of_str("a.exe"))
+    if is_wide {
+        put32(mut d, at + 28, 100)
+        put_wide(mut d, at + 100, r"C:\Apps\")
+        put32(mut d, at + 32, 160)
+        put_wide(mut d, at + 160, "Grüße.exe")
+    }
+    d
+}
+
+test "where a shortcut leads" {
+    assert parse_shortcut(shortcut(true)) == .Some(r"C:\Apps\Grüße.exe") && parse_shortcut(shortcut(false)) == .Some(r"C:\Apps\a.exe")
+    let store = shortcut(true)
+    put32(mut store, 20, 1)
+    assert parse_shortcut(store) is .None && parse_shortcut([]) is .None
+    let folder = shortcut(true)
+    put32(mut folder, 24, 0x10) // its last part can be the name of a person
+    assert parse_shortcut(folder) is .None
+    let foreign = shortcut(false)
+    foreign[88 + 63] = 0xFC // a letter in the code of the country
+    assert parse_shortcut(foreign) is .None
+    for is_wide in [true, false] { torture(shortcut(is_wide)) { d => let _ = parse_shortcut(d) } }
+}
+
+test "the file of a process that belongs to somebody else" {
+    provide { Raw.Test } {
+        Recorded.put_number("drives", 0b1100)
+        Recorded.put_text("device C:", r"\Device\HarddiskVolume1")
+        Recorded.put_text("device D:", r"\Device\HarddiskVolume12")
+        Recorded.put_text("image 7", r"\Device\HarddiskVolume12\Größe\a.exe")
+        Recorded.put_text("image 8", r"\Device\Mup\far\a.exe")
+        assert process_file(7) == .Some(r"D:\Größe\a.exe") && process_file(8) is .None && process_file(9) is .None
+    }
+}
+
+@target(os: "windows")
+test "Windows itself: the file of a process that nobody may open" {
+    provide { Live } {
+        for p in processes() ?? [] {
+            if p.name == "services.exe" { std.test.assert_eq("file", std.text.lower(file_of(process_file(p.id) ?? "")), "services.exe") }
+        }
+        assert process_file(Raw.own_process()) == Raw.process_path(Raw.own_process())
+    }
+}
+
+test "names go out without e-mail addresses" {
+    for (text, clean) in [
+        ("somebody@example.com - Google Drive", "Google Drive"), ("Drive (some.body@example.com)", "Drive"), ("Mail for a@b.de on this PC", "Mail for on this PC")
+        ("a@b.de", ""), ("@home", "@home"), ("Fox @ Work", "Fox @ Work"), ("Größe - a@é.de", "Größe"), ("Data", "Data"), ("", "")
+    ] { std.test.assert_eq(text, without_addresses(text), clean) }
+}
+
+test "virtual computers can run, also when Windows itself is one" {
+    provide { Raw.Test } {
+        assert !has_virtualisation()
+        Recorded.put("system 91", [1, 0, 1, 0, 0, 0, 0, 0])
+        assert has_virtualisation()
+        Recorded.put("system 91", [])
+        assert !has_virtualisation()
     }
 }
 
 test "the program in strange commands" {
-    for (command, program) in [("", ""), ("\"", ""), ("\"a b", "a b"), ("run dll32", "run"), ("  X.EXE  ", "X.EXE")] {
+    for (command, program) in [("", ""), ("\"", ""), ("\"a b", "a b"), (r#""C:\Users\Anna Berg""#, ""), (r#""C:\Users\Anna Berg\a.exe" /q"#, r"C:\Users\Anna Berg\a.exe"), ("run dll32", "run"), ("  X.EXE  ", "X.EXE"), ("\"é", "é"), ("ééé.EXE é", "ééé.EXE"), ("é é", "é")
+        (r"C:\Users\Anna Berg\tools\sync.cmd /q", r"C:\Users\Anna Berg\tools\sync.cmd"), (r"C:\Users\Anna Berg\tools\sync /q", ""), (r"D:\Customers\ACME Ltd\run.bat", r"D:\Customers\ACME Ltd\run.bat")
+        (r"C:\my.exe.files\a.com x.exe", r"C:\my.exe.files\a.com"), (r"tools\Anna Berg\x", ""), ("D:Anna Berg", "")] {
         std.test.assert_eq(command, program_of(command), program)
     }
 }
