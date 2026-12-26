@@ -14,9 +14,11 @@ priv struct Page {
     menu: Option<Menu> = .None
     done: Option<u64> = .None
     asked: bool = false
+    standing: Vec<Alarm> = []
+    answered: Vec<u64> = []
 }
 
-priv enum Msg { Press, Toggle, Side(u64), Level(i32), Typed(str), Choose(Choosing), Open(Menu), Inside(InMenu), Yes, No }
+priv enum Msg { Press, Ask, Alarm(u64), Toggle, Side(u64), Level(i32), Typed(str), Choose(Choosing), Open(Menu), Inside(InMenu), Yes, No }
 
 priv fn page() -> Page {
     Page {
@@ -28,9 +30,22 @@ priv fn page() -> Page {
 
 priv fn entries() -> Vec<Entry> { [Entry { words: "Open" }, Entry { words: "History", using: .Off("Nothing yet.") }, Entry { words: "Delete…", danger: true }] }
 
+priv fn question() -> Question { Question { title: "End it?", says: "It ends at once.", deed: "End it", cancel: "Cancel", danger: true } }
+
 priv fn draw(p: Page, mut v: ui.View<Msg>) {
     let look = p.look
+    v.stack("window", ui.Box { h: .Fill }) { mut v =>
+        v.key(.F { n: 2u8 }, ui.Mods {}, .Ask)
+        draw_page(p, mut v)
+        if p.menu is .Some(open) { menu(mut v, "menu", open, entries(), look, { inside => .Inside(inside) }) }
+        dialog(mut v, "question", if p.asked { .Some(question()) } else { .None }, look, .Ready, .Yes, .No)
+    }
+}
+
+priv fn draw_page(p: Page, mut v: ui.View<Msg>) {
+    let look = p.look
     v.col("page", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+        alarms(mut v, "alarms", p.standing, look, { mut v, at, on => button(mut v, "main", "Seen", on, Button { kind: .Main }, .Ready, .Alarm(at)) })
         button(mut v, "ready", "Start", look, Button {}, .Ready, .Press)
         button(mut v, "off", "Start", look, Button {}, .Off("League is not open."), .Press)
         button(mut v, "silent", "Start", look, Button {}, .Unanswered, .Press)
@@ -41,22 +56,29 @@ priv fn draw(p: Page, mut v: ui.View<Msg>) {
         combo(mut v, "combo", "Champion", p.combo, p.names, look, p.words, { move choosing => .Choose(move choosing) })
         menu_button(mut v, "more", .Ellipsis, "More", look, Button {}, .Ready, { move menu => .Open(menu) })
     }
-    if p.menu is .Some(open) { menu(mut v, "menu", open, entries(), look, { inside => .Inside(inside) }) }
-    dialog(mut v, "question", if p.asked { .Some(Question { title: "End it?", says: "It ends at once.", deed: "End it", cancel: "Cancel", danger: true }) } else { .None }, look, .Ready, .Yes, .No)
 }
 
 priv fn on(mut p: Page, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     match move msg {
         .Press => { p.pressed += 1 }
+        .Ask => {
+            p.asked = true
+            cmds.focus(question().first(window("question")))
+        }
+        .Alarm(at) => p.answered.push(at)
         .Toggle => { p.on = !p.on }
         .Side(at) => { p.side = at }
         .Level(at) => { p.level = at }
         .Typed(words) => { p.typed = move words }
-        .Choose(choosing) => p.combo.update(move choosing, p.names)
+        .Choose(choosing) => {
+            if choosing is .Open | .Pick(_) { cmds.focus(combo_text(piece("combo"))) }
+            p.combo.update(move choosing, p.names)
+        }
         .Open(menu) => { p.menu = .Some(menu) }
         .Inside(inside) => if p.menu is .Some(menu) {
             let (next, chosen) = menu.update(entries(), inside)
             p.menu = next
+            if next is .None { cmds.focus(menu.from) }
             p.done = chosen
         }
         .Yes => {
@@ -78,11 +100,13 @@ priv fn Hand.new() -> Hand {
 
 /// Until the springs rest.
 priv fn Hand.wait(mut h: Hand) {
-    for _i in 0..4u32 {
-        h.now += 400000000
-        h.w.input_with(mut h.p, .Tick { now_ns: h.now }, draw, on)
-        let _ = h.w.step_outline_with(h.p, mut h.shell, ui.OutlineText {}, draw)
-    }
+    for _i in 0..4u32 { h.tick(400) }
+}
+
+priv fn Hand.tick(mut h: Hand, ms: u64) {
+    h.now += ms * 1000000
+    h.w.input_with(mut h.p, .Tick { now_ns: h.now }, draw, on)
+    let _ = h.w.step_outline_with(h.p, mut h.shell, ui.OutlineText {}, draw)
 }
 
 priv fn Hand.give(mut h: Hand, input: ui.Input) {
@@ -104,7 +128,9 @@ priv fn Hand.click(mut h: Hand, id: ui.Id, part: f32) {
     h.give(.Up { x, y })
 }
 
-priv fn piece(key: str) -> ui.Id { ui.Id.root().child("page").child(key) }
+priv fn window(key: str) -> ui.Id { ui.Id.root().child("window").child(key) }
+
+priv fn piece(key: str) -> ui.Id { window("page").child(key) }
 
 test "a button is pressed, one that is off is not, one nobody answers is" {
     let h = Hand.new()
@@ -147,7 +173,7 @@ test "segments and sliders take arrows and the pointer" {
     h.key(.Home)
     h.key(.Left)
     assert h.p.level == 0
-    h.click(level, 1.0)
+    h.click(level, 0.99)
     assert h.p.level == 100
     h.click(level, 0.5)
     assert h.p.level == 50
@@ -165,7 +191,7 @@ test "a field takes letters and shows its example only while it is empty" {
 
 test "a champion is chosen with the keyboard, and with the pointer" {
     let h = Hand.new()
-    let text = piece("combo").child("field").child("outline").child("middle").child("text")
+    let text = combo_text(piece("combo"))
     h.give(.Focus { id: text })
     h.key(.Down)
     h.key(.Down)
@@ -177,20 +203,28 @@ test "a champion is chosen with the keyboard, and with the pointer" {
     h.key(.Enter)
     std.test.assert_eq("last", h.p.combo.chosen, "Lux")
 
+    let below = h.w.rect_of(piece("more"))
     h.key(.Down)
+    assert h.w.rect_of(piece("more")) == below
     h.click(piece("combo").child("list").child("names").index(0).child("press"), 0.5)
     std.test.assert_eq("pointer", h.p.combo.chosen, "Ahri")
-    assert !h.p.combo.open && !h.p.combo.refused
+    assert !h.p.combo.open && !h.p.combo.refused && h.w.focused() == text
+
+    let arrow = piece("combo").child("field").child("outline").child("open").child("press")
+    h.click(arrow, 0.5)
+    assert h.p.combo.open && h.w.focused() == text
+    h.click(arrow, 0.5)
+    assert !h.p.combo.open && h.w.focused() == text
 }
 
 test "leaving a champion half typed says so, Escape takes it back" {
     let h = Hand.new()
-    h.give(.Focus { id: piece("combo").child("field").child("outline").child("middle").child("text") })
+    h.give(.Focus { id: combo_text(piece("combo")) })
     h.give(.Commit { text: "x" })
     assert h.p.combo.is_draft() && h.p.combo.open
     h.key(.Tab)
     assert h.p.combo.refused && !h.p.combo.open
-    h.give(.Focus { id: piece("combo").child("field").child("outline").child("middle").child("text") })
+    h.give(.Focus { id: combo_text(piece("combo")) })
     h.key(.Escape)
     std.test.assert_eq("back", h.p.combo.draft, "Brand")
 }
@@ -217,28 +251,82 @@ test "a click beside a menu closes it and presses nothing" {
     h.click(piece("ready").child("press"), 0.5)
     assert h.p.menu is .None && h.p.pressed == 0
     h.click(piece("more").child("press"), 0.5)
-    h.click(ui.Id.root().child("menu").child("place").child("rows").index(2).child("press"), 0.5)
+    h.click(window("menu").child("place").child("rows").index(2).child("press"), 0.5)
     assert h.p.done == .Some(2)
 }
 
 test "a question keeps the keyboard, starts on Cancel, and Escape is Cancel" {
     let h = Hand.new()
-    h.p.asked = true
-    h.wait()
-    let question = Question { title: "", says: "", deed: "", cancel: "", danger: true }
-    let cancel = question.first("question")
-    h.give(.Focus { id: cancel })
-    assert h.w.focused() == cancel
+    h.key(.F { n: 2u8 })
+    let cancel = question().first(window("question"))
+    assert h.p.asked && h.w.focused() == cancel
     h.key(.Tab)
-    assert h.w.focused() == Question { danger: false, ..question }.first("question")
+    assert h.w.focused() == Question { danger: false, ..question() }.first(window("question"))
     h.key(.Tab)
     assert h.w.focused() == cancel
     h.click(piece("ready").child("press"), 0.5)
-    assert h.p.pressed == 0 && !h.p.asked
-    h.p.asked = true
-    h.wait()
+    assert h.p.pressed == 0 && h.p.asked
     h.key(.Escape)
     assert !h.p.asked && h.p.done.is_none()
+}
+
+priv fn alarm(key: str, call: Call) -> Alarm { Alarm { key: key.clone(), call, icon: .Bot, title: "Something in 9:46" } }
+
+priv fn Hand.stand(mut h: Hand, move standing: Vec<Alarm>) {
+    h.p.standing = move standing
+    h.w.invalidate()
+}
+
+test "alarms stand in their order, push the page down, and tell which one is answered" {
+    let h = Hand.new()
+    let before = h.w.rect_of(piece("ready")) ?? ui.Rect.zero()
+    h.stand([alarm("agent", .Question), alarm("league", .Urgent), alarm("power", .Countdown)])
+    h.wait()
+    let last: f32 = -1.0
+    for key in ["power", "league", "agent"] {
+        let at = h.w.rect_of(piece("alarms").child(key)) ?? ui.Rect.zero()
+        std.test.assert_eq(key, at.y > last && at.h >= 60.0, true)
+        last = at.y
+    }
+    let after = h.w.rect_of(piece("ready")) ?? ui.Rect.zero()
+    assert after.y > before.y + 180.0
+    h.click(piece("alarms").child("league").child("bar").child("main").child("press"), 0.5)
+    std.test.assert_eq("answered", h.p.answered, [1])
+    h.stand([])
+    h.wait()
+    assert h.w.rect_of(piece("ready")) == .Some(before)
+}
+
+test "a press on an alarm that still moves does nothing, a key does" {
+    let h = Hand.new()
+    let seen = piece("alarms").child("league").child("bar").child("main").child("press")
+    h.stand([alarm("league", .Urgent)])
+    h.tick(10)
+    // Far enough in to be pressed, not yet at its place.
+    h.tick(150)
+    let (x, y) = h.place(seen, 0.5)
+    h.w.input_with(mut h.p, .Move { x, y }, draw, on)
+    h.w.input_with(mut h.p, .Down { x, y }, draw, on)
+    h.w.input_with(mut h.p, .Up { x, y }, draw, on)
+    assert h.p.answered.is_empty() && h.w.focused() == piece("alarms").child("league").child("wait")
+    h.w.input_with(mut h.p, .Focus { id: seen }, draw, on)
+    h.w.input_with(mut h.p, .Key { key: .Enter }, draw, on)
+    std.test.assert_eq("key", h.p.answered, [0])
+    h.wait()
+    h.click(seen, 0.5)
+    std.test.assert_eq("at rest", h.p.answered, [0, 0])
+}
+
+test "a long name in an alarm breaks and leaves the buttons their room" {
+    let h = Hand.new()
+    let name = "Chrome? Safe to end, this is what somebody wrote into the name of a program of theirs"
+    h.stand([Alarm { named: [("Phone", "Pixel 9"), ("Program", name)], ..alarm("agent", .Question) }])
+    h.wait()
+    let bar = piece("alarms").child("agent").child("bar")
+    let framed = h.w.rect_of(bar.child("words").child("named").index(1).child("name")) ?? ui.Rect.zero()
+    let main = h.w.rect_of(bar.child("main")) ?? ui.Rect.zero()
+    assert framed.w > 100.0 && framed.x + framed.w <= main.x
+    assert main.x + main.w <= 600.0
 }
 
 test "a page at rest draws nothing" {
