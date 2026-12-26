@@ -10,12 +10,13 @@ pub struct StartupEntry {
     pub place: StartupPlace
     /// Name of the value, or of the file in the folder, or `app\task` for an app of the Store.
     pub name: str
-    /// What an app of the Store calls itself. The others are asked by their file.
-    pub title: str = ""
+    /// For an app of the Store what it calls itself, or a name that Windows has the text for.
+    priv store_title: str = ""
     /// The path of the file that is started, as far as it can be told.
     pub program: str
-    /// Changes when the entry starts something else, or in another way.
-    pub mark: str = ""
+    /// Changes when the entry starts something else, or in another way. None when nobody can read what it starts.
+    /// Who knows most of a command can find out the rest from this, so it stays inside the program.
+    pub mark: Option<str> = .None
     /// None when Windows keeps the answer in a form that nobody has explained.
     pub is_on: Option<bool>
     /// Not by a person: who manages the computer, such as a company, decided it.
@@ -55,7 +56,7 @@ pub fn startup_entries() -> Vec<StartupEntry> needs { Raw } {
         let approvals = approvals_of(place)
         for v in Raw.values(root, RUN) {
             let command = if v.kind == 2 { Raw.expand(v.to_text()) } else { v.to_text() }
-            if v.name != "" && command != "" { list.push(StartupEntry { place, name: v.name.clone(), program: program_of(command), mark: mark_of(v.data), is_on: approval_of(approvals, v.name) }) }
+            if v.name != "" && command != "" { list.push(StartupEntry { place, name: v.name.clone(), program: program_of(command), mark: .Some(mark_of(v.data)), is_on: approval_of(approvals, v.name) }) }
         }
     }
     for (place, root, folder) in [(StartupPlace.PersonFolder, Place.Person, "Startup"), (.ComputerFolder, .Computer, "Common Startup")] {
@@ -65,8 +66,9 @@ pub fn startup_entries() -> Vec<StartupEntry> needs { Raw } {
         for file in Raw.files(path) {
             if std.text.lower(file) == "desktop.ini" { continue }
             let full = "$path\\$file"
-            let start = Raw.file_start(full, 65536) ?? []
-            list.push(StartupEntry { place, name: file.clone(), program: target_of(full, start), mark: mark_of(start), is_on: approval_of(approvals, file) })
+            let start = Raw.file_start(full, 65536)
+            let mark: Option<str> = match start { .Some(d) => .Some(mark_of(d)), .None => .None }
+            list.push(StartupEntry { place, name: file.clone(), program: target_of(full, start ?? []), mark, is_on: approval_of(approvals, file) })
         }
     }
     for e in store_entries() { list.push(e.clone()) }
@@ -84,25 +86,52 @@ priv fn store_entries() -> Vec<StartupEntry> needs { Raw } {
             let state = number_value(Raw.values(.Person, "$STORE\\$app\\$task"), "State") ?? continue
             if packages.is_empty() { packages = Raw.children(.Person, PACKAGES) }
             let is_on: Option<bool> = match state { 0 | 1 | 3 => .Some(false), 2 | 4 => .Some(true), _ => .None }
-            list.push(StartupEntry { place: .Store, name: "$app\\$task", title: store_title(app, packages), program: "", is_on, is_fixed: state is 3 | 4 })
+            list.push(StartupEntry { place: .Store, name: "$app\\$task", store_title: store_title(app, packages), program: "", mark: .Some(""), is_on, is_fixed: state is 3 | 4 })
         }
     }
     list
 }
 
+/// What an entry calls itself, then its maker. Empty for one that does not tell. Windows has to look into the
+/// file for it, which takes up to a second for one that it has not seen for long.
+pub fn StartupEntry.words(e: StartupEntry) -> (str, str) needs { Raw } {
+    if e.place != .Store { return words_of(e.program) }
+    let title = if e.store_title.starts_with("@") { Raw.resource_text(e.store_title) ?? "" } else { e.store_title.clone() }
+    (if title != "" { without_addresses(title) } else { e.short_name() }, "")
+}
+
+/// The name of an entry as far as it says something: of `Maker.App_8wekyb3d8bbwe` that is `App`.
+pub fn StartupEntry.short_name(e: StartupEntry) -> str {
+    if e.place != .Store { return without_addresses(e.name) }
+    let app = e.name[..e.name.find("_") ?? e.name.len()].clone()
+    let parts = app.split(".")
+    parts[parts.len() - 1].clone()
+}
+
 /// `Maker.App_8wekyb3d8bbwe` is installed as `Maker.App_1.2.3.0_x64__8wekyb3d8bbwe`, which knows its title.
 priv fn store_title(app: str, packages: [str]) -> str needs { Raw } {
-    let end = app.find("_") ?? return app.clone()
+    let end = app.find("_") ?? return ""
     for full in packages {
         if !full.starts_with(app[..end + 1]) || !full.ends_with(app[end..]) { continue }
         let name = text_value(Raw.values(.Person, "$PACKAGES\\$full"), "DisplayName")
-        let title = if name.starts_with("@") { Raw.resource_text(name) ?? "" } else { name }
-        if title != "" && !title.starts_with("ms-resource:") { return title }
+        let title = title_name(full, name)
+        if title != "" { return title }
     }
-    let title: str = ""
-    let whole = app[..end].clone()
-    for part in whole.split(".") { title = part.clone() }
-    title
+    ""
+}
+
+/// The title of an app, or the form `@{package?ms-resource://...}` in which Windows is asked for it. Nothing
+/// for a name that would have Windows look into a file: that can lie on another computer.
+priv fn title_name(full: str, name: str) -> str {
+    if (try name.strip_prefix("ms-resource:")) is .Ok(rest) {
+        if rest.starts_with("//") { return "@{$full?$name}" }
+        let package = full[..full.find("_") ?? full.len()].clone()
+        let place = if rest.starts_with("/") { rest[1..].clone() } else if rest.contains("/") { rest.clone() } else { "Resources/$rest" }
+        return "@{$full?ms-resource://$package/$place}"
+    }
+    if !name.starts_with("@") { return name.clone() }
+    let from = name[..name.find("?") ?? name.len()].clone()
+    if from.starts_with("@{") && !is_path(from) { name.clone() } else { "" }
 }
 
 priv fn approvals_of(place: StartupPlace) -> Vec<Value> needs { Raw } {

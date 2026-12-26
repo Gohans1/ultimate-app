@@ -3,11 +3,12 @@ namespace system.engine
 
 /// `role` is the first argument of this program. For [[NVIDIA]] and [[RAISED]] it has to run [[tell_cards]] and
 /// [[raised]] instead of this.
-pub layer Live(role: Option<str>): system.Actions needs { action.Host, store.Store, MonitorPage, win.sensors.Raw, win.control.Power, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.Log } {
+pub layer Live(role: Option<str>): system.Actions needs { action.Host, store.Store, MonitorPage, win.sensors.Raw, win.control.Power, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
+    let key: str = startup_key()
     let state: std.sync.Mutex<State> = std.sync.Mutex.new<State>(State {})
     defer drop_state(move state)
 
-    fn parts() -> system.Parts { all_parts() }
+    fn parts() -> system.Parts { all_parts(state) }
     fn summary() -> system.Overview fails { action.Error } { one_overview(state)? }
     fn overview(out: action.Stream<system.Overview>) { follow_readings(state, .Overview, system.OVERVIEW, out) }
     fn processor(out: action.Stream<system.ProcessorLoad>) { follow_readings(state, .Processor, system.PROCESSOR, out) }
@@ -22,6 +23,8 @@ pub layer Live(role: Option<str>): system.Actions needs { action.Host, store.Sto
     fn process(input: system.Target) -> system.ProcessFacts fails { action.Error } { process_facts(input)? }
     fn command_line_subject(input: system.Target) -> Option<str> { name_of_target(input) }
     fn command_line(input: system.Target) -> system.CommandLine fails { action.Error } { read_command_line(input)? }
+    fn file_path(input: system.Target) -> system.FilePath fails { action.Error } { system.FilePath { path: path_of(input)? } }
+    fn show_file(input: system.Target) fails { action.Error } { show_in_folder(input)? }
     fn users() -> Vec<system.User> {
         [system.User { name: u.0.clone(), processes: u.1.clone() } for u in win.sensors.process_users(win.sensors.processes() ?? [])]
     }
@@ -35,13 +38,13 @@ pub layer Live(role: Option<str>): system.Actions needs { action.Host, store.Sto
         follow_list(state, .Services, out) { seen => new_services(state, seen, input) }
     }
     fn service(input: system.ServiceName) -> system.ServiceFacts fails { action.Error } { service_facts(input.name)? }
-    fn startup() -> Vec<system.StartupEntry> { startup_list() }
+    fn startup(out: action.Stream<Vec<system.StartupEntry>>) { tell_startup(state, key, out) }
     fn computer() -> system.Computer { whole_computer() }
     fn serials() -> Vec<system.Serial> { all_serials() }
     fn battery(out: action.Stream<system.Battery>) fails { action.Error } {
         let now = read_battery() ?? fail action.Error { reason: .NotFound, message: "this computer has no battery", code: "system.no_battery" }
         out.follow(system.BATTERY) {
-            wake(state, .Sampler)
+            wake(state, .Battery)
             now.clone()
         }
     }
@@ -57,9 +60,11 @@ pub layer Live(role: Option<str>): system.Actions needs { action.Host, store.Sto
     fn set(input: action.Patch<system.Settings>) -> system.Settings fails { action.Error } { SETTINGS.change(input)? }
 
     fn close_program(input: system.Targets) -> system.Closed fails { action.Error } { close_all(input)? }
-    fn end_subject(input: system.Targets) -> Option<str> { name_of_targets(input) }
+    fn end_subject(input: system.Targets) -> Option<str> { name_to_end(input, false) }
     fn end(input: system.Targets) -> system.Ended fails { action.Error } { end_all(input)? }
-    fn end_as_administrator_subject(input: system.Targets) -> Option<str> { name_of_targets(input) }
+    fn end_services_subject(input: system.Targets) -> Option<str> { name_to_end(input, true) }
+    fn end_services(input: system.Targets) fails { action.Error } { end_hosts(input, role)? }
+    fn end_as_administrator_subject(input: system.Targets) -> Option<str> { name_to_end(input, false) }
     fn end_as_administrator(input: system.Targets) fails { action.Error } { ask_ending(input, role)? }
     fn restart_explorer() fails { action.Error } { try { win.control.restart_shell()? } catch { p => fail told(p) } }
     fn set_priority(input: system.NewPriority) -> system.OldPriority fails { action.Error } {
@@ -70,25 +75,27 @@ pub layer Live(role: Option<str>): system.Actions needs { action.Host, store.Sto
     }
     fn raise_priority_subject(input: system.Target) -> Option<str> { name_of_target(input) }
     fn raise_priority(input: system.Target) -> system.OldPriority fails { action.Error } { change_priority(input, .High)? }
-    fn set_startup(input: system.StartupSwitch) fails { action.Error } { switch_startup(input)? }
-    fn set_startup_for_everyone(input: system.StartupSwitch) fails { action.Error } { ask_administrator(.Startup { entry: input.entry.clone(), on: input.on }, role)? }
+    fn set_startup(input: system.StartupSwitch) fails { action.Error } { switch_startup(input, key)? }
+    fn set_startup_for_everyone(input: system.StartupSwitch) fails { action.Error } { ask_administrator(.Startup { entry: input.entry.clone(), on: input.on, key: key.clone() }, role)? }
     fn start_service(input: system.ServiceName) fails { action.Error } { ask_administrator(.StartService { name: input.name.clone() }, role)? }
     fn stop_service_subject(input: system.ServiceName) -> Option<str> { name_of_service(input) }
     fn stop_service(input: system.ServiceName) fails { action.Error } { ask_administrator(.StopService { name: input.name.clone() }, role)? }
     fn restart_service_subject(input: system.ServiceName) -> Option<str> { name_of_service(input) }
     fn restart_service(input: system.ServiceName) fails { action.Error } { ask_administrator(.RestartService { name: input.name.clone() }, role)? }
 
-    fn sampler(stop: action.Stop) { sample(state, stop) }
-    fn disk_watch(stop: action.Stop) { watch_disks(state, stop) }
-    fn load_watch(stop: action.Stop) { watch_load(state, stop) }
-    fn card_watch(stop: action.Stop) {
-        // Work in the background also begins with the program, when nobody watches.
-        if !is_card_wanted(state) { return }
-        if !has_nvidia() || !may_start_copy(role) { return stopped(state, .Cards) }
-        let command = std.sys.command(own_path())
-        std.sys.arg(mut command, NVIDIA)
-        watch_cards(state, stop, command)
-    }
+    fn overview_watch(stop: action.Stop) { sample(state, stop, .Overview) }
+    fn processor_watch(stop: action.Stop) { sample(state, stop, .Processor) }
+    fn memory_watch(stop: action.Stop) { sample(state, stop, .Memory) }
+    fn graphics_watch(stop: action.Stop) { sample(state, stop, .Graphics) }
+    fn card_watch(stop: action.Stop) { ask_nvidia(state, stop, role) }
+    fn disk_watch(stop: action.Stop) { sample(state, stop, .Disks) }
+    fn part_watch(stop: action.Stop) { watch_parts(state, stop) }
+    fn health_watch(stop: action.Stop) { watch_health(state, stop) }
+    fn network_watch(stop: action.Stop) { sample(state, stop, .Network) }
+    fn program_watch(stop: action.Stop) { sample(state, stop, .Programs) }
+    fn service_watch(stop: action.Stop) { sample(state, stop, .Services) }
+    fn connection_watch(stop: action.Stop) { sample(state, stop, .Connections) }
+    fn battery_watch(stop: action.Stop) { sample(state, stop, .Battery) }
     fn heat_watch(stop: action.Stop) { watch_heat(state, stop) }
 }
 
@@ -99,7 +106,7 @@ priv fn one_overview(state: std.sync.Mutex<State>) -> system.Overview needs { ac
         s.looks[i]
     }
     defer leave(state, i)
-    wake(state, .Sampler)
+    wake_for(state, .Overview)
     for _ in 0..50 {
         try { std.tasks.sleep(std.time.millis(100))? } catch { _ => fail action.Error { reason: .Cancelled, message: "the call was stopped" } }
         let news: Option<system.Overview> = state.with { mut s => if s.looks[i] == before { .None } else { .Some(s.overview.clone()) } }

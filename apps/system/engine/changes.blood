@@ -4,10 +4,11 @@ namespace system.engine
 priv fn told(p: win.control.Problem) -> action.Error {
     match p {
         .Gone => action.Error { reason: .NotFound, message: "it is not there, or not any more", next: "look at the list again", code: "system.gone" }
-        .Guarded => action.Error { reason: .Denied, message: "Windows needs or protects it, or it is this program: nobody may do this, not even an administrator", code: "system.protected" }
+        .Guarded => action.Error { reason: .Denied, message: "Windows needs or protects it, or it is this program, or nobody can tell what else would stop: nobody may do this, not even an administrator", code: "system.protected" }
         .NeedsAdministrator => action.Error { reason: .Denied, message: "Windows allows this only to an administrator", next: "the window at the computer can ask Windows for it", code: "system.needs_administrator" }
         .StillRuns => action.Error { reason: .Unavailable, message: "Windows was told, and it is not done yet", next: "look at the list again in a moment", code: "system.not_yet" }
         .Held => action.Error { reason: .Denied, message: "the program that started it holds it to its priority", code: "system.held" }
+        .Failed { code: win.control.TURNED_OFF } => action.Error { reason: .Conflict, message: "the service is turned off, and Windows starts it for nobody", code: "system.turned_off" }
         .Failed { code } => action.Error { reason: .Unavailable, message: "Windows refused with error $code", code: "system.refused" }
     }
 }
@@ -19,13 +20,40 @@ priv fn targets_of(input: system.Targets) -> Vec<win.control.Target> fails { act
     if input.processes.is_empty() || input.processes.len() > MOST_TARGETS {
         fail action.Error { reason: .Invalid, message: "name 1 to $MOST_TARGETS processes", code: "system.how_many" }
     }
-    [target_of(t) for t in input.processes]
+    let targets: Vec<win.control.Target> = []
+    for t in input.processes { if !targets.contains(target_of(t)) { targets.push(target_of(t)) } }
+    targets
+}
+
+/// Whether all of them hold services, or none: the question before one would be wrong for the other. Who has
+/// ended already is neither.
+priv fn check_kind(input: system.Targets, with_services: bool) needs { win.sensors.Raw } fails { action.Error } {
+    let (hosts, others) = count_hosts(input)
+    if !with_services && hosts > 0 {
+        fail action.Error { reason: .Invalid, message: "$hosts of these processes hold services, and what uses them would stop working", next: "a person at the computer can agree to `system.end_services` for them", code: "system.holds_services" }
+    }
+    if with_services && others > 0 {
+        fail action.Error { reason: .Invalid, message: "$others of these processes hold no services", next: "end them with `system.end`", code: "system.holds_none" }
+    }
+}
+
+/// How many of them hold services, and how many run without any.
+priv fn count_hosts(input: system.Targets) -> (u64, u64) needs { win.sensors.Raw } {
+    let services = win.sensors.services() ?? []
+    let hosts: u64 = 0
+    let others: u64 = 0
+    for p in win.sensors.processes() ?? [] {
+        if !input.processes.contains(system.Target { id: p.id, started: win.control.unix_ms(p.started) }) { continue }
+        if services.find_index({ s => s.process == .Some(p.id) }) is .Some(_) { hosts += 1 } else { others += 1 }
+    }
+    (hosts, others)
 }
 
 priv fn target_of(t: system.Target) -> win.control.Target { win.control.Target { id: t.id, started: t.started } }
 
 priv fn end_all(input: system.Targets) -> system.Ended needs { win.sensors.Raw, win.control.Power } fails { action.Error } {
     let targets = targets_of(input)?
+    check_kind(input, false)?
     try {
         let ended = win.control.end_all(targets, own_path())?
         system.Ended { ended, gone: targets.len().to_u32() - ended }
@@ -34,7 +62,19 @@ priv fn end_all(input: system.Targets) -> system.Ended needs { win.sensors.Raw, 
 
 priv fn ask_ending(input: system.Targets, role: Option<str>) needs { win.sensors.Raw, win.control.Power, std.Log } fails { action.Error } {
     let _ = targets_of(input)?
+    check_kind(input, false)?
     ask_administrator(.End { processes: input.processes.clone() }, role)?
+}
+
+/// Asks for an administrator only when it needs one.
+priv fn end_hosts(input: system.Targets, role: Option<str>) needs { win.sensors.Raw, win.control.Power, std.Log } fails { action.Error } {
+    let targets = targets_of(input)?
+    check_kind(input, true)?
+    match try win.control.end_all(targets, own_path()) {
+        .Ok(_) => {}
+        .Err(.NeedsAdministrator) => ask_administrator(.End { processes: input.processes.clone() }, role)?
+        .Err(p) => fail told(p)
+    }
 }
 
 /// Asks all of them, or none when one of them is not to be touched.
@@ -48,42 +88,3 @@ priv fn change_priority(target: system.Target, to: system.Priority) -> system.Ol
     let old = try { win.control.set_priority(target_of(target), new, own_path())? } catch { p => fail told(p) }
     system.OldPriority { before: match old { .Some(x) => .Some(priority_of(x)), .None => .None } }
 }
-
-priv const PLACES: [(system.StartupPlace, win.sensors.StartupPlace); 6] = [
-    (.OwnRegistry, .PersonRun), (.OwnFolder, .PersonFolder), (.SharedRegistry, .ComputerRun), (.SharedRegistry32, .ComputerRun32), (.SharedFolder, .ComputerFolder), (.Store, .Store)
-]
-
-priv fn place_in_windows(place: system.StartupPlace) -> win.sensors.StartupPlace { for (ours, theirs) in PLACES { if ours == place { break theirs } } else { .PersonRun } }
-
-priv fn place_for_callers(place: win.sensors.StartupPlace) -> system.StartupPlace { for (ours, theirs) in PLACES { if theirs == place { break ours } } else { .OwnRegistry } }
-
-priv fn startup_list() -> Vec<system.StartupEntry> needs { win.sensors.Raw } {
-    let list: Vec<system.StartupEntry> = []
-    for e in win.sensors.startup_entries() {
-        let (title, company) = win.sensors.words_of(e.program)
-        let name = win.sensors.without_addresses(e.name)
-        let is_own = e.place is .PersonRun | .PersonFolder | .Store
-        list.push(system.StartupEntry {
-            entry: system.StartupName { place: place_for_callers(e.place), name: name.clone(), mark: e.mark.clone() }, title: if e.title != "" { e.title.clone() } else if title != "" { title } else { name }, company
-            file: win.sensors.file_of(e.program), is_on: e.is_on
-            switching: if e.is_on is .None || e.is_fixed { .Never } else if is_own { .Allowed } else { .Administrator }
-        })
-    }
-    list
-}
-
-priv fn switch_startup(input: system.StartupSwitch) needs { win.sensors.Raw, win.control.Power, std.sys.Clock } fails { action.Error } {
-    let place = place_in_windows(input.entry.place)
-    let name = entry_name(input.entry) ?? fail told(.Gone)
-    try { win.control.set_startup(place, name, input.on, since_1601())? } catch { p => fail told(p) }
-}
-
-/// The name by which Windows knows an entry. None when there is no such entry, for which Windows would keep a
-/// note all the same, or when it starts something else by now.
-priv fn entry_name(entry: system.StartupName) -> Option<str> needs { win.sensors.Raw } {
-    let place = place_in_windows(entry.place)
-    for e in win.sensors.startup_entries() { if e.place == place && win.sensors.without_addresses(e.name) == entry.name && e.mark == entry.mark { break .Some(e.name.clone()) } } else { .None }
-}
-
-/// Now, in 100 ns since 1601. The clock can stand before 1970.
-priv fn since_1601() -> u64 needs { std.sys.Clock } { std.num.max(std.time.wall_ns() / 100 + 116_444_736_000_000_000, 0).to_u64() }

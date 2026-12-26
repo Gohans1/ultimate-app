@@ -1,17 +1,82 @@
+/// Which cards, connections, disks and drives there are. A dying disk can take minutes to answer, and for some
+/// drives a program answers that can hang, so disks and drives are looked for apart from all readings.
 namespace system.engine
 
-priv fn all_parts() -> system.Parts needs { win.sensors.Raw } {
+priv struct Found {
+    pub disks: Vec<FoundDisk> = []
+    /// By their letters.
+    pub drives: Vec<win.sensors.Drive> = []
+    /// How often the disks were looked for.
+    pub count: u64 = 0
+    /// When a search last came to its end.
+    pub ended: Option<u64> = .None
+}
+
+priv struct FoundDisk { pub number: u32, pub name: str }
+
+/// Seconds that an answer is good for: a disk is new after somebody plugged it in, and a drive fills up. Who
+/// asks what there is should not get the disks of a minute ago.
+priv const GOOD_FOR: u64 = 60
+priv const GOOD_FOR_ASKING: u64 = 10
+
+priv fn watch_parts(state: std.sync.Mutex<State>, stop: action.Stop) needs { action.Host, win.sensors.Raw, std.sys.Clock, std.tasks.Tasks } {
+    while is_wanted(state, .Parts) {
+        let now = std.sys.Clock.now()
+        if (state.with { mut s => is_too_old(s.found, now, if is_watched(s, .Parts) { GOOD_FOR_ASKING } else { GOOD_FOR }) }) { search(state) }
+        if !stop.wait(std.time.millis(100)) { return stopped(state, .Parts) }
+    }
+}
+
+priv fn is_too_old(found: Found, now: u64, seconds: u64) -> bool { match found.ended { .Some(t) => t + seconds * 1_000_000_000 <= now, .None => true } }
+
+/// Keeps every answer as soon as it is there, and the last one of whatever does not answer.
+priv fn search(state: std.sync.Mutex<State>) needs { win.sensors.Raw, std.sys.Clock } {
+    let disks = win.sensors.disks()
+    let found: Vec<FoundDisk> = [FoundDisk { number: disks[i].number(), name: disks[i].facts().model.clone() } for i in 0..disks.len()]
+    std.Vec.drain_with(move disks) { move d => d.close() }
+    state.with { mut s =>
+        s.found.disks = found
+        s.found.count += 1
+    }
+    let letters = win.sensors.drive_letters()
+    for letter in letters {
+        let drive = win.sensors.drive_at(letter)
+        state.with { mut s =>
+            let drives: Vec<win.sensors.Drive> = [d.clone() for d in s.found.drives if d.letter != letter]
+            if drive is .Some(d) { drives.push(d.clone()) }
+            drives.sort_by_key { d => d.letter.clone() }
+            s.found.drives = drives
+        }
+    }
+    let now = std.sys.Clock.now()
+    state.with { mut s =>
+        s.found.drives = [d.clone() for d in s.found.drives if letters.contains(d.letter)]
+        s.found.ended = .Some(now)
+    }
+}
+
+/// Waits up to two seconds for the disks and drives.
+priv fn all_parts(state: std.sync.Mutex<State>) -> system.Parts needs { action.Host, win.sensors.Raw, std.sys.Clock, std.tasks.Tasks } {
+    let i = place_of(.Parts)
+    state.with { mut s => s.readers[i] += 1 }
+    defer leave(state, i)
+    wake_for(state, .Parts)
     let cards = win.sensors.cards()
     let card_parts: Vec<system.Part> = [system.Part { number: cards[i].id(), name: cards[i].facts().name.clone() } for i in 0..cards.len()]
     std.Vec.drain_with(move cards) { move c => c.close() }
-    let drives = win.sensors.drives()
-    let disks = win.sensors.disks()
-    let disk_parts: Vec<system.Part> = [disk_part(disks[i], drives) for i in 0..disks.len()]
-    std.Vec.drain_with(move disks) { move d => d.close() }
     let wires = [system.Part { number: w.index.to_u64(), name: w.name.clone() } for w in win.sensors.wires() ?? [] if w.is_real]
-    system.Parts { cards: card_parts, disks: disk_parts, wires, drives: drives_on(drives, .None), has_battery: win.sensors.battery() is .Some(_) }
+    let has_battery = win.sensors.battery() is .Some(_)
+    let is_whole = wait_for_parts(state)
+    let found = state.with { mut s => s.found.clone() }
+    let disks = [system.Part { number: d.number.to_u64(), name: d.name.clone(), drives: [x.letter.clone() for x in found.drives if x.disk == .Some(d.number)] } for d in found.disks]
+    system.Parts { cards: card_parts, disks, wires, drives: drives_on(found.drives, .None), has_battery, is_whole }
 }
 
-priv fn disk_part(d: win.sensors.Disk, drives: [win.sensors.Drive]) -> system.Part needs { win.sensors.Raw } {
-    system.Part { number: d.number().to_u64(), name: d.facts().model.clone(), drives: [x.letter.clone() for x in drives if x.disk == .Some(d.number())] }
+priv fn wait_for_parts(state: std.sync.Mutex<State>) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    for _ in 0..40 {
+        let now = std.sys.Clock.now()
+        if (state.with { mut s => !is_too_old(s.found, now, GOOD_FOR_ASKING) }) { return true }
+        try { std.tasks.sleep(std.time.millis(50))? } catch { std.tasks.Cancelled { .. } => return false }
+    }
+    false
 }
