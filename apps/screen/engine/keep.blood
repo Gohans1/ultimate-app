@@ -12,34 +12,6 @@ priv const STEPS: [u32; 2] = [90, 70]
 /// A single check can fall into the moment in which another program changes the ramp and puts it back.
 priv const MISSES_ALLOWED: u32 = 1
 
-priv const REFUSED: action.Status = action.Status {
-    name: "screen.refused",
-    text: action.Words { en: "The screen does not take the brightness", vi: "Màn hình không nhận độ sáng" },
-    mood: .Alert,
-    since: 0,
-}
-
-priv const UNKEPT: action.Status = action.Status {
-    name: "screen.unkept",
-    text: action.Words {
-        en: "The brightness from before cannot be read or saved, so the screen is left as it is",
-        vi: "Không đọc hoặc lưu được độ sáng ban đầu, nên màn hình được giữ nguyên",
-    },
-    mood: .Alert,
-    since: 0,
-}
-
-/// Stays until the next change of a setting: at the start of the program there is often nobody yet to see a notice.
-priv const FORGOTTEN: action.Status = action.Status {
-    name: "screen.forgotten",
-    text: action.Words {
-        en: "The brightness from before was lost. If the monitor is too dark, set it by hand",
-        vi: "Đã mất độ sáng ban đầu. Nếu màn hình quá tối, hãy chỉnh bằng tay",
-    },
-    mood: .Alert,
-    since: 0,
-}
-
 /// What the matches have led to so far.
 @derive(Copy)
 priv struct Followed { is_on: bool = false, joined: Option<u64> = .None }
@@ -57,6 +29,9 @@ priv fn keep_dark(stop: action.Stop, wanted: std.sync.Mutex<Wanted>, seen: std.s
 
     let (followed, shown, misses): (Followed, Option<u32>, u32) = (Followed {}, .None, 0)
     let (check_at, owed_at) = (start + CHECK_EVERY_NS, start + CHECK_EVERY_NS)
+    // Since when the monitor in use has not answered. Seen only when a level is to be set.
+    let silent_since: Option<u64> = .None
+    let is_retried = false
     while stop.wait(std.time.seconds(0)) {
         let now = wanted.with { mut w => w }
         if now.settings.follows_matches {
@@ -68,6 +43,23 @@ priv fn keep_dark(stop: action.Stop, wanted: std.sync.Mutex<Wanted>, seen: std.s
         let level: u32 = if preview_left > 0 && now.preview is .Some(preview) { preview } else { now.settings.level() }
         let is_early = time < start + FIRST_CHECKS_NS
 
+        if take_forget(wanted) is .Some(number) {
+            let all = dimmer.originals()
+            if all.len() > 0 && number_of(all[0]) == number {
+                dimmer.start_over(all[1..].to_vec())
+                shown = .None
+                silent_since = .None
+            } else { for o in all { if number_of(o) == number { dimmer.forget(o) } } }
+        }
+        let is_away = silent_since is .Some(since) && time >= since + PATIENCE_NS
+        if is_away && dimmer.has_other() {
+            dimmer.start_over(dimmer.originals())
+            shown = .None
+            silent_since = .None
+            owed_at = time + CHECK_EVERY_NS
+            is_away = false
+        }
+
         if shown == .Some(level) && time >= check_at {
             let is_miss = (now.settings.follows_matches || is_early && dimmer.is_undone()) && !dimmer.shows(level)
             misses = if is_miss { misses + 1 } else { 0 }
@@ -76,7 +68,9 @@ priv fn keep_dark(stop: action.Stop, wanted: std.sync.Mutex<Wanted>, seen: std.s
         if shown != .Some(level) || misses > MISSES_ALLOWED {
             let is_taken = darken(mut dimmer, mut told, level)
             // A monitor that sleeps refuses nothing.
-            say(REFUSED, !is_taken && told == dimmer.originals() && dimmer.answers())
+            let is_silent = !is_taken && !dimmer.answers()
+            silent_since = if is_silent { .Some(silent_since ?? time) } else { .None }
+            say(REFUSED, !is_taken && told == dimmer.originals() && !is_silent)
             shown = if is_taken { .Some(level) } else { .None }
             misses = 0
             check_at = std.sys.Clock.now() + CHECK_EVERY_NS
@@ -85,10 +79,14 @@ priv fn keep_dark(stop: action.Stop, wanted: std.sync.Mutex<Wanted>, seen: std.s
         let is_owed = dimmer.originals().len() > 1
         if is_owed && time >= owed_at {
             dimmer.retry_owed()
+            is_retried = true
             // A dark backlight and a dark ramp add up, so that is looked at as often as the level.
             let is_double = dimmer.originals()[0] is .Ramp { .. }
             owed_at = std.sys.Clock.now() + if is_double { CHECK_EVERY_NS } else { OWED_NS }
         }
+        let all = dimmer.originals()
+        let dark: Option<win.screen.Original> = if is_away && all.len() > 0 { .Some(all[0].clone()) } else if is_retried && all.len() > 1 { .Some(all[1].clone()) } else { .None }
+        if all.len() < 2 || dark is .Some(_) { say_dark(dark) }
         // What cannot be saved now is not dark without a record: `darken` sees to that.
         let is_told = preview_left > 0 || shown is .None || hold(dimmer.originals(), mut told)
 
@@ -139,7 +137,7 @@ priv fn follow_match(wanted: std.sync.Mutex<Wanted>, news: league.Match, mut fol
         wanted.with { mut w =>
             // All of them, for a file that was damaged meanwhile starts from the defaults.
             let settings = screen.Settings { mode, ..w.settings }
-            w = Wanted { settings: SETTINGS.edit { mut s => s = settings }? }
+            w = Wanted { settings: SETTINGS.edit { mut s => s = settings }?, forget: w.forget }
         }
     } catch { e => {
         std.Log.log(.Warn, "screen", "cannot change the mode", [.Str("error", e.message)])
@@ -151,6 +149,11 @@ priv fn follow_match(wanted: std.sync.Mutex<Wanted>, news: league.Match, mut fol
 /// The screen first: were the program to die in between, the guard would only do it again. What the screen
 /// did not take stays with the file and the guard.
 priv fn give_back(move dimmer: win.screen.Dimmer) needs { Around } {
-    let _ = keep_left(dimmer.close())
+    let left = dimmer.close()
+    let _ = save_held(left)
+    if left.is_empty() {
+        Guard.dismiss()
+        say_dark(.None)
+    } else { Guard.hold(left) }
     action.Host.clear(REFUSED.name)
 }

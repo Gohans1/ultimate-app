@@ -1,0 +1,201 @@
+/// Monitors that are away for minutes or for good, on a clock that can jump.
+namespace screen.engine
+
+priv shareable service Jump {
+    /// Only for who reads the clock: whoever sleeps already sleeps on.
+    fn ahead(seconds: u64);
+}
+
+priv fn at_zero() -> std.sync.Mutex<u64> { std.sync.Mutex.new<u64>(0) }
+priv fn drop_time(move ahead: std.sync.Mutex<u64>) { let _ = std.sync.Mutex.into_inner(move ahead) }
+
+priv layer JumpingClock: std.sys.Clock, Jump needs { std.sys.Clock } {
+    let skipped: std.sync.Mutex<u64> = at_zero()
+    defer drop_time(move skipped)
+
+    fn now() -> u64 { std.sys.Clock.now() + skipped.with { mut s => s } }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+    fn ahead(seconds: u64) { skipped.with { mut s => s += seconds * 1_000_000_000 } }
+}
+
+priv bundle Later = {
+    JumpingClock, std.tasks.PoolTasks, std.Log.Null, TroubledStore, action.Host.Live,
+    win.screen.Display.Test, Guard.Test, Live
+}
+
+/// More than the dimmer waits for a silent monitor.
+priv const MINUTES: u64 = 200
+
+priv fn plug_another(path: str, current: u32) needs { win.screen.Display.TestControl } {
+    win.screen.Display.TestControl.plug(win.screen.PhysicalMonitor { handle: 17, path: path.clone() }, win.screen.Backlight { min: 0, current, max: 100 }, true)
+}
+
+priv fn await_statuses(names: Vec<str>) needs { action.Host, std.sys.Clock, std.test.Asserts } {
+    for _ in 0..1000 {
+        if statuses() == names { return }
+        rest_ms(10)
+    }
+    std.test.assert_eq("statuses", statuses(), names)
+}
+
+/// Presses the button of the first status.
+priv fn press_forget() needs { action.Host, screen.Actions, std.test.Asserts } {
+    let offer = action.Host.statuses()[0].offers[0]
+    std.test.assert_eq("action", offer.action, "screen.forget")
+    let input: Option<screen.Forget> = try std.json.decode<screen.Forget>(offer.input)
+    let is_taken = if input is .Some(it) { (try screen.Actions.forget(it)).is_ok() } else { false }
+    assert is_taken
+}
+
+/// Runs the background work, which has to end by itself after `body`.
+@inline priv fn until_it_ends(body: || -> ()) needs { screen.Actions, std.tasks.Tasks } {
+    let source = std.tasks.CancelSource.new()
+    scope {
+        let work = fork { screen.Actions.dim(action.Stop.of(source)) }
+        body()
+        std.tasks.Task.join(move work)
+    }
+    std.tasks.CancelSource.close(move source)
+}
+
+@timeout(ms: 60000) test "a dark monitor that comes back at another port: the person is told and can forget it" {
+    provide { std.sys.Clock.Live } { provide { Later } {
+        plug()
+        let _ = change("{\"is_on\":true,\"browsing\":60}")?
+        while_dimming() {
+            await_light(7, 60)
+            rest_ms(300)
+            win.screen.Display.TestControl.leave(7)
+            plug_another("another port", 60)
+            let _ = try change("{\"browsing\":70}")
+            rest_s(1)
+            std.test.assert_eq("nothing yet", (shown(17), statuses().len()), (60u32, 0u64))
+            Jump.ahead(MINUTES)
+            await_light(17, 70)
+            await_statuses(["screen.dark"])
+            std.test.assert_eq("both are known", HELD.or_default().originals.len(), 2u64)
+            press_forget()
+            await_statuses([])
+            for _ in 0..500 { if HELD.or_default().originals.len() == 1 { break }; rest_ms(10) }
+            std.test.assert_eq("one is left", (HELD.or_default().originals.len(), Guard.TestControl.held().len(), shown(17)), (1u64, 1u64, 70u32))
+        }
+        std.test.assert_eq("as it was found", (shown(17), HELD.or_default().originals.len(), Guard.TestControl.held().len()), (60u32, 0u64, 0u64))
+    } }
+}
+
+@timeout(ms: 60000) test "a monitor that is gone for good, with the dimmer off: nothing goes on for ever" {
+    provide { std.sys.Clock.Live } { provide { Later } {
+        plug()
+        assert save_held([other()])
+        Guard.hold([other()])
+        until_it_ends() {
+            await_statuses(["screen.dark"])
+            Jump.ahead(MINUTES)
+        }
+        std.test.assert_eq("only the record is left", (HELD.or_default().originals, Guard.TestControl.held().len()), ([other()], 0u64))
+        std.test.assert_eq("still told", statuses(), ["screen.dark"])
+
+        let wrong = try screen.Actions.forget(screen.Forget { monitor: 3 })
+        assert wrong is .Err(e) && e.code == "screen.forgotten"
+        press_forget()
+        until_it_ends() { () }
+        assert HELD.or_default().originals.is_empty() && statuses().is_empty()
+        std.test.assert_eq("untouched", shown(7), 80)
+    } }
+}
+
+@timeout(ms: 60000) test "a monitor that is silent for a minute is waited for" {
+    provide { std.sys.Clock.Live } { provide { Later } {
+        plug()
+        let _ = change("{\"is_on\":true,\"browsing\":60}")?
+        while_dimming() {
+            await_light(7, 60)
+            rest_ms(300)
+            win.screen.Display.TestControl.sleep(7)
+            plug_another("another", 80)
+            let _ = try change("{\"browsing\":70}")
+            rest_s(1)
+            Jump.ahead(60)
+            rest_s(7)
+            std.test.assert_eq("no change-over", (shown(17), statuses().len()), (80u32, 0u64))
+            win.screen.Display.TestControl.wake(7, 27)
+            await_light(27, 70)
+            assert shown(17) == 80
+        }
+        std.test.assert_eq("given back", (shown(27), shown(17), HELD.or_default().originals.len()), (80u32, 80u32, 0u64))
+    } }
+}
+
+@timeout(ms: 60000) test "a monitor that is silent for minutes is replaced, and gets its light when it is back" {
+    provide { std.sys.Clock.Live } { provide { Later } {
+        plug()
+        let _ = change("{\"is_on\":true,\"browsing\":60}")?
+        while_dimming() {
+            await_light(7, 60)
+            rest_ms(300)
+            win.screen.Display.TestControl.sleep(7)
+            plug_another("another", 80)
+            let _ = try change("{\"browsing\":70}")
+            rest_s(1)
+            Jump.ahead(MINUTES)
+            await_light(17, 70)
+            await_statuses(["screen.dark"])
+            win.screen.Display.TestControl.wake(7, 27)
+            let _ = try change("{\"browsing\":65}")
+            await_light(27, 80)
+            await_light(17, 65)
+            await_statuses([])
+        }
+        std.test.assert_eq("given back", (shown(27), shown(17), HELD.or_default().originals.len()), (80u32, 80u32, 0u64))
+    } }
+}
+
+@timeout(ms: 60000) test "a dark monitor that cannot be told for certain any more is left alone, and the person is told" {
+    provide { std.sys.Clock.Live } { provide { Later } {
+        plug()
+        let _ = change("{\"is_on\":true,\"browsing\":60}")?
+        while_dimming() {
+            await_light(7, 60)
+            rest_ms(300)
+            win.screen.Display.TestControl.leave(7)
+            plug_another("", 60)
+            let _ = try change("{\"browsing\":70}")
+            rest_s(1)
+            Jump.ahead(MINUTES)
+            await_statuses(["screen.dark"])
+            assert shown(17) == 60 && win.screen.Display.ramp() == plain_ramp()
+        }
+        std.test.assert_eq("still owed", (shown(17), HELD.or_default().originals.len()), (60u32, 1u64))
+    } }
+}
+
+@timeout(ms: 60000) test "a damaged record stays until the ramp was read once" {
+    let dark: Vec<u16> = [(i % 256 * 150).to_u16() for i in 0u32..768]
+    provide { std.sys.Clock.Live } { provide { Later } {
+        plug()
+        assert win.screen.Display.set_ramp(dark)
+        win.screen.Display.TestControl.set_ramp_works(false)
+        Trouble.put(HELD.name, "no JSON {")
+        until_it_ends() {
+            rest_ms(300)
+            Jump.ahead(MINUTES)
+        }
+        let old = try store.Store.load(HELD.name)
+        assert old is .Err(e) && e.code == store.DAMAGED
+
+        let _ = change("{\"is_on\":true,\"browsing\":60}")?
+        while_dimming() {
+            rest_ms(500)
+            std.test.assert_eq("not dark yet", (shown(7), statuses()), (80u32, ["screen.unkept"]))
+            // While the dimmer is on it does not give up.
+            Jump.ahead(MINUTES)
+            rest_s(6)
+            win.screen.Display.TestControl.set_ramp_works(true)
+            await_light(7, 60)
+            std.test.assert_eq("told", statuses(), ["screen.forgotten"])
+            assert win.screen.Display.ramp() == plain_ramp()
+        }
+    } }
+}

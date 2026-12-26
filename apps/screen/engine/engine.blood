@@ -20,10 +20,15 @@ priv fn load_held() -> Vec<win.screen.Original> needs { store.Store } fails { ac
 
 /// For a damaged record: nobody knows any more what the screen is owed. True once a new record has begun.
 priv fn begin_anew(mut tries_left: u32) -> bool needs { store.Store, win.screen.Display, std.Log } {
-    // A dark ramp would pass for the original from now on. But Windows may refuse for good, and the backlight works without it.
-    if !win.screen.undo_unknown_ramp() && tries_left > 0 {
-        tries_left -= 1
-        return false
+    // A dark ramp would pass for the original from now on.
+    match win.screen.undo_unknown_ramp() {
+        .Plain => {},
+        .Unread => return false,
+        // Windows may refuse for good, and the backlight works without it.
+        .Dark => if tries_left > 0 {
+            tries_left -= 1
+            return false
+        },
     }
     // `edit` leaves alone what is JSON and does not fit.
     let old: Option<Option<store.Entry>> = try store.Store.load(HELD.name)
@@ -52,6 +57,8 @@ priv bundle Around = { action.Host, store.Store, win.screen.Display, Guard, std.
 priv const RETRY_NS: u64 = 5_000_000_000
 /// A screen that did not take its brightness back is asked again after this time.
 priv const OWED_NS: u64 = 60_000_000_000
+/// A monitor that is silent for longer does not just sleep for a moment.
+priv const PATIENCE_NS: u64 = 180_000_000_000
 
 /// A dragged level stays this long after the last word of it: whoever dragged may be gone.
 priv const PREVIEW_NS: u64 = 2_000_000_000
@@ -64,6 +71,8 @@ priv struct Wanted {
     preview: Option<screen.Level> = .None,
     /// When the preview is over.
     until: u64 = 0,
+    /// The [[screen.engine.number_of]] what the person has given up.
+    forget: Option<u64> = .None,
 }
 
 pub layer Live: screen.Actions needs { Around } {
@@ -76,7 +85,7 @@ pub layer Live: screen.Actions needs { Around } {
     fn set(input: action.Patch<screen.Settings>) -> screen.Settings fails { action.Error } {
         wanted.with { mut w =>
             let was_on = w.settings.is_on
-            w = Wanted { settings: SETTINGS.change(input)? }
+            w = Wanted { settings: SETTINGS.change(input)?, forget: w.forget }
             let work = screen.Actions.Api.dim()
             // Off starts it again too, for a screen that did not take its brightness back. And `start` alone does not
             // reach work that is about to end because the dimmer was off.
@@ -97,12 +106,28 @@ pub layer Live: screen.Actions needs { Around } {
         }
         poke(pokes)
     }
+    fn forget(input: screen.Forget) fails { action.Error } {
+        if ![number_of(o) == input.monitor for o in load_held()?].contains(true) {
+            fail action.Error { reason: .NotFound, message: "nothing is known of a monitor with this number", next: "take the number from the status `$DARK`; without that status nothing is left to forget", code: "screen.forgotten" }
+        }
+        wanted.with { mut w =>
+            w.forget = .Some(input.monitor)
+            let work = screen.Actions.Api.dim()
+            // As in `set`. While the dimmer is on the work goes on, or the screen would flash.
+            if !w.settings.is_on { action.Host.stop(work) }
+            action.Host.start(work)
+        }
+        poke(pokes)
+    }
     fn dim(stop: action.Stop) {
         defer say(UNKEPT, false)
         // What changed until now is read below.
         let _ = pokes.try_recv()
-        let (is_read, tries_left) = (false, 2u32)
+        let (is_read, tries_left, is_retry) = (false, 2u32, false)
+        let end = std.sys.Clock.now() + PATIENCE_NS
         while stop.wait(std.time.seconds(0)) {
+            // While the dimmer is off nothing goes on for ever. What is owed stays in the record for the next start.
+            let is_last = is_read && !is_on(wanted) && std.sys.Clock.now() >= end
             if !is_read { is_read = read_settings(wanted) }
             let known = load_held() catch { e => {
                 if e.code == store.DAMAGED && begin_anew(mut tries_left) {
@@ -111,23 +136,42 @@ pub layer Live: screen.Actions needs { Around } {
                 }
                 std.Log.log(.Warn, "screen", "cannot read the old brightness", [.Str("error", e.message)])
                 say(UNKEPT, is_on(wanted))
-                if !rest(stop, pokes, RETRY_NS) { return }
+                if is_last || !rest(stop, pokes, RETRY_NS) { return }
                 continue
             } }
             say(UNKEPT, false)
+            if take_forget(wanted) is .Some(number) {
+                let kept = [o.clone() for o in known if number_of(o) != number]
+                if save_held(kept) { known = kept }
+            }
             if is_on(wanted) {
                 let seen = std.sync.Mutex.new(league.Match {})
                 let _ = all { wake_at(stop, pokes), follow(stop, seen, pokes), keep_dark(stop, wanted, seen, pokes, known) }
                 let _ = std.sync.Mutex.into_inner(move seen)
                 return
             }
-            let is_done = known.is_empty() || keep_left(win.screen.give_back(known))
-            if is_done && is_read || !rest(stop, pokes, if is_read { OWED_NS } else { RETRY_NS }) { return }
+            let left = win.screen.give_back(known)
+            if left != known { let _ = save_held(left) }
+            if left.is_empty() { say_dark(.None) } else if is_retry { say_dark(.Some(left[0].clone())) }
+            is_retry = true
+            if is_read && (left.is_empty() || is_last) {
+                Guard.dismiss()
+                return
+            }
+            if !rest(stop, pokes, RETRY_NS) { return }
         }
     }
 }
 
 priv fn is_on(wanted: std.sync.Mutex<Wanted>) -> bool { wanted.with { mut w => w.settings.is_on } }
+
+priv fn take_forget(wanted: std.sync.Mutex<Wanted>) -> Option<u64> {
+    wanted.with { mut w =>
+        let number = w.forget
+        w.forget = .None
+        number
+    }
+}
 
 /// Only reads: a full disk must not keep the screen dark. False when it cannot be read now.
 priv fn read_settings(wanted: std.sync.Mutex<Wanted>) -> bool needs { store.Store, std.Log } {
@@ -150,21 +194,6 @@ priv fn rest(stop: action.Stop, pokes: std.sync.Channel<()>, time: u64) -> bool 
         if pokes.try_recv() is .Ok(_) { return true }
     }
     true
-}
-
-/// Keeps what the screen has not taken back. True when nothing is left.
-priv fn keep_left(left: Vec<win.screen.Original>) -> bool needs { store.Store, action.Host, Guard, std.Log } {
-    let _ = save_held(left)
-    if left.is_empty() { Guard.dismiss() } else { Guard.hold(left) }
-    left.is_empty()
-}
-
-/// Shows the status while `is_so`, from the moment it began.
-priv fn say(status: action.Status, is_so: bool) needs { action.Host, std.sys.Clock } {
-    if [s.name == status.name for s in action.Host.statuses()].contains(true) == is_so { return }
-    if is_so {
-        action.Host.show(action.Status { since: std.time.wall_ns() / 1_000_000, ..status.clone() })
-    } else { action.Host.clear(status.name) }
 }
 
 priv fn wake_at(stop: action.Stop, pokes: std.sync.Channel<()>) needs { std.tasks.Tasks } {
