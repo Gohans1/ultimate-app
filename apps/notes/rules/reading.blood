@@ -1,0 +1,131 @@
+namespace notes.rules
+
+priv const SEEN_BASE_MS: f64 = 2000.0
+/// About 240 words a minute, the average silent reading rate (Brysbaert 2019).
+priv const SEEN_PER_WORD_MS: f64 = 250.0
+/// A phone slows timers in the background, so a longer gap between two looks is a break in reading.
+priv const MAX_GAP_MS: f64 = 600.0
+
+/// How long a change has to be on screen to count as read. A long one takes as long as it takes: there is no limit.
+pub fn reading_time(words: u64) -> f64 { SEEN_BASE_MS + words.to_f64() * SEEN_PER_WORD_MS }
+
+/// From top to bottom, on any scale, as long as it is the same for all.
+@derive(Copy, Eq)
+pub struct Extent { pub top: f64, pub bottom: f64 }
+
+/// What earlier looks at one change found.
+@derive(Eq)
+pub struct Track {
+    /// When it came into view.
+    pub since: Option<f64>
+    /// The parts that have been on screen, from its top.
+    pub covered: Vec<Extent>
+}
+
+/// One more look, and whether the change is read now. In view means half of it or half a screen of it, without a break,
+/// the way an advertisement counts as seen. One taller than the screen must have been on it part by part.
+pub fn Track.look(mut track: Track, place: Extent, view: Extent, now: f64, looking: bool, read_ms: f64) -> bool {
+    let height = std.f64.max(place.bottom - place.top, 1.0)
+    let from = std.f64.max(place.top, view.top)
+    let to = std.f64.min(place.bottom, view.bottom)
+    let shown = to - from
+    if !looking || shown <= 0.0 || (shown < height / 2.0 && shown < (view.bottom - view.top) / 2.0) {
+        track.since = .None
+        return false
+    }
+    cover(mut track.covered, Extent { top: from - place.top, bottom: to - place.top })
+    let since = track.since ?? now
+    track.since = .Some(since)
+    let is_whole = track.covered.len() == 1 && track.covered[0].top <= 1.0 && track.covered[0].bottom >= height - 1.0
+    is_whole && now - since >= read_ms
+}
+
+/// Adds a part, and joins it with those it touches.
+priv fn cover(mut covered: Vec<Extent>, move part: Extent) {
+    for other in covered {
+        if other.top <= part.bottom && part.top <= other.bottom {
+            part.top = std.f64.min(part.top, other.top)
+            part.bottom = std.f64.max(part.bottom, other.bottom)
+        }
+    }
+    covered.retain { other => other.bottom < part.top || part.bottom < other.top }
+    covered.push(part)
+}
+
+/// The unread changes on screen, each until it was read and has left the screen.
+pub struct Reading {
+    pub shown: ShownChanges
+    pub after: Vec<u16>
+    /// The reviewed copy as far as it was read.
+    pub reviewed: Vec<u16>
+    /// Read, and off the screen since. The text struck out in them is no longer shown.
+    pub gone: Vec<bool>
+    priv tracks: Vec<Track>
+    priv looked_at: Option<f64>
+}
+
+/// What a look changed: `read` counts as read now and dims, `gone` leaves the note.
+@derive(Eq)
+pub struct Reading.News { pub read: Vec<u64>, pub gone: Vec<u64> }
+
+/// `lingering` is what `Reading.lingering` gave before the text or the review changed, to keep read changes in place.
+pub fn Reading.new(reviewed: [u16], after: [u16], lingering: Option<Vec<u16>>) -> Reading {
+    let shown = ShownChanges.new(reviewed, after, lingering)
+    let count = shown.changes.len()
+    Reading {
+        shown
+        after: after.to_vec()
+        reviewed: reviewed.to_vec()
+        gone: Vec.filled<bool>(count, false)
+        tracks: Vec.filled<Track>(count, Track { since: .None, covered: [] })
+        looked_at: .None
+    }
+}
+
+/// One look at the screen, every 200 ms. `places` says where each change is now; `.None` when it has nothing to see, like
+/// a change of blank lines only, which counts as read at once. `looking` is false while another window or a sheet has the
+/// reader.
+pub fn Reading.look(mut reading: Reading, places: Vec<Option<Extent>>, view: Extent, now: f64, looking: bool) -> Reading.News {
+    let news = Reading.News { read: [], gone: [] }
+    let had_break = now - (reading.looked_at ?? now) > MAX_GAP_MS
+    reading.looked_at = .Some(now)
+    for i in 0..std.num.min(places.len(), reading.gone.len()) {
+        if reading.gone[i] { continue }
+        if reading.shown.read[i] {
+            let is_visible = if places[i] is .Some(place) { place.bottom > view.top && place.top < view.bottom } else { false }
+            if !is_visible {
+                reading.gone[i] = true
+                news.gone.push(i)
+            }
+            continue
+        }
+        if had_break { reading.tracks[i].since = .None }
+        let is_read = true
+        if places[i] is .Some(place) {
+            let wait = reading_time(reading.shown.changes[i].words)
+            is_read = reading.tracks[i].look(place, view, now, looking, wait)
+        }
+        if is_read {
+            reading.shown.read[i] = true
+            news.read.push(i)
+        }
+    }
+    if !news.read.is_empty() {
+        reading.reviewed = review_with_seen(reading.shown.before, reading.after, reading.shown.changes, reading.shown.read)
+    }
+    news
+}
+
+/// Nothing is left to show.
+pub fn Reading.is_over(reading: Reading) -> bool { reading.gone.all { gone => gone } }
+
+/// The text this view started from, with only the changes taken in that have left. `.None` when no read change is still
+/// on screen, so there is nothing to keep in place.
+pub fn Reading.lingering(reading: Reading) -> Option<Vec<u16>> {
+    for i in 0..reading.gone.len() {
+        if reading.shown.read[i] && !reading.gone[i] {
+            return .Some(review_with_seen(reading.shown.before, reading.after, reading.shown.changes, reading.gone))
+        }
+    }
+    .None
+}

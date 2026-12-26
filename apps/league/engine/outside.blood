@@ -1,0 +1,295 @@
+/// What the engine tells the rest of the program, and what it asks of it.
+namespace league.engine
+
+/// The moments other mini apps wait for. News is published under the lock of what changed, so that it goes
+/// out in the order of the changes.
+@derive(Copy, Eq, Show)
+pub enum Moment {
+    /// The first look found neither champion select nor a game.
+    NoGame,
+    /// Champion select or a game has begun, in any mode, or was on at the first look.
+    GameBegan,
+    /// Neither is there any more, or the client is gone.
+    GameEnded,
+    /// Champion select has come while the automation runs.
+    MatchJoined,
+}
+
+pub shareable service Outside {
+    /// The settings as they are now. Fails as long as they could never be read, and then the status says so. Asked
+    /// again for every step, so changes count at once.
+    fn settings() -> league.Settings fails { action.Error };
+    /// The one place where settings change.
+    fn change_settings(patch: action.Patch<league.Settings>) -> league.Settings fails { action.Error };
+    /// What the run is doing. A standing alarm goes on until [[calm]] or the end of the run.
+    fn status(status: Status);
+    /// Calls the player, unless `run` is over. It stands above every status, and each call rings anew.
+    fn alarm(run: Run, alarm: Alarm);
+    /// The alarm that was raised last and has not ended, also while it is answered.
+    fn standing() -> Option<Alarm>;
+    /// Whether the player has done what the alarm asks for. It is silent only as long as that is so.
+    fn answered(is_answered: bool);
+    /// The reason for the alarm is gone for good.
+    fn calm();
+    fn event(event: Event);
+    fn news(news: News);
+    fn connection(is_connected: bool);
+    /// Numbers the questions for the champions the player owns, in the order in which they are asked.
+    fn question() -> u64;
+    /// What became of `question`. `owned` counts only with `.Known`; otherwise the list known before stays.
+    /// An answer that comes after the one to a later question is dropped.
+    fn roster(question: u64, roster: league.Roster, owned: Vec<league.Champion>);
+    /// The player has put `champion` into `field`.
+    fn chosen(field: league.Field, champion: league.ChampionId);
+    fn moment(moment: Moment);
+    /// Nobody follows League any more, so nothing is known of it. Tells the followers of the match in any case.
+    fn rests();
+    /// The mini app ends: it says nothing any more.
+    fn forget();
+    fn state() -> league.State;
+    fn champions() -> league.Champions;
+}
+
+pub const SETTINGS: store.Kept<league.Settings> = store.Kept { name: "league.settings" }
+priv const MEMORY: store.Kept<league.Memory> = store.Kept { name: "league.memory" }
+
+priv const STATUS: str = "league.automation"
+
+@derive(Copy)
+priv struct Call { alarm: Alarm, is_answered: bool = false }
+
+/// What nobody else keeps, gone when the program ends.
+priv struct Shown {
+    /// As last read or changed. From then on the file is not read again: another program may hold it.
+    settings: Option<league.Settings> = .None,
+    status: Option<Status> = .None,
+    call: Option<Call> = .None,
+    is_connected: bool = false,
+    activity: Vec<league.Activity> = [],
+    roster: league.Roster = .Unknown,
+    owned: Vec<league.Champion> = [],
+    questions: u64 = 0,
+    /// The newest question that was answered.
+    answered: u64 = 0,
+    match_now: league.Match = league.Match {},
+}
+
+priv fn new_shown() -> std.sync.Mutex<Shown> { std.sync.Mutex.new(Shown {}) }
+priv fn forget_shown(move shown: std.sync.Mutex<Shown>) { let _ = std.sync.Mutex.into_inner(move shown) }
+
+pub layer Outside.Live: Outside needs { Switch, store.Store, action.Host, std.sys.Clock, std.Log } {
+    let shown: std.sync.Mutex<Shown> = new_shown()
+    defer forget_shown(move shown)
+    // Held while settings are saved and kept, so that of two changes the later one also counts last.
+    let changing: std.sync.Mutex<()> = std.sync.Mutex.new(())
+
+    fn settings() -> league.Settings fails { action.Error } { shown.with { mut s => s.known_settings()? } }
+    fn change_settings(patch: action.Patch<league.Settings>) -> league.Settings fails { action.Error } {
+        changing.with { mut _ =>
+            let before = shown.with { mut s => (try s.known_settings()).ok() }
+            if before is .Some(known) { mend(known)? }
+            let now = SETTINGS.change(patch)?
+            shown.with { mut s => s.know(now) }
+            if before is .Some(before) && before.auto_accept != now.auto_accept {
+                std.Log.info("Auto Accept Match toggled: ${now.auto_accept}")
+            }
+            now
+        }
+    }
+    fn status(status: Status) {
+        shown.with { mut s =>
+            let call: Option<Call> = if status is .Stopping | .Stopped | .GaveUp { .None } else { s.call }
+            s.say(.Some(status), call)
+        }
+    }
+    fn alarm(run: Run, alarm: Alarm) {
+        shown.with { mut s =>
+            if !Switch.is_on(run) { return }
+            // The program rings when an alarm begins, not when its text changes.
+            if s.call is .Some(_) {
+                s.call = .None
+                action.Host.clear(STATUS)
+            }
+            let status = s.status
+            s.say(status, .Some(Call { alarm }))
+        }
+    }
+    fn standing() -> Option<Alarm> { shown.with { mut s => match s.call { .Some(call) => .Some(call.alarm), .None => .None } } }
+    fn answered(is_answered: bool) {
+        shown.with { mut s =>
+            let .Some(call) = s.call else { return }
+            let status = s.status
+            s.say(status, .Some(Call { alarm: call.alarm, is_answered }))
+        }
+    }
+    fn calm() {
+        shown.with { mut s =>
+            let status = s.status
+            s.say(status, .None)
+        }
+    }
+    fn event(event: Event) {
+        let news = league.Activity { at: now_ms(), topic: event.topic(), text: event.words(), mood: event.mood() }
+        shown.with { mut s =>
+            let activity: Vec<league.Activity> = [news.clone()]
+            for old in s.activity {
+                if activity.len() < league.ACTIVITY_KEPT { activity.push(old.clone()) }
+            }
+            s.activity = activity
+            league.STATE.publish(s.state())
+            if event is .BanUnconfirmed { publish_notice(event.words(), event.mood()) }
+        }
+    }
+    fn news(news: News) {
+        action.NOTICES.publish(action.Notice { app: "league", text: news.words(), mood: .Good, reaches: true })
+    }
+    fn connection(is_connected: bool) {
+        shown.with { mut s =>
+            s.is_connected = is_connected
+            league.STATE.publish(s.state())
+        }
+    }
+    fn question() -> u64 { shown.with { mut s => { s.questions += 1; s.questions } } }
+    fn roster(question: u64, roster: league.Roster, owned: Vec<league.Champion>) {
+        shown.with { mut s =>
+            if question < s.answered { return }
+            s.roster = roster
+            if !(roster is .Loading) { s.answered = question }
+            if roster is .Known {
+                s.owned = owned.clone()
+                s.owned.sort_by_key { champion => champion.name.lower() }
+                let memory = MEMORY.or_default()
+                if memory.learn(owned) { remember { mut kept => let _ = kept.learn(owned) } }
+            }
+            league.CHAMPIONS.publish(s.champions())
+        }
+    }
+    fn chosen(field: league.Field, champion: league.ChampionId) {
+        shown.with { mut s =>
+            remember { mut memory => memory.use(field, champion) }
+            league.CHAMPIONS.publish(s.champions())
+        }
+    }
+    fn moment(moment: Moment) {
+        shown.with { mut s =>
+            match moment {
+                .GameBegan => { s.match_now.is_on = .Some(true) },
+                .NoGame | .GameEnded => { s.match_now.is_on = .Some(false) },
+                .MatchJoined => {
+                    s.match_now.joined += 1
+                    publish_notice(action.Words { vi: "Đã vào màn hình chọn tướng.", en: "Champion select has begun." }, .Good)
+                },
+            }
+            league.MATCH.publish(s.match_now)
+        }
+    }
+    fn rests() {
+        shown.with { mut s =>
+            // A held file may be free again, and nobody looks. A damaged one stays damaged.
+            if s.status is .Some(.SettingsUnknown { is_damaged: false }) { s.say(.None, .None) }
+            s.is_connected = false
+            // Also when it was not known before: whoever has begun to follow meanwhile wakes League on this.
+            s.match_now.is_on = .None
+            league.MATCH.publish(s.match_now)
+            league.STATE.publish(s.state())
+        }
+    }
+    fn forget() { shown.with { mut s => s.say(.None, .None) } }
+    fn state() -> league.State { shown.with { mut s => s.state() } }
+    fn champions() -> league.Champions { shown.with { mut s => s.champions() } }
+}
+
+/// The settings, read once. While that fails nothing can start, and the status says so until they are known.
+priv fn Shown.known_settings(mut s: Shown) -> league.Settings needs { Switch, store.Store, action.Host, std.sys.Clock } fails { action.Error } {
+    if s.settings is .Some(known) { return known }
+    let read = SETTINGS.get() catch { e => {
+        s.say(.Some(.SettingsUnknown { is_damaged: e.code == store.DAMAGED }), .None)
+        fail e
+    } }
+    s.know(read)
+    read
+}
+
+priv fn Shown.know(mut s: Shown, settings: league.Settings) needs { Switch, action.Host, std.sys.Clock } {
+    s.settings = .Some(settings)
+    if s.status is .Some(.SettingsUnknown { .. }) { s.say(.None, .None) }
+}
+
+/// The one line for people.
+priv fn Shown.line(s: Shown) -> Option<Status> {
+    if s.call is .Some(call) && !call.is_answered { .Some(.Alarm { alarm: call.alarm }) } else { s.status }
+}
+
+priv fn Shown.say(mut s: Shown, status: Option<Status>, call: Option<Call>) needs { Switch, action.Host, std.sys.Clock } {
+    let before = s.line()
+    s.status = status
+    s.call = call
+    let now = s.line()
+    if is_same(before, now) { return }
+    match now {
+        .Some(line) => {
+            action.Host.show(shown_status(line))
+            if line.notice() is .Some(text) { publish_notice(text.clone(), line.mood()) }
+        },
+        .None => action.Host.clear(STATUS),
+    }
+    league.STATE.publish(s.state())
+}
+
+/// A change of a damaged file starts from the defaults, and by default matches are accepted. So what is known goes
+/// back into it first.
+priv fn mend(known: league.Settings) needs { store.Store, action.Host } fails { action.Error } {
+    if (try SETTINGS.get()) is .Err(e) && e.code == store.DAMAGED { let _ = SETTINGS.edit { mut kept => kept = known }? }
+}
+
+priv fn publish_notice(move text: action.Words, mood: action.Mood) needs { action.Host } {
+    action.NOTICES.publish(action.Notice { app: "league", text, mood })
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
+
+priv fn Shown.state(s: Shown) -> league.State needs { Switch } {
+    let running: league.Running = match Switch.position() { .Off => .Off, .On { .. } => .On, .Stopping { .. } => .Stopping }
+    // START counts at once, also before the run has said anything.
+    let is_new = running is .On && s.status is .None | .Some(.Stopped) | .Some(.GaveUp)
+    let line = s.line()
+    let status: Status = if is_new && !(line is .Some(.Alarm { .. })) { .Starting } else { line ?? .Stopped }
+    league.State { running, stage: status.stage(s.is_connected), is_connected: s.is_connected, activity: s.activity.clone() }
+}
+
+priv fn Shown.champions(s: Shown) -> league.Champions needs { store.Store } {
+    league.Champions { roster: s.roster, owned: s.owned.clone(), memory: MEMORY.or_default() }
+}
+
+/// The engine repeats its status every second. Only a change is worth telling; a countdown runs by itself.
+priv fn is_same(a: Option<Status>, b: Option<Status>) -> bool {
+    a == b || (a is .Some(.Joining { .. }) && b is .Some(.Joining { .. }))
+}
+
+priv fn shown_status(status: Status) -> action.Status needs { std.sys.Clock } {
+    let now = now_ms()
+    let offers: Vec<action.Offer> = match status {
+        .Stopping | .SettingsUnknown { is_damaged: false } => [],
+        .SettingsUnknown { is_damaged: true } => [
+            league.Actions.Api.set(action.Patch { fields: "{}" }).offer(action.Words { en: "Use default settings", vi: "Dùng cài đặt mặc định" }),
+        ],
+        .Stopped | .GaveUp => [league.Actions.Api.start().offer(action.Words { en: "Start automation", vi: "Bật tự động" })],
+        _ => [league.Actions.Api.stop().offer(action.Words { en: "Stop automation", vi: "Dừng tự động" })],
+    }
+    action.Status {
+        name: STATUS,
+        text: status.words(),
+        mood: status.mood(),
+        since: now,
+        until: match status { .Joining { seconds } => .Some(now + seconds.to_i64() * 1000), _ => .None },
+        offers,
+        alarm: if status is .Alarm { .. } { .Some(.Thrice) } else { .None },
+    }
+}
+
+/// The engine works on when the memory cannot be saved.
+priv fn remember(change: |mut league.Memory| -> ()) needs { store.Store, action.Host, std.Log } {
+    try { let _ = MEMORY.edit(change)? } catch {
+        e => std.Log.log(.Warn, "league", "the champions were not remembered: ${e.message}")
+    }
+}

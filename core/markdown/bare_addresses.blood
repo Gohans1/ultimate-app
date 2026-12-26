@@ -1,0 +1,87 @@
+/// Makes links of the addresses that stand in the text without any signs.
+namespace markdown
+
+/// `scheme://...` at the `:`, so that the rest of the address is not read as marks.
+pub fn Inline.read_address(mut s: Inline, text: [u16], is_dry: bool) -> bool {
+    let at = s.at
+    if s.is_in_link || at + 3 > s.end || unit_at(text, at + 1) != '/' || unit_at(text, at + 2) != '/' { return false }
+    let first = at - std.num.min(s.waiting, MAX_SCHEME)
+    let from = at
+    while from > first && is_scheme_unit(text[from - 1]) { from -= 1 }
+    if from == at || !is_ascii_letter(text[from]) { return false }
+    let .Some(prefix) = scheme_before(text[from..at + 1], at + 1 - from) else { return false }
+    if prefix.from > 0 { return false }
+    let .Some(length) = address_end(text[from..text.len()], prefix) else { return false }
+    let to = from + length
+    while to > from && text[to - 1] == '*' { to -= 1 }
+    let .Some(href) = checked_target(text[from..to]) else { return false }
+    if !is_dry {
+        s.push_piece(.Open(.Link(Link { href, title: [], is_address: true })), from, from)
+        s.push(address_token(text[from..to]), from, to)
+        s.push_piece(.Close(.Link), to, to)
+    }
+    s.at = to
+    true
+}
+
+priv const MAX_SCHEME: u64 = 10
+
+priv fn is_scheme_unit(unit: u16) -> bool { is_ascii_alnum(unit) || unit == '+' || unit == '-' || unit == '.' }
+
+/// The tokens with links for the bare addresses in what is still plain text outside links.
+priv fn with_addresses(text: [u16], move tokens: Vec<Token>) -> Vec<Token> {
+    if !may_have_address(text) || addresses_in(text).is_empty() { return tokens }
+    let out = Vec.with_capacity<Token>(tokens.len() + 8)
+    let i: u64 = 0
+    // An address in `<>` can stand in a link.
+    let links: u64 = 0
+    let is_behind_literal = false
+    while i < tokens.len() {
+        if tokens[i].kind != .Text || links > 0 {
+            match tokens[i].kind {
+                .Piece(piece) => {
+                    if piece is .Open(.Link(_)) { links += 1 }
+                    if piece == .Close(.Link) { links = links.saturating_sub(1) }
+                    is_behind_literal = piece is .Swapped(_)
+                }
+                _ => { is_behind_literal = tokens[i].kind == .Literal }
+            }
+            out.push(tokens[i].clone())
+            i += 1
+            continue
+        }
+        let from = tokens[i].from
+        while i < tokens.len() && tokens[i].kind == .Text { i += 1 }
+        push_with_addresses(mut out, text, from, tokens[i - 1].to, is_behind_literal)
+    }
+    out
+}
+
+/// Every address has `//` or `@`.
+priv fn may_have_address(text: [u16]) -> bool {
+    for i in 0..text.len() {
+        if text[i] == '@' || (text[i] == '/' && i > 0 && text[i - 1] == '/') { return true }
+    }
+    false
+}
+
+/// The plain text `from..to` and its links. An address right behind an escaped character stays text.
+priv fn push_with_addresses(mut out: Vec<Token>, text: [u16], from: u64, to: u64, is_behind_literal: bool) {
+    let at = from
+    for address in addresses_in(text[from..to]) {
+        if address.from == 0 && is_behind_literal { continue }
+        let start = from + address.from
+        let end = from + address.to
+        let target: Vec<u16> = if address.is_bare { js.units("mailto:") } else { [] }
+        js.push(mut target, text[start..end])
+        let .Some(href) = checked_target(target) else { continue }
+        if start > at { out.push(Token { kind: .Text, from: at, to: start }) }
+        out.push(Token { kind: .Piece(.Open(.Link(Link { href, title: [], is_address: true }))), from: start, to: start })
+        let shown = shown_address(target)
+        if address.is_bare { shown = shown[7..shown.len()].to_vec() }
+        out.push(Token { kind: if shown.view_of() == text[start..end] { .Literal } else { .Piece(.Swapped(shown)) }, from: start, to: end })
+        out.push(Token { kind: .Piece(.Close(.Link)), from: end, to: end })
+        at = end
+    }
+    if to > at { out.push(Token { kind: .Text, from: at, to }) }
+}
