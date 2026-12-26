@@ -4,15 +4,14 @@ namespace local.engine
 
 @derive(Eq, Show)
 priv struct Facts {
+    /// The project and its script, as in "shop, server.js", or what of the two is known, or the program.
     pub name: str
     pub folder: Option<str> = .None
     pub kind: local.Kind = .Other
     pub yours: bool = false
-    /// The local port that a cloudflared opens to the internet.
-    pub opens: u32 = 0
+    pub tunnel: Option<Tunnel> = .None
 }
 
-priv const TUNNELS: [str; 4] = ["cloudflared", "ngrok", "frpc", "bore"]
 /// They run somebody's script, and one that listens on a port mostly serves pages.
 priv const RUNTIMES: [str; 10] = ["node", "bun", "deno", "python", "python3", "pythonw", "py", "ruby", "php", "dotnet"]
 priv const WEB_SERVERS: [str; 7] = ["nginx", "caddy", "httpd", "hugo", "esbuild", "uvicorn", "traefik"]
@@ -21,41 +20,49 @@ priv const TOOLS: [str; 13] = ["java", "javaw", "postgres", "mysqld", "mariadbd"
 
 priv fn is_among(word: str, list: [str]) -> bool { for one in list { if one == word { break true } } else { false } }
 
-priv fn recognise(program: str, line: Option<str>) -> Facts {
+priv fn recognise(program: str, line: Option<str>) -> Facts { read_line(program, line).0 }
+
+/// The facts, and the script whose folders on the disk can tell the project better. It never leaves this package.
+priv fn read_line(program: str, line: Option<str>) -> (Facts, Option<Script>) {
     let stem = std.text.ascii_lower_str(program)
     stem = stem.strip_suffix(".exe") ?? stem
     let facts = Facts { name: program[0..stem.len].clone() }
-    let words = arguments(line ?? return facts)
-    if is_among(stem, TUNNELS) {
-        facts.kind = .Tunnel
+    let words = arguments(line.clone() ?? "")
+    let tunnel = tunnel_name(stem, words)
+    if tunnel != "" {
+        facts.name = tunnel.clone()
+        // One that Windows does not show can open anything. Of `ssh` that would be said too often.
+        facts.tunnel = if line is .Some(_) { tunnel_of(tunnel, words) } else if tunnel == "ssh" || tunnel == "plink" { .None } else { .Some(Tunnel { is_hidden: true }) }
         facts.yours = true
-        if stem == "cloudflared" { facts.opens = opened_port(words) }
-        return facts
+        if facts.tunnel is .Some(_) { facts.kind = .Tunnel }
+        return (facts, .None)
     }
+    if line is .None { return (facts, .None) }
     if is_among(stem, WEB_SERVERS) {
         facts.kind = .Web
         facts.yours = true
-        return facts
+        return (facts, .None)
     }
     if is_among(stem, TOOLS) {
         facts.yours = true
-        return facts
+        return (facts, .None)
     }
     if !is_among(stem, RUNTIMES) {
         facts.yours = !words.is_empty() && is_built_here(words[0])
-        return facts
+        return (facts, .None)
     }
     facts.yours = true
-    let script = script_of(stem, words) ?? return facts
-    if is_installed(script) {
+    let word = script_of(stem, words) ?? return (facts, .None)
+    let script = script_at(word)
+    if is_installed(script.place) {
         facts.yours = false
-        return facts
+        return (facts, .None)
     }
     facts.kind = .Web
-    let (name, folder) = project(script)
-    if name != "" { facts.name = short(name) }
+    let (project, folder) = guess(script.place)
+    facts.name = short(if project == "" { script.name.clone() } else { "$project, ${script.name}" })
     if folder != "" { facts.folder = .Some(short(folder)) }
-    facts
+    (facts, .Some(script))
 }
 
 /// Splits a command line as programs made with Microsoft's compiler do.
@@ -133,7 +140,7 @@ priv fn lower_path(path: str) -> str { std.text.lower(std.text.join(path.split("
 priv fn is_installed(path: str) -> bool {
     let p = lower_path(path)
     for part in [":\\windows\\", ":\\program files\\", ":\\program files (x86)\\", ":\\programdata\\", "\\appdata\\local\\programs\\", "\\.vscode\\"] {
-        if p.contains(part) && !p.contains("\\node_modules\\npm\\") { return true }
+        if p.contains(part) { return true }
     }
     false
 }
@@ -151,61 +158,99 @@ priv const SHELVES: [str; 18] = ["desktop", "documents", "downloads", "source", 
 /// Folders inside a project that say nothing about it.
 priv const PARTS: [str; 17] = ["src", "dist", "build", "bin", "lib", "out", "server", "scripts", "public", ".next", ".output", "standalone", "node", "debug", "release", "main", "app"]
 
-/// The name of a project and the folder it is in, from the path of one of its scripts. Empty when unknown.
-priv fn project(script: str) -> (str, str) {
-    let parts = [p.clone() for p in std.text.join((script.strip_prefix("file:///") ?? script).split("/"), "\\").split("\\") if p != "" && p != "."]
-    if parts.is_empty() { return ("", "") }
-    let file = parts[parts.len() - 1].clone()
-    let package = ""
-    let folders: Vec<str> = []
-    for i in 0..parts.len() - 1 {
-        if parts[i] == "node_modules" {
-            package = parts[i + 1].clone()
-            if package.starts_with("@") && i + 2 < parts.len() - 1 { package = "$package/${parts[i + 2]}" }
-            break
-        }
-        folders.push(parts[i].clone())
+priv struct Script {
+    /// The file, or the tool it belongs to: `vite` for `node_modules\vite\bin\vite.js`.
+    pub name: str
+    /// The folder it was started for, with `\` between its parts. Empty when it is not known: for a relative path,
+    /// and for a tool that belongs to no project.
+    pub place: str
+}
+
+priv fn script_at(word: str) -> Script {
+    let parts: Vec<str> = []
+    for p in lower_free(word).split("\\") {
+        if p == "" || p == "." { continue }
+        if p == ".." && !parts.is_empty() && parts[parts.len() - 1] != ".." { parts.truncate(parts.len() - 1) } else { parts.push(p.clone()) }
     }
-    // Everything up to the name of the person stays out.
-    let from: u64 = 0
-    if !folders.is_empty() && folders[0].ends_with(":") { from = 1 }
-    if from < folders.len() && std.text.lower(folders[from]) == "users" { from = std.num.min(from + 2, folders.len()) }
+    if parts.is_empty() { return Script { name: word.clone(), place: "" } }
+    let file = parts[parts.len() - 1].clone()
+    let low = [std.text.lower(p) for p in parts]
+    if low.find_index({ p => p == "node_modules" }) is .Some(outer) {
+        let inner = outer
+        for i in outer..low.len() { if low[i] == "node_modules" { inner = i } }
+        let name = if inner + 1 < parts.len() { parts[inner + 1].clone() } else { file }
+        if name.starts_with("@") && inner + 2 < parts.len() - 1 { name = "$name/${parts[inner + 2]}" }
+        let is_global = outer > 0 && is_among(low[outer - 1], ["npm", "nodejs"]) || low.contains("_npx")
+        return Script { name, place: if is_global { "" } else { above(parts, outer) } }
+    }
+    // A tool of Python: `python312\Scripts\uvicorn.exe`, `.venv\Scripts\uvicorn.exe`, `Lib\site-packages\flask\__main__.py`.
+    let site = low.find_index { p => p == "site-packages" }
+    let tools: Option<u64> = if low.len() > 1 && low[low.len() - 2] == "scripts" && file.ends_with(".exe") { .Some(low.len() - 2) } else { site }
+    if tools is .Some(i) {
+        let name = if site is .Some(_) && i + 1 < parts.len() { parts[i + 1].clone() } else { (file.strip_suffix(".exe") ?? file).clone() }
+        let home = if site is .Some(_) && i > 0 && low[i - 1] == "lib" { i - 1 } else { i }
+        let is_own = home > 0 && is_among(low[home - 1], [".venv", "venv", "env", ".env"])
+        let is_python = home == 0 || low[home - 1].starts_with("python") || low[home - 1].contains("conda")
+        return Script { name, place: if is_own { above(parts, home - 1) } else if is_python { "" } else { above(parts, home) } }
+    }
+    Script { name: file, place: above(parts, parts.len() - 1) }
+}
+
+/// The first `count` parts, if they begin at a drive.
+priv fn above(parts: Vec<str>, count: u64) -> str {
+    if parts[0].ends_with(":") { std.text.join(parts[0..count].to_vec(), "\\") } else { "" }
+}
+
+/// The path with `\` only, without `file:///`.
+priv fn lower_free(word: str) -> str { std.text.join((word.strip_prefix("file:///") ?? word).split("/"), "\\") }
+
+/// Project and folder as well as the path alone can tell them. Empty when unknown.
+priv fn guess(place: str) -> (str, str) {
+    if place == "" { return ("", "") }
+    let folders = place.split("\\")
+    let from = first_own(folders)
     while from < folders.len() && is_shelf(folders[from]) { from += 1 }
     let to = folders.len()
     while to > from + 1 && is_among(std.text.lower(folders[to - 1]), PARTS) { to -= 1 }
-    if from < to { return (folders[to - 1].clone(), folders[from].clone()) }
-    (if package != "" { package } else { file }, "")
+    if from < to { (folders[to - 1].clone(), folders[from].clone()) } else { ("", "") }
+}
+
+/// The first folder below the drive, or below that of a person: their name stays out of everything.
+priv fn first_own(folders: Vec<str>) -> u64 {
+    if folders.len() > 1 && std.text.lower(folders[1]) == "users" { std.num.min(3u64, folders.len()) } else { 1 }
+}
+
+/// What stands in the folder of a project.
+priv const MARKS: [str; 10] = [".git", "package.json", "pyproject.toml", "workspace.blood", "Cargo.toml", "go.mod", "deno.json", "composer.json", "Gemfile", "requirements.txt"]
+
+/// The facts with the project that the disk shows: the nearest folder above the script that holds one. Its folder
+/// is that of the repository around it.
+priv fn settle(facts: Facts, script: Script) -> Facts needs { Machine } {
+    let better = facts.clone()
+    let folders = script.place.split("\\")
+    // Only a drive of this computer: a path to another one could wait for minutes.
+    if script.place == "" || folders[0].len != 2 { return better }
+    let project: Option<u64> = .None
+    let i = folders.len()
+    while i > first_own(folders) {
+        i -= 1
+        let here = std.text.join(folders[0..i + 1].to_vec(), "\\")
+        if project is .None && MARKS.any({ mark => Machine.exists("$here\\$mark") }) {
+            project = .Some(i)
+            better.name = short("${folders[i]}, ${script.name}")
+            better.folder = .None
+        }
+        if project is .Some(p) && Machine.exists("$here\\.git") {
+            if i < p { better.folder = .Some(short(folders[i])) }
+            break
+        }
+    }
+    better
 }
 
 priv fn is_shelf(folder: str) -> bool {
     let f = std.text.lower(folder)
     is_among(f, SHELVES) || f.starts_with("onedrive")
-}
-
-priv fn opened_port(words: Vec<str>) -> u32 {
-    for i in 0..words.len() {
-        let url = if words[i] == "--url" && i + 1 < words.len() { words[i + 1].clone() } else { words[i].strip_prefix("--url=") ?? continue }
-        if local_target(url) is .Some((_, port)) { return port }
-    }
-    0
-}
-
-/// Which own address and port an address leads to. None when it is that of another computer, or no address.
-priv fn local_target(url: str) -> Option<(str, u32)> {
-    let (scheme, rest) = match try std.text.split_once(url, "://") {
-        .Ok(pair) => (pair.before, pair.after),
-        .Err(_) => ("http", url.clone()),
-    }
-    let place = std.text.lower(rest.split("/")[0])
-    let usual: u32 = if scheme.starts_with("https") { 443 } else { 80 }
-    for (name, own) in [("127.0.0.1", "127.0.0.1"), ("localhost", "127.0.0.1"), ("[::1]", "::1")] {
-        if place == name { return .Some((own.clone(), usual)) }
-        if (try place.strip_prefix("$name:")) is .Ok(digits) {
-            let port = port_of(digits)
-            return if port == 0 { .None } else { .Some((own.clone(), port)) }
-        }
-    }
-    .None
 }
 
 /// 0 when it is none.

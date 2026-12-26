@@ -31,6 +31,10 @@ priv fn failed(said: str) -> action.Error {
 /// What holds a port, for people and agents.
 priv fn holder(m: win.tailscale.Mapping) -> str { match m.target { .Proxy { url } => url.clone(), .Other { what } => what.clone() } }
 
+priv fn taken_at(at: u32) -> action.Error {
+    action.Error { reason: .Conflict, message: "port $at of Tailscale is used already", next: "look at the `offer` of the server again", code: "local.taken" }
+}
+
 priv fn taken(by: win.tailscale.Mapping) -> action.Error {
     action.Error { reason: .Conflict, message: "port ${by.port} of Tailscale leads to ${holder(by)} already", next: "look at the `offer` of the server again", code: "local.taken" }
 }
@@ -40,6 +44,11 @@ priv fn share_server(state: std.sync.Mutex<State>, input: local.Share) -> local.
     let server = find(now, input.which)?
     check_ready(now.tailscale)?
     if server.obstacle is .Some(why) { fail blocked(why) }
+    let .Some(place) = server.offer else { fail action.Error { reason: .Conflict, message: "this server is shared already, or no port is free", next: "look at its `shares`", code: "local.taken" } }
+    if local.number(place.port) != input.at {
+        for m in all_addresses(now) { if m.port == input.at { fail taken_at(input.at) } }
+        fail action.Error { reason: .Conflict, message: "port ${local.number(input.at)} is not the one that is offered, which is ${local.number(place.port)}", next: "look at the `offer` of the server again", code: "local.taken" }
+    }
     let made = made_for(server, input.at)
     let link = make(made)?
     let after = renew(state, true)
@@ -56,21 +65,21 @@ priv fn make(made: local.Made) -> Option<str> needs { win.tailscale.Tailscale, s
     // First, so that an address is never made that nobody can stop here when the disk refuses or the program ends.
     remember(made)?
     try {
-        let _ = win.tailscale.Tailscale.share(at, to)?
+        let _ = win.tailscale.Tailscale.share(at, own_side(made), to)?
         .None
     } catch {
         win.tailscale.Taken { by } => {
-            forget_made(made.at)?
+            forget_made(made)?
             fail taken(by)
         }
         win.tailscale.NeedsConsent { url } => {
-            forget_made(made.at)?
+            forget_made(made)?
             .Some(url)
         }
         win.tailscale.TailError { message } => {
             // It may be there all the same. Then it stays ours.
             let is_absent = match try win.tailscale.Tailscale.mappings() { .Ok(list) => !list.any { m => made_as([made.clone()], m) is .Some(_) }, .Err(_) => false }
-            if is_absent { forget_made(made.at)? }
+            if is_absent { forget_made(made)? }
             fail failed(message)
         }
     }
@@ -93,20 +102,23 @@ priv fn stop_sharing(state: std.sync.Mutex<State>, at: u32) needs { Machine, win
 
 /// Takes one address back, if it is ours and still as we made it.
 priv fn unmake(at: u32) needs { win.tailscale.Tailscale, store.Store, action.Host } fails { action.Error } {
+    let state = win.tailscale.Tailscale.status().state
+    // In any other state it does not show what it keeps, and then nothing can be said about it.
+    if !(state is .On | .Off) { fail action.Error { reason: .Unavailable, message: "Tailscale does not show its addresses now", next: "look at `local.tailscale`", code: "local.tailscale" } }
     let there = try { win.tailscale.Tailscale.mappings()? } catch { win.tailscale.TailError { message } => fail failed(message) }
-    let known = SHARES.get().made.any { old => old.at == at }
+    let known = records()?.find { old => old.at == at }
     let found = there.find { m => m.port == at && m.path == "/" }
     let mapping = found ?? {
-        if known { forget_made(at)? }
+        if known.clone() is .Some(old) { forget_made(old)? }
         fail action.Error { reason: .NotFound, message: "Tailscale has no address at port $at", next: "look at `local.servers` again", code: "local.no_address" }
     }
-    if !known { fail action.Error { reason: .Denied, message: "the address at port $at was made outside this program", next: "it can be stopped where it was made", code: "local.not_ours" } }
-    if made_as(SHARES.get().made, mapping) is .None { fail changed(at) }
+    let ours = known ?? { fail action.Error { reason: .Denied, message: "the address at port $at was made outside this program", next: "it can be stopped where it was made", code: "local.not_ours" } }
+    if made_as([ours.clone()], mapping) is .None { fail changed(at) }
     try { let _ = win.tailscale.Tailscale.unshare(mapping)? } catch {
         win.tailscale.Changed {} => fail changed(at)
         win.tailscale.TailError { message } => fail failed(message)
     }
-    forget_made(at)?
+    forget_made(ours)?
 }
 
 priv fn changed(at: u32) -> action.Error {
@@ -117,8 +129,11 @@ priv fn changed(at: u32) -> action.Error {
 /// the mini app stays on.
 priv fn take_back_all() -> local.Left needs { win.tailscale.Tailscale, store.Store, action.Host } fails { action.Error } {
     let left = local.Left {}
-    if SHARES.get().made.is_empty() || win.tailscale.Tailscale.status().state is .Missing { return left }
-    for made in SHARES.get().made {
+    let ours = records()?
+    if ours.is_empty() { return left }
+    // Then nobody can open them, and Tailscale does not let them be taken back. They stay ours for the next time.
+    if win.tailscale.Tailscale.status().state is .Missing | .SignedOut | .Unapproved | .OtherUser { return left }
+    for made in ours {
         try {
             unmake(made.at)?
             left.made.push(made.clone())

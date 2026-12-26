@@ -1,0 +1,153 @@
+/// Finds out from its command line which servers of this computer a program opens to the internet.
+namespace local.engine
+
+/// Where a tunnel leads.
+@derive(Eq, Show)
+priv struct Target {
+    /// `127.0.0.1`, `::1`, `localhost` for whichever of the two answers, or another address as it was written.
+    pub own: str
+    pub port: u32
+}
+
+@derive(Eq, Show, Default)
+priv struct Tunnel {
+    pub targets: Vec<Target> = []
+    /// It opens something that its command line does not tell.
+    pub is_hidden: bool = false
+}
+
+/// The name of the tunnel that a program is, whatever its file is called: `cloudflared-windows-amd64` too.
+priv fn tunnel_name(stem: str, words: Vec<str>) -> str {
+    for name in ["cloudflared", "ngrok"] { if stem == name || stem.starts_with("$name-") { return name.clone() } }
+    if is_among(stem, ["bore", "frpc", "devtunnel", "ssh", "plink"]) { return stem.clone() }
+    if is_among(stem, RUNTIMES) && words.any({ w => lower_path(w).contains("\\localtunnel\\") }) { return "localtunnel" }
+    ""
+}
+
+/// None when the program opens nothing: every one of them can do other things as well.
+priv fn tunnel_of(name: str, words: Vec<str>) -> Option<Tunnel> {
+    match name {
+        "cloudflared" => cloudflared(words)
+        "ngrok" => ngrok(words)
+        "bore" => bore(words)
+        "frpc" => .Some(Tunnel { is_hidden: true })
+        "devtunnel" => if words.contains("host") { .Some(to_ports(values(words, ["-p", "--port-number", "--port-numbers"]), "localhost")) } else { .None }
+        "localtunnel" => .Some(to_ports(values(words, ["-p", "--port"]), first(values(words, ["-l", "--local-host"]), "localhost")))
+        "ssh" | "plink" => ssh(words)
+        _ => .None
+    }
+}
+
+/// What stands after an option, also behind a `=`.
+priv fn values(words: Vec<str>, names: [str]) -> Vec<str> {
+    let found: Vec<str> = []
+    for i in 0..words.len() {
+        for name in names {
+            if words[i] == name && i + 1 < words.len() { found.push(words[i + 1].clone()) }
+            if (try words[i].strip_prefix("$name=")) is .Ok(value) { found.push(value.clone()) }
+        }
+    }
+    found
+}
+
+priv fn first(list: Vec<str>, otherwise: str) -> str { if list.is_empty() { otherwise.clone() } else { list[0].clone() } }
+
+/// Without any port that can be read it is hidden.
+priv fn to_ports(ports: Vec<str>, host: str) -> Tunnel {
+    let targets = [Target { own: own_of(host), port: port_of(p) } for p in ports if port_of(p) != 0]
+    let is_hidden = targets.is_empty()
+    Tunnel { targets, is_hidden }
+}
+
+/// Commands of `cloudflared tunnel` that open nothing.
+priv const QUIET: [str; 10] = ["login", "create", "list", "delete", "cleanup", "route", "info", "token", "vnet", "diag"]
+
+priv fn cloudflared(words: Vec<str>) -> Option<Tunnel> {
+    let urls = values(words, ["--url", "-url"])
+    // `access` is the other end: it brings a server from elsewhere to a port here.
+    if words.contains("access") || words.any({ w => is_among(w, QUIET) }) { return .None }
+    if !words.contains("tunnel") && urls.is_empty() { return .None }
+    let targets: Vec<Target> = []
+    for url in urls { if place_of(url) is .Some(t) { targets.push(t.clone()) } }
+    let is_hidden = targets.is_empty()
+    .Some(Tunnel { targets, is_hidden })
+}
+
+priv fn ngrok(words: Vec<str>) -> Option<Tunnel> {
+    let verb = words.find_index({ w => is_among(w, ["http", "tcp", "tls", "start", "service"]) }) ?? return .None
+    for i in verb + 1..words.len() {
+        let word = words[i]
+        if port_of(word) != 0 { return .Some(to_ports([word.clone()], "localhost")) }
+        // Any other name is the address on the internet.
+        if place_of(word) is .Some(t) && is_number_address(t.own) { return .Some(Tunnel { targets: [t.clone()] }) }
+    }
+    .Some(Tunnel { is_hidden: true })
+}
+
+priv fn bore(words: Vec<str>) -> Option<Tunnel> {
+    let i = (words.find_index({ w => w == "local" }) ?? return .None) + 1
+    while i < words.len() {
+        if is_among(words[i], ["-t", "--to", "-p", "--port", "-s", "--secret", "-l", "--local-host"]) { i += 2; continue }
+        if port_of(words[i]) != 0 { return .Some(to_ports([words[i].clone()], first(values(words, ["-l", "--local-host"]), "localhost"))) }
+        i += 1
+    }
+    .Some(Tunnel { is_hidden: true })
+}
+
+/// `ssh -R [address:]port:host:port`. With a port alone the other side can reach everything here.
+priv fn ssh(words: Vec<str>) -> Option<Tunnel> {
+    let tunnel = Tunnel {}
+    for i in 1..words.len() {
+        let spec = remote_option(words[i]) ?? continue
+        if spec == "" && i + 1 < words.len() { spec = words[i + 1].clone() }
+        if forwarded(spec) is .Some(t) { tunnel.targets.push(t.clone()) } else { tunnel.is_hidden = true }
+    }
+    if tunnel.targets.is_empty() && !tunnel.is_hidden { .None } else { .Some(tunnel) }
+}
+
+/// What stands behind the `R` in `-R80:localhost:3000` or `-NR`. None for any other option.
+priv fn remote_option(word: str) -> Option<str> {
+    if !word.starts_with("-") || word.starts_with("--") { return .None }
+    let parts = word.split("R")
+    if parts.len() < 2 { return .None }
+    for b in std.bytes.of_str(parts[0]) { if !std.bytes.of_str("-46AaCfGgKkMNnqsTtVvXxYy").contains(b) { return .None } }
+    .Some((word.strip_prefix("${parts[0]}R") ?? "").clone())
+}
+
+priv fn forwarded(spec: str) -> Option<Target> {
+    let end = match try std.text.rsplit_once(spec, ":") { .Ok(pair) => pair, .Err(_) => return .None }
+    let port = port_of(end.after)
+    let host = match try std.text.rsplit_once(end.before, if end.before.ends_with("]") { ":[" } else { ":" }) { .Ok(pair) => pair.after, .Err(_) => return .None }
+    if port == 0 { .None } else { .Some(Target { own: own_of(host), port }) }
+}
+
+/// The address and port that a URL, or an address without scheme, leads to.
+priv fn place_of(url: str) -> Option<Target> {
+    let (scheme, rest) = match try std.text.split_once(url, "://") {
+        .Ok(pair) => (pair.before, pair.after)
+        .Err(_) => ("http", url.clone())
+    }
+    let place = rest.split("/")[0].clone()
+    if (try std.text.rsplit_once(place, "@")) is .Ok(pair) { place = pair.after.clone() }
+    let usual: u32 = if scheme.starts_with("https") { 443 } else { 80 }
+    if place == "" { return .None }
+    // The last colon belongs to an IPv6 address when a bracket follows it.
+    let (host, port) = match try std.text.rsplit_once(place, ":") {
+        .Ok(pair) if !pair.after.contains("]") => (pair.before, port_of(pair.after))
+        _ => (place.clone(), usual)
+    }
+    if port == 0 || host == "" { .None } else { .Some(Target { own: own_of(host), port }) }
+}
+
+/// An address as Windows lists it. `0.0.0.0` as a target is this computer.
+priv fn own_of(host: str) -> str {
+    let h = std.text.ascii_lower_str(host)
+    h = ((try h.strip_prefix("[")).ok() ?? h).clone()
+    h = ((try h.strip_suffix("]")).ok() ?? h).clone()
+    if h == "0.0.0.0" || h.starts_with("127.") { "127.0.0.1" } else if h == "::" { "::1" } else { h }
+}
+
+priv fn is_number_address(own: str) -> bool {
+    if own == "localhost" || own.contains(":") { return true }
+    own.contains(".") && std.bytes.of_str(own).all { b => b == '.' || std.text.is_ascii_digit(b) }
+}

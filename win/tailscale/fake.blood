@@ -15,6 +15,8 @@ pub shareable service Program.Control {
     fn put_before_change(mapping: Mapping)
     /// The next run whose arguments start with `start` answers this and does nothing.
     fn answer(start: str, printed: Printed)
+    /// Every run from now on takes this long.
+    fn take(time: std.time.Duration)
     /// The arguments of every run, with spaces between them.
     fn runs() -> Vec<str>
     /// The arguments of every run that could change something.
@@ -28,9 +30,10 @@ priv struct Pretended {
     pub sudden: Vec<Mapping> = []
     pub answers: Vec<(str, Printed)> = []
     pub runs: Vec<str> = []
+    pub time: std.time.Duration = std.time.millis(0)
 }
 
-pub layer Program.Fake: Program, Program.Control {
+pub layer Program.Fake: Program, Program.Control needs { std.sys.Clock } {
     let m: std.sync.Mutex<Pretended> = std.sync.Mutex.new<Pretended>(Pretended {})
     defer forget(move m)
 
@@ -40,11 +43,14 @@ pub layer Program.Fake: Program, Program.Control {
     fn remove(port: u32) { m.with { mut p => p.stored.retain { s => s.port != port } } }
     fn put_before_change(mapping: Mapping) { m.with { mut p => p.sudden.push(mapping.clone()) } }
     fn answer(start: str, printed: Printed) { m.with { mut p => p.answers.push((start.clone(), printed.clone())) } }
+    fn take(time: std.time.Duration) { m.with { mut p => p.time = time } }
     fn runs() -> Vec<str> { m.with { mut p => p.runs.clone() } }
     fn changes() -> Vec<str> { m.with { mut p => [r.clone() for r in p.runs if !r.ends_with("--json")] } }
 
     fn run(args: [str], limit: std.time.Duration) -> Option<Printed> fails { std.sys.IoError } {
         let _ = limit
+        let time = m.with { mut p => p.time }
+        if time > std.time.millis(0) { std.sys.Clock.sleep(time) }
         m.with { mut p => p.run(args.to_vec()) }
     }
 }
@@ -84,10 +90,11 @@ priv fn Pretended.run(mut p: Pretended, args: Vec<str>) -> Option<Printed> {
     }
     for sudden in p.sudden.clone() { p.store(sudden) }
     p.sudden = []
-    let port = port_of(args[args.len() - 1].strip_prefix("http://127.0.0.1:") ?? "")
-    if args.len() == 4 && line.starts_with("serve --bg --https=") && port != 0 {
+    let to = args[args.len() - 1]
+    let port = port_at_end(to)
+    if args.len() == 4 && line.starts_with("serve --bg --https=") && (to == Own.V4.url(port) || to == Own.V6.url(port)) {
         if !p.https { return .Some(said("Serve is not enabled on your tailnet.\nTo enable, visit:\n\n         https://login.tailscale.com/f/serve?node=example\n\n")) }
-        p.store(pretended(port_of(args[2].strip_prefix("--https=") ?? ""), port))
+        p.store(Mapping { target: .Proxy { url: to.clone() }, ..pretended(port_of(args[2].strip_prefix("--https=") ?? ""), port) })
         return .Some(said("Available within your tailnet:\n"))
     }
     if args.len() == 4 && line.starts_with("serve --https=") && line.ends_with(" --set-path=/ off") {
