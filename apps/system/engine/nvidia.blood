@@ -2,7 +2,7 @@
 /// which can hang or crash alone: this program started once more. It is gone when nobody watches the cards.
 namespace system.engine
 
-/// The first word on the command line of the second program, which then runs [[tell_cards]].
+/// The first argument with which this program asks NVIDIA's library: then its whole work is [[tell_cards]].
 pub const NVIDIA: str = "system-nvidia"
 
 @derive(Copy, Eq, Show, std.Json)
@@ -19,11 +19,12 @@ priv struct CardAnswer {
 @derive(Eq, Show)
 priv struct CardAnswers { pub cards: Vec<CardAnswer> = [], pub until: u64 = 0 }
 
-/// The whole work of the second program: a line of JSON every second, until nobody reads them.
-pub fn tell_cards() needs { win.nvidia.Nvidia, std.sys.Stdio, std.sys.Clock } {
-    let library = win.nvidia.Nvidia.open() ?? return
+/// The whole work of the second program, with the arguments behind [[NVIDIA]], and its exit code: a line of
+/// JSON every second, until nobody reads them.
+pub fn tell_cards(_arguments: [str]) -> u32 needs { win.nvidia.Nvidia, std.sys.Stdio, std.sys.Clock } {
+    let library = win.nvidia.Nvidia.open() ?? return 1
     loop {
-        if (try std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(ask_cards(library))}\n"))).ok() is .None { return }
+        if (try std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(ask_cards(library))}\n"))).ok() is .None { return 0 }
         std.time.sleep(std.time.seconds(1))
     }
 }
@@ -52,24 +53,30 @@ priv fn watch_cards(state: std.sync.Mutex<State>, stop: action.Stop, command: st
             listen(state, stop, mut child)
             child.abort()
         }
-        .Err(_) => {}
+        .Err(_) => stopped(state, .Cards)
+    }
+}
+
+/// Returns once it is noted that this work has ended: whoever comes to watch from then on starts it again.
+priv fn listen(state: std.sync.Mutex<State>, stop: action.Stop, mut child: std.sys.IoChild) needs { std.sys.Clock, std.tasks.Tasks } {
+    let text = std.bytes.Bytes.new()
+    let heard = std.sys.Clock.now()
+    loop {
+        if !is_card_wanted(state) { return }
+        if !stop.wait(std.time.millis(250)) || !hear(state, mut child, mut text, mut heard) { break }
     }
     stopped(state, .Cards)
 }
 
-priv fn listen(state: std.sync.Mutex<State>, stop: action.Stop, mut child: std.sys.IoChild) needs { std.sys.Clock, std.tasks.Tasks } {
-    let text = std.bytes.Bytes.new()
-    let heard = std.sys.Clock.now()
-    while state.with({ mut s => is_watched(s, .Graphics) }) && stop.wait(std.time.millis(250)) {
-        let got = (try child.read_stdout_within(mut text, 1_000_000)).ok() ?? 0
-        let now = std.sys.Clock.now()
-        if got > 0 {
-            heard = now
-            if last_line(mut text) is .Some(cards) { state.with { mut s => s.cards = CardAnswers { cards, until: now + LONGEST_SILENCE * 1_000_000_000 } } }
-        }
-        if now - heard > LONGEST_SILENCE * 1_000_000_000 || text.len() > LONGEST_LINE { return }
-        if ((try child.try_wait()).ok() ?? .None) is .Some(_) { return }
+/// Keeps what came in since the last time. False when nothing more will come.
+priv fn hear(state: std.sync.Mutex<State>, mut child: std.sys.IoChild, mut text: std.bytes.Bytes, mut heard: u64) -> bool needs { std.sys.Clock } {
+    let got = (try child.read_stdout_within(mut text, 1_000_000)).ok() ?? 0
+    let now = std.sys.Clock.now()
+    if got > 0 {
+        heard = now
+        if last_line(mut text) is .Some(cards) { state.with { mut s => s.cards = CardAnswers { cards, until: now + LONGEST_SILENCE * 1_000_000_000 } } }
     }
+    now - heard <= LONGEST_SILENCE * 1_000_000_000 && text.len() <= LONGEST_LINE && ((try child.try_wait()).ok() ?? .None) is .None
 }
 
 /// Takes the whole lines out of what came in, and reads the last one.
@@ -90,6 +97,7 @@ priv fn answer_of(answers: CardAnswers, place: Option<(u32, u32)>, now: u64) -> 
     .None
 }
 
+/// Notes as well that the work ends when nobody watches, in one step, so that nobody can come in between.
 priv fn is_card_wanted(state: std.sync.Mutex<State>) -> bool {
     state.with { mut s =>
         if !is_watched(s, .Graphics) { s.runs[place_of_worker(.Cards)] = false }

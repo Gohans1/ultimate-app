@@ -6,7 +6,7 @@ priv const LATER: u64 = 116_444_736_010_000_000
 
 priv const OWN: str = r"C:\Ultimate\ultimate.exe"
 
-priv fn problem_of(target: Target) -> Option<Problem> needs { Power } {
+priv fn problem_of(target: Target) -> Option<Problem> needs { Power, win.sensors.Raw } {
     try {
         let _ = end_all([target], OWN)?
         .None
@@ -14,20 +14,56 @@ priv fn problem_of(target: Target) -> Option<Problem> needs { Power } {
 }
 
 test "a process is ended only when number and start fit" {
-    provide { Power.Test } {
+    provide { win.sensors.Raw.Test, Power.Test } {
+        win.sensors.Recorded.put_services([])
         Desk.add(FakeProcess { id: 12, started: LATER })
-        assert problem_of(Target { id: 12, started: 0 }) == .Some(.Gone)
-        assert problem_of(Target { id: 13, started: 0 }) == .Some(.Gone)
+        assert end_all([Target { id: 12, started: 0 }, Target { id: 13, started: 0 }], OWN)? == 0
         assert Desk.done().is_empty()
-        assert problem_of(Target { id: 12, started: 1000 }) is .None
-        assert problem_of(Target { id: 12, started: 1000 }) == .Some(.Gone)
+        let me = Target { id: 12, started: 1000 }
+        assert end_all([me, me], OWN)? == 1
+        assert end_all([me], OWN)? == 0
         std.test.assert_eq("done", Desk.done(), ["end 12"])
         assert Desk.open_handles() == 0
     }
 }
 
+priv fn host(name: str, process: u32, can_stop: bool) -> win.sensors.Service {
+    win.sensors.Service { name: name.clone(), title: name.clone(), state: .Running, process: .Some(process), can_stop }
+}
+
+test "a process behind a service that may never be stopped is never ended" {
+    provide { win.sensors.Raw.Test, Power.Test } {
+        win.sensors.Recorded.put_services([host("RpcSs", 90, false), host("Scanner", 91, true), host("Spooler", 92, true)])
+        for (name, is_protected) in [("RpcSs", false), ("Scanner", true), ("Spooler", false)] { put_service(name, is_protected) }
+        // Nobody knows what 93 holds.
+        let ids = [90u32, 91, 93, 92]
+        for id in ids { Desk.add(FakeProcess { id, started: BIRTH, path: r"C:\Windows\System32\svchost.exe" }) }
+        std.test.assert_eq("answers", [problem_of(Target { id, started: 0 }) for id in ids], [.Some(Problem.Guarded), .Some(.Guarded), .Some(.Guarded), .None])
+        let hosts = Hosts.new()
+        let _ = hosts.look()
+        std.test.assert_eq("rows", [hosts.may_end(id, "svchost.exe") for id in ids], [false, false, false, true])
+        std.test.assert_eq("titles", hosts.titles(90), ["RpcSs"])
+
+        win.sensors.Recorded.forget("services")
+        Desk.add(FakeProcess { id: 94, started: BIRTH })
+        assert problem_of(Target { id: 94, started: 0 }) == .Some(.Guarded) && hosts.look() is .None && !hosts.may_end(94, "a.exe")
+        std.test.assert_eq("done", Desk.done(), ["end 92"])
+    }
+}
+
+test "a process that is ending already is no question of rights" {
+    provide { win.sensors.Raw.Test, Power.Test } {
+        win.sensors.Recorded.put_services([])
+        Desk.add(FakeProcess { id: 32, started: BIRTH, is_ending: true })
+        Desk.add(FakeProcess { id: 33, started: BIRTH })
+        assert end_all([Target { id: 32, started: 0 }, Target { id: 33, started: 0 }], OWN)? == 1
+        assert Desk.open_handles() == 0
+    }
+}
+
 test "what Windows needs, guards or does not explain is never ended" {
-    provide { Power.Test } {
+    provide { win.sensors.Raw.Test, Power.Test } {
+        win.sensors.Recorded.put_services([])
         let never = [
             FakeProcess { id: 4, started: BIRTH }
             FakeProcess { id: 20, started: BIRTH, is_critical: .Some(true) }
@@ -46,7 +82,8 @@ test "what Windows needs, guards or does not explain is never ended" {
 }
 
 test "somebody else's process needs an administrator, and a stubborn one is told so" {
-    provide { Power.Test } {
+    provide { win.sensors.Raw.Test, Power.Test } {
+        win.sensors.Recorded.put_services([])
         Desk.add(FakeProcess { id: 30, started: BIRTH, is_foreign: true })
         Desk.add(FakeProcess { id: 31, started: BIRTH, is_stubborn: true })
         assert problem_of(Target { id: 30, started: 0 }) == .Some(.NeedsAdministrator)
@@ -57,7 +94,8 @@ test "somebody else's process needs an administrator, and a stubborn one is told
 }
 
 test "a group ends whole or not at all" {
-    provide { Power.Test } {
+    provide { win.sensors.Raw.Test, Power.Test } {
+        win.sensors.Recorded.put_services([])
         for id in [60u32, 61, 62] { Desk.add(FakeProcess { id, started: BIRTH }) }
         Desk.add(FakeProcess { id: 63, started: BIRTH, is_protected: .Some(true) })
         Desk.add(FakeProcess { id: 64, started: BIRTH, is_foreign: true })
@@ -75,7 +113,8 @@ test "a group ends whole or not at all" {
 }
 
 test "the taskbar is not ended but started again" {
-    provide { Power.Test, std.sys.Clock.Test } {
+    provide { win.sensors.Raw.Test, Power.Test, std.sys.Clock.Test } {
+        win.sensors.Recorded.put_services([])
         Desk.add(FakeProcess { id: 70, started: BIRTH, path: r"C:\Windows\explorer.exe" })
         Desk.set_shell(.Some(70))
         assert problem_of(Target { id: 70, started: 0 }) == .Some(.Guarded)
@@ -121,27 +160,35 @@ test "a family holds children of children, but no stranger with an old number" {
 }
 
 test "priority changes and the old one comes back" {
-    provide { Power.Test } {
+    provide { win.sensors.Raw.Test, Power.Test } {
+        win.sensors.Recorded.put_services([])
         Desk.add(FakeProcess { id: 40, started: BIRTH, priority: 0x4000 })
         Desk.add(FakeProcess { id: 41, started: BIRTH, priority: 0x100 })
+        assert set_priority(Target { id: 40, started: 0 }, .High, OWN)? == .Some(.BelowNormal)
+        assert set_priority(Target { id: 41, started: 0 }, .Normal, OWN)? is .None
         Desk.add(FakeProcess { id: 42, started: BIRTH, is_critical: .Some(true) })
-        assert set_priority(Target { id: 40, started: 0 }, .High)? == .Some(.BelowNormal)
-        assert set_priority(Target { id: 41, started: 0 }, .Normal)? is .None
-        assert (try set_priority(Target { id: 42, started: 0 }, .Low)) == .Err(.Guarded)
+        Desk.add(FakeProcess { id: 44, started: BIRTH, is_protected: .Some(true) })
+        Desk.add(FakeProcess { id: 45, started: BIRTH, path: OWN })
+        Desk.add(FakeProcess { id: 46, started: BIRTH, path: r"C:\Windows\System32\dwm.exe" })
+        for id in [42u32, 44, 45, 46] { std.test.assert_eq("process $id", try set_priority(Target { id, started: 0 }, .Low, OWN), .Err(.Guarded)) }
         std.test.assert_eq("done", Desk.done(), ["priority 40 128", "priority 41 32"])
         Desk.add(FakeProcess { id: 43, started: BIRTH, is_held: true })
-        assert (try set_priority(Target { id: 43, started: 0 }, .Low)) == .Err(.Held)
+        assert (try set_priority(Target { id: 43, started: 0 }, .Low, OWN)) == .Err(.Held)
         assert Desk.open_handles() == 0
     }
     for p in [Priority.Low, .BelowNormal, .Normal, .AboveNormal, .High] { assert Priority.of_class(p.to_class()) == .Some(p) }
 }
 
 test "a program is asked to close" {
-    provide { Power.Test } {
+    provide { win.sensors.Raw.Test, Power.Test } {
+        win.sensors.Recorded.put_services([])
         Desk.add(FakeProcess { id: 50, started: BIRTH, windows: 2 })
         assert close_all([Target { id: 50, started: 0 }], OWN)? == 2
-        assert (try close_all([Target { id: 50, started: 9 }], OWN)) == .Err(.Gone)
-        std.test.assert_eq("done", Desk.done(), ["close 50"])
+        assert close_all([Target { id: 50, started: 9 }], OWN)? == 0
+        // 51 belongs to another process now, which nobody meant.
+        Desk.add(FakeProcess { id: 51, started: LATER, windows: 1 })
+        assert close_all([Target { id: 50, started: 0 }, Target { id: 51, started: 0 }], OWN)? == 2
+        std.test.assert_eq("done", Desk.done(), ["close 50", "close 50"])
     }
 }
 
@@ -167,23 +214,51 @@ priv fn put_service(name: str, is_protected: bool) needs { win.sensors.Recorded 
     win.sensors.Recorded.put("service $name 12", level)
 }
 
+/// Services that run, each in a process of its own.
+priv fn put_running(names: [str]) needs { win.sensors.Recorded, Desk } {
+    win.sensors.Recorded.put_services([host(names[i], 200 + i.to_u32(), true) for i in 0..names.len])
+    for name in names {
+        Desk.add_service(name, true)
+        put_service(name, name == "Guard")
+    }
+}
+
 test "a service stops after those that need it, and not at all when one is guarded" {
     provide { win.sensors.Raw.Test, Power.Test, std.sys.Clock.Test } {
-        for name in ["Base", "One", "Two"] {
-            Desk.add_service(name, true)
-            put_service(name, false)
-        }
+        put_running(["Base", "One", "Two", "Guard"])
         Desk.set_dependents("Base", ["Two", "One"])
         std.test.assert_eq("others", stop_service("Base")?, ["Two", "One"])
         start_service("Base")?
         start_service("Base")?
         std.test.assert_eq("done", Desk.done(), ["stop Two", "stop One", "stop Base", "start Base"])
 
-        Desk.add_service("Guard", true)
-        put_service("Guard", true)
         Desk.set_dependents("One", ["Guard"])
         assert (try stop_service("One")) == .Err(.Guarded) && (try stop_service("Guard")) == .Err(.Guarded)
-        assert (try stop_service("Nobody")) == .Err(.Guarded) && (try start_service("Nobody")) == .Err(.Failed { code: 1060 })
+        // Windows has it, but not as a service: a driver.
+        Desk.add_service("Driver", true)
+        assert (try stop_service("Driver")) == .Err(.Gone) && (try start_service("Driver")) == .Err(.Gone)
+        win.sensors.Recorded.put_services([host("Two", 200, false)])
+        assert (try stop_service("Two")) == .Err(.Guarded)
         assert Desk.done().len() == 4
+    }
+}
+
+test "a restart that fails half way starts again what it stopped" {
+    provide { win.sensors.Raw.Test, Power.Test, std.sys.Clock.Test } {
+        put_running(["Base", "One", "Two", "Three"])
+        Desk.set_dependents("Base", ["Three", "Two", "One"])
+        Desk.refuse_one("stop One", 1052)
+        assert (try restart_service("Base")) == .Err(.Failed { code: 1052 })
+        std.test.assert_eq("done", Desk.done(), ["stop Three", "stop Two", "start Two", "start Three"])
+    }
+}
+
+test "a restart tries each of them, also after one that does not start" {
+    provide { win.sensors.Raw.Test, Power.Test, std.sys.Clock.Test } {
+        put_running(["Base", "One", "Two"])
+        Desk.set_dependents("Base", ["Two", "One"])
+        Desk.refuse_one("start One", 1058)
+        assert (try restart_service("Base")) == .Err(.Failed { code: 1058 })
+        std.test.assert_eq("done", Desk.done(), ["stop Two", "stop One", "stop Base", "start Base", "start Two"])
     }
 }

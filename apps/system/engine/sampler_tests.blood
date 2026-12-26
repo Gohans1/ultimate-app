@@ -113,6 +113,56 @@ test "the sampler is started once, and again after it has ended" {
     }
 }
 
+test "whoever comes second waits for the first real reading too" {
+    let items = std.sync.Channel.new<action.Message>(8)
+    defer std.sync.Channel.release(move items)
+    let line = action.Line.new(1, items.sink(), std.tasks.CancelSource.new())
+    defer action.Line.close(move line)
+    let state = std.sync.Mutex.new<State>(State {})
+    defer drop_state(move state)
+    provide { action.Host.Live, win.sensors.Raw.Test, std.tasks.PoolTasks } {
+        // Somebody watched and left. The sampler, which had begun to read, ends its reading and empties the list.
+        let i = place_of(.Programs)
+        state.with { mut s => for _ in 0..7 { s.readers[i] = 1; note_look(mut s, .Programs) } }
+        leave(state, i)
+        state.with { mut s => note_look(mut s, .Programs) }
+        assert still_wanted(state) is .None
+        // The first of two new callers waits; this is the second.
+        state.with { mut s => s.readers[i] += 1 }
+        let turn: u32 = 0
+        follow_list(state, .Programs, action.Stream.of<system.Programs>(line)) { seen =>
+            turn += 1
+            if turn == 3 {
+                state.with { mut s =>
+                    s.programs = [ranked("real", 1.0, 1)]
+                    note_look(mut s, .Programs)
+                }
+            }
+            if turn == 4 { line.stop() }
+            new_programs(state, seen, system.Listing {})
+        }
+    }
+    let got = received(items)
+    assert got.len() == 1 && got[0].contains("\"total\":1")
+}
+
+test "a list that Windows does not give stays missing" {
+    let state = std.sync.Mutex.new<State>(State { readers: watching(.Services) })
+    defer drop_state(move state)
+    provide { action.Host.Live, win.sensors.Raw.Test, win.control.Power.Test, std.sys.Clock.Test } {
+        state.with { mut s =>
+            s.readers[place_of(.Programs)] = 1
+            s.readers[place_of(.Connections)] = 1
+        }
+        turns(state, 9)
+        assert new_services(state, 0, system.ServiceListing {}) is .None && new_programs(state, 0, system.Listing {}) is .None
+        assert new_connections(state, 0, system.ConnectionListing {}) is .None
+        win.sensors.Recorded.put_services([])
+        turns(state, 1)
+        assert new_services(state, 0, system.ServiceListing {}) is .Some((1, all)) && all.total == 0
+    }
+}
+
 test "a disk is asked when it is due, and its answer grows too old" {
     let state = std.sync.Mutex.new<State>(State { readers: watching(.Health) })
     defer drop_state(move state)

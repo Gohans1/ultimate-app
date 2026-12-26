@@ -25,6 +25,10 @@ pub shareable service Recorded {
     fn put_text(question: str, answer: str)
     fn put_value(place: Place, path: str, name: str, kind: u32, data: [u8])
     fn put_device(device: Device)
+    /// The whole list of processes, as [[processes]] reads it.
+    fn put_processes(list: [Process])
+    /// The whole list of services, as [[services]] reads it.
+    fn put_services(list: [Service])
     fn forget(question: str)
     /// Queries, devices and cards that were opened and not closed.
     fn open_handles() -> i64
@@ -68,21 +72,80 @@ priv fn placed(m: std.sync.Mutex<Computer>, question: str) -> Option<Answer> {
 
 priv fn count_open(m: std.sync.Mutex<Computer>, by: i64) { m.with { mut c => c.open += by } }
 
+priv fn put_count(m: std.sync.Mutex<Computer>, question: str, count: u64) {
+    let d: Vec<u8> = []
+    d.push_u64_le(count)
+    m.with { mut c => c.answers.insert(question.clone(), d) }
+}
+
+/// Text as Windows has it, with the zero behind it.
+pub fn utf16_bytes(text: str) -> Vec<u8> {
+    let d: Vec<u8> = []
+    for unit in std.utf16.utf8_to_utf16(text) { d.push_u16_le(unit) }
+    d.push_u16_le(0)
+    d
+}
+
+/// The other way round than [[parse_processes]], as far as the tests need it.
+priv fn process_rows(list: [Process]) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for i in 0..list.len {
+        let name = utf16_bytes(list[i].name)
+        let bytes = 256 + (name.len() + 7) / 8 * 8
+        let row = Vec.filled<u8>(bytes, 0)
+        let at = BASE + all.len() + 256
+        put_number_at(mut row, 0, if i + 1 == list.len { 0 } else { bytes })
+        put_number_at(mut row, 8, list[i].memory)
+        put_number_at(mut row, 32, list[i].started)
+        put_number_at(mut row, 40, list[i].time)
+        put_number_at(mut row, 56, name.len() - 2)
+        put_number_at(mut row, 64, at)
+        put_number_at(mut row, 80, list[i].id.to_u64())
+        put_number_at(mut row, 88, list[i].parent.to_u64())
+        for k in 0..name.len() { row[256 + k] = name[k] }
+        all.push_bytes(row)
+    }
+    all
+}
+
+priv fn put_number_at(mut row: [u8], at: u64, n: u64) { for k in 0..8u64 { row[at + k] = (n >> (k * 8) & 0xFF).to_u8() } }
+
+/// The other way round than [[parse_services]].
+priv fn service_rows(list: [Service]) -> Vec<u8> {
+    let rows: Vec<u8> = []
+    let texts: Vec<u8> = []
+    for s in list {
+        for text in [s.name, s.title] {
+            rows.push_u64_le(BASE + list.len * 56 + texts.len())
+            texts.push_bytes(utf16_bytes(text))
+        }
+        let state: u32 = match s.state { .Stopped => 1, .Starting => 2, .Stopping => 3, .Running => 4, .Paused => 7 }
+        for word in [0x20u32, state, if s.can_stop { 1 } else { 0 }, 0, 0, 0, 0, s.process ?? 0, 0, 0] { rows.push_u32_le(word) }
+    }
+    rows.push_bytes(texts)
+    rows
+}
+
 pub layer Raw.Test: Raw, Recorded {
     let m: std.sync.Mutex<Computer> = std.sync.Mutex.new<Computer>(Computer { answers: std.Map.new<str, Vec<u8>>(), values: [], devices: [], opened: [], open: 0, asked: 0 })
     defer drop_computer(move m)
 
     fn put(question: str, answer: [u8]) { m.with { mut c => c.answers.insert(question.clone(), answer.to_vec()) } }
-    fn put_number(question: str, answer: u64) {
-        let d: Vec<u8> = []
-        d.push_u64_le(answer)
-        m.with { mut c => c.answers.insert(question.clone(), d) }
-    }
+    fn put_number(question: str, answer: u64) { put_count(m, question, answer) }
     fn put_text(question: str, answer: str) { m.with { mut c => c.answers.insert(question.clone(), std.bytes.of_str(answer)) } }
     fn put_value(place: Place, path: str, name: str, kind: u32, data: [u8]) {
         m.with { mut c => c.values.push((place, path.clone(), Value { name: name.clone(), kind, data: data.to_vec() })) }
     }
     fn put_device(device: Device) { m.with { mut c => c.devices.push(device.clone()) } }
+    fn put_processes(list: [Process]) {
+        let a = process_rows(list)
+        m.with { mut c => c.answers.insert("system 5", a) }
+    }
+    fn put_services(list: [Service]) {
+        let a = service_rows(list)
+        m.with { mut c => c.answers.insert("services", a) }
+        put_count(m, "services count", list.len)
+    }
     fn forget(question: str) { m.with { mut c => let _ = c.answers.remove(question) } }
     fn open_handles() -> i64 { m.with { mut c => c.open } }
     fn asked() -> u64 { m.with { mut c => c.asked } }
