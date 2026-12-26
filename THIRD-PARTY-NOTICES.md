@@ -20,3 +20,10 @@ Graphics Techniques 14 (1), 2025. The formula came with Lumen's shader; nothing 
 The shaders for materials, lights, shadows, reflections and colour in `apps/lumen/scene/glsl`, and the way the shapes in
 `apps/lumen/gear` and `apps/lumen/model` are cut into triangles, follow [three.js](https://threejs.org) 0.188.0. MIT
 License, copyright © 2010-2026 three.js authors. The full text is in [apps/lumen/LICENSE-three](apps/lumen/LICENSE-three).
+
+## meshoptimizer
+
+The decoders of compressed vertices and corners in `apps/lumen/model` (`vertices.blood`, `triangles.blood`) follow the
+reference decoder of [meshoptimizer](https://github.com/zeux/meshoptimizer), and the packed examples in its tests are from
+the tests of meshoptimizer. MIT License, copyright © 2016-2026 Arseny Kapoulkine. The full text is in
+[apps/lumen/LICENSE-meshoptimizer](apps/lumen/LICENSE-meshoptimizer).
