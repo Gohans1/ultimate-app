@@ -16,16 +16,27 @@ priv struct Tunnel {
     pub is_hidden: bool = false
 }
 
-/// The name of the tunnel that a program is, whatever its file is called: `cloudflared-windows-amd64` too.
+/// Tunnels whose file can have a version or a kind of computer behind the name: `bore-v0.5`, `frpc_windows_amd64_v0.3`,
+/// `zrok2`, `ngrok (1)`.
+priv const TUNNELS: [str; 9] = ["cloudflared", "ngrok", "bore", "frpc", "devtunnel", "zrok", "loclx", "plink", "putty"]
+
+/// The name of the tunnel that a program is, by its file without `.exe`.
 priv fn tunnel_name(file: str, words: Vec<str>) -> str {
-    for name in ["cloudflared", "ngrok"] { if file.starts_with(name) { return name.clone() } }
-    // A second download is called `bore (1).exe`.
-    let stem = if file.ends_with(")") { file.split(" (")[0].clone() } else { file.clone() }
-    if is_among(stem, ["bore", "frpc", "devtunnel", "ssh", "plink"]) { return stem.clone() }
-    if stem.starts_with("code-tunnel") || (is_among(stem, ["code", "code-insiders"]) && words.len() > 1 && words[1] == "tunnel") { return "VS Code tunnel" }
-    if is_among(stem, RUNTIMES) && words.any({ w => lower_path(w).contains("\\localtunnel\\") }) { return "localtunnel" }
+    for name in TUNNELS { if is_named(file, name) { return name.clone() } }
+    // `ssh-keygen` and its like are other programs.
+    if file == "ssh" { return "ssh" }
+    if file.starts_with("code-tunnel") || (is_among(file, ["code", "code-insiders"]) && words.len() > 1 && words[1] == "tunnel") { return "VS Code tunnel" }
+    if is_among(file, RUNTIMES) && words.any({ w => lower_path(w).contains("\\localtunnel\\") }) { return "localtunnel" }
     ""
 }
+
+priv fn is_named(file: str, name: str) -> bool {
+    let rest = std.bytes.of_str((try file.strip_prefix(name)).ok() ?? return false)
+    rest.len() == 0 || !std.text.is_ascii_alpha(rest[0])
+}
+
+/// Those that mostly open nothing: when Windows does not show the command line, that is no reason for a doubt.
+priv fn is_mostly_harmless(tunnel: str) -> bool { is_among(tunnel, ["ssh", "plink", "putty"]) }
 
 /// The first words with which such a program surely opens nothing, by its maker's documents or source (26 Dec 2026).
 priv const IDLE_CLOUDFLARED: [str; 9] = ["access", "forward", "login", "version", "update", "service", "tail", "management", "proxy-dns"]
@@ -34,6 +45,8 @@ priv const IDLE_NGROK: [str; 7] = ["config", "version", "update", "api", "credit
 priv const IDLE_BORE: [str; 1] = ["server"]
 priv const IDLE_FRPC: [str; 5] = ["verify", "status", "reload", "stop", "nathole"]
 priv const IDLE_DEVTUNNEL: [str; 17] = ["user", "login", "logout", "list", "show", "create", "update", "delete", "delete-all", "token", "set", "unset", "access", "port", "connect", "clusters", "ping"]
+priv const IDLE_ZROK: [str; 6] = ["access", "enable", "disable", "status", "version", "config"]
+priv const IDLE_LOCLX: [str; 5] = ["account", "domain", "endpoint", "setting", "update"]
 
 priv const IDLE_VSCODE: [str; 4] = ["version", "ext", "status", "serve-web"]
 /// Not `service`: with it Windows starts the tunnel itself.
@@ -50,6 +63,8 @@ priv fn tunnel_of(name: str, words: Vec<str>) -> Option<Tunnel> {
         "bore" => is_among(command, IDLE_BORE)
         "frpc" => is_among(command, IDLE_FRPC)
         "devtunnel" => is_among(command, IDLE_DEVTUNNEL)
+        "zrok" => is_among(command, IDLE_ZROK)
+        "loclx" => is_among(command, IDLE_LOCLX)
         _ => false
     }
     if is_idle { return .None }
@@ -57,10 +72,13 @@ priv fn tunnel_of(name: str, words: Vec<str>) -> Option<Tunnel> {
         "cloudflared" => cloudflared(words)
         "ngrok" => ngrok(words)
         "bore" => bore(words)
-        "frpc" | "VS Code tunnel" => .Some(Tunnel { is_hidden: true })
+        "frpc" => .Some(frpc(words))
+        "zrok" => .Some(zrok(words))
+        "loclx" => .Some(loclx(words))
+        "VS Code tunnel" => .Some(Tunnel { is_hidden: true })
         "devtunnel" => .Some(if command == "host" { hosted(words) } else { Tunnel { is_hidden: true } })
         "localtunnel" => .Some(to_ports(values(words, ["-p", "--port"]), first(values(words, ["-l", "--local-host"]), "localhost")))
-        "ssh" | "plink" => ssh(words)
+        "ssh" | "plink" | "putty" => ssh(words)
         _ => .None
     }
 }
@@ -79,10 +97,10 @@ priv fn values(words: Vec<str>, names: [str]) -> Vec<str> {
 
 priv fn first(list: Vec<str>, otherwise: str) -> str { if list.is_empty() { otherwise.clone() } else { list[0].clone() } }
 
-/// The first word from `from` on that surely is no option and no value of one.
-priv fn positional(words: Vec<str>, from: u64) -> Option<str> {
+/// The first word from `from` on that surely is no option and no value of one. Those in `alone` take none.
+priv fn positional(words: Vec<str>, from: u64, alone: [str]) -> Option<str> {
     for i in from..words.len() {
-        let is_value = words[i - 1].starts_with("-") && !words[i - 1].contains("=")
+        let is_value = words[i - 1].starts_with("-") && !words[i - 1].contains("=") && !is_among(words[i - 1], alone)
         if !words[i].starts_with("-") && !is_value { return .Some(words[i].clone()) }
     }
     .None
@@ -109,16 +127,40 @@ priv fn cloudflared(words: Vec<str>) -> Option<Tunnel> {
 priv fn ngrok(words: Vec<str>) -> Option<Tunnel> {
     let hidden = Tunnel { is_hidden: true }
     if words.len() < 2 || !is_among(words[1], ["http", "tcp", "tls"]) { return .Some(hidden) }
-    let word = positional(words, 2) ?? return .Some(hidden)
-    if port_of(word) != 0 { return .Some(to_ports([word.clone()], "localhost")) }
-    // A name can be another computer, and so can an address: that is seen later, with the list of our own.
-    if place_of(word) is .Some(t) && is_number_address(t.own) { return .Some(Tunnel { targets: [t.clone()] }) }
-    .Some(hidden)
+    .Some(to_place(positional(words, 2, []) ?? return .Some(hidden)))
+}
+
+/// A port alone is one of this computer. A name can be another computer, and so can an address: that is seen later,
+/// with the list of our own.
+priv fn to_place(word: str) -> Tunnel {
+    if port_of(word) != 0 { return to_ports([word.clone()], "localhost") }
+    if place_of(word) is .Some(t) && is_number_address(t.own) { return Tunnel { targets: [t.clone()] } }
+    Tunnel { is_hidden: true }
+}
+
+/// `frpc http -l 3000 -i 127.0.0.1`. Without a kind of proxy its rules are in a file.
+priv fn frpc(words: Vec<str>) -> Tunnel {
+    if words.len() < 2 || !is_among(words[1], ["http", "https", "tcp", "tcpmux"]) { return Tunnel { is_hidden: true } }
+    to_ports(values(words, ["-l", "--local_port"]), first(values(words, ["-i", "--local_ip"]), "127.0.0.1"))
+}
+
+/// `zrok share public 3000`. Any other share shows files, or has rules or a circle of people of its own.
+priv fn zrok(words: Vec<str>) -> Tunnel {
+    let hidden = Tunnel { is_hidden: true }
+    if words.len() < 4 || words[1] != "share" || words[2] != "public" || first(values(words, ["-b", "--backend-mode"]), "proxy") != "proxy" { return hidden }
+    to_place(positional(words, 3, ["--headless", "--insecure", "--open", "--subordinate", "--force-local", "--force-agent", "--basic-auth-from-stdin"]) ?? return hidden)
+}
+
+/// `loclx tunnel http --to localhost:3000`.
+priv fn loclx(words: Vec<str>) -> Tunnel {
+    let to = values(words, ["--to"])
+    if words.len() < 3 || words[1] != "tunnel" || !is_among(words[2], ["http", "tls", "tcp"]) || to.is_empty() { return Tunnel { is_hidden: true } }
+    to_place(to[0])
 }
 
 priv fn bore(words: Vec<str>) -> Option<Tunnel> {
     if words.len() < 2 || words[1] != "local" { return .Some(Tunnel { is_hidden: true }) }
-    let port = positional(words, 2) ?? return .Some(Tunnel { is_hidden: true })
+    let port = positional(words, 2, []) ?? return .Some(Tunnel { is_hidden: true })
     .Some(to_ports([port], first(values(words, ["-l", "--local-host"]), "localhost")))
 }
 

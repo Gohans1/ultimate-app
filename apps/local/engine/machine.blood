@@ -19,6 +19,15 @@ pub struct Process {
     pub name: str,
 }
 
+/// Windows itself passes on what comes to `own` and `port` (`netsh interface portproxy`).
+@derive(Eq, Show)
+pub struct Forward {
+    pub own: str,
+    pub port: u32,
+    pub to_own: str,
+    pub to_port: u32,
+}
+
 pub shareable service Machine {
     /// None when Windows does not say.
     fn listeners() -> Option<Vec<Listener>>
@@ -32,6 +41,10 @@ pub shareable service Machine {
     fn has_disk(drive: str) -> bool
     /// Every address of this computer in a network. Empty when Windows does not say.
     fn addresses() -> Vec<str>
+    /// What Windows was told to forward. It does so only while its service listens at that port.
+    fn forwards() -> Vec<Forward>
+    /// The folder of the person, such as `C:\Users\someone`. Empty when Windows does not say.
+    fn home() -> str
     /// The process of this program.
     fn own_process() -> u32
 }
@@ -53,7 +66,27 @@ pub layer Machine.Live: Machine needs { win.sensors.Raw, std.sys.Fs } {
         for card in win.sensors.addresses() { for own in card.own { all.push(own.clone()) } }
         all
     }
+    fn forwards() -> Vec<Forward> {
+        let all: Vec<Forward> = []
+        for kind in ["v4tov4", "v4tov6", "v6tov4", "v6tov6"] {
+            for v in win.sensors.Raw.values(.Computer, "SYSTEM\\CurrentControlSet\\Services\\PortProxy\\$kind\\tcp") {
+                if forward_of(v.name, v.to_text(), kind.starts_with("v6")) is .Some(f) { all.push(f.clone()) }
+            }
+        }
+        all
+    }
+    fn home() -> str { win.sensors.text_value(win.sensors.Raw.values(.Person, "Volatile Environment"), "USERPROFILE") }
     fn own_process() -> u32 { win.sensors.Raw.own_process() }
+}
+
+/// One value of the registry: `0.0.0.0/8080` with `127.0.0.1/3000`. A `*` is every address.
+priv fn forward_of(name: str, data: str, is_v6: bool) -> Option<Forward> {
+    let from = (try std.text.rsplit_once(name, "/")).ok() ?? return .None
+    let to = (try std.text.rsplit_once(data, "/")).ok() ?? return .None
+    let (port, to_port) = (port_of(from.after), port_of(to.after))
+    if port == 0 || to_port == 0 || to.before == "" { return .None }
+    let own: str = if from.before != "*" { from.before.clone() } else if is_v6 { "::" } else { "0.0.0.0" }
+    .Some(Forward { own, port, to_own: own_of(to.before), to_port })
 }
 
 /// Windows counts 100 ns since 1601.
@@ -68,6 +101,8 @@ pub shareable service Machine.Control {
     fn put_file(path: str)
     /// This drive is one over the network.
     fn put_far(drive: str)
+    /// Tells Windows to forward a port. Its service, process 4 here, listens there from then on.
+    fn put_forward(forward: Forward)
     /// Whether Windows says which ports are in use.
     fn answer(does: bool)
     /// How often the ports were read.
@@ -84,6 +119,7 @@ priv struct Pretended {
     pub looks: u64 = 0
     pub files: Vec<str> = []
     pub far: Vec<str> = []
+    pub forwards: Vec<Forward> = []
     pub searches: u64 = 0
 }
 
@@ -110,6 +146,8 @@ pub layer Machine.Fixed: Machine, Machine.Control {
     }
     fn has_disk(drive: str) -> bool { m.with { mut p => !p.far.contains(drive) } }
     fn addresses() -> Vec<str> { ["192.168.1.5"] }
+    fn forwards() -> Vec<Forward> { m.with { mut p => p.forwards.clone() } }
+    fn home() -> str { r"C:\Users\someone" }
     fn own_process() -> u32 { 1 }
 
     fn run(process: Process, command_line: Option<str>, port: u32, own: [str]) {
@@ -131,6 +169,13 @@ pub layer Machine.Fixed: Machine, Machine.Control {
     fn answer(does: bool) { m.with { mut p => p.is_mute = !does } }
     fn looks() -> u64 { m.with { mut p => p.looks } }
     fn put_far(drive: str) { m.with { mut p => p.far.push(drive.clone()) } }
+    fn put_forward(forward: Forward) {
+        m.with { mut p =>
+            p.forwards.push(forward.clone())
+            p.processes.push(Process { id: 4, started: 4000, name: "svchost.exe" })
+            p.listeners.push(Listener { port: forward.port, own: forward.own.clone(), process: 4 })
+        }
+    }
     fn put_file(path: str) { m.with { mut p => p.files.push(path.clone()) } }
     fn searches() -> u64 { m.with { mut p => p.searches } }
 }
