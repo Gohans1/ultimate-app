@@ -1,0 +1,100 @@
+/// The command line's and MCP's end of a connection to the host, which is started when it does not run.
+namespace ultimate
+
+priv const MAX_TO_CLIENT: u64 = 128 << 20
+/// A start takes a fraction of a second. After this long something is wrong.
+priv const START_MS: i64 = 10_000
+
+/// Which key of [[Card]] a role uses.
+@derive(Copy, Eq)
+pub enum Role { CommandLine, Mcp }
+
+pub struct Line {
+    priv socket: socket.Socket,
+    priv link: wire.Link,
+}
+
+/// Connects, and starts the host first when `may_start`. None: it does not run, and was not to be started.
+pub fn connect(home: str, role: Role, contract: str, may_start: bool) -> Option<Line>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { action.Error }
+{
+    if reach(home, role) is .Some(line) { return .Some(same_build(move line, contract)?) }
+    if !may_start { return .None }
+    start_host()?
+    let until = host.now_ms() + START_MS
+    while host.now_ms() < until {
+        std.time.sleep(std.time.millis(5))
+        if reach(home, role) is .Some(line) { return .Some(same_build(move line, contract)?) }
+    }
+    fail action.Error { reason: .Unavailable, message: "the program was started and does not answer", next: "look at `log/ultimate.log` in $home", code: "cli.no_host" }
+}
+
+priv fn reach(home: str, role: Role) -> Option<Line> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let card = read_card(home)?
+    let key = match role { .CommandLine => card.command_line, .Mcp => card.mcp }
+    let end = (try socket.connect(card.port, "/api/socket", [("Authorization", "Bearer $key")], MAX_TO_CLIENT)).ok()?
+    let link = wire.Link.new()
+    // Another program may have the port by now, or the key is of a start before.
+    let hello = end.receive()
+    if hello is .Some(text) { let _ = link.receive(text) }
+    if !link.is_open() { end.close(); return .None }
+    .Some(Line { socket: end, link })
+}
+
+priv fn same_build(move line: Line, contract: str) -> Line needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { action.Error } {
+    if line.link.contract != contract {
+        line.close()
+        fail action.Error { reason: .Conflict, message: "another version of the program runs", next: "quit it in its window or tray, then try again", code: "cli.other_version" }
+    }
+    line
+}
+
+/// Without a window or console, and it outlives this process.
+priv fn start_host() needs { std.sys.Process } fails { action.Error } {
+    try {
+        let command = std.sys.command(std.sys.Process.self_path()?)
+        std.sys.arg(mut command, "host")
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false, detached: true })?
+        match move child.detach() {
+            .Ok(_) => {}
+            .Err(std.sys.IoDetachError { child: left, error }) => {
+                std.sys.IoChild.abort(move left)
+                fail error
+            }
+        }
+    } catch { std.sys.IoError { kind, .. } => fail action.Error { reason: .Unavailable, message: "the program cannot be started: $kind", next: "start it by hand", code: "cli.no_host" } }
+}
+
+pub fn Line.close(move line: Line) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Line { socket: end, .. } = move line
+    end.close()
+}
+
+/// Runs one action to its end. `each` gets every item, and answers false when it has enough.
+pub fn Line.run(mut line: Line, about: action.About, input: str, each: |str| -> bool) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { action.Error }
+{
+    let request = action.Request<action.Nothing> { action: about.name.clone(), input: input.clone(), danger: about.danger, streams: about.streams }
+    let (id, asks) = line.link.call(request)?
+    for ask in asks { let _ = line.socket.send(id, ask) }
+    let has_enough = false
+    loop {
+        let (events, more): (Vec<wire.Event>, Vec<str>) = match line.socket.receive() { .Some(text) => line.link.receive(text), .None => (line.link.closed(), []) }
+        if events.len() == 0 && !line.link.is_open() { fail lost() }
+        for ask in more { let _ = line.socket.send(id, ask) }
+        for event in events {
+            match event {
+                .Item { item, .. } => if !has_enough && !each(item) {
+                    has_enough = true
+                    for ask in line.link.cancel(id) { let _ = line.socket.send(id, ask) }
+                }
+                .Done { output, .. } => return output.clone()
+                .Failed { error, .. } => if has_enough { return "{}" } else { fail error.clone() }
+                .Refused { error } => fail error.clone()
+                .Open { .. } => {}
+            }
+        }
+    }
+}
+
+priv fn lost() -> action.Error { action.Error { reason: .Unavailable, message: "the program ended before it answered", next: "look at the present state before you try again", code: "wire.lost" } }

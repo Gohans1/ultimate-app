@@ -1,0 +1,204 @@
+/// What was typed after `ultimate`, and how fields of an action are written as flags.
+namespace ultimate
+
+@derive(Eq, Show)
+pub enum Order {
+    /// Nothing was typed: a click on the program.
+    Open,
+    Help { about: str },
+    Version,
+    List { app: str, json: bool },
+    Status { json: bool },
+    Call { call: Typed },
+    Host,
+    Mcp,
+}
+
+/// A call of an action.
+@derive(Eq, Show)
+pub struct Typed {
+    pub action: str,
+    pub input: str,
+    /// Try the input and say who would have to agree, and do nothing.
+    pub dry_run: bool = false,
+    /// Stop a stream after this many items. 0: go on until it ends.
+    pub first: u64 = 0,
+}
+
+/// A mistake in what was typed.
+priv fn wrong(message: str, next: str) -> action.Error {
+    action.Error { reason: .Invalid, message: message.clone(), next: next.clone(), code: "cli.usage" }
+}
+
+pub fn read_order(args: Vec<str>, apps: Vec<action.App>, stdin: || -> str) -> Order fails { action.Error } {
+    if args.len() == 0 { return .Open }
+    let rest: Vec<str> = args[1..].to_vec()
+    let wants_help = for a in rest { if a == "--help" || a == "-h" { break true } } else { false }
+    let json = for a in rest { if a == "--json" { break true } } else { false }
+    let word = args[0].clone()
+    if word.contains(".") && !word.starts_with("-") {
+        return if wants_help { .Help { about: word } } else { .Call { call: read_call(word, rest, apps, stdin)? } }
+    }
+    let names: Vec<str> = [a.clone() for a in rest if !a.starts_with("-")]
+    let first = if names.len() > 0 { names[0].clone() } else { "" }
+    if wants_help { return .Help { about: word } }
+    match word {
+        "help" | "--help" | "-h" => .Help { about: first }
+        "version" | "--version" | "-V" => .Version
+        "list" => .List { app: first, json }
+        "status" => .Status { json }
+        "open" => .Open
+        "host" => .Host
+        "mcp" => .Mcp
+        _ => fail unknown_word(word)
+    }
+}
+
+priv const WORDS: [str; 7] = ["help", "version", "list", "status", "open", "host", "mcp"]
+
+priv fn unknown_word(word: str) -> action.Error {
+    let near = nearest(word, [w.clone() for w in WORDS])
+    wrong("there is no command `$word`", if near == "" { "run `ultimate help`" } else { "did you mean `ultimate $near`?" })
+}
+
+/// The one of `names` that was probably meant, or "".
+pub fn nearest(word: str, names: Vec<str>) -> str {
+    let best = ""
+    let least: u64 = 4
+    for name in names {
+        let far = std.text.damerau_levenshtein(word, name, least) ?? continue
+        if far < least && far * 2 < name.len() { best = name.clone(); least = far }
+    }
+    best
+}
+
+/// `--minutes 5 --force`, each name a field of the action's input.
+priv fn read_call(name: str, rest: Vec<str>, apps: Vec<action.App>, stdin: || -> str) -> Typed fails { action.Error } {
+    let about = find_action(name, apps)?
+    let fields = fields_of(about)
+    let typed = Typed { action: name.clone(), input: "" }
+    let members: Vec<str> = []
+    let i: u64 = 0
+    while i < rest.len() {
+        let (flag, joined): (str, Option<str>) = match try rest[i].find("=") {
+            .Ok(at) => (rest[i][..at].clone(), .Some(rest[i][at + 1..].clone()))
+            .Err(_) => (rest[i].clone(), .None)
+        }
+        i += 1
+        if !flag.starts_with("--") {
+            fail wrong("`$flag` is not expected here", "write each field as `--name value`; see `ultimate help $name`")
+        }
+        if flag == "--dry-run" { typed.dry_run = true; continue }
+        let field = flag[2..].clone().replace("-", "_")
+        let kind = for f in fields { if f.name == field { break f.kind.clone() } } else { "" }
+        let has_next = i < rest.len() && !rest[i].starts_with("--")
+        let value: str = match joined {
+            .Some(value) => value
+            .None if kind == "boolean" && !(has_next && (rest[i] == "true" || rest[i] == "false")) => "true"
+            .None if !has_next => fail wrong("`$flag` needs a value", "see `ultimate help $name`")
+            .None => { i += 1; rest[i - 1].clone() }
+        }
+        if kind != "" { members.push("${std.json.encode(field)}:${json_value(kind, value)}"); continue }
+        match flag {
+            "--input" => { typed.input = if value == "-" { stdin() } else { value } }
+            "--first" => { typed.first = std.num.parse_u64(value) catch { _ => fail wrong("`--first` takes a number", "for example `--first 1`") } }
+            _ => {
+                let near = nearest(field, [f.name.clone() for f in fields])
+                fail wrong("`$name` has no field `$field`", if near == "" { "see `ultimate help $name`" } else { "did you mean `--$near`?" })
+            }
+        }
+    }
+    if typed.input != "" && members.len() > 0 { fail wrong("`--input` holds all fields already", "leave the other flags out") }
+    if typed.input == "" { typed.input = "{${std.text.join(members, ",")}}" }
+    typed
+}
+
+pub fn find_action(name: str, apps: Vec<action.App>) -> action.About fails { action.Error } {
+    let names: Vec<str> = []
+    for a in apps {
+        for about in a.actions {
+            if about.name == name { return about.clone() }
+            names.push(about.name.clone())
+        }
+    }
+    let near = nearest(name, names)
+    let next = if near == "" { "see all with `ultimate list`" } else { "did you mean `$near`?" }
+    fail action.Error { reason: .NotFound, message: "there is no action `$name`", next, code: "cli.no_action" }
+}
+
+/// One field of an input, out of its JSON Schema.
+@derive(Eq, Show)
+pub struct Field {
+    pub name: str,
+    /// `string`, `integer`, `number`, `boolean`, `array`, `object`, or `any`.
+    pub kind: str,
+    pub description: str,
+    pub is_required: bool,
+    /// What else the schema says, such as `1 to 60` or the possible words.
+    pub limits: str,
+    /// JSON, or "".
+    pub default: str,
+}
+
+pub fn fields_of(about: action.About) -> Vec<Field> {
+    try {
+        let out: Vec<Field> = []
+        let schema = std.json.Cursor.new(about.input)
+        let required: Vec<str> = match schema.get_field("required")? { .Some(r) => r.decode<Vec<str>>()?, .None => [] }
+        let .Some(properties) = schema.get_field("properties")? else { return [] }
+        while properties.next_field()? is .Some(p) {
+            let name = p.key_str()?
+            out.push(Field {
+                kind: kind_of(p.value)?,
+                description: p.value.str_or("description", "")?,
+                is_required: for r in required { if r == name { break true } } else { false },
+                limits: limits_of(p.value),
+                default: text_at(p.value, "default"),
+                name,
+            })
+        }
+        out
+    } catch { std.json.Bad { .. } => [] }
+}
+
+/// Something that may be missing is `{"anyOf":[<it>,{"type":"null"}]}`.
+priv fn kind_of(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if c.opt_str("type")? is .Some(kind) { return kind }
+    if c.get_field("anyOf")? is .Some(found) {
+        let either = found
+        if either.next_elem()? is .Some(it) { return kind_of(it)? }
+    }
+    if words_of(c) == "" { "any" } else { "string" }
+}
+
+priv fn text_at(c: std.json.Cursor, key: str) -> str {
+    let found: Option<str> = try {
+        match c.get_field(key)? { .Some(v) => std.text.from_utf8_lossy(v.raw()?), .None => "" }
+    }
+    found ?? ""
+}
+
+/// The names of an enum without fields.
+priv fn words_of(c: std.json.Cursor) -> str {
+    let found: Option<str> = try {
+        let .Some(list) = c.get_field("oneOf")? else { return "" }
+        let words: Vec<str> = []
+        while list.next_elem()? is .Some(one) { words.push(one.opt_str("const")? ?? return "") }
+        std.text.join(words, ", ")
+    }
+    found ?? ""
+}
+
+priv fn limits_of(c: std.json.Cursor) -> str {
+    let words = words_of(c)
+    if words != "" { return "one of $words" }
+    let (low, high) = (text_at(c, "minimum"), text_at(c, "maximum"))
+    if low != "" && high != "" { "$low to $high" } else if low != "" && low != "0" { "at least $low" } else if high != "" { "at most $high" } else { "" }
+}
+
+/// What was typed as JSON. The host says what is wrong with it, with the limits.
+priv fn json_value(kind: str, typed: str) -> str {
+    if kind == "string" { return std.json.encode(typed) }
+    let value: Option<std.json.Value> = try std.json.decode<std.json.Value>(typed)
+    if value is .Some(_) { typed.clone() } else { std.json.encode(typed) }
+}

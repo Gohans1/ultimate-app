@@ -1,0 +1,79 @@
+/// What the host answers over HTTP on this computer, and through Tailscale to paired phones.
+namespace ultimate
+
+/// The keys of this start. The window's is written nowhere.
+@derive(Eq)
+pub struct Keys { pub window: str, pub command_line: str, pub mcp: str }
+
+priv const COOKIE: str = "__Host-ultimate"
+/// Browsers allow no more for a call that outlives its page.
+priv const MAX_CALL: u64 = 64 << 10
+/// 400 days, the longest that browsers keep one.
+priv const COOKIE_AGE: u64 = 34_560_000
+
+priv const CALL: server.Route = server.Route { area: 0, number: 0 }
+priv const PAIR: server.Route = server.Route { area: 0, number: 1 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PairWith { priv code: str, priv name: str = "" }
+
+pub layer Site(move keys: Keys): server.Site needs { host.Crew, host.Apps, host.Guard, host.Guests, host.Devices, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn areas() -> u32 { 1 }
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        server.add_socket(mut b, "/api/socket")?
+        server.add_route(mut b, CALL, .Post, "/api/call", MAX_CALL)?
+        server.add_route(mut b, PAIR, .Post, "/api/pair", 4096)?
+    }
+    fn public_names() -> Vec<str> { host.Devices.addresses() }
+    fn refuse(_request: http.Request) -> Option<http.Response> { .None }
+    fn answer(route: server.Route, request: http.Request, body: [u8]) -> http.Response {
+        if !server.takes_json(request) { return failed(415, action.Error { reason: .Invalid, message: "send JSON, with the content type application/json" }) }
+        let text = std.text.from_utf8_lossy(body)
+        if route == PAIR { return pair(text) }
+        let client = client_of(keys, request) ?? return failed(401, stranger())
+        server.json(200, std.json.encode(host.answer_one(client, text)))
+    }
+    fn talk(end: socket.Socket, request: http.Request) {
+        let client = client_of(keys, request) ?? {
+            let _ = end.send(0, std.json.encode(wire.Tell.Refused { error: stranger() }))
+            return
+        }
+        host.converse(client, VERSION, || end.receive(), { lane, text => end.send(lane, text) }, || end.end())
+    }
+}
+
+/// Known by the key that came with the connection, whatever else it says.
+priv fn client_of(keys: Keys, request: http.Request) -> Option<host.Client> needs { host.Devices } {
+    if request.header("Authorization") is .Some(value) {
+        let key = if value.starts_with("Bearer ") { value[7..].clone() } else { return .None }
+        for (own, kind) in [(keys.window.clone(), action.Caller.Window), (keys.command_line.clone(), .CommandLine), (keys.mcp.clone(), .Mcp)] {
+            if std.crypto.ct_eq(own, key) { return .Some(host.Client { kind }) }
+        }
+        return .None
+    }
+    let key = cookie_of(request.header("Cookie") ?? "")?
+    .Some(host.Client { kind: .Phone, id: host.Devices.known(key)? })
+}
+
+priv fn cookie_of(header: str) -> Option<str> {
+    for one in header.split(";") {
+        let part = one.trim()
+        if part.starts_with("$COOKIE=") { return .Some(part[COOKIE.len() + 1..].clone()) }
+    }
+    .None
+}
+
+priv fn pair(text: str) -> http.Response needs { host.Devices } {
+    try {
+        let wanted = action.read_json<PairWith>(text, "the request")?
+        let key = host.Devices.admit(wanted.code, wanted.name)?
+        server.json(200, "{}").with_header("Set-Cookie", "$COOKIE=$key; Path=/; Max-Age=$COOKIE_AGE; Secure; HttpOnly; SameSite=Strict")
+    } catch { e => failed(if e.reason is .Denied { 403 } else { 400 }, e) }
+}
+
+priv fn failed(status: u16, error: action.Error) -> http.Response { server.json(status, std.json.encode(error)) }
+
+priv fn stranger() -> action.Error {
+    action.Error { reason: .Denied, message: "this device is not paired", next: "make a code in the window on the computer and type it here", code: "app.not_paired" }
+}

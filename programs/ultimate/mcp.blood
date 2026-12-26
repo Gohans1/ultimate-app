@@ -1,0 +1,133 @@
+/// The MCP role: AI agents over stdio. Three tools for all actions, however many there will be: a tool for
+/// each would fill an agent's memory before it did anything.
+namespace ultimate
+
+priv const INSTRUCTIONS: str = "Controls this computer through named actions. Find one with find_actions, then run it with look (only reads) or act (changes something). Some actions wait until the person allows them: tell the person, and later make the same call again."
+
+/// About 6,000 tokens. More would push everything else out of an agent's mind.
+priv const MAX_TEXT: u64 = 24_000
+/// With this few matches the schemas come along, which saves a second call.
+priv const WITH_SCHEMA: u64 = 6
+
+@derive(std.Json, action.Schema)
+@std.Json(deny_unknown_fields)
+priv struct Find {
+    /// Words that the action's name or description holds, such as `shut down`. Empty: all actions.
+    priv words: str = "",
+    /// Only this mini app, such as `power`.
+    priv app: str = "",
+}
+
+@derive(std.Json, action.Schema)
+@std.Json(deny_unknown_fields)
+priv struct RunAction {
+    /// The full name, such as `power.shutdown_in`.
+    priv action: str,
+    /// The fields of the action, as its input schema says.
+    @std.Json(raw)
+    priv input: str = "{}",
+    /// Only try the input and say who would have to agree.
+    priv dry_run: bool = false,
+}
+
+priv fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
+    let run = action.schema_of<RunAction>()
+    [
+        mcp.Tool.new("find_actions", "Lists what this computer can do. With few matches the input schemas come along; with many, only names: narrow the words or the app.", mcp.Schema.parse(action.schema_of<Find>())?)
+            .with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true), open_world_hint: .Some(false) }),
+        mcp.Tool.new("look", "Runs an action that only reads. Of one that sends items over time, it gives the first.", mcp.Schema.parse(run)?)
+            .with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true), open_world_hint: .Some(false) }),
+        mcp.Tool.new("act", "Runs an action that changes something. A dangerous one answers at once that the person was asked: repeat the same call after they agreed.", mcp.Schema.parse(run)?)
+            .with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false), destructive_hint: .Some(true), open_world_hint: .Some(false) }),
+    ]
+}
+
+pub fn serve_agent(home: str) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+{
+    try {
+        let config = mcp.Session.Config { instructions: .Some(INSTRUCTIONS), ..mcp.Session.Config.new("ultimate", VERSION.clone()) }
+        let session = mcp.Session.new(move config, mcp.Catalog.new(tools: tools()?)?)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            if move event is .CallTool(call) {
+                let result = match try use_tool(home, call) {
+                    .Ok(text) => mcp.Tool.Result.text(shorten_answer(text))
+                    .Err(e) => mcp.Tool.Result.error(if e.next == "" { e.message.clone() } else { "${e.message}. Next: ${e.next}" })
+                }
+                let _ = session.reply_tool(call.id, move result)
+            }
+        }
+        0
+    } catch {
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("error: $message"); 1 }
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("error: $message"); 1 }
+    }
+}
+
+priv fn use_tool(home: str, call: mcp.Tool.Call) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { action.Error }
+{
+    match call.name {
+        "find_actions" => found_text(all_apps(), read_arguments<Find>(call)?)
+        "look" => run_tool(home, read_arguments<RunAction>(call)?, true)?
+        "act" => run_tool(home, read_arguments<RunAction>(call)?, false)?
+        name => fail action.Error { reason: .NotFound, message: "there is no tool `$name`" }
+    }
+}
+
+priv fn read_arguments<T: std.Json>(call: mcp.Tool.Call) -> T fails { action.Error } {
+    match try call.decode<T>() {
+        .Ok(value) => value
+        .Err(bad) => fail action.Error { reason: .Invalid, message: "the arguments are wrong: ${bad.format()}", next: "look at the input schema of `${call.name}`" }
+    }
+}
+
+priv fn found_text(apps: Vec<action.App>, find: Find) -> str {
+    let words: Vec<str> = [w.lower() for w in find.words.split(" ") if w != ""]
+    let found: Vec<action.About> = []
+    for a in apps {
+        if find.app != "" && a.name != find.app { continue }
+        for about in a.actions { if fits(about, words) { found.push(about.clone()) } }
+    }
+    if found.len() == 0 {
+        let names: Vec<str> = [a.name.clone() for a in apps]
+        return "Nothing fits. The mini apps are: ${std.text.join(names, ", ")}. Try other words, or none."
+    }
+    let out = ""
+    for about in found {
+        let who = agreement(about)
+        out.push("${about.name} (${if about.danger is .Read { "look" } else { "act" }}${if who == "" { "" } else { "; $who" }}): ${about.description}\n")
+        if found.len() <= WITH_SCHEMA { out.push("  input: ${about.input}\n") }
+    }
+    out
+}
+
+priv fn fits(about: action.About, words: Vec<str>) -> bool {
+    let text = "${about.name} ${about.description}".replace("_", " ").lower()
+    for w in words { if !text.contains(w) { return false } }
+    true
+}
+
+priv fn run_tool(home: str, wanted: RunAction, only_look: bool) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { action.Error }
+{
+    let about = find_action(wanted.action, all_apps()) catch { e => fail action.Error { next: "use find_actions", ..e } }
+    if only_look && !(about.danger is .Read) {
+        fail action.Error { reason: .Denied, message: "`${about.name}` changes something", next: "use the tool act" }
+    }
+    check_input(about.name, wanted.input) catch { e => fail action.Error { next: "its input schema is ${about.input}", ..e } }
+    if wanted.dry_run {
+        return std.json.encode(Trial { action: about.name.clone(), input: wanted.input.clone(), needs: agreement(about) })
+    }
+    let line = connect(home, .Mcp, own_contract(), true)? ?? return "{}"
+    defer line.close()
+    let last = ""
+    let output = line.run(about, wanted.input) { item => last = item.clone(); !(about.danger is .Read) }?
+    if about.streams { last } else { output }
+}
+
+priv fn shorten_answer(text: str) -> str {
+    if text.len() <= MAX_TEXT { return text.clone() }
+    "${text[..text.floor_char_boundary(MAX_TEXT)]}\n[cut off: ${text.len()} bytes in all. Ask for less, with a filter or a smaller range, if the action has one]"
+}
