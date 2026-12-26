@@ -11,17 +11,18 @@ priv fn about(app: action.App, name: str) -> action.About {
 }
 
 test "the list of actions says all that a stranger needs" {
-    let app = egg.Actions.Api.app()
+    let app = egg.Actions.ByName.app()
     std.test.assert_eq("name", app.name, "egg")
     std.test.assert_eq("description", app.description, "An egg timer.")
     std.test.assert_eq("works", app.works, ["egg.timer"])
-    std.test.assert_eq("actions", [a.name.clone() for a in app.actions], ["egg.now", "egg.watch", "egg.boil", "egg.cancel", "egg.throw_away", "egg.diary", "egg.salt", "egg.settings", "egg.set"])
+    std.test.assert_eq("actions", [a.name.clone() for a in app.actions], ["egg.now", "egg.watch", "egg.boil", "egg.cancel", "egg.throw_away", "egg.give_away", "egg.diary", "egg.salt", "egg.settings", "egg.set"])
     let boil = about(app, "egg.boil")
     std.test.assert_eq("input", boil.input, r#"{"type":"object","properties":{"minutes":{"type":"integer","description":"How long the egg cooks.","default":7,"minimum":1,"maximum":60}},"additionalProperties":false}"#)
     assert boil.danger is .Change && !boil.streams
     assert about(app, "egg.watch").streams
     assert about(app, "egg.throw_away").danger is .Dangerous
     assert about(app, "egg.diary").private && about(app, "egg.diary").who is .Anyone
+    assert about(app, "egg.give_away").who is .AtComputer && about(app, "egg.give_away").danger is .Dangerous
     assert about(app, "egg.salt").who is .Local && !about(app, "egg.salt").private
     assert app.find("egg.fry") is .None
 }
@@ -32,10 +33,10 @@ test "an action runs by its name, with JSON in and out" {
     let line = asked(1, items)
     defer action.Line.close(move line)
     provide { Live, store.Store.Memory, action.Host.Live, std.sys.Clock.Test, std.tasks.PoolTasks } {
-        std.test.assert_eq("now", egg.Actions.Api.run("egg.now", "", line)?, r#"{"ready":null}"#)
-        std.test.assert_eq("boil", egg.Actions.Api.run("egg.boil", r#"{"minutes":2}"#, line)?, r#"{"ready":120000}"#)
+        std.test.assert_eq("now", egg.Actions.ByName.run("egg.now", "", line)?, r#"{"ready":null}"#)
+        std.test.assert_eq("boil", egg.Actions.ByName.run("egg.boil", r#"{"minutes":2}"#, line)?, r#"{"ready":120000}"#)
         let request = egg.Actions.Api.boil(egg.Boil { minutes: 3 })
-        let answer = egg.Actions.Api.run(request.action, request.input, line)?
+        let answer = egg.Actions.ByName.run(request.action, request.input, line)?
         std.test.assert_eq("typed", request.read(answer)?, egg.Egg { ready: .Some(180_000) })
     }
 }
@@ -54,7 +55,7 @@ test "what is wrong is said with what to do about it" {
             ("egg.cancel", "{}", action.Reason.Conflict),
             ("egg.fry", "{}", action.Reason.NotFound),
         ] {
-            try { let _ = egg.Actions.Api.run(name, input, line)?; assert false } catch {
+            try { let _ = egg.Actions.ByName.run(name, input, line)?; assert false } catch {
                 e => {
                     std.test.assert_eq("$name $input", e.reason, reason)
                     assert e.message != "" && e.next != ""
@@ -64,17 +65,30 @@ test "what is wrong is said with what to do about it" {
     }
 }
 
+test "an input can be tried without doing anything" {
+    egg.Actions.ByName.check("egg.boil", r#"{"minutes":3}"#)?
+    egg.Actions.ByName.check("egg.throw_away", "")?
+    for (name, input, reason) in [
+        ("egg.boil", r#"{"minutes":61}"#, action.Reason.Invalid),
+        ("egg.now", r#"{"a":1}"#, action.Reason.Invalid),
+        ("egg.fry", "{}", action.Reason.NotFound),
+        ("egg.timer", "{}", action.Reason.NotFound),
+    ] {
+        try { egg.Actions.ByName.check(name, input)?; assert false } catch { e => std.test.assert_eq("$name $input", e.reason, reason) }
+    }
+}
+
 /// As the program does it: a task takes the caller's line out of a channel, runs, and closes it.
 priv fn watch(lines: std.sync.Channel<action.Line>) needs { egg.Actions } fails { action.Error } {
     let line = lines.recv() ?? return
     defer action.Line.close(move line)
-    let _ = egg.Actions.Api.run("egg.watch", "", line)?
+    let _ = egg.Actions.ByName.run("egg.watch", "", line)?
 }
 
 priv fn cook(stops: std.sync.Channel<std.tasks.CancelSource>) needs { egg.Actions } {
     let source = stops.recv() ?? return
     defer std.tasks.CancelSource.close(move source)
-    egg.Actions.Api.work(egg.Actions.Api.timer(), action.Stop.of(source))
+    egg.Actions.ByName.work(egg.Actions.Api.timer(), action.Stop.of(source))
 }
 
 priv fn boil_and_stop(items: std.sync.Channel<action.Message>, stop: std.tasks.CancelSource) needs { egg.Actions, action.Orders } {
@@ -83,6 +97,7 @@ priv fn boil_and_stop(items: std.sync.Channel<action.Message>, stop: std.tasks.C
     assert items.recv_timeout(soon) is .Ok(.Item { call: 7, item }) && item == r#"{"ready":null}"#
     let boiled = std.json.encode(egg.Actions.boil(egg.Boil { minutes: 5 }))
     assert items.recv_timeout(soon) is .Ok(.Item { call: 7, item }) && item == boiled
+    assert action.Orders.next(std.time.seconds(5)) is .Some(.News { topic, .. }) && topic == "egg.changes"
     assert action.Orders.next(std.time.seconds(5)) is .Some(.Stop { work }) && work == "egg.timer"
     assert action.Orders.next(std.time.seconds(5)) is .Some(.Start { work }) && work == "egg.timer"
 }
@@ -129,10 +144,96 @@ test "a setting changes alone, within its limits" {
     let line = asked(1, items)
     defer action.Line.close(move line)
     provide { Live, store.Store.Memory, action.Host.Live, std.sys.Clock.Test, std.tasks.PoolTasks } {
-        std.test.assert_eq("one", egg.Actions.Api.run("egg.set", r#"{"volume":10}"#, line)?, r#"{"volume":10,"rings":3}"#)
-        std.test.assert_eq("other", egg.Actions.Api.run("egg.set", r#"{"rings":1}"#, line)?, r#"{"volume":10,"rings":1}"#)
-        try { let _ = egg.Actions.Api.run("egg.set", r#"{"volume":101}"#, line)?; assert false } catch {
+        std.test.assert_eq("one", egg.Actions.ByName.run("egg.set", r#"{"volume":10}"#, line)?, r#"{"volume":10,"rings":3,"again":null}"#)
+        std.test.assert_eq("other", egg.Actions.ByName.run("egg.set", r#"{"rings":1}"#, line)?, r#"{"volume":10,"rings":1,"again":null}"#)
+        try { let _ = egg.Actions.ByName.run("egg.set", r#"{"volume":101}"#, line)?; assert false } catch {
             e => assert e.reason is .Invalid
         }
     }
+}
+
+test "the alarm of a ready egg can be taken away" {
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    provide { action.Host.Live, store.Store.Memory, std.tasks.PoolTasks, std.sys.Clock.Test } {
+        provide { Live } {
+            let _ = egg.Actions.boil(egg.Boil { minutes: 1 })
+            std.sys.Clock.Test.advance(std.time.seconds(61))
+            egg.Actions.ByName.work(egg.Actions.Api.timer(), action.Stop.of(source))
+            assert action.Host.statuses()[0].alarm
+            let _ = egg.Actions.cancel()?
+            egg.Actions.ByName.work(egg.Actions.Api.timer(), action.Stop.of(source))
+            std.test.assert_eq("gone", action.Host.statuses().len(), 0)
+        }
+    }
+}
+
+test "what an agent reads about a patch does not promise defaults" {
+    let set = about(egg.Actions.ByName.app(), "egg.set")
+    std.test.assert_eq("input", set.input, r#"{"type":"object","properties":{"volume":{"type":"integer","minimum":0,"description":"How loud it rings.","maximum":100},"rings":{"type":"integer","minimum":0,"description":"How often it rings."},"again":{"anyOf":[{"type":"integer","minimum":1,"maximum":30},{"type":"null"}],"description":"Minutes until it rings again. Without it, it rings once."}},"additionalProperties":false}"#)
+}
+
+/// What `check` says about an input for `egg.set`, and `run` must say too.
+priv fn refusal(input: str) -> str {
+    match try egg.Actions.ByName.check("egg.set", input) { .Ok(_) => "", .Err(e) => if e.next == "" { "no next" } else { e.message.clone() } }
+}
+
+test "a change of settings is refused before it runs, in words that say what is allowed" {
+    for (input, words) in [
+        (r#"{"volume":101}"#, "`volume` must be at most 100"),
+        (r#"{"again":31}"#, "`again` must be 1 to 30"),
+        (r#"{"again":0}"#, "`again` must be 1 to 30"),
+        (r#"{"volume":"loud"}"#, "`volume` must be a whole number, 0 to 4294967295, not text"),
+        (r#"{"volme":10}"#, "there is no field `volme`"),
+        ("[]", "the input of `egg.set` must be an object, not a list"),
+        ("{", "the input of `egg.set` is cut off"),
+        (r#"{"volume":1} x"#, "the input of `egg.set` goes on after its end"),
+        ("null", "the input of `egg.set` must be an object, not null"),
+        ("3", "the input of `egg.set` must be an object, not this number"),
+        (r#"{"again":null}"#, ""),
+        (r#"{"again":30,"volume":0}"#, ""),
+    ] { std.test.assert_eq(input, refusal(input), words) }
+}
+
+test "a stream says whether it begins with what is true now" {
+    let watch = about(egg.Actions.ByName.app(), "egg.watch")
+    assert watch.streams && watch.now && watch.description.ends_with("The first item is what is true now, each later one a change.")
+    assert !about(egg.Actions.ByName.app(), "egg.now").now
+}
+
+test "what `off` never said is refused, and `off` twice is harmless" {
+    provide { Live, store.Store.Memory, action.Host.Live, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let _ = egg.Actions.ByName.off()?
+        std.test.assert_eq("again", egg.Actions.ByName.off()?, r#"{"ready":null}"#)
+        for bad in ["", "[]", r#"{"ready":"x"}"#] { assert (try egg.Actions.ByName.restore(bad)) is .Err(_) }
+    }
+}
+
+test "what can ask the person has a question in both languages, and nothing else has one" {
+    for a in egg.Actions.ByName.app().actions {
+        let asks = [c for c in [action.Caller.Window, .Phone, .CommandLine, .Mcp] if a.access(c) is .Confirm | .Ask].len() > 0
+        assert asks == (a.question is .Some(_))
+    }
+    std.test.assert_eq("question", about(egg.Actions.ByName.app(), "egg.give_away").question, .Some(action.Words { en: "Give the egg to {subject}?", vi: "Cho {subject} quả trứng?" }))
+}
+
+test "switching off ends the egg and keeps the settings" {
+    provide { Live, store.Store.Memory, action.Host.Live, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let _ = egg.Actions.set(action.Patch { fields: r#"{"volume":11}"# })?
+        let _ = egg.Actions.boil(egg.Boil { minutes: 2 })
+        let _ = egg.Actions.ByName.off()?
+        assert egg.Actions.now().ready is .None
+        assert SETTINGS.get()?.volume == egg.Percent(11)
+    }
+}
+
+test "the program learns what a question is about, and nobody else sees that operation" {
+    provide { Live, store.Store.Memory, action.Host.Live, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        std.test.assert_eq("a neighbour", egg.Actions.ByName.subject("egg.give_away", r#"{"door":2}"#)?, .Some("Mr Hai"))
+        assert egg.Actions.ByName.subject("egg.give_away", r#"{"door":7}"#)? is .None
+        for (name, input) in [("egg.give_away", r#"{"door":0}"#), ("egg.throw_away", "{}"), ("egg.none", "{}")] {
+            assert (try egg.Actions.ByName.subject(name, input)) is .Err(_)
+        }
+    }
+    assert (try egg.Actions.ByName.check("egg.give_away_subject", "{}")) is .Err(_)
 }
