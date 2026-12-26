@@ -1,0 +1,226 @@
+/// Turns the tree into the HTML that the old app showed, so that the two can be compared. Only for tests: the app draws
+/// the tree itself.
+namespace markdown
+
+/// A tag or a piece of ready HTML, with what markdown-it's renderer looks at to place its line breaks.
+struct Tag {
+    /// Before, inside and behind the tag itself.
+    before: str
+    name: str
+    attributes: Vec<u16>
+    after: str
+    nesting: i64
+    is_hidden: bool
+    /// The text of a paragraph, heading or cell.
+    is_inline: bool
+    ready: Vec<u16>
+}
+
+fn Tag.new(move name: str, nesting: i64) -> Tag {
+    Tag { before: "", name, attributes: [], after: "", nesting, is_hidden: false, is_inline: false, ready: [] }
+}
+
+fn Tag.html(html: str) -> Tag { Tag { ready: js.units(html), ..Tag.new("", 0) } }
+
+fn Tag.with(move tag: Tag, name: str, value: [u16]) -> Tag {
+    let more = tag
+    js.push_str(mut more.attributes, " ")
+    js.push_str(mut more.attributes, name)
+    js.push_str(mut more.attributes, "=\"")
+    push_escaped(mut more.attributes, value)
+    js.push_str(mut more.attributes, "\"")
+    more
+}
+
+fn push_escaped(mut out: Vec<u16>, text: [u16]) {
+    for unit in text {
+        match unit {
+            '&' => js.push_str(mut out, "&amp;")
+            '<' => js.push_str(mut out, "&lt;")
+            '>' => js.push_str(mut out, "&gt;")
+            '"' => js.push_str(mut out, "&quot;")
+            _ => out.push(unit)
+        }
+    }
+}
+
+fn html_of(text: [u16], doc: Document) -> Vec<u16> {
+    let tags: Vec<Tag> = []
+    let clean = without_nul(text)
+    for part in doc.parts { push_block(mut tags, clean.view_of()[part.from..clean.len()], part.line, part.block, false) }
+    let out: Vec<u16> = []
+    for i in 0..tags.len() { push_tag(mut out, tags, i) }
+    out
+}
+
+fn push_tag(mut out: Vec<u16>, tags: Vec<Tag>, i: u64) {
+    let tag = tags[i]
+    if tag.name.is_empty() {
+        js.push(mut out, tag.ready)
+        return
+    }
+    if tag.is_hidden { return }
+    js.push_str(mut out, tag.before)
+    if tag.nesting != -1 && i > 0 && tags[i - 1].is_hidden && tags[i - 1].nesting == -1 { out.push('\n') }
+    js.push_str(mut out, if tag.nesting == -1 { "</" } else { "<" })
+    js.push_str(mut out, tag.name)
+    js.push(mut out, tag.attributes)
+    out.push('>')
+    let is_closed_at_once = false
+    if tag.nesting == 1 && i + 1 < tags.len() {
+        let next = tags[i + 1]
+        is_closed_at_once = next.is_inline || next.is_hidden || (next.nesting == -1 && next.name == tag.name)
+    }
+    if !is_closed_at_once { out.push('\n') }
+    js.push_str(mut out, tag.after)
+}
+
+fn push_block(mut tags: Vec<Tag>, text: [u16], line: u64, block: Block, is_tight: bool) {
+    let at = js.units(js.number_to_str((line + block.first_line.to_u64()).to_f64()))
+    match block.kind {
+        .Paragraph => push_leaf(mut tags, text, block, "p", at, is_tight)
+        .Heading(heading) => push_leaf(mut tags, text, block, "h${heading.level}", at, false)
+        .Quote => push_container(mut tags, text, line, block, Tag.new("blockquote", 1).with("data-line", at), false)
+        .List(list) => {
+            let tag = Tag.new(if list.start is .Some(_) { "ol" } else { "ul" }, 1)
+            if list.start is .Some(start) && start != 1 { tag = tag.with("start", js.units("${start}")) }
+            push_container(mut tags, text, line, block, tag.with("data-line", at), list.is_tight)
+        }
+        .Item(_) => push_container(mut tags, text, line, block, Tag.new("li", 1), is_tight)
+        .Table => {
+            tags.push(Tag { before: "<div class=\"table-scroll\">", ..Tag.new("table", 1).with("data-line", at) })
+            let head: u64 = 0
+            if !block.blocks.is_empty() && block.blocks[0].kind == .Caption {
+                push_block(mut tags, text, line, block.blocks[0], false)
+                head = 1
+            }
+            for i in head..block.blocks.len() {
+                if i == head { tags.push(Tag.new("thead", 1)) }
+                if i == head + 1 { tags.push(Tag.new("tbody", 1)) }
+                push_block(mut tags, text, line, block.blocks[i], false)
+                if i == head { tags.push(Tag.new("thead", -1)) }
+            }
+            if block.blocks.len() > head + 1 { tags.push(Tag.new("tbody", -1)) }
+            tags.push(Tag { after: "</div>\n", ..Tag.new("table", -1) })
+        }
+        .Row => {
+            tags.push(Tag.new("tr", 1))
+            for cell in block.blocks { push_cell(mut tags, text, cell) }
+            tags.push(Tag.new("tr", -1))
+        }
+        .Cell(_) => {}
+        .Code(code) => push_code_block(mut tags, text, block, code, at)
+        .Rule => tags.push(Tag.new("hr", 0).with("data-line", at))
+        .Definition | .Comment => {}
+        .Callout(callout) => {
+            push_container(mut tags, text, line, block, Tag.new("blockquote", 1).with("class", js.units(callout_name(callout.kind))), false)
+        }
+        .Footnote(label) => push_container(mut tags, text, line, block, Tag.new("aside", 1).with("id", label), false)
+        .Details(details) => {
+            let tag = Tag.new("details", 1)
+            push_container(mut tags, text, line, block, if details.is_open { tag.with("open", []) } else { tag }, false)
+        }
+        .Summary => push_leaf(mut tags, text, block, "summary", at, false)
+        .Caption => push_leaf(mut tags, text, block, "caption", at, false)
+        .Math => push_leaf(mut tags, text, block, "math", at, false)
+        .FrontMatter => push_leaf(mut tags, text, block, "header", at, false)
+    }
+}
+
+fn push_container(mut tags: Vec<Tag>, text: [u16], line: u64, block: Block, move open: Tag, is_tight: bool) {
+    let name = open.name.clone()
+    tags.push(open)
+    for inner in block.blocks { push_block(mut tags, text, line, inner, is_tight) }
+    tags.push(Tag.new(name, -1))
+}
+
+fn push_leaf(mut tags: Vec<Tag>, text: [u16], block: Block, name: str, line: [u16], is_hidden: bool) {
+    tags.push(Tag { is_hidden, ..Tag.new(name.clone(), 1).with("data-line", line) })
+    tags.push(Tag { is_inline: true, ready: inline_html(text, block.pieces), ..Tag.new("", 0) })
+    tags.push(Tag { is_hidden, ..Tag.new(name.clone(), -1) })
+}
+
+fn push_cell(mut tags: Vec<Tag>, text: [u16], block: Block) {
+    let .Cell(cell) = block.kind else { return }
+    let name = if cell.is_head { "th" } else { "td" }
+    let tag = Tag.new(name.clone(), 1)
+    if cell.align != .Unset {
+        tag = tag.with("style", js.units(match cell.align { .Left => "text-align:left", .Right => "text-align:right", _ => "text-align:center" }))
+    }
+    if !cell.is_head && cell.size != .Normal { tag = tag.with("class", js.units(if cell.size == .Long { "long" } else { "longer" })) }
+    if cell.columns > 1 { tag = tag.with("colspan", js.units("${cell.columns}")) }
+    if cell.rows > 1 { tag = tag.with("rowspan", js.units("${cell.rows}")) }
+    tags.push(tag)
+    tags.push(Tag { is_inline: true, ready: inline_html(text, block.pieces), ..Tag.new("", 0) })
+    tags.push(Tag.new(name, -1))
+}
+
+fn push_code_block(mut tags: Vec<Tag>, text: [u16], block: Block, code: Code, line: [u16]) {
+    let out = js.units(if code.is_fenced { "<pre><code" } else { "<pre" })
+    let tag = Tag.new("code", 0).with("data-line", line)
+    if !code.info.is_empty() {
+        let class = js.units("language-")
+        js.push(mut class, code.language())
+        tag = tag.with("class", class)
+    }
+    js.push(mut out, tag.attributes)
+    js.push_str(mut out, if code.is_fenced { ">" } else { "><code>" })
+    js.push(mut out, inline_html(text, block.pieces))
+    if !code.is_fenced && out[out.len() - 1] != '\n' { out.push('\n') }
+    js.push_str(mut out, "</code></pre>\n")
+    tags.push(Tag { ready: out, ..Tag.new("", 0) })
+}
+
+fn inline_html(text: [u16], pieces: Vec<Piece>) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for piece in pieces {
+        match piece.kind {
+            .Text | .Box(_) => push_escaped(mut out, text[piece.from.to_u64()..piece.to.to_u64()])
+            .Swapped(shown) => push_escaped(mut out, shown)
+            .Hidden => {}
+            .FootnoteMark(label) => js.push_str(mut out, "<sup>${js.to_utf8(label)}</sup>")
+            .Open(mark) => match mark {
+                .Link(link) => {
+                    let tag = Tag.new("a", 1).with("href", js.units(link.href))
+                    if !link.title.is_empty() { tag = tag.with("title", link.title) }
+                    js.push_str(mut out, "<a")
+                    js.push(mut out, tag.attributes)
+                    js.push_str(mut out, " target=\"_blank\" rel=\"noopener noreferrer\">")
+                }
+                .Colour(colour) => js.push_str(mut out, "<span style=\"color:${colour}\">")
+                _ => js.push_str(mut out, "<${tag_name(mark.kind())}>")
+            }
+            .Close(kind) => js.push_str(mut out, "</${tag_name(kind)}>")
+            .SoftBreak => out.push('\n')
+            .HardBreak => js.push_str(mut out, "<br>\n")
+            .Image(image) => {
+                let tag = Tag.new("img", 1).with("src", js.units(image.source)).with("alt", image.alt)
+                if !image.title.is_empty() { tag = tag.with("title", image.title) }
+                if image.width is .Some(width) { tag = tag.with("width", js.units("${width}")) }
+                if image.height is .Some(height) { tag = tag.with("height", js.units("${height}")) }
+                js.push_str(mut out, "<img")
+                js.push(mut out, tag.attributes)
+                out.push('>')
+            }
+        }
+    }
+    out
+}
+
+fn tag_name(kind: MarkKind) -> str {
+    match kind {
+        .Strong => "strong"
+        .Emphasis => "em"
+        .Strike => "s"
+        .Code => "code"
+        .Link => "a"
+        .Highlight => "mark"
+        .Key => "kbd"
+        .Math => "math"
+        .Colour => "span"
+    }
+}
+
+fn callout_name(kind: CalloutKind) -> str {
+    match kind { .Note => "note", .Tip => "tip", .Important => "important", .Warning => "warning", .Caution => "caution" }
+}

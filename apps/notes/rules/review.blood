@@ -1,0 +1,172 @@
+namespace notes.rules
+
+priv const OWN_EDIT_CONTEXTS: [u64; 3] = [32, 16, 8]
+
+/// The reviewed copy with the changes in it that were seen, so only the others still show. `seen` has a place for each
+/// change; one that it is too short for was not seen.
+pub fn review_with_seen(before: [u16], after: [u16], changes: Vec<TextChange>, seen: Vec<bool>) -> Vec<u16> {
+    let old = js.split(before, '\n')
+    let new = js.split(after, '\n')
+    let lines = Vec.with_capacity<[u16]>(old.len())
+    let old_at: u64 = 0
+    for i in 0..changes.len() {
+        let run = changes[i].lines
+        push_lines(mut lines, old, old_at, run.old_from)
+        if i < seen.len() && seen[i] {
+            push_lines(mut lines, new, run.new_from, run.new_to)
+        } else {
+            push_lines(mut lines, old, run.old_from, run.old_to)
+        }
+        old_at = run.old_to
+    }
+    push_lines(mut lines, old, old_at, old.len())
+    js.join(lines, ['\n'])
+}
+
+/// The reviewed copy after the reader undid or redid someone else's change, `before` to `after`: that is the reader's
+/// own doing, so the review takes it in, while changes it did not touch stay unseen. A neighbouring line the review
+/// does not share cannot be told apart from the undo and goes with it.
+pub fn undo_into_review(reviewed: [u16], before: [u16], after: [u16]) -> Vec<u16> {
+    let review_lines = js.split(reviewed, '\n')
+    let before_lines = js.split(before, '\n')
+    let after_lines = js.split(after, '\n')
+    // A comparison that took too long tells nothing, and taking it for everything would accept every unread change.
+    let .Some(unread) = changed_lines(review_lines, before_lines) else { return reviewed.to_vec() }
+    let .Some(undone) = changed_lines(before_lines, after_lines) else { return reviewed.to_vec() }
+    let in_review = shared_lines(unread, before_lines.len())
+
+    let lines = Vec.with_capacity<[u16]>(review_lines.len())
+    let review_at: u64 = 0
+    let i: u64 = 0
+    while i < undone.len() {
+        let span = widen(undone[i], in_review)
+        i += 1
+        while i < undone.len() {
+            let next = widen(undone[i], in_review)
+            if next.old_from > span.old_to { break }
+            span.old_to = next.old_to
+            span.new_to = next.new_to
+            i += 1
+        }
+        let start = if span.old_from == 0 { 0 } else { (in_review[span.old_from - 1] ?? 0) + 1 }
+        push_lines(mut lines, review_lines, review_at, start)
+        push_lines(mut lines, after_lines, span.new_from, std.num.min(span.new_to, after_lines.len()))
+        review_at = if span.old_to == before_lines.len() { review_lines.len() } else { in_review[span.old_to] ?? 0 }
+    }
+    push_lines(mut lines, review_lines, review_at, review_lines.len())
+    js.join(lines, ['\n'])
+}
+
+/// Which `changes` towards `after` the reviewed copy already took, by where they are in `after`.
+pub fn already_read(changes: Vec<TextChange>, reviewed: [u16], after: [u16]) -> Vec<bool> {
+    let .Some(unread) = changed_lines(js.split(reviewed, '\n'), js.split(after, '\n')) else {
+        return Vec.filled<bool>(changes.len(), false)
+    }
+    let at: u64 = 0
+    let read = Vec.with_capacity<bool>(changes.len())
+    for change in changes {
+        while at < unread.len() && unread[at].new_to < change.lines.new_from { at += 1 }
+        read.push(at == unread.len() || unread[at].new_from > change.lines.new_to)
+    }
+    read
+}
+
+/// The changes to show, and the text they start from.
+/// `review_with_seen(before, after, changes, read)` is the reviewed copy.
+pub struct ShownChanges {
+    pub before: Vec<u16>
+    pub changes: Vec<TextChange>
+    /// Taken in by the review already, but still on screen.
+    pub read: Vec<bool>
+}
+
+/// `lingering` is the text without the read changes that are still on screen. Against it they stay dimmed in place, but
+/// only while that adds up to the review exactly: if someone rewrote one of them, it all starts from the review.
+pub fn ShownChanges.new(reviewed: [u16], after: [u16], lingering: Option<Vec<u16>>) -> ShownChanges {
+    if lingering is .Some(before) {
+        let changes = inline_changes(before, after)
+        let read = already_read(changes, reviewed, after)
+        if review_with_seen(before, after, changes, read).view_of() == reviewed {
+            return ShownChanges { before: before.clone(), changes, read }
+        }
+    }
+    let changes = inline_changes(reviewed, after)
+    let read = Vec.filled<bool>(changes.len(), false)
+    ShownChanges { before: reviewed.to_vec(), changes, read }
+}
+
+/// The reviewed copy after the user's own `edit` of `current`: the same edit at the same place, so the changes to
+/// review are only ever someone else's. Where that place cannot be found, it stays as it is and the edit shows.
+pub fn apply_own_edit(reviewed: [u16], current: [u16], edit: edits.Edit) -> Vec<u16> {
+    let end = std.num.min(edit.start + edit.removed.len(), current.len())
+    // Text someone added may sit right next to the edit, so less and less of the surroundings has to match.
+    for size in OWN_EDIT_CONTEXTS {
+        let from = edit.start.saturating_sub(size)
+        let needle = current[from..std.num.min(end + size, current.len())]
+        if js.trim(needle).is_empty() { return reviewed.to_vec() }
+        // Of rows that read the same, it has to be the right one, and unread lines above shift where that is.
+        let repeats = js.index_of(reviewed, needle) != js.last_index_of(reviewed, needle)
+        let near = if repeats { place_in_review(reviewed, current, from) } else { from }
+        let .Some(found) = nearest_copy(reviewed, needle, near.to_i64()) else { continue }
+        let at = found + edit.start - from
+        return edits.replace_range(reviewed, at, at + edit.removed.len(), edit.inserted)
+    }
+    reviewed.to_vec()
+}
+
+/// Where an offset of `current` is in the reviewed copy, moved by the lines that only one of them has.
+priv fn place_in_review(reviewed: [u16], current: [u16], offset: u64) -> u64 {
+    let review_lines = js.split(reviewed, '\n')
+    let current_lines = js.split(current, '\n')
+    let .Some(runs) = changed_lines(review_lines, current_lines) else { return offset }
+    let line: u64 = 0
+    let line_start: u64 = 0
+    while line + 1 < current_lines.len() && offset > line_start + current_lines[line].len() {
+        line_start += current_lines[line].len() + 1
+        line += 1
+    }
+    let review_line = line
+    for run in runs {
+        if run.new_from > line { break }
+        if run.new_to > line { return offset }
+        review_line = review_line + (run.old_to - run.old_from) - (run.new_to - run.new_from)
+    }
+    let start: u64 = 0
+    for i in 0..review_line { start += review_lines[i].len() + 1 }
+    start + offset - line_start
+}
+
+/// For each line of the current text, the line of the review it is the same as.
+priv fn shared_lines(unread: Vec<LineRun>, count: u64) -> Vec<Option<u64>> {
+    let shared = Vec.filled<Option<u64>>(count, .None)
+    let line: u64 = 0
+    let review_line: u64 = 0
+    for run in unread {
+        for i in line..run.new_from { shared[i] = .Some(review_line + i - line) }
+        line = run.new_to
+        review_line = run.old_to
+    }
+    for i in line..count { shared[i] = .Some(review_line + i - line) }
+    shared
+}
+
+/// Takes in the lines around a run that the review does not have.
+priv fn widen(run: LineRun, in_review: Vec<Option<u64>>) -> LineRun {
+    let wide = run
+    while wide.old_from > 0 && in_review[wide.old_from - 1].is_none() {
+        wide.old_from -= 1
+        wide.new_from = wide.new_from.saturating_sub(1)
+    }
+    while wide.old_to < in_review.len() && in_review[wide.old_to].is_none() {
+        wide.old_to += 1
+        wide.new_to += 1
+    }
+    wide
+}
+
+priv fn push_lines(mut out: Vec<[u16]>, lines: Vec<[u16]>, from: u64, to: u64) {
+    for i in from..to {
+        let line: [u16] = lines[i]
+        out.push(line)
+    }
+}

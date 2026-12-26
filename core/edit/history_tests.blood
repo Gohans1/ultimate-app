@@ -1,0 +1,214 @@
+namespace edits
+
+priv fn typed(text: str) -> History { History.new(js.units(text)) }
+
+/// Records each text `gap` ms after the one before it.
+priv fn replay(texts: [str], gap: i64 = 5000) -> History {
+    let history = typed(texts[0])
+    for i in 1..texts.len() { history.record(js.units(texts[i]), i.to_i64() * gap, .Typed) }
+    history
+}
+
+/// What the editor holds after doing `change`.
+priv fn after(text: [u16], change: Change) -> Vec<u16> { replace_range(text, change.start, change.end, change.text) }
+
+priv fn undo_all(mut history: History) -> Vec<u16> {
+    let text = history.text.clone()
+    while history.undo() is .Some(change) { text = after(text, change) }
+    text
+}
+
+test "undo brings back a deleted block in one step" {
+    let start = "# Title\n\nline one\nline two\n\nend"
+    let history = typed(start)
+    history.record(js.units("# Title\n\nend"), 5000, .Typed)
+    let .Some(change) = history.undo() else { return std.test.fail_msg("no step") }
+    assert js.is(after(js.units("# Title\n\nend"), change), start)
+    assert js.is(history.text, start)
+}
+
+test "redo puts the deletion back" {
+    let history = replay(["a\nb\nc", "a\nc"])
+    let .Some(undone) = history.undo() else { return std.test.fail_msg("no step") }
+    let text = after(js.units("a\nc"), undone)
+    let .Some(change) = history.redo() else { return std.test.fail_msg("no step") }
+    assert js.is(after(text, change), "a\nc")
+    assert js.is(history.text, "a\nc")
+}
+
+test "undo walks back through every step and redo forward again" {
+    let texts = ["one", "one two", "one two three", "one three"]
+    let history = replay(texts)
+    assert js.is(undo_all(mut history), "one")
+    let text = js.units("one")
+    for i in 1..texts.len() {
+        let .Some(change) = history.redo() else { return std.test.fail_msg("no step") }
+        text = after(text, change)
+        assert js.is(text, texts[i])
+    }
+    assert history.redo().is_none()
+}
+
+test "a fresh note has nothing to undo or redo" {
+    let history = typed("text")
+    assert history.undo().is_none()
+    assert history.redo().is_none()
+}
+
+test "typing forgets the redo steps" {
+    let history = replay(["a", "ab"])
+    assert history.undo().is_some()
+    history.record(js.units("ac"), 99999, .Typed)
+    assert history.redo().is_none()
+}
+
+test "the caret goes behind the restored text" {
+    let history = replay(["keep gone end", "keep  end"])
+    let .Some(change) = history.undo() else { return std.test.fail_msg("no step") }
+    assert change.caret == 9
+}
+
+test "a step says whose it was" {
+    let history = typed("a")
+    history.record(js.units("b"), 0, .Outside)
+    let .Some(change) = history.undo() else { return std.test.fail_msg("no step") }
+    assert change.origin == .Outside
+}
+
+test "undo and redo keep where a step came from" {
+    let history = typed("ai text")
+    history.record(js.units("reviewed text"), 0, .PutBack)
+    let .Some(undone) = history.undo() else { return std.test.fail_msg("no step") }
+    assert undone.origin == .PutBack
+    let .Some(redone) = history.redo() else { return std.test.fail_msg("no step") }
+    assert redone.origin == .PutBack
+}
+
+test "a burst of typing is one step" {
+    let history = replay(["", "h", "he", "hel", "hell", "hello"], 100)
+    assert undo_all(mut history).is_empty()
+    assert history.done.is_empty()
+    assert history.undone.len() == 1
+}
+
+test "a pause starts a new step" {
+    let history = typed("")
+    history.record(js.units("a"), 1000, .Typed)
+    history.record(js.units("ab"), 9000, .Typed)
+    assert history.done.len() == 2
+}
+
+test "a word the keyboard rewrites while composing stays one step" {
+    let history = replay(["", "v", "vi", "viê", "việ", "việt"], 100)
+    assert history.done.len() == 1
+    assert undo_all(mut history).is_empty()
+}
+
+test "a burst of backspaces is one step" {
+    let history = replay(["hello", "hell", "hel", "he"], 100)
+    assert history.done.len() == 1
+    assert js.is(undo_all(mut history), "hello")
+}
+
+test "a deleted block never joins the typing around it" {
+    let history = replay(["a\nb\nc", "a\nc", "a\ncx"], 100)
+    assert history.done.len() == 2
+}
+
+test "a new line is its own step" {
+    let history = replay(["", "a", "a\n", "a\nb"], 100)
+    assert history.done.len() == 3
+}
+
+test "a change from the PC stays apart from the typing before it" {
+    let history = typed("a")
+    history.record(js.units("ab"), 1000, .Typed)
+    history.record(js.units("abc"), 1100, .Outside)
+    assert history.done.len() == 2
+}
+
+test "after an undo the next typing starts a new step" {
+    let history = replay(["", "a"], 100)
+    assert history.undo().is_some()
+    assert history.redo().is_some()
+    history.record(js.units("ab"), 5000, .Typed)
+    assert history.done.len() == 2
+}
+
+test "only the newest hundred steps stay" {
+    let history = typed("")
+    let text: Vec<u16> = []
+    for i in 1..=150i64 {
+        text.push('x')
+        history.record(text, i * 5000, .Typed)
+    }
+    assert history.done.len() == 100
+    assert js.is(history.done[99].edit.inserted, "x")
+}
+
+test "a huge deletion stays even when it alone is over the limit" {
+    let big = js.units("line\n".repeat(100_000))
+    let history = History.new(big)
+    history.record(js.units(""), 1000, .Typed)
+    assert history.done.len() == 1
+    let .Some(change) = history.undo() else { return std.test.fail_msg("no step") }
+    assert after([], change) == big
+}
+
+test "steps over the size limit go, oldest first" {
+    let history = typed("")
+    let text: Vec<u16> = []
+    for i in 1..=5i64 {
+        js.push(mut text, js.units("y".repeat(60_000)))
+        history.record(text, i * 5000, .Typed)
+    }
+    assert history.done.len() == 3
+}
+
+test "a stored step that does not fit the text stays inside it" {
+    let history = typed("short")
+    history.done = [Step {
+        edit: Edit { start: 900, removed: js.units("x"), inserted: js.units("yy") }
+        block: false
+        origin: .Typed
+    }]
+    let .Some(change) = history.undo() else { return std.test.fail_msg("no step") }
+    assert change.start == 5 && change.end == 5
+    assert js.is(history.text, "shortx")
+}
+
+test "a burst typed and deleted again leaves no step" {
+    let history = replay(["a", "ab"])
+    history.record(js.units("abc"), 9000, .Typed)
+    history.record(js.units("ab"), 9100, .Typed)
+    assert history.done.len() == 1
+    // The next burst is one of its own.
+    history.record(js.units("abd"), 9200, .Typed)
+    assert history.done.len() == 2
+}
+
+test "stored steps are taken over only when all of them fit the text" {
+    let kept = replay(["one", "one two", "one two three", "one three"])
+    let _ = kept.undo()
+    let history = typed("one two three")
+    assert history.load(kept.text, kept.done, kept.undone)
+    assert history.text == kept.text
+    assert history.done == kept.done && history.undone == kept.undone
+    // Refused ones leave everything as it was.
+    let own = replay(["a", "ab c"])
+    assert !own.load(js.units("one two Three"), kept.done, kept.undone)
+    let moved = kept.done.clone()
+    moved[0].edit.start = 900
+    assert !own.load(kept.text, moved, [])
+    assert js.is(own.text, "ab c") && own.done.len() == 1
+}
+
+test "only a full history can have dropped a step" {
+    let history = replay(["a", "b"])
+    let step = history.done[0].clone()
+    let ninety_nine = Vec.filled(99, step.clone())
+    assert !can_have_dropped(ninety_nine, [], step)
+    assert can_have_dropped(ninety_nine, [step.clone()], step)
+    let big = Step { edit: Edit { start: 0, removed: [], inserted: Vec.filled<u16>(199_999, 'x') }, ..step.clone() }
+    assert can_have_dropped([big], [], step)
+}
