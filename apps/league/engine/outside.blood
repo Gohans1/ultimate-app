@@ -14,13 +14,21 @@ pub enum Moment {
 }
 
 pub shareable service Outside {
-    /// The settings as they are now. Asked again for every step, so changes count at once.
-    fn settings() -> league.Settings;
+    /// The settings as they are now, `.None` as long as they could never be read. Asked again for every step,
+    /// so changes count at once.
+    fn settings() -> Option<league.Settings>;
+    /// The one place where settings change.
+    fn change_settings(patch: action.Patch<league.Settings>) -> league.Settings fails { action.Error };
+    /// The engine works now, so Discord hears what the settings want. False while they cannot be read.
+    fn opened() -> bool;
     fn status(status: Status);
     fn event(event: Event);
     fn connection(is_connected: bool);
-    /// `owned` is empty unless `roster` is known.
-    fn roster(roster: league.Roster, owned: Vec<league.Champion>);
+    /// Numbers the questions for the champions the player owns, in the order in which they are asked.
+    fn question() -> u64;
+    /// What became of `question`. `owned` counts only with `.Known`; otherwise the list known before stays.
+    /// An answer that comes after the one to a later question is dropped.
+    fn roster(question: u64, roster: league.Roster, owned: Vec<league.Champion>);
     /// The player has put `champion` into `field`.
     fn chosen(field: league.Field, champion: league.ChampionId);
     fn moment(moment: Moment);
@@ -37,22 +45,46 @@ priv const STATUS: str = "league.automation"
 
 /// What nobody else keeps, gone when the program ends.
 priv struct Shown {
+    /// As last read or changed. From then on the file is not read again: another program may hold it.
+    settings: Option<league.Settings> = .None,
     status: Option<Status> = .None,
     is_connected: bool = false,
     activity: Vec<league.Activity> = [],
     roster: league.Roster = .Unknown,
     owned: Vec<league.Champion> = [],
+    questions: u64 = 0,
+    /// The newest question that was answered.
+    answered: u64 = 0,
     match_now: league.Match = league.Match {},
 }
 
 priv fn new_shown() -> std.sync.Mutex<Shown> { std.sync.Mutex.new(Shown {}) }
 priv fn forget_shown(move shown: std.sync.Mutex<Shown>) { let _ = std.sync.Mutex.into_inner(move shown) }
 
-pub layer Outside.Live: Outside needs { Switch, store.Store, action.Host, std.sys.Clock, std.Log } {
+pub layer Outside.Live: Outside needs { Switch, Notifier, store.Store, action.Host, std.sys.Clock, std.Log } {
     let shown: std.sync.Mutex<Shown> = new_shown()
     defer forget_shown(move shown)
+    // Held while settings are saved and passed on, so that of two changes the later one also counts last.
+    let changing: std.sync.Mutex<()> = std.sync.Mutex.new(())
 
-    fn settings() -> league.Settings { SETTINGS.get() }
+    fn settings() -> Option<league.Settings> { shown.with { mut s => s.known_settings() } }
+    fn change_settings(patch: action.Patch<league.Settings>) -> league.Settings fails { action.Error } {
+        changing.with { mut _ =>
+            let before = shown.with { mut s => s.known_settings() }
+            let now = SETTINGS.change(patch)?
+            shown.with { mut s => s.settings = .Some(now) }
+            want_news(now)
+            if before is .Some(before) { log_change(before, now) }
+            now
+        }
+    }
+    fn opened() -> bool {
+        changing.with { mut _ =>
+            let settings = shown.with { mut s => s.known_settings() } ?? return false
+            want_news(settings)
+            true
+        }
+    }
     fn status(status: Status) {
         shown.with { mut s =>
             if s.status is .Some(last) { if last.looks_like(status) { return } }
@@ -79,13 +111,18 @@ pub layer Outside.Live: Outside needs { Switch, store.Store, action.Host, std.sy
             league.STATE.publish(s.state())
         }
     }
-    fn roster(roster: league.Roster, owned: Vec<league.Champion>) {
+    fn question() -> u64 { shown.with { mut s => { s.questions += 1; s.questions } } }
+    fn roster(question: u64, roster: league.Roster, owned: Vec<league.Champion>) {
         shown.with { mut s =>
+            if question < s.answered { return }
             s.roster = roster
-            s.owned = owned.clone()
-            s.owned.sort_by_key { champion => champion.name.lower() }
-            let memory = MEMORY.get()
-            if memory.learn(owned) { remember { mut kept => let _ = kept.learn(owned) } }
+            if !(roster is .Loading) { s.answered = question }
+            if roster is .Known {
+                s.owned = owned.clone()
+                s.owned.sort_by_key { champion => champion.name.lower() }
+                let memory = MEMORY.get()
+                if memory.learn(owned) { remember { mut kept => let _ = kept.learn(owned) } }
+            }
             league.CHAMPIONS.publish(s.champions())
         }
     }
@@ -121,6 +158,36 @@ pub layer Outside.Live: Outside needs { Switch, store.Store, action.Host, std.sy
     }
     fn state() -> league.State { shown.with { mut s => s.state() } }
     fn champions() -> league.Champions { shown.with { mut s => s.champions() } }
+}
+
+priv fn Shown.known_settings(mut s: Shown) -> Option<league.Settings> needs { store.Store } {
+    if s.settings is .None { s.settings = stored_settings() }
+    s.settings
+}
+
+/// The settings on the disk, `.None` when they cannot be read. `Kept.get` answers the defaults then, and by
+/// default matches are accepted. So it is asked only for a text that was read and has fields of another
+/// version, and defaults are not believed.
+priv fn stored_settings() -> Option<league.Settings> needs { store.Store } {
+    let read = (try store.Store.load(SETTINGS.name)).ok() ?? return .None
+    let entry = read ?? return .Some(league.Settings {})
+    if (try std.json.decode<league.Settings>(entry.text)) is .Ok(settings) { return .Some(settings) }
+    let settings = SETTINGS.get()
+    if settings == (league.Settings {}) { .None } else { .Some(settings) }
+}
+
+priv fn want_news(settings: league.Settings) needs { Notifier } {
+    for i in 0..ALL_NEWS.len { Notifier.set_wanted(ALL_NEWS[i], wants(settings, ALL_NEWS[i])) }
+}
+
+priv fn log_change(before: league.Settings, now: league.Settings) needs { std.Log } {
+    for i in 0..ALL_NEWS.len {
+        let news = ALL_NEWS[i]
+        if wants(before, news) != wants(now, news) {
+            std.Log.info("Discord notification toggled: ${news.log_name()}=${wants(now, news)}")
+        }
+    }
+    if before.auto_accept != now.auto_accept { std.Log.info("Auto Accept Match toggled: ${now.auto_accept}") }
 }
 
 priv fn publish_notice(move text: action.Words, mood: action.Mood) needs { action.Host } {
