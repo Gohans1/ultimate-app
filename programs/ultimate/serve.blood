@@ -5,6 +5,8 @@ namespace ultimate
 priv const PORT: u16 = 4827
 /// How long the answer to `app.quit` has to get out.
 priv const LAST_WORDS_MS: i64 = 100
+/// How long everything has to end before the process ends without it.
+priv const LAST_RESORT_NS: u64 = 8_000_000_000
 
 priv layer ProgramLive(end: std.tasks.CancelSource): host.Program needs { action.Host } {
     fn open_window() { app.WINDOW.publish(1) }
@@ -12,7 +14,7 @@ priv layer ProgramLive(end: std.tasks.CancelSource): host.Program needs { action
 }
 
 pub fn serve(home: str) -> u8
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
 {
     try {
         let own = host.own_folder(home)? ?? {
@@ -29,7 +31,7 @@ pub fn serve(home: str) -> u8
 }
 
 priv fn serve_alone(home: str)
-    needs { std.Log, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { std.Log, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks }
     fails { std.sys.IoError, action.Error }
 {
     let keys = Keys { window: host.random_hex(32)?, command_line: host.random_hex(32)?, mcp: host.random_hex(32)? }
@@ -43,14 +45,31 @@ priv fn serve_alone(home: str)
     std.Log.log(.Info, "host", "started", [.Uint("port", port.to_u64())])
     let end = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move end)
+    let ended = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move ended)
     provide {
         store.disk.Live(std.path.join(home, "data")), action.Host.Live, ProgramLive(end),
         host.Guests.Live, host.Guard.Live, host.Devices.Live, host.Crew.Live(all_apps()), host.Switches.Live(all_apps()),
         app.engine.Live, egg.engine.Live, AllApps, MiniApps, Site(keys),
     } {
-        let _ = all { host.run_crew(), answer_all(handed), end_all(end, handle) }
+        let _ = all { run_all(handed, end, handle, ended), last_resort(end, ended) }
     }
     std.Log.log(.Info, "host", "ended", [])
+}
+
+priv fn run_all(handed: std.sync.Channel<http.BoundServer>, end: std.tasks.CancelSource, handle: http.ServerHandle, ended: std.tasks.CancelSource)
+    needs { host.Crew, host.Apps, host.Switches, host.Guests, host.Program, action.Orders, server.Site, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+{
+    defer ended.cancel()
+    let _ = all { host.run_crew(), answer_all(handed), end_all(end, handle) }
+}
+
+/// A part that never stops must not keep the program, its port and its files. What was saved is safe on disk.
+priv fn last_resort(end: std.tasks.CancelSource, ended: std.tasks.CancelSource) needs { host.Crew, std.Log, std.sys.Process, std.tasks.Tasks } {
+    end.token().wait()
+    if ended.token().wait_timeout(LAST_RESORT_NS) { return }
+    std.Log.log(.Error, "host", "ended without waiting for what did not stop", [.Str("running", std.text.join(host.Crew.running(), ", "))])
+    std.sys.Process.exit(1)
 }
 
 /// Another program may have the port. Everything on this computer works on any other just as well.
