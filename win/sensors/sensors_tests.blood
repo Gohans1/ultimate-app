@@ -129,7 +129,7 @@ test "Windows itself: whom this test runs for, and what sleeps or hangs" {
     provide { Live } {
         let own = Raw.own_process()
         let mine = [p.clone() for p in processes() ?? [] if p.id == own]
-        assert mine.len() == 1 && !mine[0].is_suspended && !Raw.hung_processes().contains(own)
+        assert mine.len() == 1 && !mine[0].is_suspended && Raw.open_windows().find_index({ w => w.process == own && w.is_hung }) is .None
         let users = process_users(mine)
         assert users.len() == 1 && users[0].0 != "" && Raw.process_saves_power(own) is .Some(_)
     }
@@ -303,9 +303,39 @@ test "connections of the computer, without filters and loopback" {
     d.push_bytes(wire_row(3, 6, 1))
     std.test.assert_eq("wires", parse_wires(d), [Wire {
         index: 3, name: "Ethernet", device: "ACME Card", kind: .Cable, is_real: true, is_up: true, send_speed: .Some(1_000_000_000), receive_speed: .None
-        received: 7, sent: 8, dropped: 3, errors: 7
+        received: 7, sent: 8, dropped: 3, errors: 7, id: blank(16)
     }])
     torture(wire_row(3, 6, 1)) { x => let _ = parse_wires(x) }
+}
+
+test "the signal of a wireless connection, and of no other" {
+    provide { Raw.Test } {
+        for (kind, dbm, signal) in [(71u32, 45u64, Option.Some(100u32)), (71, 73, .Some(54)), (71, 100, .Some(0)), (71, 120, .Some(0)), (6, 45, .None)] {
+            Recorded.put_number("signal 9", dbm)
+            let row = wire_row(3, kind, 1)
+            row[12] = 9
+            std.test.assert_eq("kind $kind, $dbm", signal_of(parse_wires(row)[0]), signal)
+            put32(mut row, 1156, 2) // not connected
+            assert signal_of(parse_wires(row)[0]) is .None
+        }
+        Recorded.forget("signal 9")
+        let silent = wire_row(3, 71, 1)
+        silent[12] = 9
+        assert signal_of(parse_wires(silent)[0]) is .None
+    }
+}
+
+test "the drives of Windows and of its page files" {
+    provide { Raw.Test } {
+        assert system_letter() == "" && page_file_letters().is_empty()
+        Recorded.put_text("expand %SystemDrive%", "c:")
+        let files: Vec<u8> = []
+        for text in [r"\??\C:\pagefile.sys", r"\??\D:\pagefile.sys", "é"] { files.push_bytes(utf16_bytes(text)) }
+        files.push_u16_le(0)
+        Recorded.put_value(.Computer, r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "ExistingPageFiles", 7, files)
+        assert system_letter() == "C"
+        std.test.assert_eq("page files", page_file_letters(), ["C", "D", ""])
+    }
 }
 
 /// One connection with one own address (IPv6) and one router (IPv4).
@@ -411,6 +441,38 @@ priv fn look_at_cards() -> (u64, i64) needs { Raw, Recorded } {
     let found = (list.len(), Recorded.open_handles())
     list.drain_with { move c => c.close() }
     found
+}
+
+/// Place and level of DirectX of the first card.
+priv fn look_at_card() -> (Option<(u32, u32, u32)>, str) needs { Raw } {
+    let list = cards()
+    let found = (list[0].place(), list[0].directx())
+    list.drain_with { move c => c.close() }
+    found
+}
+
+test "where a card is plugged in, and how new its DirectX is" {
+    provide { Raw.Test } {
+        let one = blank(20)
+        put64(mut one, 4, 0xF1E2)
+        Recorded.put("cards", one)
+        Recorded.put("card 15", [1, 0, 0, 0])
+        assert look_at_card() == (.None, "")
+        let place = blank(12)
+        put32(mut place, 0, 1)
+        put32(mut place, 8, 2)
+        Recorded.put("card 6", place)
+        for (child, owner, level) in [("{a}", 0x55u64, 0xb000u64), ("{b}", 0xF1E2, 0xc200)] {
+            for (name, x) in [("AdapterLuid", owner), ("MaxD3D12FeatureLevel", level)] {
+                let d = blank(8)
+                put64(mut d, 0, x)
+                Recorded.put_value(.Computer, "SOFTWARE\\Microsoft\\DirectX\\$child", name, 11, d)
+            }
+        }
+        assert look_at_card() == (.Some((1, 0, 2)), "12.2")
+        Recorded.put_value(.Computer, r"SOFTWARE\Microsoft\DirectX\{b}", "MaxD3D12FeatureLevel", 4, [1, 0, 0, 0])
+        assert look_at_card().1 == ""
+    }
 }
 
 test "cards are closed, and those that cannot draw at once" {
