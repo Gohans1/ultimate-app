@@ -2,12 +2,14 @@
 namespace host
 
 pub shareable service Switches {
+    /// Until it is known which are on, all of them count as off.
     fn list() -> Vec<app.MiniApp>
     /// Ends all that the mini app does. When it cannot, it stays on.
     fn off(name: str) fails { action.Error }
     /// `undo` restores what [[off]] ended a moment ago. Answers what could not be restored.
     fn on(name: str, undo: bool) -> Option<action.Error> fails { action.Error }
-    /// When the program starts: the background work of every mini app that is on.
+    /// When the program starts: the background work of every mini app that is on. While it cannot be read
+    /// which ones are, nothing starts, the person is told, and this tries again until [[Crew.close]].
     fn start_all()
 }
 
@@ -18,45 +20,106 @@ priv const OFF: store.Kept<SwitchedOff> = store.Kept { name: "app.off" }
 
 /// How long "Undo" can bring back what ran.
 priv const UNDO_MS: i64 = 60_000
+/// Between two looks at a file that cannot be read.
+priv const AGAIN_MS: i64 = 100
+/// So many looks before the person is told: a file is often held for a moment, by a virus scanner or a backup.
+priv const QUIET_LOOKS: u32 = 20
+
+priv const UNKNOWN: str = "app.switches_unknown"
 
 /// What one mini app was doing when it was switched off. May be private: it is never written or logged.
 priv struct Left { priv name: str, priv what: str, priv until: i64 }
 
-/// `apps` is [[Apps.list]].
-pub layer Switches.Live(apps: Vec<action.App>): Switches needs { MiniApps, Crew, action.Host, store.Store, std.Log, std.sys.Clock } {
-    /// Held for the whole of a change, so two of them cannot mix.
-    let left: std.sync.Mutex<Option<Left>> = std.sync.Mutex.new<Option<Left>>(.None)
-    defer close_left(move left)
+/// The names of the mini apps that are off, once they are known, and what each of them was doing.
+priv struct Switchboard { priv off: Option<Vec<str>>, priv lefts: Vec<Left> = [] }
 
-    fn list() -> Vec<app.MiniApp> { listed(apps, OFF.get()) }
+/// `apps`: all of them, the program itself too.
+pub layer Switches.Live(apps: Vec<action.App>): Switches needs { MiniApps, Crew, action.Host, action.Orders, store.Store, std.Log, std.sys.Clock } {
+    /// Held for the whole of a change, so two of them cannot mix. What is in it is in force, whatever the file
+    /// says: the file is read once.
+    let board: std.sync.Mutex<Switchboard> = first_look(apps)
+    defer close_board(move board)
+
+    fn list() -> Vec<app.MiniApp> { board.with { mut b => listed(apps, b) } }
     fn off(name: str) fails { action.Error } {
         let found = switchable(apps, name)?
-        left.with { mut l => l = .Some(switch_off(apps, found)?) }
+        board.with { mut b =>
+            let left = switch_off(mut b, found)?
+            keep_left(mut b, found.name, .Some(left))
+            app.APPS.publish(listed(apps, b))
+        }
     }
     fn on(name: str, undo: bool) -> Option<action.Error> fails { action.Error } {
         let found = switchable(apps, name)?
-        left.with { mut l =>
-            let was = std.mem.replace<Option<Left>>(mut l, .None)
-            switch_on(apps, found, if undo { was } else { .None })?
+        board.with { mut b =>
+            let missed = switch_on(mut b, found, undo)?
+            app.APPS.publish(listed(apps, b))
+            missed
         }
     }
     fn start_all() {
-        let off = OFF.get().names
-        for a in apps {
-            if holds_name(off, a.name) { Crew.allow(a.name, .Nothing) } else { start_works(a) }
+        for a in apps { if a.name == "app" { start_works(a) } }
+        let looks: u32 = 0
+        while !Crew.is_closed() {
+            if board.with({ mut b => start_known(mut b, apps) }) { break }
+            looks += 1
+            if looks == QUIET_LOOKS {
+                std.Log.log(.Error, "app", "which mini apps are off cannot be read, so none starts", [])
+                action.Host.show(unknown())
+            }
+            std.time.sleep(std.time.millis(AGAIN_MS))
         }
+        action.Host.clear(UNKNOWN)
     }
 }
 
-priv fn close_left(move left: std.sync.Mutex<Option<Left>>) { let _ = std.sync.Mutex.into_inner(move left) }
+priv fn close_board(move board: std.sync.Mutex<Switchboard>) { let _ = std.sync.Mutex.into_inner(move board) }
+
+/// Before anybody can call: what is off, or not known, is closed from the first moment.
+priv fn first_look(apps: Vec<action.App>) -> std.sync.Mutex<Switchboard> needs { Crew, store.Store } {
+    let board = Switchboard { off: .None }
+    if !read_board(mut board, apps) { for a in apps { if a.name != "app" { Crew.allow(a.name, .Unknown) } } }
+    std.sync.Mutex.new(board)
+}
+
+priv fn read_board(mut board: Switchboard, apps: Vec<action.App>) -> bool needs { Crew, store.Store } {
+    if board.off is .Some(_) { return true }
+    let .Ok(found) = try OFF.now() else { return false }
+    for a in apps { if a.name != "app" { Crew.allow(a.name, if holds_name(found.names, a.name) { .Nothing } else { .Everything }) } }
+    board.off = .Some(found.names.clone())
+    true
+}
+
+/// False when it is still not known.
+priv fn start_known(mut board: Switchboard, apps: Vec<action.App>) -> bool needs { Crew, action.Host, store.Store } {
+    let was_known = board.off is .Some(_)
+    if !read_board(mut board, apps) { return false }
+    for a in apps { if a.name != "app" && !is_off(board, a.name) { start_works(a) } }
+    if !was_known { app.APPS.publish(listed(apps, board)) }
+    true
+}
+
+priv fn unknown() -> action.Status needs { std.sys.Clock } {
+    action.Status {
+        name: UNKNOWN,
+        text: action.Words {
+            en: "It cannot be read which mini apps are switched off, so none is running. The program keeps trying",
+            vi: "Không đọc được ứng dụng nào đang tắt, nên chưa ứng dụng nào chạy. Chương trình vẫn đang thử lại",
+        },
+        mood: .Alert,
+        since: now_ms(),
+    }
+}
 
 priv fn holds_name(names: Vec<str>, name: str) -> bool {
     for n in names { if n == name { return true } }
     false
 }
 
-priv fn listed(apps: Vec<action.App>, off: SwitchedOff) -> Vec<app.MiniApp> {
-    [app.MiniApp { name: a.name.clone(), description: a.description.clone(), is_on: !holds_name(off.names, a.name) } for a in apps if a.name != "app"]
+priv fn is_off(board: Switchboard, name: str) -> bool { match board.off { .Some(names) => holds_name(names, name), .None => true } }
+
+priv fn listed(apps: Vec<action.App>, board: Switchboard) -> Vec<app.MiniApp> {
+    [app.MiniApp { name: a.name.clone(), description: a.description.clone(), is_on: !is_off(board, a.name) } for a in apps if a.name != "app"]
 }
 
 /// The program's own actions are no mini app: without them nothing could be switched on again.
@@ -67,44 +130,91 @@ priv fn switchable(apps: Vec<action.App>, name: str) -> action.App fails { actio
 
 priv fn start_works(a: action.App) needs { Crew } { for work in a.works { Crew.start(work) } }
 
-priv fn switch_off(apps: Vec<action.App>, a: action.App) -> Left needs { MiniApps, Crew, action.Host, store.Store, std.Log, std.sys.Clock } fails { action.Error } {
-    if holds_name(OFF.get().names, a.name) {
+priv fn check_known(board: Switchboard) fails { action.Error } {
+    if board.off is .None {
+        fail action.Error { reason: .Unavailable, message: "it cannot be read yet which mini apps are off", next: "try again in a moment", code: "app.starting" }
+    }
+}
+
+/// `None` forgets it.
+priv fn keep_left(mut board: Switchboard, name: str, left: Option<Left>) needs { std.sys.Clock } {
+    let now = now_ms()
+    board.lefts.retain { l => l.name != name && l.until > now }
+    if left is .Some(l) { board.lefts.push(l.clone()) }
+}
+
+priv fn switch_off(mut board: Switchboard, a: action.App) -> Left
+    needs { MiniApps, Crew, action.Host, action.Orders, store.Store, std.Log, std.sys.Clock } fails { action.Error }
+{
+    check_known(board)?
+    if is_off(board, a.name) {
         fail action.Error { reason: .Conflict, message: "`${a.name}` is off already", next: "nothing is left to do", code: "app.is_off" }
     }
     Crew.allow(a.name, .Work)
-    try { end_app(apps, a)? } catch { e => {
+    try { end_app(mut board, a)? } catch { e => {
         Crew.allow(a.name, .Everything)
         fail e
     } }
 }
 
-priv fn end_app(apps: Vec<action.App>, a: action.App) -> Left needs { MiniApps, Crew, action.Host, store.Store, std.Log, std.sys.Clock } fails { action.Error } {
+priv fn end_app(mut board: Switchboard, a: action.App) -> Left
+    needs { MiniApps, Crew, action.Host, action.Orders, store.Store, std.Log, std.sys.Clock } fails { action.Error }
+{
     if !Crew.finish(a.name, true) {
         fail action.Error { reason: .Unavailable, message: "`${a.name}` is in the middle of something and did not stop", next: "try again in a moment", code: "app.busy" }
     }
     // Written down before anything ends for good: when that fails, nothing has happened yet.
-    let after = OFF.edit({ mut o => if !holds_name(o.names, a.name) { o.names.push(a.name.clone()) } })?
+    let _ = OFF.edit({ mut o => if !holds_name(o.names, a.name) { o.names.push(a.name.clone()) } })?
     let what = MiniApps.off(a.name) catch { e => {
-        let _ = OFF.edit({ mut o => o.names.retain { n => n != a.name } })?
+        // The mini app is what stays on, so its error is what the person has to know.
+        if (try write_on(a.name)) is .Err(second) {
+            std.Log.log(.Error, "app", "it stays on until the program ends, and the file says off: ${second.message}", [.Str("app", a.name)])
+        }
         fail e
     } }
+    let names = (board.off ?? []).clone()
+    names.push(a.name.clone())
+    board.off = .Some(names)
     Crew.allow(a.name, .Nothing)
     if !Crew.finish(a.name, false) { std.Log.log(.Error, "app", "background work goes on although its mini app is off", [.Str("app", a.name)]) }
     for s in action.Host.statuses() { if action.app_of(s.name) == a.name { action.Host.clear(s.name) } }
-    app.APPS.publish(listed(apps, after))
+    action.Orders.forget(a.name)
     Left { name: a.name.clone(), what, until: now_ms() + UNDO_MS }
 }
 
-priv fn switch_on(apps: Vec<action.App>, a: action.App, was: Option<Left>) -> Option<action.Error> needs { MiniApps, Crew, action.Host, store.Store, std.sys.Clock } fails { action.Error } {
-    if !holds_name(OFF.get().names, a.name) { return .None }
-    let after = OFF.edit({ mut o => o.names.retain { n => n != a.name } })?
-    // Whatever it starts now would only be started again below.
-    let missed: Option<action.Error> = .None
-    if was is .Some(l) && l.name == a.name && l.until > now_ms() {
-        if (try MiniApps.restore(a.name, l.what)) is .Err(e) { missed = .Some(e) }
-    }
+priv fn write_on(name: str) needs { action.Host, store.Store } fails { action.Error } {
+    let _ = OFF.edit({ mut o => o.names.retain { n => n != name } })?
+}
+
+priv fn switch_on(mut board: Switchboard, a: action.App, undo: bool) -> Option<action.Error>
+    needs { MiniApps, Crew, action.Host, store.Store, std.sys.Clock } fails { action.Error }
+{
+    check_known(board)?
+    // Also when it is on already: the file may say otherwise, see `end_app`.
+    write_on(a.name)?
+    if !is_off(board, a.name) { return if undo { .Some(nothing_left(a.name)) } else { .None } }
+    let missed: Option<action.Error> = if undo { restore_left(board, a.name) } else { .None }
+    board.off = .Some([n.clone() for n in board.off ?? [] if n != a.name])
+    keep_left(mut board, a.name, .None)
+    // Whatever `restore` wanted started is started here.
     Crew.allow(a.name, .Everything)
     start_works(a)
-    app.APPS.publish(listed(apps, after))
     missed
+}
+
+priv fn restore_left(board: Switchboard, name: str) -> Option<action.Error> needs { MiniApps, std.sys.Clock } {
+    let now = now_ms()
+    for l in board.lefts {
+        if l.name == name && l.until > now { return match try MiniApps.restore(name, l.what) { .Ok(_) => .None, .Err(e) => .Some(e) } }
+    }
+    .Some(nothing_left(name))
+}
+
+priv fn nothing_left(name: str) -> action.Error {
+    action.Error {
+        reason: .NotFound,
+        message: "nothing is left of what `$name` was doing: it is kept for one minute after switching off",
+        next: "start again what you need",
+        code: "app.nothing_left",
+    }
 }

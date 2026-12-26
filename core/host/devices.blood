@@ -6,8 +6,9 @@ pub shareable service Devices {
     fn pair() -> app.Pairing fails { action.Error }
     /// A phone shows the code. Gives the key that it keeps, which is written down nowhere here.
     fn admit(code: str, name: str) -> str fails { action.Error }
-    /// The id of the phone with this key.
-    fn known(key: str) -> Option<str>
+    /// The id of the phone with this key. Fails when it cannot be read now which phones are paired: the phone
+    /// then keeps its key and tries again.
+    fn known(key: str) -> Option<str> fails { action.Error }
     fn list() -> Vec<app.Device>
     fn forget(id: str) fails { action.Error }
     /// Where phones reach this computer. Never waits, but for a small file the first time.
@@ -68,15 +69,19 @@ pub layer Devices.Live: Devices needs { action.Host, store.Store, std.Log, std.s
     }
     fn admit(code: str, name: str) -> str fails { action.Error } {
         let now = now_ms()
-        if !offered.with({ mut o => use_offer(mut o, code, now) }) { fail wrong_code() }
         let key = random_hex(32)?
         let phone = Paired { id: random_hex(8)?, name: name_of(name), added: now, seen: now, hash: hash_of(key) }
-        turn.with { _ => add(phone)? }
+        // The code is good for one phone, and used up only once that phone is written down.
+        offered.with { mut o =>
+            check_offer(mut o, code, now)?
+            turn.with { _ => add(phone)? }
+            o = .None
+        }
         key
     }
-    fn known(key: str) -> Option<str> {
+    fn known(key: str) -> Option<str> fails { action.Error } {
         let hash = hash_of(key)
-        let phones = PHONES.get()
+        let phones = PHONES.now()?
         for i in 0..phones.devices.len() {
             if !std.crypto.ct_eq(phones.devices[i].hash, hash) { continue }
             let now = now_ms()
@@ -111,9 +116,6 @@ pub layer Devices.Live: Devices needs { action.Host, store.Store, std.Log, std.s
         }
     }
     fn forget(id: str) fails { action.Error } {
-        if !(for d in PHONES.get().devices { if d.id == id { break true } } else { false }) {
-            fail action.Error { reason: .NotFound, message: "no paired phone has the id `$id`", next: "look at `app.devices`" }
-        }
         turn.with { _ => take_out(id)? }
     }
 }
@@ -131,27 +133,38 @@ priv fn add(phone: Paired) needs { store.Store, action.Host } fails { action.Err
 }
 
 priv fn take_out(id: str) needs { store.Store, action.Host } fails { action.Error } {
-    app.DEVICES.publish(shown(PHONES.edit({ mut p => p.devices.retain { d => d.id != id } })?))
+    let after = PHONES.edit({ mut p =>
+        let before = p.devices.len()
+        p.devices.retain { d => d.id != id }
+        if p.devices.len() == before {
+            fail action.Error { reason: .NotFound, message: "no paired phone has the id `$id`", next: "look at `app.devices`" }
+        }
+    })?
+    app.DEVICES.publish(shown(after))
 }
 
 priv fn close_turn(move turn: std.sync.Mutex<()>) { std.sync.Mutex.into_inner(move turn) }
 
 priv fn close_offer(move offered: std.sync.Mutex<Option<Offered>>) { let _ = std.sync.Mutex.into_inner(move offered) }
 
-/// A code is good for one phone.
-priv fn use_offer(mut offered: Option<Offered>, code: str, now: i64) -> bool {
+priv fn check_offer(mut offered: Option<Offered>, code: str, now: i64) needs { action.Host } fails { action.Error } {
     let given = std.text.ascii_upper_str(code.trim())
-    let o = std.mem.replace<Option<Offered>>(mut offered, .None) ?? return false
-    if o.until <= now { return false }
-    if std.crypto.ct_eq(o.code, given) { return true }
-    o.tries += 1
-    if o.tries < TRIES { offered = .Some(o) }
-    false
+    let o = std.mem.replace<Option<Offered>>(mut offered, .None) ?? fail wrong_code()
+    if o.until <= now { fail wrong_code() }
+    let is_dead = o.tries >= TRIES
+    let is_right = std.crypto.ct_eq(o.code, given)
+    if !is_right && !is_dead {
+        o.tries += 1
+        if o.tries == TRIES { action.NOTICES.publish(too_many_tries()) }
+    }
+    offered = .Some(o)
+    if is_dead { fail dead_code() }
+    if !is_right { fail wrong_code() }
 }
 
 priv fn name_of(name: str) -> str {
-    let trimmed = name.trim()
-    if trimmed == "" { "Phone" } else { trimmed[..trimmed.floor_char_boundary(std.num.min(MAX_NAME, trimmed.len()))].clone() }
+    let line = one_line(name, MAX_NAME)
+    if line == "" { "Phone" } else { line }
 }
 
 priv fn hash_of(key: str) -> str { std.enc.hex_32(std.crypto.sha256(key)) }
@@ -164,4 +177,16 @@ priv fn no_random() -> action.Error { action.Error { reason: .Broken, message: "
 
 priv fn wrong_code() -> action.Error {
     action.Error { reason: .Denied, message: "this code is wrong or too old", next: "make a new one in the window on the computer", code: "app.wrong_code" }
+}
+
+priv fn dead_code() -> action.Error {
+    action.Error { reason: .Denied, message: "$TRIES wrong codes were typed, on this phone or another, so the code has ended", next: "make a new one in the window on the computer", code: "app.dead_code" }
+}
+
+priv fn too_many_tries() -> action.Notice {
+    action.Notice {
+        app: "app",
+        text: action.Words { en: "Too many wrong codes were typed, so the pairing code has ended. Make a new one", vi: "Đã nhập sai mã quá nhiều lần nên mã ghép hết hiệu lực. Hãy tạo mã mới" },
+        mood: .Alert,
+    }
 }

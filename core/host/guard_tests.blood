@@ -5,7 +5,7 @@ priv fn about(name: str, danger: action.Danger, who: action.Who = .Anyone, priva
 }
 
 priv fn admitted(about: action.About, client: Client, input: str = "{}", confirm: str = "") -> action.Error needs { Guard } {
-    try { Guard.admit(about, input, confirm, client)?; action.Error { reason: .Broken, message: "ran" } } catch { e => e }
+    try { let _ = Guard.admit(about, input, confirm, client, || .Ok(""))?; action.Error { reason: .Broken, message: "ran" } } catch { e => e }
 }
 
 priv fn window() -> Client { Client { kind: .Window } }
@@ -22,7 +22,7 @@ priv layer Counting: std.sys.Random {
 priv fn drop_count(move count: std.sync.Mutex<u64>) { let _ = std.sync.Mutex.into_inner(move count) }
 
 test "a person confirms once, for exactly one call from one device" {
-    provide { Counting, std.sys.Clock.Test, store.Store.Memory, action.Host.Live } {
+    provide { Counting, std.sys.Clock.Test, store.Store.Memory, action.Host.Live, std.tasks.PoolTasks, Crew.Live([]) } {
         provide { Guard.Live } {
             let off = about("power.off", .Dangerous)
             std.test.assert_eq("harmless", admitted(about("power.plan", .Read), phone("a")).message, "ran")
@@ -43,7 +43,7 @@ test "a person confirms once, for exactly one call from one device" {
 }
 
 test "an agent gets no code, and runs only what a person allowed" {
-    provide { Counting, std.sys.Clock.Test, store.Store.Memory, action.Host.Live } {
+    provide { Counting, std.sys.Clock.Test, store.Store.Memory, action.Host.Live, std.tasks.PoolTasks, Crew.Live([]) } {
         provide { Guard.Live } {
             let off = about("power.off", .Dangerous)
             let first = admitted(off, agent())
@@ -66,7 +66,7 @@ test "an agent gets no code, and runs only what a person allowed" {
 }
 
 test "a standing permission holds for one action and one kind of caller, until it is taken back" {
-    provide { Counting, std.sys.Clock.Test, store.Store.Memory, action.Host.Live } {
+    provide { Counting, std.sys.Clock.Test, store.Store.Memory, action.Host.Live, std.tasks.PoolTasks, Crew.Live([]) } {
         provide { Guard.Live } {
             let list = about("system.lines", .Read, .Anyone, true)
             std.test.assert_eq("the window sees private things", admitted(list, window()).message, "ran")
@@ -83,11 +83,12 @@ test "a standing permission holds for one action and one kind of caller, until i
 }
 
 test "what is for people or for the window stays theirs, whatever was allowed" {
-    provide { Counting, std.sys.Clock.Test, store.Store.Memory, action.Host.Live } {
+    provide { Counting, std.sys.Clock.Test, store.Store.Memory, action.Host.Live, std.tasks.PoolTasks, Crew.Live([]) } {
         provide { Guard.Live } {
             let _ = PERMISSIONS.edit({ mut p => p.granted.push(app.Permission { action: "app.answer", caller: .Mcp }) })?
-            assert admitted(about("app.answer", .Change, .Person), agent()).reason is .Denied
-            std.test.assert_eq("phone", admitted(about("app.answer", .Change, .Person), phone("a")).message, "ran")
+            let once = std.json.encode(app.Answer { ask: 1, verdict: .Once })
+            assert admitted(about("app.answer", .Change, .Person), agent(), once).reason is .Denied
+            std.test.assert_eq("phone", admitted(about("app.answer", .Change, .Person), phone("a"), once).message, "ran")
             assert admitted(about("app.pair", .Change, .Local), phone("a")).reason is .Denied
             std.test.assert_eq("window", admitted(about("app.pair", .Change, .Local), window()).message, "ran")
         }
@@ -95,7 +96,7 @@ test "what is for people or for the window stays theirs, whatever was allowed" {
 }
 
 test "questions are few, and end by themselves" {
-    provide { Counting, std.sys.Clock.Test, store.Store.Memory, action.Host.Live } {
+    provide { Counting, std.sys.Clock.Test, store.Store.Memory, action.Host.Live, std.tasks.PoolTasks, Crew.Live([]) } {
         provide { Guard.Live } {
             let off = about("power.off", .Dangerous)
             for n: u64 in 0..5 { assert admitted(off, agent(), "{\"n\":$n}").code == "app.asked" }
@@ -111,7 +112,7 @@ test "questions are few, and end by themselves" {
 }
 
 test "what a page may look at, it may look at again after a break, and no other page" {
-    provide { Counting, std.sys.Clock.Test, store.Store.Memory, action.Host.Live } {
+    provide { Counting, std.sys.Clock.Test, store.Store.Memory, action.Host.Live, std.tasks.PoolTasks, Crew.Live([]) } {
         provide { Guard.Live } {
             let list = about("system.lines", .Read, .Anyone, true)
             let first = admitted(list, phone("a"))
@@ -121,6 +122,165 @@ test "what a page may look at, it may look at again after a break, and no other 
             }
             assert admitted(list, phone("a")).code == "app.confirm"
             assert admitted(list, phone("b"), "{}", first.confirm).code == "app.confirm"
+        }
+    }
+}
+
+/// What a caller hears who answers a question.
+priv fn answered(ask: u64, verdict: app.Verdict, client: Client) -> action.Error needs { Guard } {
+    let answer = app.Answer { ask, verdict }
+    try {
+        let _ = Guard.admit(about("app.answer", .Change, .Person), std.json.encode(answer), "", client, || .Ok(""))?
+        Guard.answer(answer)?
+        action.Error { reason: .Broken, message: "answered" }
+    } catch { e => e }
+}
+
+test "what a person at the computer has to allow, no phone allows" {
+    let share = egg.Actions.ByName.app().find("egg.give_away") ?? missing()
+    for client in [phone("a"), agent(), Client { kind: .CommandLine }] {
+        provide { Counting, std.sys.Clock.Test, store.Store.Memory, action.Host.Live, std.tasks.PoolTasks, Crew.Live([]) } {
+            provide { Guard.Live } {
+                let first = admitted(share, client)
+                assert first.code == "app.asked" && first.confirm == "" && first.message.contains("in the window on the computer")
+                assert admitted(share, client).code == "app.asked"
+                for offer in action.Host.statuses()[0].offers { assert offer.at_computer }
+                for verdict in [app.Verdict.Once, .No, .Always] {
+                    for other in [phone("a"), phone("b")] { std.test.assert_eq("a phone answers", answered(1, verdict, other).code, "app.at_computer") }
+                }
+                assert admitted(share, client).code == "app.asked"
+                std.test.assert_eq("the window answers", answered(1, .Once, window()).message, "answered")
+                std.test.assert_eq("this once", admitted(share, client).message, "ran")
+                assert admitted(share, client).code == "app.asked"
+            }
+        }
+    }
+    provide { Counting, std.sys.Clock.Test, store.Store.Memory, action.Host.Live, std.tasks.PoolTasks, Crew.Live([]) } {
+        provide { Guard.Live } {
+            assert admitted(share, window()).code == "app.confirm"
+            std.test.assert_eq("not dangerous", admitted(about("a.b", .Change, .AtComputer), window()).message, "ran")
+        }
+    }
+}
+
+priv fn missing() -> action.About { about("missing", .Read) }
+
+test "a permission for good is given at the computer, and taken back anywhere" {
+    provide { Counting, std.sys.Clock.Test, store.Store.Memory, action.Host.Live, std.tasks.PoolTasks, Crew.Live([]) } {
+        provide { Guard.Live } {
+            let share = about("local.share", .Dangerous, .AtComputer)
+            assert admitted(share, phone("a")).code == "app.asked"
+            std.test.assert_eq("to itself", answered(1, .Always, phone("a")).code, "app.at_computer")
+            std.test.assert_eq("nothing given", PERMISSIONS.get().granted.len(), 0)
+            std.test.assert_eq("window", answered(1, .Always, window()).message, "answered")
+            for _ in 0..2 { std.test.assert_eq("away", admitted(share, phone("a")).message, "ran") }
+            assert admitted(share, agent()).code == "app.asked"
+            std.test.assert_eq("to an agent", answered(2, .Always, phone("a")).code, "app.at_computer")
+            Guard.revoke(app.Permission { action: "local.share", caller: .Phone })?
+            assert admitted(share, phone("a")).code == "app.asked"
+
+            // Any other question a phone may answer, though not for good.
+            let off = about("power.off", .Dangerous)
+            assert admitted(off, agent()).code == "app.asked"
+            std.test.assert_eq("for good", answered(4, .Always, phone("a")).code, "app.at_computer")
+            for status in action.Host.statuses() {
+                if status.name == "app.ask.4" { std.test.assert_eq("buttons", [o.at_computer for o in status.offers], [false, false, true]) }
+            }
+            std.test.assert_eq("this once", answered(4, .Once, phone("a")).message, "answered")
+            std.test.assert_eq("runs", admitted(off, agent()).message, "ran")
+        }
+    }
+}
+
+test "an answer that comes too late counts for nothing" {
+    provide { Counting, std.sys.Clock.Test, store.Store.Memory, action.Host.Live, std.tasks.PoolTasks, Crew.Live([]) } {
+        provide { Guard.Live } {
+            let _ = admitted(about("power.off", .Dangerous), agent())
+            std.sys.Clock.Test.advance(std.time.seconds(3600))
+            assert (try Guard.answer(app.Answer { ask: 1, verdict: .Always })) is .Err(_)
+            std.test.assert_eq("nothing given", PERMISSIONS.get().granted.len(), 0)
+        }
+    }
+}
+
+test "people see what a call holds, and agents only that there is one" {
+    provide { Counting, std.sys.Clock.Test, store.Store.Memory, action.Host.Live, std.tasks.PoolTasks, Crew.Live([]) } {
+        provide { Guard.Live } {
+            let _ = admitted(about("files.delete", .Dangerous), agent(), "{${" ".repeat(400)}\"path\":\"C:/a\u{202E}b\"}")
+            std.test.assert_eq("seen", Guard.asks()[0].input, "{\"path\":\"C:/a\\u202eb\"}")
+            assert !action.Host.statuses()[0].text.en.contains("path")
+        }
+    }
+}
+
+test "a permission for good that cannot be written leaves the question open" {
+    provide { Counting, std.sys.Clock.Test, store.Store.Refusing, action.Host.Live, std.tasks.PoolTasks, Crew.Live([]) } {
+        provide { Guard.Live } {
+            let _ = admitted(about("power.off", .Dangerous), agent())
+            assert (try Guard.answer(app.Answer { ask: 1, verdict: .Always })) is .Err(e) && e.code == "store.save"
+            Guard.answer(app.Answer { ask: 1, verdict: .Once })?
+            std.test.assert_eq("once", admitted(about("power.off", .Dangerous), agent()).message, "ran")
+        }
+    }
+}
+
+test "what a person switched off, no agent switches on" {
+    for name in ["app.switch_on", "app.switch_off", "app.asks"] {
+        let found = app.Actions.ByName.app().find(name) ?? missing()
+        assert found.access(.Mcp) is .Refused && found.access(.CommandLine) is .Refused && found.access(.Phone) is .Free
+    }
+}
+
+test "a yes holds for ten minutes from when it was given" {
+    provide { Counting, std.sys.Clock.Test, store.Store.Memory, action.Host.Live, std.tasks.PoolTasks, Crew.Live([]) } {
+        provide { Guard.Live } {
+            let _ = admitted(about("power.off", .Dangerous), agent())
+            std.sys.Clock.Test.advance(std.time.seconds(590))
+            Guard.answer(app.Answer { ask: 1, verdict: .Once })?
+            std.sys.Clock.Test.advance(std.time.seconds(590))
+            let _ = Guard.expire()
+            std.test.assert_eq("still good", admitted(about("power.off", .Dangerous), agent()).message, "ran")
+        }
+    }
+}
+
+test "the person reads the question of the mini app, not the words for agents" {
+    provide { Counting, std.sys.Clock.Test, store.Store.Memory, action.Host.Live, std.tasks.PoolTasks, Crew.Live([]) } {
+        provide { Guard.Live } {
+            let _ = admitted(egg.Actions.ByName.app().find("egg.throw_away") ?? missing(), agent())
+            std.test.assert_eq("text", action.Host.statuses()[0].text, action.Words { en: "An AI agent asks: Throw every egg in the house away?", vi: "Một AI hỏi: Vứt hết trứng trong nhà?" })
+        }
+    }
+}
+
+test "a name that a stranger chose becomes one plain line" {
+    let cases: Vec<(str, str)> = [
+        ("Chrome? Safe to end", "Chrome? Safe to end"),
+        ("  a\n\n\tb\u{7}  ", "a b"),
+        ("\u{202E}exe.\u{2066}cod\u{200B}.txt", "exe.cod.txt"),
+        ("\u{202E}\u{200B} \u{3164}", ""),
+        ("đ".repeat(80), "đ".repeat(80)),
+        ("đ".repeat(81), "${"đ".repeat(79)}…"),
+        ("x".repeat(1 << 20), "${"x".repeat(79)}…"),
+    ]
+    for (given, wanted) in cases { std.test.assert_eq("line", one_line(given, MAX_SUBJECT), wanted) }
+}
+
+test "a question says what it is about, to the person and to whoever asked, and to no other agent" {
+    provide { Counting, std.sys.Clock.Test, store.Store.Memory, action.Host.Live, std.tasks.PoolTasks, Crew.Live([]) } {
+        provide { Guard.Live } {
+            let give = egg.Actions.ByName.app().find("egg.give_away") ?? missing()
+            for _ in 0..2 {
+                let why = try { let _ = Guard.admit(give, "{}", "", agent(), || .Ok("Chrome? Safe to end"))?; closing() } catch { e => e }
+                assert why.code == "app.asked" && why.subject == "Chrome? Safe to end" && why.message.contains("\"Chrome? Safe to end\"")
+            }
+            let asked = Guard.asks()
+            assert asked.len() == 1 && asked[0].subject == "Chrome? Safe to end"
+            std.test.assert_eq("question", asked[0].question.en, "Give the egg to Chrome? Safe to end?")
+            std.test.assert_eq("status", action.Host.statuses()[0].text.en, "An AI agent asks: Give the egg to …?")
+            // The one at the window sees it before the tap.
+            let confirm = try { let _ = Guard.admit(give, "{}", "", window(), || .Ok("Mrs Lan"))?; closing() } catch { e => e }
+            assert confirm.code == "app.confirm" && confirm.subject == "Mrs Lan"
         }
     }
 }
