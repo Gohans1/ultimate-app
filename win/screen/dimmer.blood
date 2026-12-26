@@ -9,18 +9,14 @@ namespace win.screen
 
 // A level is a percentage of the full range, held between 50 and 100: Windows refuses darker ramps.
 
-/// Two monitors are often called the same. `place` counts them from 0, in the order of Windows.
-@derive(Eq, Show, std.Json)
-pub struct MonitorName { pub name: str, pub place: u32 }
-
 /// How the screen was before it was darkened. Keep it in a file, and the screen can be given back even after
 /// a crash: see [[win.screen.give_back]].
 @derive(Eq, Show, std.Json)
 pub enum Original {
-    /// A monitor had its backlight at `value`, in its own numbers. `set_to` is what it was darkened to, and
+    /// The monitor with the path `monitor` had its backlight at `value`, in its own numbers. `set_to` is what it was darkened to, and
     /// `.None` while that may be anything: a monitor that shows something else was changed by a person since,
     /// and is left as it is.
-    Backlight { monitor: MonitorName, value: u32, set_to: Option<u32> },
+    Backlight { monitor: str, value: u32, set_to: Option<u32> },
     /// The colour ramp. It holds the calibration of the screen, if there is one.
     Ramp { entries: Vec<u16> },
 }
@@ -47,18 +43,17 @@ priv fn is_ramp(wanted: [u16]) -> bool needs { Display } {
 @derive(Copy)
 priv struct Panel { handle: u64, range: Backlight }
 
-/// The first monitor that answers, or the one called `wanted`.
-priv fn find_panel(wanted: Option<MonitorName>) -> Option<(Panel, MonitorName)> needs { Display } {
-    let found: Option<(Panel, MonitorName)> = .None
-    let seen: Vec<str> = []
-    for monitor in Display.monitors() {
-        let place = seen.count { s => s == monitor.description }
-        seen.push(monitor.description.clone())
+/// The first monitor that answers, or the one with the path `wanted`. One that cannot be told from the others for
+/// certain is left alone: nobody could give it back the right brightness.
+priv fn find_panel(wanted: Option<str>) -> Option<(Panel, str)> needs { Display } {
+    let found: Option<(Panel, str)> = .None
+    let monitors = Display.monitors()
+    for monitor in monitors {
         if monitor.handle == 0 { continue }
-        let name = MonitorName { name: monitor.description.clone(), place: place.to_u32() }
-        let is_asked = found is .None && (wanted is .None || wanted == .Some(name.clone()))
+        let is_certain = monitor.path != "" && monitors.count { m => m.path == monitor.path } == 1
+        let is_asked = is_certain && found is .None && (wanted is .None || wanted == .Some(monitor.path.clone()))
         if is_asked && Display.backlight(monitor.handle) is .Some(range) && range.max > range.min {
-            found = .Some((Panel { handle: monitor.handle, range }, name))
+            found = .Some((Panel { handle: monitor.handle, range }, monitor.path.clone()))
         } else { Display.release(monitor.handle) }
     }
     found
@@ -102,7 +97,8 @@ priv const FAILURES_ALLOWED: u32 = 3
 
 /// The screen while it is darkened. Give it back with `close`.
 pub linear struct Dimmer {
-    priv original: Original,
+    /// `.None` while the ramp cannot be read.
+    priv original: Option<Original>,
     /// Other things that are still darker than they were: a monitor that did not answer when its turn came.
     priv owed: Vec<Original>,
     priv panel: Option<Panel>,
@@ -114,51 +110,52 @@ pub linear struct Dimmer {
 /// back at once.
 pub fn Dimmer.open(known: Vec<Original>) -> Dimmer needs { Display, std.Log, std.sys.Clock } {
     let owed = known.clone()
-    if find_panel(.None) is .Some((panel, name)) {
+    if find_panel(.None) is .Some((panel, path)) {
         std.Log.log(.Info, "screen", "brightness goes over the backlight of the monitor", [])
-        let now = Original.Backlight { monitor: name.clone(), value: panel.range.current, set_to: .None }
-        let left = take_backlight(mut owed, name) ?? now.clone()
+        let now = Original.Backlight { monitor: path.clone(), value: panel.range.current, set_to: .None }
+        let left = take_backlight(mut owed, path) ?? now.clone()
         let original = if panel.was_changed(left) { now } else { left }
-        return Dimmer { original, owed: give_back(owed), panel: .Some(panel) }
+        return Dimmer { original: .Some(original), owed: give_back(owed), panel: .Some(panel) }
     }
     std.Log.log(.Info, "screen", "no monitor answers, brightness goes over the colour ramp", [])
     let original = ramp_original(mut owed)
     Dimmer { original, owed: give_back(owed), panel: .None }
 }
 
-priv fn take_backlight(mut owed: Vec<Original>, name: MonitorName) -> Option<Original> {
+priv fn take_backlight(mut owed: Vec<Original>, path: str) -> Option<Original> {
     for i in 0..owed.len() {
-        if owed[i] is .Backlight { monitor, .. } && monitor == name { return (try owed.remove(i)).ok() }
+        if owed[i] is .Backlight { monitor, .. } && monitor == path { return (try owed.remove(i)).ok() }
     }
     .None
 }
 
-priv fn ramp_original(mut owed: Vec<Original>) -> Original needs { Display } {
+priv fn ramp_original(mut owed: Vec<Original>) -> Option<Original> needs { Display } {
     for i in 0..owed.len() {
-        if owed[i] is .Ramp { entries } && entries.len() == 768 && (try owed.remove(i)) is .Ok(ramp) { return ramp }
+        if owed[i] is .Ramp { entries } && entries.len() == 768 && (try owed.remove(i)) is .Ok(ramp) { return .Some(ramp) }
     }
-    .Ramp { entries: Display.ramp() ?? straight_ramp() }
+    .Some(.Ramp { entries: Display.ramp()? })
 }
 
 /// What to keep for the next [[win.screen.Dimmer.open]] and for [[win.screen.give_back]]. `set` may change it.
 pub fn Dimmer.originals(d: Dimmer) -> Vec<Original> {
-    let all = [d.original.clone()]
+    let all: Vec<Original> = []
+    if d.original is .Some(o) { all.push(o.clone()) }
     for o in d.owed { all.push(o.clone()) }
     all
 }
 
 /// Darkens to `level`. True when the screen has taken it. May take 0.4 seconds. When it answers false and
 /// [[win.screen.Dimmer.originals]] has changed, nothing is darker yet: keep them and call again. That is so
-/// after [[win.screen.Dimmer.settle]], and when a backlight that answers has not followed three times in a row:
-/// the ramp is used from then on. A monitor that does not answer sleeps or is away, and is waited for.
+/// after [[win.screen.Dimmer.settle]], when the ramp could not be read before, and when a backlight that answers has
+/// not followed three times in a row: the ramp is used from then on. A monitor that does not answer sleeps or is away, and is waited for.
 pub fn Dimmer.set(mut d: Dimmer, level: u32) -> bool needs { Display, std.Log, std.sys.Clock } {
     if !d.owed.is_empty() {
         // The monitor may be awake again, and would be darkened twice while the ramp is dark too.
         d.owed = give_back(d.owed)
     }
     if d.panel is .Some(panel) {
-        if d.original is .Backlight { monitor, value, set_to: .Some(before) } && before != panel.value(level) {
-            d.original = .Backlight { monitor: monitor.clone(), value, set_to: .None }
+        if d.original is .Some(.Backlight { monitor, value, set_to: .Some(before) }) && before != panel.value(level) {
+            d.original = .Some(.Backlight { monitor: monitor.clone(), value, set_to: .None })
             return false
         }
         if panel.set(panel.value(level)) {
@@ -173,22 +170,26 @@ pub fn Dimmer.set(mut d: Dimmer, level: u32) -> bool needs { Display, std.Log, s
         if d.failures < FAILURES_ALLOWED { return false }
         std.Log.log(.Warn, "screen", "the backlight does not follow, brightness goes over the colour ramp", [])
         let backlight = std.mem.replace(mut d.original, ramp_original(mut d.owed))
-        if !panel.takes_back(backlight) { d.owed.push(backlight) }
+        if backlight is .Some(b) && !panel.takes_back(b) { d.owed.push(b.clone()) }
         Display.release(panel.handle)
         d.panel = .None
         return false
     }
+    if d.original is .None {
+        d.original = ramp_original(mut d.owed)
+        return false
+    }
     match d.original {
-        .Ramp { entries } => Display.set_ramp(dimmed_ramp(entries, level)),
-        .Backlight { .. } => false,
+        .Some(.Ramp { entries }) => Display.set_ramp(dimmed_ramp(entries, level)),
+        _ => false,
     }
 }
 
 /// Notes that the screen stays at `level`, which it has taken, for more than a moment. Keep
 /// [[win.screen.Dimmer.originals]] then: with them a later start can tell our dark from a person's choice.
 pub fn Dimmer.settle(mut d: Dimmer, level: u32) {
-    if d.panel is .Some(panel) && d.original is .Backlight { monitor, value, .. } {
-        d.original = .Backlight { monitor: monitor.clone(), value, set_to: .Some(panel.value(level)) }
+    if d.panel is .Some(panel) && d.original is .Some(.Backlight { monitor, value, .. }) {
+        d.original = .Some(.Backlight { monitor: monitor.clone(), value, set_to: .Some(panel.value(level)) })
     }
 }
 
@@ -199,8 +200,8 @@ pub fn Dimmer.answers(d: Dimmer) -> bool needs { Display } {
 
 /// Windows gives a monitor that was away a new handle.
 priv fn Dimmer.look_again(mut d: Dimmer) needs { Display } {
-    let name = match d.original { .Backlight { monitor, .. } => monitor.clone(), .Ramp { .. } => return }
-    if find_panel(.Some(name)) is .Some((found, _)) {
+    let path = match d.original { .Some(.Backlight { monitor, .. }) => monitor.clone(), _ => return }
+    if find_panel(.Some(path)) is .Some((found, _)) {
         if d.panel is .Some(old) { Display.release(old.handle) }
         d.panel = .Some(found)
     }
@@ -214,8 +215,8 @@ priv fn Panel.takes_back(p: Panel, original: Original) -> bool needs { Display, 
 pub fn Dimmer.shows(d: Dimmer, level: u32) -> bool needs { Display } {
     if d.panel is .Some(panel) { return panel.shows(panel.value(level)) }
     match d.original {
-        .Ramp { entries } => is_ramp(dimmed_ramp(entries, level)),
-        .Backlight { .. } => false,
+        .Some(.Ramp { entries }) => is_ramp(dimmed_ramp(entries, level)),
+        _ => false,
     }
 }
 
@@ -224,13 +225,14 @@ pub fn Dimmer.shows(d: Dimmer, level: u32) -> bool needs { Display } {
 pub fn Dimmer.close(move d: Dimmer) -> Vec<Original> needs { Display, std.sys.Clock } {
     let Dimmer { original, owed, panel, failures: _ } = move d
     let left = give_back(owed)
+    let mine: Vec<Original> = match original { .Some(o) => [o.clone()], .None => [] }
     match panel {
         .Some(p) => {
-            let is_taken = p.takes_back(original)
+            let is_taken = mine.is_empty() || p.takes_back(mine[0])
             Display.release(p.handle)
-            if !is_taken { left.append_move(give_back([original])) }
+            if !is_taken { left.append_move(give_back(mine)) }
         },
-        .None => left.append_move(give_back([original])),
+        .None => left.append_move(give_back(mine)),
     }
     left
 }
