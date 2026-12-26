@@ -30,7 +30,10 @@ priv layer TroubledStore: store.Store, Trouble {
                 fail held_by_another()
             }
             match s.entries.get_cloned(name) {
-                .Some(text) => .Some(store.Entry { version: store.version_of(text), text }),
+                .Some(text) => {
+                    if !store.is_json(text) { fail action.Error { reason: .Broken, message: "`$name` is damaged", next: "save it anew", code: store.DAMAGED } }
+                    .Some(store.Entry { version: store.version_of(text), text })
+                },
                 .None => .None,
             }
         }
@@ -44,7 +47,7 @@ priv layer TroubledStore: store.Store, Trouble {
         }
     }
     fn remove(_name: str) fails { action.Error } {}
-    fn names(_prefix: str) -> Vec<str> { [] }
+    fn names(_prefix: str) -> Vec<str> fails { action.Error } { [] }
     fn fail_loads(name: str, times: u32) { state.with { mut s => s.name = name.clone(); s.loads = times } }
     fn fail_saves(is_so: bool) { state.with { mut s => s.no_saves = is_so } }
     fn fill_disk(is_so: bool) { state.with { mut s => s.is_full = is_so } }
@@ -84,15 +87,15 @@ priv fn plain_ramp() -> Option<Vec<u16>> { .Some([(i % 256 * 256).to_u16() for i
             rest_ms(100)
             win.screen.Display.TestControl.sleep(7)
         }
-        std.test.assert_eq("kept and guarded", (HELD.get().originals, Guard.TestControl.held()), ([dark_at(60)], [dark_at(60)]))
+        std.test.assert_eq("kept and guarded", (HELD.or_default().originals, Guard.TestControl.held()), ([dark_at(60)], [dark_at(60)]))
         // Once more while it still sleeps.
         while_dimming() { rest_ms(500) }
-        std.test.assert_eq("still kept", HELD.get().originals.contains(dark_at(60)), true)
+        std.test.assert_eq("still kept", HELD.or_default().originals.contains(dark_at(60)), true)
         assert win.screen.Display.ramp() == plain_ramp()
         win.screen.Display.TestControl.wake(7, 17)
         while_dimming() { rest_ms(500) }
         std.test.assert_eq("given back", shown(17), 80)
-        assert HELD.get().originals.is_empty() && Guard.TestControl.held().is_empty()
+        assert HELD.or_default().originals.is_empty() && Guard.TestControl.held().is_empty()
     }
 }
 
@@ -106,13 +109,13 @@ priv fn plain_ramp() -> Option<Vec<u16>> { .Some([(i % 256 * 256).to_u16() for i
             win.screen.Display.TestControl.sleep(7)
             rest_ms(21000)
             assert win.screen.Display.ramp() == plain_ramp() && statuses().is_empty()
-            std.test.assert_eq("held", HELD.get().originals, [dark_at(60)])
+            std.test.assert_eq("held", HELD.or_default().originals, [dark_at(60)])
             win.screen.Display.TestControl.wake(7, 17)
             win.screen.Display.set_backlight(17, 95)
             await_light(17, 60)
             assert win.screen.Display.ramp() == plain_ramp()
         }
-        std.test.assert_eq("given back", (shown(17), HELD.get().originals.len()), (80u32, 0u64))
+        std.test.assert_eq("given back", (shown(17), HELD.or_default().originals.len()), (80u32, 0u64))
     }
 }
 
@@ -132,23 +135,75 @@ priv fn plain_ramp() -> Option<Vec<u16>> { .Some([(i % 256 * 256).to_u16() for i
             await_call("backlight 7 = 60")
             assert statuses().is_empty()
         }
-        std.test.assert_eq("given back", (shown(7), HELD.get().originals.len()), (80u32, 0u64))
+        std.test.assert_eq("given back", (shown(7), HELD.or_default().originals.len()), (80u32, 0u64))
     }
 }
 
-@timeout(ms: 60000) test "a damaged record is not written over" {
+@timeout(ms: 60000) test "a damaged record: the ramp is plain again, the backlight stays, the person is told once" {
+    for text in ["{\"originals\":[{\"Moonlight\":3}]}", "[]", "no JSON {"] {
+        provide { Troubles } {
+            plug()
+            win.screen.Display.set_backlight(7, 60)
+            assert win.screen.Display.set_ramp([(i % 256 * 150).to_u16() for i in 0u32..768])
+            Trouble.put(HELD.name, text)
+            while_dimming() { rest_ms(300) }
+            assert win.screen.Display.ramp() == plain_ramp()
+            std.test.assert_eq("told", (shown(7), statuses()), (60u32, ["screen.forgotten"]))
+            assert load_held()?.is_empty()
+
+            let _ = change("{\"is_on\":true,\"browsing\":70}")?
+            assert statuses().is_empty()
+            while_dimming() {
+                await_light(7, 70)
+                assert statuses().is_empty()
+            }
+            std.test.assert_eq("as it was found", shown(7), 60)
+        }
+    }
+}
+
+@timeout(ms: 60000) test "a dark ramp that Windows does not change back does not stop the dimmer for good" {
     provide { Troubles } {
         plug()
+        assert win.screen.Display.set_ramp([(i % 256 * 150).to_u16() for i in 0u32..768])
+        win.screen.Display.TestControl.set_ramp_stuck(true)
         let _ = change("{\"is_on\":true,\"browsing\":60}")?
-        for text in ["{\"originals\":[{\"Moonlight\":3}]}", "[]", "\"\""] {
-            Trouble.put(HELD.name, text)
-            while_dimming() {
-                rest_ms(200)
-                std.test.assert_eq("told", statuses(), ["screen.unkept"])
-            }
-            std.test.assert_eq("as it was", (store.Store.load(HELD.name)? ?? store.Entry { text: "", version: 0 }).text, text)
+        Trouble.put(HELD.name, "no JSON {")
+        while_dimming() {
+            rest_ms(500)
+            std.test.assert_eq("tried again first", shown(7), 80)
+            rest_s(5)
+            await_light(7, 60)
         }
-        assert win.screen.Display.TestControl.calls().is_empty() && statuses().is_empty()
+        std.test.assert_eq("given back", shown(7), 80)
+    }
+}
+
+@timeout(ms: 60000) test "damaged settings darken nothing, and the next change heals them" {
+    provide { Troubles } {
+        plug()
+        Trouble.put(SETTINGS.name, "no JSON {")
+        while_dimming() { rest_ms(300) }
+        assert win.screen.Display.TestControl.calls().is_empty()
+        let _ = change("{\"is_on\":true,\"browsing\":60}")?
+        while_dimming() { await_light(7, 60) }
+        std.test.assert_eq("given back", shown(7), 80)
+    }
+}
+
+@timeout(ms: 60000) test "settings that are damaged while the dimmer is on stay in force" {
+    provide { Troubles } {
+        plug()
+        let _ = change("{\"is_on\":true,\"follows_matches\":true,\"browsing\":60,\"gaming\":85}")?
+        while_dimming() {
+            await_light(7, 60)
+            Trouble.put(SETTINGS.name, "no JSON {")
+            news(true, 0)
+            await_light(7, 85)
+            let kept = SETTINGS.or_default()
+            assert kept.is_on && kept.browsing == 60 && kept.mode == .Gaming
+        }
+        std.test.assert_eq("given back", shown(7), 80)
     }
 }
 
@@ -163,7 +218,7 @@ priv fn plain_ramp() -> Option<Vec<u16>> { .Some([(i % 256 * 256).to_u16() for i
             Trouble.fail_saves(false)
             await_light(7, 60)
             rest_ms(100)
-            std.test.assert_eq("saved", (HELD.get().originals, statuses().len()), ([dark_at(60)], 0u64))
+            std.test.assert_eq("saved", (HELD.or_default().originals, statuses().len()), ([dark_at(60)], 0u64))
         }
         std.test.assert_eq("given back", shown(7), 80)
     }
@@ -191,12 +246,12 @@ priv fn plain_ramp() -> Option<Vec<u16>> { .Some([(i % 256 * 256).to_u16() for i
             await_light(7, 60)
             rest_ms(100)
         }
-        std.test.assert_eq("theirs", (shown(7), HELD.get().originals.len()), (30u32, 0u64))
+        std.test.assert_eq("theirs", (shown(7), HELD.or_default().originals.len()), (30u32, 0u64))
         // The same with the dimmer off.
         assert save_held([dark_at(60)])
         let _ = change("{\"is_on\":false}")?
         while_dimming() { rest_ms(300) }
-        std.test.assert_eq("still theirs", (shown(7), HELD.get().originals.len()), (30u32, 0u64))
+        std.test.assert_eq("still theirs", (shown(7), HELD.or_default().originals.len()), (30u32, 0u64))
     }
 }
 
@@ -215,7 +270,7 @@ priv fn plain_ramp() -> Option<Vec<u16>> { .Some([(i % 256 * 256).to_u16() for i
             for _ in 0..1000 {
                 // The record first, then the dark.
                 let is_dark = win.screen.Display.ramp() != plain_ramp()
-                let kept = HELD.get().originals
+                let kept = HELD.or_default().originals
                 if is_dark {
                     std.test.assert_eq("both are kept", kept, [.Ramp { entries: plain_ramp() ?? [] }, light(80)])
                     std.test.assert_eq("the guard knows", Guard.TestControl.held(), kept)
@@ -226,7 +281,7 @@ priv fn plain_ramp() -> Option<Vec<u16>> { .Some([(i % 256 * 256).to_u16() for i
             assert win.screen.Display.ramp() != plain_ramp()
             win.screen.Display.TestControl.set_stuck(false)
         }
-        assert win.screen.Display.ramp() == plain_ramp() && HELD.get().originals.is_empty()
+        assert win.screen.Display.ramp() == plain_ramp() && HELD.or_default().originals.is_empty()
         std.test.assert_eq("given back", shown(7), 80)
     }
 }
@@ -256,7 +311,7 @@ priv fn plain_ramp() -> Option<Vec<u16>> { .Some([(i % 256 * 256).to_u16() for i
                 win.screen.Display.TestControl.set_stuck(true)
             }
             if shown(7) != 80 {
-                let held = HELD.get().originals
+                let held = HELD.or_default().originals
                 assert held == [light(80)] || held == [dark_at(60)]
                 std.test.assert_eq("guarded", Guard.TestControl.held(), held)
             }
@@ -265,7 +320,7 @@ priv fn plain_ramp() -> Option<Vec<u16>> { .Some([(i % 256 * 256).to_u16() for i
                 await_light(7, 60)
                 rest_ms(300)
             }
-            std.test.assert_eq("after $wait", (shown(7), HELD.get().originals.len(), Guard.TestControl.held().len()), (80u32, 0u64, 0u64))
+            std.test.assert_eq("after $wait", (shown(7), HELD.or_default().originals.len(), Guard.TestControl.held().len()), (80u32, 0u64, 0u64))
         }
     }
 }
@@ -274,10 +329,10 @@ priv fn plain_ramp() -> Option<Vec<u16>> { .Some([(i % 256 * 256).to_u16() for i
     provide { Fakes } {
         plug()
         let _ = change("{\"is_on\":true,\"follows_matches\":true,\"browsing\":60,\"gaming\":85}")?
-        let before = SETTINGS.get()
+        let before = SETTINGS.or_default()
         while_dimming() { await_light(7, 60) }
-        std.test.assert_eq("settings", SETTINGS.get(), before)
+        std.test.assert_eq("settings", SETTINGS.or_default(), before)
         while_dimming() { await_light(7, 60) }
-        std.test.assert_eq("as before", (shown(7), SETTINGS.get()), (80u32, before))
+        std.test.assert_eq("as before", (shown(7), SETTINGS.or_default()), (80u32, before))
     }
 }

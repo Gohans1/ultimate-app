@@ -9,14 +9,28 @@ priv struct Held { originals: Vec<win.screen.Original> = [] }
 
 priv const HELD: store.Kept<Held> = store.Kept { name: "screen.held" }
 
-/// Not [[store.Kept.get]]: a record that cannot be read would look like none, and then the dark would be taken for
-/// the brightness from before.
+/// Not [[store.Kept.get]]: of a record that is JSON and does not fit it gives the defaults, which say that nothing is owed.
 priv fn load_held() -> Vec<win.screen.Original> needs { store.Store } fails { action.Error } {
     let entry = store.Store.load(HELD.name)? ?? return []
     let held = std.json.decode<Held>(entry.text) catch {
-        _ => fail action.Error { reason: .Broken, message: "`${HELD.name}` is damaged", next: "set the brightness of the screen by hand and remove `${HELD.name}`" }
+        _ => fail action.Error { reason: .Broken, message: "`${HELD.name}` does not fit", next: "set the brightness of the screen by hand", code: store.DAMAGED }
     }
     held.originals
+}
+
+/// For a damaged record: nobody knows any more what the screen is owed. True once a new record has begun.
+priv fn begin_anew(mut tries_left: u32) -> bool needs { store.Store, win.screen.Display, std.Log } {
+    // A dark ramp would pass for the original from now on. But Windows may refuse for good, and the backlight works without it.
+    if !win.screen.undo_unknown_ramp() && tries_left > 0 {
+        tries_left -= 1
+        return false
+    }
+    // `edit` leaves alone what is JSON and does not fit.
+    let old: Option<Option<store.Entry>> = try store.Store.load(HELD.name)
+    let seen: u64 = if old is .Some(.Some(entry)) { entry.version } else { 0 }
+    let is_new: Option<bool> = try store.Store.save(HELD.name, std.json.encode(Held {}), seen)
+    if is_new == .Some(true) { std.Log.log(.Warn, "screen", "the record of the old brightness was damaged, a new one begins", []) }
+    is_new == .Some(true)
 }
 
 /// False when it could not be saved.
@@ -69,6 +83,7 @@ pub layer Live: screen.Actions needs { Around } {
             if !w.settings.is_on || !was_on { action.Host.stop(work) }
             action.Host.start(work)
             poke(pokes)
+            action.Host.clear(FORGOTTEN.name)
             w.settings
         }
     }
@@ -86,10 +101,14 @@ pub layer Live: screen.Actions needs { Around } {
         defer say(UNKEPT, false)
         // What changed until now is read below.
         let _ = pokes.try_recv()
-        let is_read = false
+        let (is_read, tries_left) = (false, 2u32)
         while stop.wait(std.time.seconds(0)) {
             if !is_read { is_read = read_settings(wanted) }
             let known = load_held() catch { e => {
+                if e.code == store.DAMAGED && begin_anew(mut tries_left) {
+                    say(FORGOTTEN, true)
+                    continue
+                }
                 std.Log.log(.Warn, "screen", "cannot read the old brightness", [.Str("error", e.message)])
                 say(UNKEPT, is_on(wanted))
                 if !rest(stop, pokes, RETRY_NS) { return }
@@ -113,12 +132,11 @@ priv fn is_on(wanted: std.sync.Mutex<Wanted>) -> bool { wanted.with { mut w => w
 /// Only reads: a full disk must not keep the screen dark. False when it cannot be read now.
 priv fn read_settings(wanted: std.sync.Mutex<Wanted>) -> bool needs { store.Store, std.Log } {
     wanted.with { mut w =>
-        let entry = store.Store.load(SETTINGS.name) catch { e => {
+        w.settings = SETTINGS.get() catch { e => {
             std.Log.log(.Warn, "screen", "cannot read the settings", [.Str("error", e.message)])
-            return false
+            // Nothing brings a damaged file back but the next change, and until then the dimmer is as good as off.
+            return e.code == store.DAMAGED
         } }
-        // `get` takes what fits from the file of another version.
-        if entry is .Some(kept) { w.settings = (try std.json.decode<screen.Settings>(kept.text)).ok() ?? SETTINGS.get() }
         true
     }
 }
