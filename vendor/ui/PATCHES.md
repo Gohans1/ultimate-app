@@ -22,3 +22,4 @@ One commit each, so that a later version of Blood can be copied over and the cha
    - `line_inset` puts half of the extra space above a line, as the host does with a single line, so that the baseline a row lines up by is the one drawn.
    - `text_run_is_wrapped` knows the line height. Two lines of 28/30 were taken for one, because their box is lower than 2.2 times the font size.
 6. **The scale of the interface goes to 200 %, and `Window.set_ui_scale` returns the scale really set** (0 when refused) in place of `true`. It stopped at 160 % and still said yes.
+7. **`View.skip_tab()`: one Tab stop for a group.** Tab went to every control, so a row of tabs or a list needed as many presses as it has entries. A marked control keeps click, keys, `Cmds.focus` and its place for screen readers; Tab passes it, and goes on from it when it has the focus. The routes keep it in the order with a flag (`TabStop`), because `Cmds.focus` looks there too.
