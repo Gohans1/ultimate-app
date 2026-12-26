@@ -5,20 +5,22 @@ namespace lumen.model
 @derive(Copy)
 pub struct Stream { pub at: u64, pub len: u64, pub stride: u64, pub count: u64 }
 
-/// The scan with everything that was computed ahead for its light.
-pub struct Scan {
+/// A bust as triangles, small or as fine as the scan.
+@derive(Copy)
+pub struct Model {
     pub vertices: u64,
     pub corners: u64,
     pub triangles: Stream,
     pub positions: Stream,
     pub normals: Stream,
     pub colours: Stream,
-    pub bounce: Stream,
-    pub tensor: Stream,
-    pub axial: Stream,
     pub scale: f32,
     pub offset: math.Vec3,
 }
+
+/// The scan with everything that was computed ahead for its light.
+@derive(Copy)
+pub struct Scan { pub model: Model, pub bounce: Stream, pub tensor: Stream, pub axial: Stream }
 
 @derive(std.Json)
 priv struct Document {
@@ -56,9 +58,9 @@ priv struct Attributes {
     @std.Json(rename: "POSITION") position: u64,
     @std.Json(rename: "NORMAL") normal: u64,
     @std.Json(rename: "COLOR_0") colour: u64,
-    @std.Json(rename: "_BOUNCE") bounce: u64,
-    @std.Json(rename: "_TENSOR") tensor: u64,
-    @std.Json(rename: "_AXIAL") axial: u64,
+    @std.Json(rename: "_BOUNCE", default: true) bounce: Option<u64>,
+    @std.Json(rename: "_TENSOR", default: true) tensor: Option<u64>,
+    @std.Json(rename: "_AXIAL", default: true) axial: Option<u64>,
 }
 
 @derive(std.Json)
@@ -67,6 +69,17 @@ priv struct Node { translation: Vec<f64>, scale: Vec<f64> }
 priv const BODY: u64 = 20
 
 pub fn Scan.open(file: u32) -> Scan needs { lumen.model.Files } fails { Broken } {
+    let (d, body) = open(file)?
+    scan_of(d, body) ?? fail Broken { what: "the scan lacks a part" }
+}
+
+pub fn Model.open(file: u32) -> Model needs { lumen.model.Files } fails { Broken } {
+    let (d, body) = open(file)?
+    model_of(d, body) ?? fail Broken { what: "the model lacks a part" }
+}
+
+/// The description, and where the binary part begins.
+priv fn open(file: u32) -> (Document, u64) needs { lumen.model.Files } fails { Broken } {
     let head = Reader.open(file, 0, BODY)?
     head.fill(BODY)
     if head.seen()[0..4] != b"glTF"[..] { fail Broken { what: "this is not a glb file" } }
@@ -77,33 +90,42 @@ pub fn Scan.open(file: u32) -> Scan needs { lumen.model.Files } fails { Broken }
         std.json.Bad { .. } => fail Broken { what: "the model's description cannot be read" }
     }
     // Behind the description another 8 bytes name the binary part.
-    scan_of(document, BODY + len + 8) ?? fail Broken { what: "the model lacks a part" }
+    (move document, BODY + len + 8)
 }
 
-priv fn scan_of(d: Document, body: u64) -> Option<Scan> {
+priv fn model_of(d: Document, body: u64) -> Option<Model> {
     let part = d.meshes.get_view(0)?.primitives.get_view(0)?
-    let names = part.attributes
     let node = d.nodes.get_view(0)?
     if node.scale.len() != 3 || node.translation.len() != 3 { return .None }
-    let vertices = d.accessors.get_view(names.position)?.count
+    let vertices = d.accessors.get_view(part.attributes.position)?.count
     let triangles = stream(d, body, part.indices)?
-    let scan = Scan {
+    .Some(Model {
         vertices
         corners: triangles.count
         triangles
-        positions: stream(d, body, names.position)?
-        normals: stream(d, body, names.normal)?
-        colours: stream(d, body, names.colour)?
-        bounce: stream(d, body, names.bounce)?
-        tensor: stream(d, body, names.tensor)?
-        axial: stream(d, body, names.axial)?
+        positions: numbers(d, body, part.attributes.position, vertices)?
+        normals: numbers(d, body, part.attributes.normal, vertices)?
+        colours: numbers(d, body, part.attributes.colour, vertices)?
         scale: node.scale[0].to_f32()
         offset: math.Vec3.new(node.translation[0].to_f32(), node.translation[1].to_f32(), node.translation[2].to_f32())
-    }
-    for s in [scan.positions, scan.normals, scan.colours, scan.bounce, scan.tensor, scan.axial] {
-        if s.count != vertices { return .None }
-    }
-    .Some(move scan)
+    })
+}
+
+priv fn scan_of(d: Document, body: u64) -> Option<Scan> {
+    let model = model_of(d, body)?
+    let names = d.meshes.get_view(0)?.primitives.get_view(0)?.attributes
+    .Some(Scan {
+        model
+        bounce: numbers(d, body, names.bounce?, model.vertices)?
+        tensor: numbers(d, body, names.tensor?, model.vertices)?
+        axial: numbers(d, body, names.axial?, model.vertices)?
+    })
+}
+
+/// A stream with something for every vertex.
+priv fn numbers(d: Document, body: u64, accessor: u64, vertices: u64) -> Option<Stream> {
+    let s = stream(d, body, accessor)?
+    if s.count == vertices { .Some(s) } else { .None }
 }
 
 priv fn stream(d: Document, body: u64, accessor: u64) -> Option<Stream> {
