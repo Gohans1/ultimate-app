@@ -50,4 +50,6 @@ them. A device sends a `PinChange`, never the whole list, so what two devices do
   typed here. A history has at most 100 steps and 200,000 characters.
 - A new text from outside ends Redo, like typing does.
 - Undo right after an answer to a conflict brings the conflict back, as long as the note stays open. Later the ordinary
-  steps lead back through both texts.
+  steps lead back through both texts. A note in conflict needs its `Draft` even when its text is the one last saved.
+- A note has one history on the PC. Where the histories of two devices parted, the one that is sent last stays there; the
+  other one stays on its device until the note is closed. So text that a program deleted, not a person, can go with it.
