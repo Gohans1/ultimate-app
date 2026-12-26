@@ -1,0 +1,289 @@
+/// Links and images: `[text](target "title")`, `[text][label]`, `[label]` and `<address>`.
+namespace markdown
+
+/// The definitions of a whole text.
+pub struct Definitions {
+    priv all: Vec<Definition>
+    /// Where the first one of each label is in `all`.
+    priv places: Map<str, u64>
+    /// The labels of the footnotes; the values mean nothing.
+    priv footnotes: Map<str, bool>
+}
+
+pub fn Definitions.new() -> Definitions {
+    Definitions { all: [], places: Map.new<str, u64>(), footnotes: Map.new<str, bool>() }
+}
+
+pub fn Definitions.add(mut d: Definitions, definition: Definition) {
+    let key = js.to_utf8(definition.key)
+    if definition.is_footnote {
+        d.footnotes.insert(key, true)
+        return
+    }
+    if d.places.index_of_str_opt(key).is_some() { return }
+    d.places.insert(key, d.all.len())
+    d.all.push(definition.clone())
+}
+
+pub fn Definitions.has_footnote(d: Definitions, key: [u16]) -> bool { d.footnotes.index_of_str_opt(js.to_utf8(key)).is_some() }
+
+priv fn Definitions.find(d: Definitions, label: [u16]) -> Option<u64> { d.places.lookup_str(js.to_utf8(label_key(label))) }
+
+/// The `]` that ends the label which starts with the `[` at `start`. A label for a link has no link inside.
+priv fn Inline.label_end(mut s: Inline, text: [u16], definitions: Definitions, start: u64, is_link: bool) -> Option<u64> {
+    let before = s.at
+    let depth: u64 = 1
+    let found: Option<u64> = .None
+    s.at = start + 1
+    while s.at < s.end {
+        let at = s.at
+        let unit = text[at]
+        if unit == ']' {
+            depth -= 1
+            if depth == 0 {
+                found = .Some(at)
+                break
+            }
+        }
+        s.skip_token(text, definitions)
+        if unit == '[' {
+            if s.at == at + 1 { depth += 1 } else if is_link { break }
+        }
+    }
+    s.at = before
+    found
+}
+
+/// Goes behind the token at `s.at` without making it.
+pub fn Inline.skip_token(mut s: Inline, text: [u16], definitions: Definitions) {
+    let from = s.at
+    if s.ends.is_empty() { s.ends = Vec.filled<u32>(text.len(), 0) }
+    if s.ends[from] > 0 {
+        s.at = s.ends[from].to_u64()
+        return
+    }
+    let is_known = false
+    if s.depth < MAX_INLINE_DEPTH {
+        s.depth += 1
+        is_known = s.read_token(text, definitions, true)
+        s.depth -= 1
+    } else {
+        s.at = s.end
+    }
+    if !is_known { s.at += 1 }
+    s.ends[from] = s.at.to_u32()
+}
+
+/// Where a link or a picture goes, found behind its label. See `checked_picture`.
+priv struct Goal {
+    href: str
+    title: Vec<u16>
+    /// Behind the whole link.
+    to: u64
+}
+
+/// What stands behind a label in `(`.
+priv enum Brackets {
+    Goal(Goal)
+    /// No target, with the place where that showed.
+    Broken(u64)
+    /// The text ends.
+    Open
+}
+
+/// `(target "title")` at `at`, where the `(` is.
+priv fn goal_in_brackets(text: [u16], at: u64, end: u64) -> Brackets {
+    let from = skip_white(text, at + 1, end)
+    if from >= end { return .Open }
+    let href = ""
+    let title: Vec<u16> = []
+    let behind = from
+    if target_at(text, from, end) is .Some(target) {
+        if checked_picture(target.text) is .Some(checked) {
+            href = checked
+            behind = target.to
+        }
+    }
+    let next = skip_white(text, behind, end)
+    if next > behind {
+        if title_at(text, next, end) is .Some(found) {
+            title = found.text.clone()
+            next = skip_white(text, found.to, end)
+        }
+    }
+    if next >= end || text[next] != ')' { return .Broken(next) }
+    .Goal(Goal { href, title, to: next + 1 })
+}
+
+priv fn title_at(text: [u16], at: u64, end: u64) -> Option<Taken> {
+    let .Some(end_sign) = title_end_sign(text, at, end) else { return .None }
+    match title_to(text, at + 1, end, end_sign) {
+        .Ends(to) => .Some(Taken { text: resolved(text[at + 1..to]), to: to + 1 })
+        _ => .None
+    }
+}
+
+priv fn skip_white(text: [u16], from: u64, end: u64) -> u64 {
+    let at = from
+    while at < end && (is_blank_unit(text[at]) || text[at] == '\n') { at += 1 }
+    at
+}
+
+/// Where the link or image goes whose label is `from..to`, by a definition: `[text][label]`, `[label][]` or `[label]`.
+/// `at` is where a second label may stand.
+priv fn Inline.defined_goal(mut s: Inline, text: [u16], definitions: Definitions, from: u64, to: u64, at: u64) -> Option<Goal> {
+    s.asks = true
+    if definitions.all.is_empty() { return .None }
+    let behind = to + 1
+    let label = text[from..to]
+    if at < s.end && text[at] == '[' {
+        if s.label_end(text, definitions, at, false) is .Some(end) {
+            behind = end + 1
+            if end > at + 1 { label = text[at + 1..end] }
+        }
+    }
+    let .Some(place) = definitions.find(label) else { return .None }
+    .Some(Goal { href: definitions.all[place].href.clone(), title: definitions.all[place].title.clone(), to: behind })
+}
+
+pub fn Inline.read_link(mut s: Inline, text: [u16], definitions: Definitions, is_dry: bool) -> bool {
+    let start = s.at
+    let end = s.end
+    if s.is_in_link { return false }
+    let .Some(label_end) = s.label_end(text, definitions, start, true) else { return false }
+    let goal: Option<Goal> = .None
+    let next = label_end + 1
+    if next < end && text[next] == '(' {
+        match goal_in_brackets(text, next, end) {
+            .Goal(found) => { goal = .Some(found) }
+            // Like markdown-it, which looks for a second label behind the place where the brackets went wrong.
+            .Broken(at) => { next = at + 1 }
+            .Open => return false
+        }
+    }
+    if goal is .None { goal = s.defined_goal(text, definitions, start + 1, label_end, next) }
+    let .Some(found) = goal else { return false }
+    if is_only_a_picture(found.href) { return false }
+    if !is_dry {
+        let mark = Mark.Link(Link { href: found.href.clone(), title: found.title.clone(), is_address: false })
+        s.read_marked(text, definitions, mark, start, start + 1, label_end, found.to)
+    }
+    s.at = found.to
+    true
+}
+
+/// Reads `from..to` inside a mark whose signs start at `start` and end at `end`.
+pub fn Inline.read_marked(mut s: Inline, text: [u16], definitions: Definitions, move mark: Mark, start: u64, from: u64, to: u64, end: u64) {
+    let kind = mark.kind()
+    let outer = s.current
+    let outer_end = s.end
+    let was_in_link = s.is_in_link
+    s.push_piece(.Open(mark), start, from)
+    s.signs.push([])
+    s.current = s.signs.len() - 1
+    s.at = from
+    s.end = to
+    s.is_in_link = was_in_link || kind == .Link
+    s.depth += 1
+    s.read(text, definitions)
+    s.depth -= 1
+    s.is_in_link = was_in_link
+    s.current = outer
+    s.end = outer_end
+    s.push_piece(.Close(kind), to, end)
+}
+
+pub fn Inline.read_image(mut s: Inline, text: [u16], definitions: Definitions, is_dry: bool) -> bool {
+    let start = s.at
+    if unit_at(text, start + 1) != '[' { return false }
+    let .Some(label_end) = s.label_end(text, definitions, start + 1, false) else { return false }
+    let next = label_end + 1
+    let goal: Option<Goal> = .None
+    if next < s.end && text[next] == '(' {
+        if goal_in_brackets(text, next, s.end) is .Goal(found) { goal = .Some(found) }
+    } else {
+        goal = s.defined_goal(text, definitions, start + 2, label_end, next)
+    }
+    let .Some(found) = goal else { return false }
+    if !is_dry {
+        let label = text[start + 2..label_end]
+        let alt = shown_text(label, read_inline(label, definitions, mut s.asks))
+        s.push_piece(.Image(Image { source: found.href.clone(), title: found.title.clone(), alt, width: .None, height: .None }), start, found.to)
+    }
+    s.at = found.to
+    true
+}
+
+/// The tokens as plain text, as a picture's description needs it.
+priv fn shown_text(text: [u16], tokens: Vec<Token>) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for token in tokens {
+        match token.kind {
+            .Text | .Literal => js.push(mut out, text[token.from..token.to])
+            .BlockBreak => out.push('\n')
+            .Piece(piece) => match piece {
+                .Text => js.push(mut out, text[token.from..token.to])
+                .Swapped(shown) => js.push(mut out, shown)
+                .Image(image) => js.push(mut out, image.alt)
+                .SoftBreak | .HardBreak => out.push('\n')
+                .Hidden | .Open(_) | .Close(_) | .Box(_) | .FootnoteMark(_) => {}
+            }
+        }
+    }
+    out
+}
+
+/// `<https://example.com>` or `<name@example.com>`.
+pub fn Inline.read_bracketed_address(mut s: Inline, text: [u16], is_dry: bool) -> bool {
+    let from = s.at + 1
+    let to = from
+    while to < s.end && text[to] != '<' && text[to] != '>' { to += 1 }
+    if to >= s.end || text[to] == '<' { return false }
+    let address = text[from..to]
+    let target = address.to_vec()
+    if !is_address(address) {
+        if !is_mail_address(address) { return false }
+        target = js.units("mailto:")
+        js.push(mut target, address)
+    }
+    let .Some(href) = checked_target(target) else { return false }
+    if !is_dry {
+        s.push_piece(.Open(.Link(Link { href, title: [], is_address: true })), s.at, from)
+        s.push(address_token(address), from, to)
+        s.push_piece(.Close(.Link), to, to + 1)
+    }
+    s.at = to + 1
+    true
+}
+
+/// An address as text: as it stands, unless it reads better with its escapes resolved.
+priv fn address_token(address: [u16]) -> TokenKind {
+    let shown = shown_address(address)
+    if shown.view_of() == address { .Literal } else { .Piece(.Swapped(shown)) }
+}
+
+/// A scheme of 2 to 32 characters, `:`, and anything but spaces, control characters and brackets.
+priv fn is_address(text: [u16]) -> bool {
+    if text.is_empty() || !is_ascii_letter(text[0]) { return false }
+    let at: u64 = 1
+    while at < text.len() && (is_ascii_alnum(text[at]) || text[at] == '+' || text[at] == '.' || text[at] == '-') { at += 1 }
+    at >= 2 && at <= 32 && unit_at(text, at) == ':' && !text[at..text.len()].any({ unit => unit <= ' ' })
+}
+
+priv fn is_mail_address(text: [u16]) -> bool {
+    let .Some(at) = js.index_of_unit(text, '@') else { return false }
+    if at == 0 || text[0..at].any({ unit => !is_mail_unit(unit) && unit != '.' }) { return false }
+    for part in js.split(text[at + 1..text.len()], '.') {
+        if part.is_empty() || part.len() > 63 || part[0] == '-' || part[part.len() - 1] == '-' { return false }
+        if part.any({ unit => !is_ascii_alnum(unit) && unit != '-' }) { return false }
+    }
+    true
+}
+
+/// What the name before an `@` consists of, besides dots.
+priv fn is_mail_unit(unit: u16) -> bool {
+    match unit {
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '/' | '=' | '?' | '^' | '_' | '`' | '{' | '|' | '}' | '~' | '-' => true
+        _ => is_ascii_alnum(unit)
+    }
+}

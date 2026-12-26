@@ -1,0 +1,145 @@
+/// Reads the parts around an edit, until one starts where an old one did: from there on nothing can have changed.
+namespace markdown
+
+pub struct Reading {
+    /// Where to go on in the new text.
+    priv from: u64
+    priv line: u64
+    /// The first of the old parts that is not known to be replaced.
+    priv old: u64
+    priv parts: Vec<Part>
+    /// The texts in each part, not yet read.
+    priv contents: Vec<Vec<Content>>
+}
+
+/// Reads on in about `size` units, and says whether that was enough.
+pub fn Reading.read_window(mut r: Reading, old: [Part], text: [u16], edit: Edit, size: u64) -> bool {
+    if r.from == 0 { r.from = start_of_text(text) }
+    let end = std.num.min(r.from.saturating_add(size), text.len())
+    if end < text.len() { end = (js.index_of_unit(text, '\n', end) ?? text.len() - 1) + 1 }
+    let window = without_nul(text[r.from..end])
+    let is_all = end == text.len()
+    let base = r.from
+    let base_line = r.line
+    let b = Blocks.new(window)
+    let line: u64 = 0
+    loop {
+        line = b.skip_blank(line)
+        if line >= b.count {
+            if is_all { r.old = old.len() }
+            return is_all
+        }
+        let from = base + b.lines[line].from
+        // Both together: reading goes on from here with a larger window when this one is too small.
+        r.from = from
+        r.line = base_line + line
+        if from >= edit.at + edit.added {
+            let old_from = from - edit.added + edit.removed
+            while r.old < old.len() && old[r.old].from < old_from { r.old += 1 }
+            // At the very start `---` means something else.
+            if r.old < old.len() && old[r.old].from == old_from && (r.line == 0) == (old[r.old].line == 0) { return true }
+        }
+        b.start_part(line)
+        if r.line != 0 || !b.read_front_matter(window) { b.read_one(window, line, b.count) }
+        if b.seen > b.count && !is_all { return false }
+        r.contents.push(std.mem.take(mut b.contents))
+        r.parts.push(b.end_part(from, base_line + line))
+        line = b.line
+        r.from = base + b.lines[line].from
+        r.line = base_line + line
+    }
+}
+
+/// U+0000 has no place in a text; CommonMark reads it as U+FFFD.
+priv fn without_nul(text: [u16]) -> Vec<u16> {
+    let out = text.to_vec()
+    for unit in mut out { if unit == 0 { unit = 0xFFFD } }
+    out
+}
+
+priv fn Blocks.start_part(mut b: Blocks, line: u64) {
+    b.line = line
+    b.indent = 0
+    b.list_indent = -1
+    b.is_tight = false
+    b.seen = line
+    b.base = b.lines[line].from
+    b.base_line = line
+    b.open = [Block.new(.Quote)]
+    b.contents = []
+    b.definitions = []
+}
+
+/// The part that was read last, with its place in the whole text.
+priv fn Blocks.end_part(mut b: Blocks, from: u64, line: u64) -> Part {
+    let block = b.open[0].blocks.try_pop() ?? Block.new(.Rule)
+    let length = b.lines[b.line].from - b.base
+    let seen = if b.seen > b.count { b.lines[b.count].to } else { b.lines[b.seen - 1].to }
+    Part {
+        from, line, block, length, lines: b.line - b.base_line, reach: std.num.max(length, seen + 1 - b.base),
+        definitions: std.mem.take(mut b.definitions), asks: false,
+    }
+}
+
+/// Reads the texts in the part's blocks.
+pub fn Part.read_texts(mut part: Part, contents: [Content], definitions: Definitions) {
+    let next: u64 = 0
+    part.asks = false
+    part.block.read_texts(contents, mut next, definitions, mut part.asks)
+}
+
+/// Reads the part once more, as other definitions can change its links.
+pub fn Part.read_again(mut part: Part, text: [u16], definitions: Definitions) {
+    let window = without_nul(text[part.from..std.num.min(part.from + part.reach, text.len())])
+    let b = Blocks.new(window)
+    b.start_part(0)
+    b.read_one(window, 0, b.count)
+    let contents = std.mem.take(mut b.contents)
+    part.block = b.end_part(0, 0).block
+    part.read_texts(contents, definitions)
+}
+
+pub fn Block.read_texts(mut block: Block, contents: [Content], mut next: u64, definitions: Definitions, mut asks: bool) {
+    let first = next
+    match block.kind {
+        .Paragraph | .Heading(_) | .Cell(_) | .Summary | .Caption => {
+            let content = contents[next]
+            let is_html = match block.kind {
+                .Cell(cell) => cell.is_html
+                .Caption => true
+                _ => false
+            }
+            block.pieces = if is_plain(content.text) {
+                plain_pieces_of(content)
+            } else {
+                pieces_of(content, read_inline(content.text, definitions, mut asks, is_html))
+            }
+            next += 1
+        }
+        .Code(_) | .Math | .FrontMatter => {
+            block.pieces = plain_pieces_of(contents[next])
+            next += 1
+        }
+        .Quote | .Callout(_) | .List(_) | .Item(_) | .Table | .Row | .Footnote(_) | .Details(_) => {
+            for inner in mut block.blocks { inner.read_texts(contents, mut next, definitions, mut asks) }
+        }
+        .Rule | .Definition | .Comment => {}
+    }
+    if block.kind is .Item(item) { block.mark_task(item, contents, first) }
+}
+
+/// Turns `[ ]` or `[x]` at the start of an item into a box. `first` is the item's first text.
+priv fn Block.mark_task(mut block: Block, item: Item, contents: [Content], first: u64) {
+    if block.blocks.is_empty() || block.blocks[0].kind != .Paragraph || block.blocks[0].pieces[0].kind != .Text { return }
+    let text = contents[first].text.view_of()
+    if text.len() < 3 || text[0] != '[' || text[2] != ']' || (text.len() > 3 && !js.is_space(text[3])) { return }
+    if text[1] != ' ' && text[1] != 'x' && text[1] != 'X' { return }
+    let is_done = text[1] != ' '
+    block.kind = .Item(Item { is_done: .Some(is_done), ..item })
+    let rest = block.blocks[0].pieces.try_remove(0) ?? return
+    let behind = rest.from + 3
+    let pieces: Vec<Piece> = [Piece { kind: .Box(is_done), from: rest.from, to: behind }]
+    if rest.to > behind { pieces.push(Piece { kind: .Text, from: behind, to: rest.to }) }
+    pieces.append_move(std.mem.take(mut block.blocks[0].pieces))
+    block.blocks[0].pieces = pieces
+}
