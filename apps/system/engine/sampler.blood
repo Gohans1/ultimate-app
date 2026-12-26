@@ -22,7 +22,7 @@ priv fn sample(state: std.sync.Mutex<State>, stop: action.Stop, page: Worker) ne
         }
     }
     m.close()
-    books.give_back(state, page)
+    give_back(move books, state, page)
 }
 
 /// What a page remembers of the time before it was closed. Each belongs to one page.
@@ -32,11 +32,11 @@ pub fn Books.take(state: std.sync.Mutex<State>, page: Worker) -> Books {
     let programs: Option<Book> = if page == .Programs { state.with { mut s => std.mem.take(mut s.book) } } else { .None }
     let services: Option<ServiceBook> = if page == .Services { state.with { mut s => std.mem.take(mut s.service_book) } } else { .None }
     let books = Books { programs: programs ?? Book.new(), services: services ?? ServiceBook.new() }
-    books.programs.has_hosts = false
+    books.programs.begin_anew()
     books
 }
 
-pub fn Books.give_back(move books: Books, state: std.sync.Mutex<State>, page: Worker) {
+priv fn give_back(move books: Books, state: std.sync.Mutex<State>, page: Worker) {
     let Books { programs, services } = move books
     if page == .Programs { state.with { mut s => s.book = .Some(programs) } }
     if page == .Services { state.with { mut s => s.service_book = .Some(services) } }
@@ -60,8 +60,9 @@ priv fn tick(mut m: Meters, mut books: Books, mut now: Now, state: std.sync.Mute
             if m.is_whole(.Cards) { system.GRAPHICS.publish(cards) }
         }
         .Disks => if m.is_due(.Disks, 1.0) {
-            let disks = read_disks(mut m, state.with { mut s => s.found.clone() })
-            if m.is_whole(.Disks) { system.DISKS.publish(disks) }
+            let found = state.with { mut s => s.found.clone() }
+            let disks = read_disks(mut m, found)
+            if m.is_whole(.Disks) && (found.ended is .Some(_) || m.has_waited()) { system.DISKS.publish(disks) }
         }
         .Network => if m.is_due(.Network, 1.0) {
             let wires = m.network(true)
@@ -71,11 +72,10 @@ priv fn tick(mut m: Meters, mut books: Books, mut now: Now, state: std.sync.Mute
         .Services => look_at_services(mut m, mut books.services, state)
         .Connections => if m.is_older(.Connections, 2.9) || has_opened(m, state, .Connections, .Connections) {
             m.mark(.Connections)
-            if read_connections(mut m.process_rows) is .Some(list) {
-                state.with { mut s =>
-                    s.connections = list
-                    note_look(mut s, .Connections)
-                }
+            let list = read_connections(mut m.process_rows) ?? return note_refusal(state, .Connections)
+            state.with { mut s =>
+                s.connections = list
+                note_look(mut s, .Connections)
             }
         }
         .Battery => if m.is_older(.Battery, 9.9) {
@@ -87,10 +87,10 @@ priv fn tick(mut m: Meters, mut books: Books, mut now: Now, state: std.sync.Mute
     }
 }
 
-/// Whether somebody waits for a list that nobody watched before: then it is due at once. A moment has to pass
-/// between two readings all the same: rates need it, and Windows may not have answered.
+/// Whether somebody waits for a list that nobody watched before: then it is due at once, unless Windows has just
+/// refused it. A moment has to pass between two readings all the same: rates need it.
 priv fn has_opened(m: Meters, state: std.sync.Mutex<State>, list: Watched, group: Group) -> bool needs { std.sys.Clock } {
-    let waits = state.with { mut s => is_awaited(s, list) }
+    let waits = state.with { mut s => is_awaited(s, list) && !s.refusals[place_of(list)] }
     waits && m.is_older(group, 0.2)
 }
 
@@ -109,7 +109,7 @@ priv fn look_at_all(mut m: Meters, mut now: Now, state: std.sync.Mutex<State>) n
     note_minute(mut now.full, moment)
     if !m.is_older(.Overview, 0.95) { return }
     for g in [Group.Processor, .Memory, .Network, .Cards] { if !m.is_whole(g) { return } }
-    if !m.has_waited() && (!m.is_whole(.Disks) || !state.with({ mut s => s.has_programs })) { return }
+    if !m.has_waited() && (!m.is_whole(.Disks) || !state.with({ mut s => s.found.ended is .Some(_) && s.has_programs })) { return }
     m.mark(.Overview)
     system.OVERVIEW.publish(state.with { mut s =>
         s.overview = overview(now, s.programs, moment)
@@ -147,6 +147,7 @@ priv fn look_at_programs(mut m: Meters, mut b: Book, state: std.sync.Mutex<State
             s.programs = []
             s.has_programs = false
             s.looks[place_of(.Programs)] = 0
+            s.refusals[place_of(.Programs)] = true
         }
     }
     let seconds = m.seconds(.Programs)
@@ -170,7 +171,7 @@ priv fn look_at_services(mut m: Meters, mut b: ServiceBook, state: std.sync.Mute
     if !is_due && !has_opened(m, state, .Services, .Services) { return }
     m.mark(.Services)
     if is_shown {
-        let list = read_services(mut b.hosts, mut b.groups) ?? return
+        let list = read_services(mut b.hosts, mut b.groups) ?? return note_refusal(state, .Services)
         state.with { mut s =>
             s.services = list
             note_look(mut s, .Services)
