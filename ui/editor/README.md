@@ -11,7 +11,7 @@ The note editor without any drawing: what is shown, where the caret is, and what
 
 ## No key damages a note
 
-An edit can be right by its letters and still change what the signs around it mean: words become a list, or the rest of the note turns into code. So in the Visual view a key says what it does for the person, a `Promise`: these words come to stand here, and all others read as before. `Editor.sure` (`check.blood`) reads the part of the note around the edit as it would be then, before the edit leaves this package. If the promise is not kept, the next way to write the same thing is tried (`repairs.blood`): a `\` before a sign, a blank line, `*` or a tag in place of `_`, bars at both ends of a row. If none keeps it, the `Put` does nothing and has `is_refused`. A letter between letters needs no check.
+An edit can be right by its letters and still change what the signs around it mean: words become a list, or the rest of the note turns into code. So in the Visual view a key says what it does for the person, a `Promise`: these words come to stand here, and all others read as before. `Editor.sure` (`check.blood`) reads the part of the note around the edit as it would be then, before the edit leaves this package. If the promise is not kept, the next way to write the same thing is tried (`repairs.blood`): a `\` before a sign, a blank line, `*` or a tag in place of `_`, bars at both ends of a row, a blank beside a formula. If none keeps it, the `Put` does nothing and has `is_refused`. A letter between letters needs no check.
 
 A sign typed on purpose keeps its meaning: `# ` at the start of a line makes a heading, and a second `*` closes a mark.
 
