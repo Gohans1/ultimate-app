@@ -24,8 +24,8 @@ priv const MAX_SUBJECT: u64 = 80
 /// The number of the message that ends a connection. No call has it.
 priv const GOODBYE: u64 = 0
 
-/// The one action that depends on who calls it, so it is carried out here, where that is known.
-priv const ANSWER: str = "app.answer"
+/// The actions that depend on which client calls, so they are carried out here, where that is known.
+priv const OWN_ACTIONS: [str; 6] = ["app.answer", "app.notifications", "app.prepare_notifications", "app.notify_me", "app.stop_notifications", "app.test_notification"]
 
 /// `place`: the mini app of which it takes a place, see [[Guests.take]].
 priv linear struct Open { priv line: action.Line, priv place: Option<str> }
@@ -42,7 +42,7 @@ priv linear struct Asking { priv name: str, priv input: str, priv confirm: str, 
 /// `send` takes the number of the call, whose messages must stay in order, and answers false once the
 /// connection is gone. `close` makes `receive` answer None and `send` answer false, also while they wait.
 pub fn converse(version: str, who: || -> Result<Client, action.Error>, receive: || -> Option<str>, send: |u64, str| -> bool, close: || -> ())
-    needs { Crew, Apps, Guard, Guests, std.tasks.Tasks }
+    needs { Crew, Apps, Guard, Notify, Guests, std.tasks.Tasks }
 {
     let client = match who() { .Ok(c) => c, .Err(why) => { let _ = send(GOODBYE, farewell(why)); return } }
     let out = std.sync.Channel.unbounded<action.Message>()
@@ -103,7 +103,7 @@ priv fn send_away(open: std.sync.Mutex<Vec<Open>>, out: std.sync.Channel<action.
 }
 
 priv fn listen(client: Client, open: std.sync.Mutex<Vec<Open>>, out: std.sync.Channel<action.Message>, gone: std.tasks.CancelSource, greeted: std.tasks.CancelSource, askings: std.sync.Channel<Asking>, askers: hands.Hands, receive: || -> Option<str>)
-    needs { Crew, Apps, Guard, Guests, std.tasks.Tasks }
+    needs { Crew, Apps, Guard, Notify, Guests, std.tasks.Tasks }
 {
     defer askings.close()
     defer askers.close()
@@ -144,9 +144,10 @@ priv fn at_id(open: Vec<Open>, id: u64) -> Option<u64> {
     .None
 }
 
-/// A mini app that is slow to say what a question is about holds up nothing else.
-priv fn start(client: Client, name: str, input: str, confirm: str, askings: std.sync.Channel<Asking>, askers: hands.Hands, move line: action.Line) needs { Crew, Apps, Guard } {
-    if !(Crew.about(name) is .Some(about) && has_subject(about) && !(about.access(client.kind) is .Free)) {
+/// A mini app that is slow to say what a question is about holds up nothing else, nor does a disk that is slow.
+priv fn start(client: Client, name: str, input: str, confirm: str, askings: std.sync.Channel<Asking>, askers: hands.Hands, move line: action.Line) needs { Crew, Apps, Guard, Notify } {
+    let may_ask = Crew.about(name) is .Some(about) && has_subject(about) && !(about.access(client.kind) is .Free)
+    if !may_ask && !holds_own(name) {
         run(client, name, input, confirm, move line)
         return
     }
@@ -163,7 +164,7 @@ priv fn asking_drop(move a: Asking) {
 }
 
 /// Each question on a task of its own, so that no mini app waits for another one. [[Guests.take]] bounds them.
-priv fn ask_aside(client: Client, askings: std.sync.Channel<Asking>, askers: hands.Hands, gone: std.tasks.CancelSource) needs { Crew, Apps, Guard, std.tasks.Tasks } {
+priv fn ask_aside(client: Client, askings: std.sync.Channel<Asking>, askers: hands.Hands, gone: std.tasks.CancelSource) needs { Crew, Apps, Guard, Notify, std.tasks.Tasks } {
     scope {
         let team = hands.Team.new()
         defer team.join()
@@ -177,7 +178,7 @@ priv fn ask_aside(client: Client, askings: std.sync.Channel<Asking>, askers: han
     }
 }
 
-priv fn ask_waiting(client: Client, askings: std.sync.Channel<Asking>, askers: hands.Hands, gone: std.tasks.CancelSource) needs { Crew, Apps, Guard } {
+priv fn ask_waiting(client: Client, askings: std.sync.Channel<Asking>, askers: hands.Hands, gone: std.tasks.CancelSource) needs { Crew, Apps, Guard, Notify } {
     while move askers.next(askings) is .Some(a) {
         if gone.is_cancelled() { asking_drop(move a) } else {
             let Asking { name, input, confirm, line } = move a
@@ -234,11 +235,11 @@ priv fn gone(about: action.About) -> action.Error {
 }
 
 /// Runs the action when this client may run it now, and ends `line` either way.
-priv fn run(client: Client, name: str, input: str, confirm: str, move line: action.Line) needs { Crew, Apps, Guard } {
+priv fn run(client: Client, name: str, input: str, confirm: str, move line: action.Line) needs { Crew, Apps, Guard, Notify } {
     match try admit(client, name, input, confirm, line) {
         .Ok(by_permission) => {
-            if name == ANSWER {
-                line.finish(give_answer(input, client.kind))
+            if holds_own(name) {
+                line.finish(try run_own(client, name, input))
                 line.close()
                 return
             }
@@ -250,8 +251,26 @@ priv fn run(client: Client, name: str, input: str, confirm: str, move line: acti
     }
 }
 
-priv fn give_answer(input: str, by: action.Caller) -> Result<str, action.Error> needs { Guard } {
-    try { Guard.answer(action.read_json<app.Answer>(input, "the answer")?, by)?; .Ok("{}") } catch { e => .Err(e) }
+priv fn holds_own(name: str) -> bool {
+    for own in OWN_ACTIONS { if own == name { return true } }
+    false
+}
+
+priv fn run_own(client: Client, name: str, input: str) -> str needs { Guard, Notify } fails { action.Error } {
+    if name == "app.answer" {
+        Guard.answer(action.read_json<app.Answer>(input, "the answer")?, client.kind)?
+        return "{}"
+    }
+    if !(client.kind is .Phone) {
+        fail action.Error { reason: .Conflict, message: "only a paired phone or browser gets notifications", next: "the window shows what happens by itself", code: "app.no_notifications" }
+    }
+    match name {
+        "app.notifications" => std.json.encode(Notify.state(client.id)?)
+        "app.prepare_notifications" => std.json.encode(Notify.prepare(client.id)?)
+        "app.notify_me" => { Notify.subscribe(client.id, action.read_json<app.Subscription>(input, "the subscription")?)?; "{}" }
+        "app.stop_notifications" => { Notify.unsubscribe(client.id)?; "{}" }
+        _ => { Notify.test(client.id)?; "{}" }
+    }
 }
 
 /// What cannot work is found first, so that no person is asked about it. Nor is anybody asked for a call that was
@@ -310,7 +329,7 @@ priv fn unreadable(why: str) -> action.Error {
 ///
 /// Nobody tells the program when whoever asked has gone. So a look ends after ten seconds, and a change always
 /// runs to its end: the page sent it and left, and counts on it.
-pub fn answer_one(client: Client, text: str) -> wire.Tell needs { Crew, Apps, Guard, Guests } {
+pub fn answer_one(client: Client, text: str) -> wire.Tell needs { Crew, Apps, Guard, Notify, Guests } {
     let ask: Option<wire.Ask> = try std.json.decode<wire.Ask>(text)
     let .Some(.Call { id, action: name, input, confirm }) = ask else { return .Refused { error: unreadable("this is not one `call`") } }
     let about = Crew.about(name)

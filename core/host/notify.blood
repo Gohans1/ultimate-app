@@ -1,0 +1,279 @@
+/// Notifications for devices whose page is closed: who wants them, and the work that sends them.
+namespace host
+
+pub shareable service Notify {
+    /// Whether the phone with this id gets notifications, and the key for its browser, once there is one.
+    fn state(id: str) -> app.Notifying fails { action.Error }
+    /// The same, and makes the key when there is none.
+    fn prepare(id: str) -> app.Notifying fails { action.Error }
+    fn subscribe(id: str, to: app.Subscription) fails { action.Error }
+    /// Does nothing for a phone that gets none.
+    fn unsubscribe(id: str) fails { action.Error }
+    /// One message to this phone. Does not wait for it.
+    fn test(id: str) fails { action.Error }
+    /// Sends what is worth it until `stop`, while anybody wants it.
+    fn run(stop: action.Stop)
+}
+
+/// What is kept: everything in one text that only this user of this computer can read.
+@derive(Eq, Default, std.Json)
+priv struct Sealed { priv sealed: str = "" }
+
+priv const SEALED: store.Kept<Sealed> = store.Kept { name: "app.push" }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Wanted { priv keys: PushKeys, priv devices: Vec<Wanting> }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Wanting { priv id: str, priv to: app.Subscription }
+
+/// `wanted`: None until it was read, and then in force whatever the file says.
+priv struct Desk { priv wanted: Option<Wanted> = .None, priv has_read: bool = false, priv outbox: Outbox = Outbox {}, priv ended: Vec<u64> = [] }
+
+/// The status when nobody gets notifications any more, though somebody wanted them.
+priv const NOTIFY_LOST: str = "app.notify_lost"
+
+/// Far more than browsers use.
+priv const MOST_ADDRESS: u64 = 2048
+priv const MOST_KEY: u64 = 200
+/// Between two looks at a file that cannot be read.
+priv const NOTIFY_AGAIN_MS: i64 = 2_000
+/// Nothing is to be done: one wake-up an hour is what waiting without an end costs here.
+priv const REST_MS: i64 = 3_600_000
+
+/// Who speaks to [[watch_all]].
+priv const FROM_STATUSES: u64 = 1
+priv const FROM_NOTICES: u64 = 2
+priv const WAKE: u64 = 3
+
+pub layer Notify.Live: Notify needs { Push, Secrets, action.Host, store.Store, std.Log, std.sys.Clock, std.tasks.Tasks } {
+    let desk: std.sync.Mutex<Desk> = std.sync.Mutex.new<Desk>(Desk {})
+    defer close_desk(move desk)
+    let heard: std.sync.Channel<action.Message> = std.sync.Channel.unbounded<action.Message>()
+    defer close_heard(move heard)
+
+    fn state(id: str) -> app.Notifying fails { action.Error } { desk.with { mut d => read_wanted(mut d)?; notifying(d, id) } }
+    fn prepare(id: str) -> app.Notifying fails { action.Error } { desk.with { mut d => make_keys(mut d)?; notifying(d, id) } }
+    fn subscribe(id: str, to: app.Subscription) fails { action.Error } {
+        if !Push.is_address(to.address) || to.address.len() > MOST_ADDRESS || to.key.len() > MOST_KEY || to.auth.len() > MOST_KEY { fail bad_subscription() }
+        desk.with { mut d =>
+            make_keys(mut d)?
+            // Under the lock, and `unsubscribe` comes after a phone is locked out: so none slips in behind that.
+            if !is_paired(id)? { fail locked_out() }
+            let wanted = d.wanted ?? fail unread()
+            wanted.devices.retain { w => w.id != id }
+            wanted.devices.push(Wanting { id: id.clone(), to: to.clone() })
+            keep_wanted(mut d, wanted)?
+        }
+        action.Host.clear(NOTIFY_LOST)
+        action.Host.start(app.Actions.Api.notify())
+        wake(heard)
+    }
+    fn unsubscribe(id: str) fails { action.Error } {
+        let left = desk.with { mut d =>
+            read_wanted(mut d)?
+            take_device(mut d, id)?
+        }
+        if left == 0 { action.Host.stop(app.Actions.Api.notify()) }
+        wake(heard)
+    }
+    fn test(id: str) fails { action.Error } {
+        desk.with { mut d =>
+            read_wanted(mut d)?
+            if !notifying(d, id).is_on { fail not_wanted() }
+            d.outbox.set_devices(device_ids(d))
+            d.outbox.add_test(id, now_ms())
+        }
+        wake(heard)
+    }
+    fn run(stop: action.Stop) {
+        while (try { desk.with { mut d => read_wanted(mut d)? } }) is .Err(_) { if !stop.wait(std.time.millis(NOTIFY_AGAIN_MS)) { return } }
+        if desk.with({ mut d => device_ids(d).len() }) == 0 { return }
+        let _ = all { wake_at_end(stop, heard), watch_all(desk, heard, stop) }
+    }
+}
+
+priv fn close_desk(move desk: std.sync.Mutex<Desk>) { let _ = std.sync.Mutex.into_inner(move desk) }
+
+priv fn close_heard(move heard: std.sync.Channel<action.Message>) { std.sync.Channel.release(move heard) }
+
+priv fn wake(heard: std.sync.Channel<action.Message>) { let _ = heard.try_send(.Done { call: WAKE, output: "" }) }
+
+priv fn wake_at_end(stop: action.Stop, heard: std.sync.Channel<action.Message>) needs { std.tasks.Tasks } {
+    while stop.wait(std.time.millis(REST_MS)) {}
+    wake(heard)
+}
+
+priv fn device_ids(d: Desk) -> Vec<str> { match d.wanted { .Some(w) => [x.id.clone() for x in w.devices], .None => [] } }
+
+priv fn notifying(d: Desk, id: str) -> app.Notifying {
+    let w = d.wanted ?? return app.Notifying { is_on: false, key: "" }
+    app.Notifying { is_on: holds_name(device_ids(d), id), key: w.keys.public.clone() }
+}
+
+/// Reads the file once. What makes no sense is replaced by new keys and nobody, and the person is told.
+priv fn read_wanted(mut d: Desk) needs { Push, Secrets, action.Host, store.Store, std.Log, std.sys.Clock } fails { action.Error } {
+    if d.has_read { return }
+    let kept: Option<Sealed> = SEALED.get() catch { e => if e.code == store.DAMAGED { .None } else { fail e } }
+    if kept is .Some(k) && k.sealed == "" { d.has_read = true; return }
+    let wanted: Option<Wanted> = match kept { .Some(k) => open_sealed(k.sealed), .None => .None }
+    if wanted is .None {
+        keep_wanted(mut d, Wanted { keys: Push.new_keys()?, devices: [] })?
+        std.Log.log(.Error, "app", "who gets notifications could not be understood, so nobody does now", [])
+        action.Host.show(notify_lost())
+        return
+    }
+    d.wanted = wanted
+    d.has_read = true
+}
+
+priv fn open_sealed(text: str) -> Option<Wanted> needs { Secrets } {
+    let plain = (try Secrets.reveal(text)) ?? return .None
+    let wanted: Option<Wanted> = try std.json.decode<Wanted>(plain)
+    wanted
+}
+
+priv fn make_keys(mut d: Desk) needs { Push, Secrets, action.Host, store.Store, std.Log, std.sys.Clock } fails { action.Error } {
+    read_wanted(mut d)?
+    if d.wanted is .None { keep_wanted(mut d, Wanted { keys: Push.new_keys()?, devices: [] })? }
+}
+
+/// In force only once it is written.
+priv fn keep_wanted(mut d: Desk, wanted: Wanted) needs { Secrets, action.Host, store.Store } fails { action.Error } {
+    let sealed = Secrets.protect(std.json.encode(wanted))?
+    let _ = SEALED.edit({ mut s => s.sealed = sealed.clone() })?
+    d.wanted = .Some(wanted.clone())
+    d.has_read = true
+}
+
+/// How many are left.
+priv fn take_device(mut d: Desk, id: str) -> u64 needs { Secrets, action.Host, store.Store } fails { action.Error } {
+    let wanted = d.wanted ?? return 0
+    let before = wanted.devices.len()
+    wanted.devices.retain { w => w.id != id }
+    if wanted.devices.len() != before { keep_wanted(mut d, wanted)? }
+    d.outbox.set_devices(device_ids(d))
+    wanted.devices.len()
+}
+
+priv fn is_paired(id: str) -> bool needs { store.Store } fails { action.Error } {
+    for d in PHONES.get()?.devices { if d.id == id { return true } }
+    false
+}
+
+priv struct Errand { priv parcel: Parcel, priv keys: PushKeys, priv to: app.Subscription }
+
+priv fn watch_all(desk: std.sync.Mutex<Desk>, heard: std.sync.Channel<action.Message>, stop: action.Stop)
+    needs { Push, Secrets, action.Host, store.Store, std.Log, std.sys.Clock, std.tasks.Tasks }
+{
+    // From an earlier time.
+    while heard.try_recv() is .Ok(_) {}
+    let statuses = action.Line.new(FROM_STATUSES, heard.sink(), std.tasks.CancelSource.new())
+    defer action.Line.close(move statuses)
+    let notices = action.Line.new(FROM_NOTICES, heard.sink(), std.tasks.CancelSource.new())
+    defer action.Line.close(move notices)
+    let (a, b) = (action.Host.follow(action.STATUSES.name, statuses), action.Host.follow(action.NOTICES.name, notices))
+    defer { action.Host.unfollow(a); action.Host.unfollow(b) }
+    action.Host.begin(a)
+    action.Host.begin(b)
+    scope {
+        let team = hands.Team.new()
+        defer team.join()
+        while !stop.is_stopped() {
+            let (errands, ended, rest) = desk.with { mut d => look_around(mut d) }
+            team.let_go(ended)
+            for errand in errands { team.add(errand.parcel.number, fork { run_errand(desk, heard, errand) }) }
+            if heard.recv_timeout(rest.to_u64() * 1_000_000) is .Ok(message) { take_in(desk, message) }
+        }
+    }
+}
+
+/// Everything but a notice is only a sign to look around: many may wait, and only what is true now counts.
+priv fn take_in(desk: std.sync.Mutex<Desk>, message: action.Message) needs { store.Store, std.sys.Clock } {
+    let .Item { call: FROM_NOTICES, item } = message else { return }
+    if (try std.json.decode<action.Notice>(item)) is .Ok(notice) && notice.reaches && !holds_name(SETTINGS.or_default().quiet, notice.app) {
+        desk.with { mut d => d.outbox.add_notice(notice, now_ms()) }
+    }
+}
+
+priv fn look_around(mut d: Desk) -> (Vec<Errand>, Vec<u64>, i64) needs { action.Host, store.Store, std.sys.Clock } {
+    let now = now_ms()
+    d.outbox.set_devices(device_ids(d))
+    d.outbox.see_statuses(action.Host.statuses(), SETTINGS.or_default().quiet)
+    let errands: Vec<Errand> = []
+    if d.wanted is .Some(w) {
+        for parcel in d.outbox.take(now) {
+            for x in w.devices { if x.id == parcel.device { errands.push(Errand { parcel: parcel.clone(), keys: w.keys.clone(), to: x.to.clone() }) } }
+        }
+    }
+    let rest = match d.outbox.next(now) { .Some(at) => std.num.min(at - now, REST_MS), .None => REST_MS }
+    (errands, std.mem.take(mut d.ended), rest)
+}
+
+/// On a task of its own: a service that does not answer holds up nobody else.
+priv fn run_errand(desk: std.sync.Mutex<Desk>, heard: std.sync.Channel<action.Message>, errand: Errand)
+    needs { Push, Secrets, action.Host, store.Store, std.Log, std.sys.Clock }
+{
+    let letter = errand.parcel.letter
+    // A clock that was set back would make it any number.
+    let seconds = std.num.clamp((letter.expires - now_ms()) / 1000, 1, LONGEST_MS / 1000).to_u32()
+    // A phone that is locked out gets nothing more, also when that could not be written down here.
+    let how = if (try is_paired(errand.parcel.device)) is .Ok(false) { Sending.Gone } else { Push.send(errand.keys, errand.to, pushed_text(letter, SETTINGS.or_default().language), letter.status is .Some(_), seconds) }
+    let left = desk.with { mut d =>
+        d.ended.push(errand.parcel.number)
+        if !d.outbox.sent(errand.parcel, how, now_ms()) && how is .Failed { error } {
+            std.Log.log(.Warn, "app", "a notification was given up", [.Str("about", letter.tag), .Str("why", error.message)])
+        }
+        if how is .Gone { drop_gone(mut d, errand) } else { 1 }
+    }
+    if left == 0 { action.Host.stop(app.Actions.Api.notify()) }
+    wake(heard)
+}
+
+/// Only when it is still the same subscription: the device may have made a new one meanwhile. How many are left.
+priv fn drop_gone(mut d: Desk, errand: Errand) -> u64 needs { Secrets, action.Host, store.Store, std.Log } {
+    let wanted = d.wanted ?? return 0
+    for w in wanted.devices { if w.id == errand.parcel.device && w.to == errand.to { break } } else { return wanted.devices.len() }
+    take_device(mut d, errand.parcel.device) catch { e => {
+        std.Log.log(.Warn, "app", "a device that ended its notifications is still on the list: ${e.message}", [])
+        wanted.devices.len()
+    } }
+}
+
+/// What the page's service worker gets, at most [[MOST_PUSHED]] bytes.
+priv fn pushed_text(letter: Letter, language: app.Language) -> str {
+    let text = language.pick(letter.text)
+    let most = MOST_PUSHED
+    loop {
+        let short = if text.len() <= most { text.clone() } else { "${text[..text.floor_char_boundary(most)]}…" }
+        let out = std.json.encode(wire.Pushed { tag: letter.tag.clone(), app: letter.app.clone(), text: short, is_alarm: letter.status is .Some(_), until: letter.until })
+        if out.len() <= MOST_PUSHED || most == 0 { return out }
+        most /= 2
+    }
+}
+
+priv fn notify_lost() -> action.Status needs { std.sys.Clock } {
+    action.Status {
+        name: NOTIFY_LOST,
+        text: action.Words {
+            en: "The list of devices that get notifications was damaged, so none gets any. Switch them on again on each device",
+            vi: "Danh sách thiết bị nhận thông báo bị hỏng, nên không thiết bị nào nhận nữa. Hãy bật lại trên từng thiết bị",
+        },
+        mood: .Alert,
+        since: now_ms(),
+    }
+}
+
+priv fn bad_subscription() -> action.Error {
+    action.Error { reason: .Invalid, message: "this is no address of a push service that is known", next: "use a browser of Google, Mozilla, Microsoft or Apple", code: "app.push_address" }
+}
+
+priv fn not_wanted() -> action.Error {
+    action.Error { reason: .Conflict, message: "this device gets no notifications", next: "switch them on first", code: "app.no_notifications" }
+}
+
+priv fn locked_out() -> action.Error { action.Error { reason: .Denied, message: "this device is not paired", next: "pair it again on the computer", code: "app.not_paired" } }
+
+priv fn unread() -> action.Error { action.Error { reason: .Unavailable, message: "it cannot be read now who gets notifications", next: "try again in a moment" } }

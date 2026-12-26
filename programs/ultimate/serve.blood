@@ -7,6 +7,8 @@ priv const PORT: u16 = 4827
 priv const LAST_WORDS_MS: i64 = 100
 /// How long everything has to end before the process ends without it.
 priv const LAST_RESORT_NS: u64 = 8_000_000_000
+/// How long notifications on their way have.
+priv const LAST_SENDS_NS: u64 = 1_500_000_000
 /// So many tries before it is worth a line in the log.
 priv const QUIET_TRIES: u32 = 20
 
@@ -15,14 +17,14 @@ priv layer ProgramLive(end: std.tasks.CancelSource): host.Program needs { action
     fn quit() { end.cancel() }
 }
 
-priv layer BellLive: host.Bell needs { win.desktop.Desktop, std.Log } {
+priv layer BellLive: host.Bell needs { win.desktop.Desktop, win.push.Push, win.secret.Secrets, std.Log } {
     fn ring() {
         win.desktop.Desktop.alert() catch { win.sys.OsError { message, .. } => std.Log.log(.Warn, "host", "an alarm made no sound", [.Str("why", message)]) }
     }
 }
 
 pub fn serve(home: str) -> u8
-    needs { win.desktop.Desktop, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+    needs { win.desktop.Desktop, win.push.Push, win.secret.Secrets, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
 {
     provide { LogFile(std.path.join(home, "log")) } {
         let why = try {
@@ -45,7 +47,7 @@ pub fn serve(home: str) -> u8
 }
 
 priv fn serve_alone(home: str)
-    needs { win.desktop.Desktop, std.Log, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks }
+    needs { win.desktop.Desktop, win.push.Push, win.secret.Secrets, std.Log, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks }
     fails { std.sys.IoError, action.Error }
 {
     let keys = Keys { window: host.random_hex(32)?, command_line: host.random_hex(32)?, mcp: host.random_hex(32)? }
@@ -63,7 +65,7 @@ priv fn serve_alone(home: str)
     defer std.tasks.CancelSource.close(move ended)
     provide {
         store.disk.Live(std.path.join(home, "data"), [a.name.clone() for a in all_apps()]), action.Host.Live, ProgramLive(end), BellLive,
-        host.Guests.Live, host.Guard.Live, host.Devices.Live, host.Crew.Live(all_apps()), host.Switches.Live(all_apps()),
+        host.Guests.Live, host.Guard.Live, host.Devices.Live, PushLive, SecretsLive, host.Notify.Live, host.Crew.Live(all_apps()), host.Switches.Live(all_apps()),
         Engines, AllApps, MiniApps, Site(keys),
     } {
         let _ = all { run_all(handed, end, handle, ended), last_resort(end, ended, home), show_card(card, home, end) }
@@ -99,7 +101,13 @@ priv fn remove_card(home: str) needs { std.sys.Fs } { let _: Option<()> = (try s
 /// A part that never stops must not keep the program, its port and its files. What was saved is safe on disk.
 priv fn last_resort(end: std.tasks.CancelSource, ended: std.tasks.CancelSource, home: str) needs { host.Crew, std.Log, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     end.token().wait()
-    if ended.token().wait_timeout(LAST_RESORT_NS) { return }
+    if ended.token().wait_timeout(LAST_SENDS_NS) { return }
+    // A push service that does not answer is nothing to wait for, and nobody has to hear of it.
+    if host.Crew.running() == [app.Actions.Api.notify()] {
+        remove_card(home)
+        std.sys.Process.exit(0)
+    }
+    if ended.token().wait_timeout(LAST_RESORT_NS - LAST_SENDS_NS) { return }
     std.Log.log(.Error, "host", "ended without waiting for what did not stop", [.Str("running", std.text.join(host.Crew.running(), ", "))])
     remove_card(home)
     std.sys.Process.exit(1)
