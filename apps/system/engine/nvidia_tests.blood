@@ -22,18 +22,18 @@ test "whoever comes while the second program is ended starts it again" {
     defer drop_state(move state)
     provide { action.Host.Live } {
         state.with { mut s => s.runs[place_of_worker(.Cards)] = true }
-        assert is_card_wanted(state)
+        assert is_wanted(state, .Cards)
         leave(state, place_of(.Graphics))
         // Seen and noted in one step. Ending the program takes a moment, and now somebody comes.
-        assert !is_card_wanted(state)
+        assert !is_wanted(state, .Cards)
         state.with { mut s => s.readers[place_of(.Graphics)] += 1 }
         wake(state, .Cards)
-        assert action.Orders.next(std.time.millis(1)) is .Some(_) && is_card_wanted(state)
+        assert action.Orders.next(std.time.millis(1)) is .Some(_) && is_wanted(state, .Cards)
     }
 }
 
 /// Follows the cards while `command` runs in the place of the second program.
-priv fn watch_with(command: std.sys.Command) -> CardAnswers needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn watch_with(command: std.sys.Command) -> CardAnswers needs { action.Host, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let state = std.sync.Mutex.new<State>(State { readers: watching(.Graphics) })
     let source = std.tasks.CancelSource.new()
     watch_cards(state, action.Stop.of(source), command)
@@ -44,10 +44,32 @@ priv fn watch_with(command: std.sys.Command) -> CardAnswers needs { std.sys.Proc
 
 @target(os: "windows")
 test "a second program is heard, and forgotten when it ends" {
-    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { action.Host.Live, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let command = std.sys.command("cmd.exe")
         command.raw_win_args = .Some("/d /c echo [{\"bus\":3,\"slot\":0}]")
         std.test.assert_eq("heard", watch_with(command).cards, [CardAnswer { bus: 3, slot: 0 }])
         assert watch_with(std.sys.command("there-is-no-such-program.exe")).cards.is_empty()
     }
+}
+
+priv fn leave_soon(state: std.sync.Mutex<State>) needs { std.tasks.Tasks } {
+    let _ = try std.tasks.sleep(std.time.millis(500))
+    leave(state, place_of(.Graphics))
+}
+
+/// The program would run for half a minute, and nobody else ends it.
+@target(os: "windows") @timeout(ms: 60000)
+test "the second program is ended when nobody watches the cards any more" {
+    let state = std.sync.Mutex.new<State>(State { readers: watching(.Graphics) })
+    defer drop_state(move state)
+    let source = std.tasks.CancelSource.new()
+    let stop = action.Stop.of(source)
+    provide { action.Host.Live, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let command = std.sys.command(r"C:\Windows\System32\PING.EXE")
+        for word in ["-n", "30", "127.0.0.1"] { std.sys.arg(mut command, word) }
+        let timer = std.time.Timer.start()
+        let _ = all { watch_cards(state, stop, command), leave_soon(state) }
+        assert timer.elapsed_ms() < 5000 && !any_runs(state)
+    }
+    std.tasks.CancelSource.close(move source)
 }
