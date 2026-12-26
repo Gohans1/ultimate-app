@@ -1,0 +1,76 @@
+/// The programs that start when somebody signs in.
+namespace system.engine
+
+priv const PLACES: [(system.StartupPlace, win.sensors.StartupPlace); 6] = [
+    (.OwnRegistry, .PersonRun), (.OwnFolder, .PersonFolder), (.SharedRegistry, .ComputerRun), (.SharedRegistry32, .ComputerRun32), (.SharedFolder, .ComputerFolder), (.Store, .Store)
+]
+
+priv fn place_in_windows(place: system.StartupPlace) -> win.sensors.StartupPlace { for (ours, theirs) in PLACES { if ours == place { break theirs } } else { .PersonRun } }
+
+priv fn place_for_callers(place: win.sensors.StartupPlace) -> system.StartupPlace { for (ours, theirs) in PLACES { if theirs == place { break ours } } else { .OwnRegistry } }
+
+/// A new secret at each start of the program, or nothing when Windows gives none.
+priv fn startup_key() -> str needs { std.sys.Random } {
+    match try std.sys.Random.bytes(16) { .Ok(bytes) => std.enc.hex_str(bytes), .Err(_) => "" }
+}
+
+/// What callers know of the command behind an entry. Without the key, whoever knows what a program usually
+/// writes there could find out the name of the person in it by trying many. Empty when it cannot be told.
+priv fn mark_for_callers(e: win.sensors.StartupEntry, key: str) -> str {
+    let .Some(mark) = e.mark else { return "" }
+    if key == "" { return "" }
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("$key $mark"))[..8])
+}
+
+/// Sends the entries at once, and again when their files have told how they are called: Windows needs seconds
+/// for that when it has not seen them for long.
+priv fn tell_startup(state: std.sync.Mutex<State>, key: str, out: action.Stream<Vec<system.StartupEntry>>) needs { action.Host, win.sensors.Raw, std.tasks.Tasks } {
+    let entries = win.sensors.startup_entries()
+    let known = state.with { mut s => s.startup_words.clone() }
+    let first = [startup_row(e, words_in(known, e), key) for e in entries]
+    let _ = out.send(first)
+    // Also when the caller has left with the first piece: the next one then gets it whole.
+    let words = [(startup_place(e), e.words()) for e in entries]
+    let whole = [startup_row(e, words_in(words, e), key) for e in entries]
+    state.with { mut s => s.startup_words = words }
+    if whole != first { let _ = out.send(whole) }
+}
+
+priv fn startup_place(e: win.sensors.StartupEntry) -> str { "${e.place} ${e.name} ${e.program}" }
+
+priv fn words_in(known: [(str, (str, str))], e: win.sensors.StartupEntry) -> (str, str) {
+    let place = startup_place(e)
+    for (p, words) in known { if p == place { break words.clone() } } else { (e.short_name(), "") }
+}
+
+priv fn startup_row(e: win.sensors.StartupEntry, words: (str, str), key: str) -> system.StartupEntry {
+    let (title, company) = words.clone()
+    let name = win.sensors.without_addresses(e.name)
+    let mark = mark_for_callers(e, key)
+    let is_own = e.place is .PersonRun | .PersonFolder | .Store
+    system.StartupEntry {
+        entry: system.StartupName { place: place_for_callers(e.place), name: name.clone(), mark: mark.clone() }, title: if title != "" { title } else { name }, company
+        file: win.sensors.file_of(e.program), is_on: e.is_on
+        switching: if e.is_on is .None || e.is_fixed || mark == "" { .Never } else if is_own { .Allowed } else { .Administrator }
+    }
+}
+
+priv fn switch_startup(input: system.StartupSwitch, key: str) needs { win.sensors.Raw, win.control.Power, std.sys.Clock } fails { action.Error } {
+    let place = place_in_windows(input.entry.place)
+    let name = entry_name(input.entry, key) ?? fail told(.Gone)
+    try { win.control.set_startup(place, name, input.on, since_1601())? } catch { p => fail told(p) }
+}
+
+/// The name by which Windows knows an entry. None when there is no such entry, for which Windows would keep a
+/// note all the same, or when it starts something else by now.
+priv fn entry_name(entry: system.StartupName, key: str) -> Option<str> needs { win.sensors.Raw } {
+    if entry.mark == "" { return .None }
+    let place = place_in_windows(entry.place)
+    for e in win.sensors.startup_entries() {
+        if e.place == place && win.sensors.without_addresses(e.name) == entry.name && mark_for_callers(e, key) == entry.mark { return .Some(e.name.clone()) }
+    }
+    .None
+}
+
+/// Now, in 100 ns since 1601. The clock can stand before 1970.
+priv fn since_1601() -> u64 needs { std.sys.Clock } { std.num.max(std.time.wall_ns() / 100 + 116_444_736_000_000_000, 0).to_u64() }

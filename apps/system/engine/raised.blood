@@ -9,7 +9,8 @@ namespace system.engine
 @derive(Eq, Show, std.Json)
 priv enum Errand {
     End { processes: Vec<system.Target> }
-    Startup { entry: system.StartupName, on: bool }
+    /// The key belongs to the mark in the entry, see [[mark_for_callers]].
+    Startup { entry: system.StartupName, on: bool, key: str }
     StartService { name: str }
     StopService { name: str }
     RestartService { name: str }
@@ -31,7 +32,7 @@ priv fn ask_administrator(errand: Errand, role: Option<str>) needs { win.sensors
     try { check(errand)? } catch { p => fail told(p) }
     let running = services_at_risk(errand)
     try { send(errand, role, longest(running.len()))? } catch { e => {
-        let off = stopped_of(running)
+        let off = [s.title.clone() for s in stopped_of(running)]
         fail if off.is_empty() { e } else { left_off(move e, off) }
     } }
 }
@@ -71,12 +72,12 @@ priv fn services_at_risk(errand: Errand) -> Vec<str> needs { win.sensors.Raw, wi
     let names = (try win.control.dependents(name)).ok() ?? []
     names.push(name)
     let off = stopped_of(names)
-    [n.clone() for n in names if !off.contains(n)]
+    [n.clone() for n in names if off.find_index({ s => std.text.lower(s.name) == std.text.lower(n) }) is .None]
 }
 
-priv fn stopped_of(names: [str]) -> Vec<str> needs { win.sensors.Raw } {
+priv fn stopped_of(names: [str]) -> Vec<win.sensors.Service> needs { win.sensors.Raw } {
     let list = win.sensors.services() ?? return []
-    [s.name.clone() for s in list if s.state != .Running && names.find_index({ n => std.text.lower(n) == std.text.lower(s.name) }) is .Some(_)]
+    [s.clone() for s in list if s.state != .Running && names.find_index({ n => std.text.lower(n) == std.text.lower(s.name) }) is .Some(_)]
 }
 
 /// The whole work of the second program, with the arguments behind [[RAISED]], and its exit code. Trusts
@@ -106,10 +107,24 @@ priv fn read_errand(word: str) -> Option<Errand> {
 priv fn check(errand: Errand) needs { win.sensors.Raw, win.control.Power } fails { win.control.Problem } {
     match errand {
         .End { processes } => check_ending(processes)?
-        .Startup { entry, .. } => if entry_name(entry) is .None { fail .Gone }
-        .StartService { .. } => {}
-        .StopService { name } | .RestartService { name } => win.control.may_stop([name.clone()])?
+        .Startup { entry, key, .. } => if entry_name(entry, key) is .None { fail .Gone }
+        .StartService { name } => {
+            let _ = win.control.find_service(win.sensors.services() ?? [], name)?
+            win.control.may_start([name.clone()])?
+        }
+        .StopService { name } => { let _ = check_stop(name)? }
+        .RestartService { name } => win.control.may_start(check_stop(name)?)?
     }
+}
+
+/// Gives back everything that would stop.
+priv fn check_stop(name: str) -> Vec<str> needs { win.sensors.Raw, win.control.Power } fails { win.control.Problem } {
+    win.control.may_stop([name.clone()])?
+    // Nobody could tell the person what they agree to.
+    let all = (try win.control.dependents(name)).ok() ?? fail .Guarded
+    all.push(name.clone())
+    win.control.may_stop(all)?
+    all
 }
 
 priv fn check_ending(targets: Vec<system.Target>) needs { win.sensors.Raw, win.control.Power } fails { win.control.Problem } {
@@ -129,7 +144,7 @@ priv fn check_ending(targets: Vec<system.Target>) needs { win.sensors.Raw, win.c
 priv fn do_errand(errand: Errand) needs { win.sensors.Raw, win.control.Power, std.sys.Clock } fails { win.control.Problem } {
     match errand {
         .End { processes } => { let _ = win.control.end_all([target_of(t) for t in processes], own_path())? }
-        .Startup { entry, on } => win.control.set_startup(place_in_windows(entry.place), entry_name(entry) ?? fail .Gone, on, since_1601())?
+        .Startup { entry, on, key } => win.control.set_startup(place_in_windows(entry.place), entry_name(entry, key) ?? fail .Gone, on, since_1601())?
         .StartService { name } => win.control.start_service(name)?
         .StopService { name } => { let _ = win.control.stop_service(name)? }
         .RestartService { name } => win.control.restart_service(name)?

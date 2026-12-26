@@ -20,7 +20,7 @@ priv fn received(items: std.sync.Channel<action.Message>) -> Vec<str> {
 
 /// One call that wants it.
 priv fn watching(what: Watched) -> Vec<u32> {
-    let readers = Vec.filled<u32>(10, 0)
+    let readers = Vec.filled<u32>(11, 0)
     readers[place_of(what)] = 1
     readers
 }
@@ -91,7 +91,7 @@ test "a processor never runs at 0 MHz" {
 }
 
 test "a computer that answers nothing gives an overview without values" {
-    let state = std.sync.Mutex.new<State>(State { readers: watching(.Overview) })
+    let state = std.sync.Mutex.new<State>(State { readers: watching(.Overview), found: Found { count: 1 } })
     defer drop_state(move state)
     provide { action.Host.Live, win.sensors.Raw.Test, win.control.Power.Test, std.sys.Clock.Test } {
         turns(state, 2)
@@ -182,5 +182,84 @@ test "a disk is asked when it is due, and its answer grows too old" {
         assert fresh_health(state).len() == 1 && win.sensors.Recorded.open_handles() == 0
         state.with { mut s => s.readers[place_of(.Health)] = 0 }
         assert !is_health_wanted(state) && fresh_health(state).is_empty()
+    }
+}
+
+test "a list that somebody opens again is read at once" {
+    let state = std.sync.Mutex.new<State>(State { readers: watching(.Network) })
+    defer drop_state(move state)
+    provide { action.Host.Live, win.sensors.Raw.Test, win.control.Power.Test, std.sys.Clock.Test } {
+        win.sensors.Recorded.put_services([])
+        win.sensors.Recorded.put_processes([process(10, "a.exe", 0, 1)])
+        win.sensors.Recorded.put("connections Tcp4", [0, 0, 0, 0])
+        let lists = [Watched.Services, .Connections, .Programs]
+        let m = Meters.new()
+        let book = Book.new()
+        let now = Now {}
+        for _ in 0..3 {
+            for list in lists { state.with { mut s => s.readers[place_of(list)] = 1 } }
+            for _ in 0..2 { // half a second
+                if still_wanted(state) is .Some(w) { tick(mut m, mut book, mut now, state, w) }
+                std.sys.Clock.TestControl.advance(std.time.millis(250))
+            }
+            std.test.assert_eq("looks", [state.with { mut s => s.looks[place_of(list)] } for list in lists], [1, 1, 1])
+            for list in lists { leave(state, place_of(list)) }
+        }
+        m.close()
+    }
+}
+
+/// Somebody has the overview open while a drive does not answer.
+priv fn look_past_a_drive(state: std.sync.Mutex<State>, source: std.tasks.CancelSource, seen: std.sync.Mutex<str>) needs { action.Host, win.sensors.Raw, win.sensors.Recorded, win.control.Power, std.sys.Clock, std.sys.Clock.TestControl, std.tasks.Tasks } {
+    for _ in 0..2000 {
+        if (state.with { mut s => !s.found.drives.is_empty() }) { break }
+        let _ = try std.tasks.sleep(std.time.millis(1))
+    }
+    turns(state, 3)
+    let parts = all_parts(state)
+    let first = state.with { mut s => [d.letter.clone() for d in s.found.drives] }
+    let has_overview = state.with { mut s => s.looks[place_of(.Overview)] > 0 }
+    win.sensors.Recorded.let_go()
+    for _ in 0..2000 {
+        if (state.with { mut s => s.found.ended is .Some(_) }) { break }
+        let _ = try std.tasks.sleep(std.time.millis(1))
+    }
+    let last = state.with { mut s => [d.letter.clone() for d in s.found.drives] }
+    let text = "${parts.disks.len()} ${parts.is_whole} $has_overview ${std.text.join(first, "")} ${std.text.join(last, "")}"
+    seen.with { mut t => t = text }
+    source.cancel()
+}
+
+test "a drive that never answers holds up nothing else" {
+    let state = std.sync.Mutex.new<State>(State { readers: watching(.Overview) })
+    defer drop_state(move state)
+    let source = std.tasks.CancelSource.new()
+    let seen = std.sync.Mutex.new<str>("")
+    provide { action.Host.Live, win.sensors.Raw.Test, win.control.Power.Test, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        win.sensors.Recorded.put_processes([process(10, "a.exe", 0, 1)])
+        win.sensors.Recorded.put("open \\\\.\\PhysicalDrive0", [1])
+        win.sensors.Recorded.put_number("drives", 0b11100)
+        for letter in ["C", "D", "E"] {
+            win.sensors.Recorded.put_number("kind $letter:\\", 3)
+            win.sensors.Recorded.put("space $letter:\\", words([1, 2]))
+        }
+        win.sensors.Recorded.hold("space D:\\")
+        let _ = all { watch_parts(state, action.Stop.of(source)), look_past_a_drive(state, source, seen) }
+        assert win.sensors.Recorded.open_handles() == 0
+    }
+    std.tasks.CancelSource.close(move source)
+    std.test.assert_eq("seen", std.sync.Mutex.into_inner(move seen), "1 false true C CDE")
+}
+
+test "without any answer from the disks the overview comes after two seconds" {
+    let state = std.sync.Mutex.new<State>(State { readers: watching(.Overview) })
+    defer drop_state(move state)
+    provide { action.Host.Live, win.sensors.Raw.Test, win.control.Power.Test, std.sys.Clock.Test } {
+        win.sensors.Recorded.put_processes([])
+        turns(state, 7)
+        let early = state.with { mut s => s.looks[place_of(.Overview)] }
+        turns(state, 10)
+        let late = state.with { mut s => s.looks[place_of(.Overview)] }
+        assert early == 0 && late > 0
     }
 }
