@@ -641,13 +641,65 @@ test "after STOP and START an accepted match of the last run is not awaited any 
     }
 }
 
+/// One second for each letter: `c` champion select, `s` the game loads, `i` in the game, `r` thrown out of it, `m` the
+/// queue, `e` after the game, `l` the lobby, `b` a broken answer, `x` no answer, `X` the client has ended.
+priv fn seconds_of(mut w: Watch, steps: str, only_match: bool) needs { Watching, StandIn, std.sys.Fs, std.sys.Clock.TestControl } {
+    for step in steps.chars() {
+        StandIn.play(match step {
+            'c' => bans_open([0, 2, 4]),
+            's' => Game { phase: "GameStart" },
+            'i' => Game { phase: "InProgress" },
+            'r' => Game { phase: "Reconnect" },
+            'm' => Game { phase: "Matchmaking" },
+            'e' => Game { phase: "EndOfGame" },
+            'b' => Game { phase: "InProgress", broken: .Some("<html>") },
+            'x' | 'X' => Game { is_closed: true },
+            _ => Game {},
+        })
+        if step == 'X' { let _ = try std.sys.Fs.remove("C:\\Games\\lockfile") }
+        if only_match { phase_round(mut w) } else { watch_round(mut w) }
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+    }
+}
+
+test "a match begins once and ends once, whatever happens in between" {
+    let silent = "x".repeat(59)
+    let playing = "i".repeat(60)
+    let cases: Vec<(str, str, Vec<str>)> = [
+        ("a whole game", "lccssiie", ["NoGame", "GameBegan", "GameEnded"]),
+        ("one broken answer in the game", "lcsibiiiiiii", ["NoGame", "GameBegan"]),
+        ("one lost answer in the game", "lcsixiiiiiii", ["NoGame", "GameBegan"]),
+        ("one lost answer in champion select", "lcxccccccccsi", ["NoGame", "GameBegan"]),
+        ("two short silences far apart", "lcix${playing}xi", ["NoGame", "GameBegan"]),
+        ("thrown out of the game and back", "lcsirrriie", ["NoGame", "GameBegan", "GameEnded"]),
+        ("the client ends during the game", "lcsiXXXXXXXX", ["NoGame", "GameBegan", "GameEnded"]),
+        ("a dodge", "lccmm", ["NoGame", "GameBegan", "GameEnded"]),
+        ("the match ends during a lost answer", "lcsixeeeeeeee", ["NoGame", "GameBegan", "GameEnded"]),
+        ("first seen while the game loads", "si", ["GameBegan"]),
+        ("first seen when thrown out", "ri", ["GameBegan"]),
+        ("silent for less than a minute", "lci${silent}xiiiiiii", ["NoGame", "GameBegan"]),
+        ("silent for a minute, still on", "lci${silent}xxxxxxiiiiiii", ["NoGame", "GameBegan", "NothingKnown", "GameBegan"]),
+        ("silent for a minute, then over", "lci${silent}xxxxxxlllllll", ["NoGame", "GameBegan", "NothingKnown", "NoGame"]),
+    ]
+    for (name, steps, want) in cases {
+        for only_match in [true, false] {
+            provide { Played, NotedOutside(league.Settings {}), win.process.Processes.Fixed([PROGRAM]) } {
+                make_lockfile()?
+                let watch = Watch {}
+                seconds_of(mut watch, steps, only_match)
+                std.test.assert_eq("$name, only the match $only_match", [note[7..].clone() for note in Notes.all() if note.starts_with("moment ")], want)
+            }
+        }
+    }
+}
+
 test "a match is announced whatever the settings say, champion select and end once each" {
     let quiet = league.Settings { auto_accept: false }
     for settings in [arena_settings(), quiet, league.Settings {}] {
         provide { Played, NotedOutside(settings), win.process.Processes.Fixed([PROGRAM]) } {
             make_lockfile()?
             let watch = Watch {}
-            for phase in ["Lobby", "ChampSelect", "InProgress", "EndOfGame"] {
+            for phase in ["Lobby", "ChampSelect", "GameStart", "InProgress", "EndOfGame"] {
                 StandIn.play(Game { phase: phase.clone() })
                 rounds(mut watch, 3)
             }
