@@ -1,127 +1,278 @@
 /// One connection of a client.
 namespace host
 
-/// Calls that run at the same time for one client. Each holds a thread, also a stream that is quiet.
-priv const MAX_CALLS: u64 = 48
-/// Messages that wait for a client before the actions that send them wait too.
+/// Items of one call that wait for the client before the action that sends them waits too.
 priv const WAITING: u64 = 256
+/// Calls that have not ended for the client. No more than [[MAX_CALLS_EACH]] of them run, so the others are
+/// answers that wait for a client that reads nothing and goes on calling.
+priv const MAX_OPEN: u64 = 1000
 
-priv const TOO_MANY: str = "app.too_many_calls"
+/// How long a client that is sent away has to take the reason.
+priv const LAST_WORDS_MS: u64 = 500
+
+/// How long somebody waits for one call without a connection. After that nobody is there to read the answer.
+priv const LOOK_NS: u64 = 10_000_000_000
+priv const CHANGE_NS: u64 = 60_000_000_000
+
+/// How long a mini app has to say what a question is about.
+priv const SUBJECT_NS: u64 = 2_000_000_000
+/// How many characters of that are shown.
+priv const MAX_SUBJECT: u64 = 80
 
 /// The number of the message that ends a connection. No call has it.
 priv const GOODBYE: u64 = 0
 
-priv linear struct Open { priv id: u64, priv stop: std.tasks.CancelSource }
+/// The one action that depends on who calls it, so it is carried out here, where that is known.
+priv const ANSWER: str = "app.answer"
 
-/// Speaks with one client until `receive` gives None or the connection is told to end. `send` takes the
-/// number of the call, whose messages must stay in order, and answers false once the connection is gone.
-/// `close` makes `receive` answer None.
-pub fn converse(client: Client, version: str, receive: || -> Option<str>, send: |u64, str| -> bool, close: || -> ())
+/// `has_place`: it counts among the calls that this client may have at a time.
+priv linear struct Open { priv line: action.Line, priv has_place: bool }
+
+/// A call whose question has to be worked out first, which may take a moment.
+priv linear struct Asking { priv name: str, priv input: str, priv confirm: str, priv line: action.Line }
+
+/// Speaks with one client until `receive` gives None or the client is sent away.
+///
+/// `who` answers which client this is, from the key that came with the connection, or fails when it may not
+/// come in. It is asked twice, before and after the client is on the list of [[Guests]]: so a phone that is
+/// locked out in between does not slip through.
+///
+/// `send` takes the number of the call, whose messages must stay in order, and answers false once the
+/// connection is gone. `close` makes `receive` answer None and `send` answer false, also while they wait.
+pub fn converse(version: str, who: || -> Result<Client, action.Error>, receive: || -> Option<str>, send: |u64, str| -> bool, close: || -> ())
     needs { Crew, Apps, Guard, Guests, std.tasks.Tasks }
 {
-    if !send(GOODBYE, std.json.encode(wire.Tell.Hello { version: version.clone(), contract: Crew.contract() })) { return }
-    let open = std.sync.Mutex.new<Vec<Open>>([])
-    defer drop_open(move open)
-    let out = std.sync.Channel.new<action.Message>(WAITING)
+    let client = match who() { .Ok(c) => c, .Err(why) => { let _ = send(GOODBYE, farewell(why)); return } }
+    let out = std.sync.Channel.unbounded<action.Message>()
     defer std.sync.Channel.release(move out)
     // A channel closes with its last sink, and calls come and go.
     let keep = out.sink()
     defer std.sync.Sink.release(move keep)
-    let guest = Guests.enter(client, out.sink())
+    let gone = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move gone)
+    let guest = Guests.enter(client, out.sink(), gone.share())
     defer Guests.leave(guest)
-    let _ = all { listen(client, open, out, receive), speak(open, out, send, close) }
+    let (first, is_welcome): (str, bool) = match who() {
+        .Ok(_) => (std.json.encode(wire.Tell.Hello { version: version.clone(), contract: Crew.contract() }), true)
+        .Err(why) => (farewell(why), false)
+    }
+
+    let open = std.sync.Mutex.new<Vec<Open>>([])
+    defer drop_open(move open, client)
+    let askings = std.sync.Channel.unbounded<Asking>()
+    defer std.sync.Channel.close_drain(move askings) { move a => asking_drop(move a) }
+    let silent = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move silent)
+    let greeted = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move greeted)
+    let _ = all {
+        listen(client, open, out, gone, greeted, askings, receive),
+        ask_in_turn(client, askings, gone),
+        speak(client, first, is_welcome, open, out, gone, greeted, silent, send),
+        send_away(open, out, gone, silent, close),
+    }
 }
 
-priv fn drop_open(move open: std.sync.Mutex<Vec<Open>>) {
-    std.Vec.drain_with(std.sync.Mutex.into_inner(move open)) { move o => let Open { stop, .. } = move o; std.tasks.CancelSource.close(move stop) }
+priv fn farewell(why: action.Error) -> str { std.json.encode(wire.Tell.Refused { error: why.clone() }) }
+
+priv fn drop_open(move open: std.sync.Mutex<Vec<Open>>, client: Client) needs { Guests } {
+    std.Vec.drain_with(std.sync.Mutex.into_inner(move open)) { move o => if close_one(move o) { Guests.give_back(client) } }
 }
 
-priv fn listen(client: Client, open: std.sync.Mutex<Vec<Open>>, out: std.sync.Channel<action.Message>, receive: || -> Option<str>)
-    needs { Crew, Apps, Guard }
+/// Whether it had a place.
+priv fn close_one(move o: Open) -> bool {
+    let Open { line, has_place } = move o
+    line.close()
+    has_place
+}
+
+/// Waits until the client is to go, for whatever reason, and ends the connection without its help.
+priv fn send_away(open: std.sync.Mutex<Vec<Open>>, out: std.sync.Channel<action.Message>, gone: std.tasks.CancelSource, silent: std.tasks.CancelSource, close: || -> ())
+    needs { std.tasks.Tasks }
 {
+    gone.token().wait()
+    // `begin` looks at `gone` under the same lock, so no call can come after this.
+    open.with { mut o => for i in 0..o.len() { o[i].line.stop() } }
+    out.close()
+    let _ = silent.token().wait_timeout(LAST_WORDS_MS * 1_000_000)
+    close()
+}
+
+priv fn listen(client: Client, open: std.sync.Mutex<Vec<Open>>, out: std.sync.Channel<action.Message>, gone: std.tasks.CancelSource, greeted: std.tasks.CancelSource, askings: std.sync.Channel<Asking>, receive: || -> Option<str>)
+    needs { Crew, Apps, Guard, Guests, std.tasks.Tasks }
+{
+    defer askings.close()
+    defer gone.cancel()
+    greeted.token().wait()
     while receive() is .Some(text) {
+        if gone.is_cancelled() { return }
         match try std.json.decode<wire.Ask>(text) {
             .Ok(.Call { id, action: name, input, confirm }) => {
-                let begun = open.with { mut o => begin(mut o, id, out) }
-                match move begun {
-                    .Ok(line) => run(client, name, input, confirm, move line)
+                let has_place = Guests.take(client)
+                match move open.with({ mut o => begin(mut o, id, has_place, out, gone) }) {
+                    .Ok(line) => if has_place { start(client, name, input, confirm, askings, move line) } else { refuse(move line, too_many_calls()) }
                     .Err(why) => {
-                        let is_clear = why.code == TOO_MANY
-                        let _ = out.send(.Failed { call: if is_clear { id } else { GOODBYE }, error: why })
-                        if !is_clear { break }
+                        if has_place { Guests.give_back(client) }
+                        let _ = out.send(.Failed { call: GOODBYE, error: why })
+                        return
                     }
                 }
             }
-            .Ok(.Cancel { id }) => open.with { mut o => if at_id(o, id) is .Some(i) { o[i].stop.cancel() } }
-            .Err(_) => {
-                let _ = out.send(.Failed { call: GOODBYE, error: unreadable("a message is not one of `call` and `cancel`") })
-                break
-            }
+            .Ok(.Cancel { id }) => open.with { mut o => if at_id(o, id) is .Some(i) { o[i].line.stop() } }
+            .Err(_) => { let _ = out.send(.Failed { call: GOODBYE, error: unreadable("a message is not one of `call` and `cancel`") }); return }
         }
     }
-    // Nobody is there to read the rest.
-    open.with { mut o => for i in 0..o.len() { o[i].stop.cancel() } }
-    out.close()
 }
 
-priv fn begin(mut open: Vec<Open>, id: u64, out: std.sync.Channel<action.Message>) -> Result<action.Line, action.Error> {
+priv fn begin(mut open: Vec<Open>, id: u64, has_place: bool, out: std.sync.Channel<action.Message>, gone: std.tasks.CancelSource) -> Result<action.Line, action.Error> {
     if id == GOODBYE || at_id(open, id) is .Some(_) { return .Err(unreadable("the number of a call is 0 or used by a call that still runs")) }
-    if open.len() >= MAX_CALLS { 
-        return .Err(action.Error {
-            reason: .Unavailable, message: "$MAX_CALLS calls of this client run already", next: "end one, such as a stream that nobody looks at", code: TOO_MANY,
-        })
-    }
-    let stop = std.tasks.CancelSource.new()
-    open.push(Open { id, stop: stop.share() })
-    .Ok(action.Line.new(id, out.sink(), stop))
+    if gone.is_cancelled() { return .Err(closing()) }
+    if open.len() >= MAX_OPEN { return .Err(reads_nothing()) }
+    let line = action.Line.new(id, out.sink(), std.tasks.CancelSource.new()).within(WAITING)
+    open.push(Open { line: line.share(), has_place })
+    .Ok(line)
 }
 
 priv fn at_id(open: Vec<Open>, id: u64) -> Option<u64> {
-    for i in 0..open.len() { if open[i].id == id { return .Some(i) } }
+    for i in 0..open.len() { if open[i].line.call() == id { return .Some(i) } }
     .None
+}
+
+/// So that a mini app that is slow to say what a question is about holds up only other questions.
+priv fn start(client: Client, name: str, input: str, confirm: str, askings: std.sync.Channel<Asking>, move line: action.Line) needs { Crew, Apps, Guard } {
+    if !(Crew.about(name) is .Some(about) && has_subject(about) && !(about.access(client.kind) is .Free)) {
+        run(client, name, input, confirm, move line)
+        return
+    }
+    match move askings.try_send(Asking { name: name.clone(), input: input.clone(), confirm: confirm.clone(), line }) {
+        .Ok(_) => {}
+        .Err(.Full { item } | .Closed { item }) => asking_drop(move item)
+    }
+}
+
+priv fn asking_drop(move a: Asking) {
+    let Asking { line, .. } = move a
+    refuse(move line, closing())
+}
+
+priv fn ask_in_turn(client: Client, askings: std.sync.Channel<Asking>, gone: std.tasks.CancelSource) needs { Crew, Apps, Guard } {
+    loop {
+        match move try askings.recv() {
+            .Ok(a) => {
+                if gone.is_cancelled() { asking_drop(move a); continue }
+                let Asking { name, input, confirm, line } = move a
+                if line.is_stopped() { refuse(move line, cancelled()); continue }
+                run(client, name, input, confirm, move line)
+            }
+            .Err(_) => return
+        }
+    }
+}
+
+priv fn has_subject(about: action.About) -> bool { about.question is .Some(q) && q.en.contains("{subject}") }
+
+/// Empty when the question names none. Runs as a call of this client, and is not waited for when it is slow.
+priv fn subject_of(about: action.About, input: str, by: action.Caller) -> str needs { Crew } fails { action.Error } {
+    if !has_subject(about) { return "" }
+    let out = std.sync.Channel.new<action.Message>(1)
+    defer std.sync.Channel.release(move out)
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    Crew.find_subject(about.name, input, by, action.Line.new(1, out.sink(), stop.share()))
+    match out.recv_timeout(SUBJECT_NS) {
+        .Ok(.Done { output, .. }) => {
+            let name = plain(action.read_json<Option<str>>(output, "the subject")? ?? fail gone(about), MAX_SUBJECT, false).text
+            if name == "" { "?" } else { name }
+        }
+        // Why it cannot be told is not known to be that the thing is gone.
+        .Ok(.Failed { error, .. }) => fail action.Error { message: "${error.message}. So nobody was asked, and nothing was done", ..error }
+        .Ok(.Item { .. }) => fail gone(about)
+        .Err(_) => {
+            stop.cancel()
+            fail no_subject(about.name)
+        }
+    }
+}
+
+priv fn no_subject(name: str) -> action.Error {
+    action.Error { reason: .Unavailable, message: "`$name` did not say in time what it is about, so nobody was asked and nothing was done", next: "try again in a moment", code: "app.no_subject" }
+}
+
+priv fn cancelled() -> action.Error { action.Error { reason: .Cancelled, message: "the call was cancelled, and nothing was done", next: "call again if it is still wanted" } }
+
+priv fn reads_nothing() -> action.Error {
+    action.Error { reason: .Unavailable, message: "$MAX_OPEN answers wait to be read", next: "connect again, and read the answers", code: "wire.unread" }
+}
+
+priv fn gone(about: action.About) -> action.Error {
+    action.Error { reason: .NotFound, message: "what `${about.name}` is to be done to is no longer there, so nobody was asked and nothing was done", next: "look again", code: "app.gone" }
 }
 
 /// Runs the action when this client may run it now, and ends `line` either way.
 priv fn run(client: Client, name: str, input: str, confirm: str, move line: action.Line) needs { Crew, Apps, Guard } {
-    match try admit(client, name, input, confirm) {
-        .Ok(_) => Crew.call(name, input, move line)
-        .Err(why) => {
-            line.finish(.Err(why))
-            line.close()
+    match try admit(client, name, input, confirm, line) {
+        .Ok(by_permission) => {
+            if name == ANSWER {
+                line.finish(give_answer(input, client.kind))
+                line.close()
+                return
+            }
+            Crew.call(name, input, client.kind, move line)
+            // When it was taken back just now, there was no call to end yet.
+            if by_permission && Guard.was_revoked(app.Permission { action: name.clone(), caller: client.kind }) { Crew.end_calls(name, client.kind) }
         }
+        .Err(why) => refuse(move line, why)
     }
 }
 
-/// The input is tried first, so that no person is asked about a call that cannot work.
-priv fn admit(client: Client, name: str, input: str, confirm: str) needs { Crew, Apps, Guard } fails { action.Error } {
+priv fn give_answer(input: str, by: action.Caller) -> Result<str, action.Error> needs { Guard } {
+    try { Guard.answer(action.read_json<app.Answer>(input, "the answer")?, by)?; .Ok("{}") } catch { e => .Err(e) }
+}
+
+/// What cannot work is found first, so that no person is asked about it. Nor is anybody asked for a call that was
+/// cancelled meanwhile.
+priv fn admit(client: Client, name: str, input: str, confirm: str, line: action.Line) -> bool needs { Crew, Apps, Guard } fails { action.Error } {
     Apps.check(name, input)?
     let about = Crew.about(name) ?? fail action.Error { reason: .NotFound, message: "there is no action `$name`", next: "look at the list of actions" }
-    Guard.admit(about, input, confirm, client)?
+    Crew.check_on(name)?
+    Guard.admit(about, input, confirm, client, || {
+        let subject = try subject_of(about, input, client.kind)
+        if line.is_stopped() { .Err(cancelled()) } else { subject }
+    })?
 }
 
-priv fn speak(open: std.sync.Mutex<Vec<Open>>, out: std.sync.Channel<action.Message>, send: |u64, str| -> bool, close: || -> ()) {
-    let is_there = true
+/// Says `first`, then what the calls say. Goes on when the client takes nothing more, so that every call finds
+/// its end.
+priv fn speak(client: Client, first: str, is_welcome: bool, open: std.sync.Mutex<Vec<Open>>, out: std.sync.Channel<action.Message>, gone: std.tasks.CancelSource, greeted: std.tasks.CancelSource, silent: std.tasks.CancelSource, send: |u64, str| -> bool)
+    needs { Guests }
+{
+    defer silent.cancel()
+    let is_there = send(GOODBYE, first) && is_welcome
+    if !is_there { gone.cancel() }
+    greeted.cancel()
     while (try out.recv()) is .Ok(message) {
         let (id, is_end): (u64, bool) = match message { .Item { call, .. } => (call, false), .Done { call, .. } => (call, true), .Failed { call, .. } => (call, true) }
-        // After a break everything is still taken in, so that no action waits for room.
+        if !is_end { open.with { mut o => if at_id(o, id) is .Some(i) { o[i].line.taken() } } }
         if message is .Failed { call: 0, error } {
-            if is_there { let _ = send(GOODBYE, std.json.encode(wire.Tell.Refused { error: error.clone() })) }
+            if is_there { let _ = send(GOODBYE, farewell(error)) }
             is_there = false
-            close()
+            silent.cancel()
+            gone.cancel()
             continue
         }
-        if is_end { open.with { mut o => end_call(mut o, id) } }
-        if is_there && !send(id, std.json.encode(wire.Tell.of(message))) {
+        if is_end && open.with({ mut o => end_call(mut o, id) }) { Guests.give_back(client) }
+        // Whoever is sent away hears why, and not first what was waiting.
+        if is_there && !gone.is_cancelled() && !send(id, std.json.encode(wire.Tell.of(message))) {
             is_there = false
-            close()
+            gone.cancel()
         }
     }
-    close()
 }
 
-priv fn end_call(mut open: Vec<Open>, id: u64) {
-    let i = at_id(open, id) ?? return
-    match move open.try_remove(i) { .Some(o) => { let Open { stop, .. } = move o; std.tasks.CancelSource.close(move stop) }, .None => {} }
+/// Whether it had a place.
+priv fn end_call(mut open: Vec<Open>, id: u64) -> bool {
+    let i = at_id(open, id) ?? return false
+    match move open.try_remove(i) { .Some(o) => close_one(move o), .None => false }
 }
 
 priv fn unreadable(why: str) -> action.Error {
@@ -131,77 +282,39 @@ priv fn unreadable(why: str) -> action.Error {
 /// One call without a connection, for a page that is about to be hidden and cannot wait. Takes one
 /// [[wire.Ask.Call]] and gives the [[wire.Tell]] that ends it. Of a stream that begins with what is true now
 /// it gives that.
-pub fn answer_one(client: Client, text: str) -> wire.Tell needs { Crew, Apps, Guard } {
+///
+/// Nobody tells the program when whoever asked has gone. So a look ends after ten seconds, and a change always
+/// runs to its end: the page sent it and left, and counts on it.
+pub fn answer_one(client: Client, text: str) -> wire.Tell needs { Crew, Apps, Guard, Guests } {
     let ask: Option<wire.Ask> = try std.json.decode<wire.Ask>(text)
     let .Some(.Call { id, action: name, input, confirm }) = ask else { return .Refused { error: unreadable("this is not one `call`") } }
-    let is_look = if Crew.about(name) is .Some(about) { about.now } else { false }
-    if Crew.about(name) is .Some(about) && about.streams && !is_look {
+    let about = Crew.about(name)
+    if about is .Some(a) && a.streams && !a.now {
         return .Failed { id, error: action.Error { reason: .Invalid, message: "`$name` sends items as things happen", next: "call it over a connection" } }
     }
-    let out = std.sync.Channel.new<action.Message>(1)
+    if !Guests.take(client) { return .Failed { id, error: too_many_calls() } }
+    defer Guests.give_back(client)
+    let is_look = if about is .Some(a) { a.danger is .Read } else { true }
+    // The first item, or its end. And the end after an item, which nobody waits for.
+    let out = std.sync.Channel.new<action.Message>(2)
     defer std.sync.Channel.release(move out)
     let stop = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move stop)
     run(client, name, input, confirm, action.Line.new(id, out.sink(), stop.share()))
-    let first = try out.recv()
-    // Room for its end, which nobody waits for.
-    stop.cancel()
+    let first = out.recv_timeout(if is_look { LOOK_NS } else { CHANGE_NS })
+    if is_look { stop.cancel() }
     match first {
         .Ok(.Item { item, .. }) => .Done { id, output: item.clone() }
         .Ok(message) => wire.Tell.of(message)
-         .Err(_) => .Failed { id, error: closing() }
+        .Err(_) => .Failed { id, error: too_slow(is_look) }
     }
 }
 
-/// Who is connected now.
-pub shareable service Guests {
-    fn enter(client: Client, move out: std.sync.Sink<action.Message>) -> u64
-    fn leave(number: u64)
-    /// Ends the connections of the phone with this id, or of everybody for "".
-    fn dismiss(id: str, why: action.Error)
-}
-
-priv linear struct Guest { priv number: u64, priv id: str, priv out: std.sync.Sink<action.Message> }
-
-priv linear struct Lobby { priv last: u64, priv guests: Vec<Guest> }
-
-pub layer Guests.Live: Guests {
-    let lobby: std.sync.Mutex<Lobby> = std.sync.Mutex.new(Lobby { last: 0, guests: [] })
-    defer close_lobby(move lobby)
-
-    fn enter(client: Client, move out: std.sync.Sink<action.Message>) -> u64 {
-        lobby.with { mut l => enter_lobby(mut l, client.id, move out) }
+priv fn too_slow(is_look: bool) -> action.Error {
+    action.Error {
+        reason: if is_look { .Unavailable } else { .Unknown },
+        message: if is_look { "there was no answer in time" } else { "this takes longer than an answer can wait, and goes on" },
+        next: if is_look { "call it over a connection" } else { "look at the present state before you try again" },
+        code: "app.too_slow",
     }
-    fn leave(number: u64) { lobby.with { mut l => leave_lobby(mut l, number) } }
-    fn dismiss(id: str, why: action.Error) {
-        lobby.with { mut l =>
-            for i in 0..l.guests.len() {
-                if id != "" && l.guests[i].id != id { continue }
-                let is_told = l.guests[i].out.try_send(.Failed { call: GOODBYE, error: why.clone() }).is_ok()
-                // It ends all the same when it has no room for the reason.
-                if !is_told { l.guests[i].out.close() }
-            }
-        }
-    }
-}
-
-priv fn close_lobby(move lobby: std.sync.Mutex<Lobby>) {
-    let Lobby { guests, .. } = move std.sync.Mutex.into_inner(move lobby)
-    std.Vec.drain_with(move guests) { move g => guest_close(move g) }
-}
-
-priv fn guest_close(move g: Guest) {
-    let Guest { out, .. } = move g
-    std.sync.Sink.release(move out)
-}
-
-priv fn enter_lobby(mut l: Lobby, id: str, move out: std.sync.Sink<action.Message>) -> u64 {
-    l.last += 1
-    l.guests.push(Guest { number: l.last, id: id.clone(), out })
-    l.last
-}
-
-priv fn leave_lobby(mut l: Lobby, number: u64) {
-    let i = for i in 0..l.guests.len() { if l.guests[i].number == number { break i } } else { return }
-    match move l.guests.try_remove(i) { .Some(g) => guest_close(move g), .None => {} }
 }

@@ -35,8 +35,12 @@ test "a damaged file is set aside, not lost" {
         std.sys.Fs.make_dir_all("/data")?
         std.sys.Fs.write("/data/a.b.json", std.bytes.of_str("{\"x\":"))?
         provide { Live("/data") } {
-            assert store.Store.load("a.b")? is .None
+            // However often the program ends here, the next start sees the damage too.
+            for _ in 0..2 { assert (try store.Store.load("a.b")) is .Err(e) && e.code == store.DAMAGED }
+            assert !store.Store.save("a.b", "1", 5)?
+            std.test.assert_eq("untouched", std.sys.Fs.read_text("/data/a.b.json")?, "{\"x\":")
             assert store.Store.save("a.b", "1", 0)?
+            assert store.Store.load("a.b")? is .Some(_)
             std.test.assert_eq("names", store.Store.names("")?, ["a.b"])
         }
         std.test.assert_eq("aside", std.sys.Fs.read_text("/data/a.b.json.damaged")?, "{\"x\":")
@@ -63,13 +67,35 @@ test "an edit by hand is a change, also with the mark that editors put in front"
     }
 }
 
+@derive(Copy, Eq, Show, Default, std.Json)
+priv struct Pot { priv size: u32 = 3, priv is_hot: bool = true }
+
+priv const POT: store.Kept<Pot> = store.Kept { name: "a.pot" }
+
+test "any change heals a damaged value, and until then nobody decides by it" {
+    for is_confirmed in [false, true] {
+        provide { std.sys.MemFs, std.Log.Null, action.Host.Live } {
+            std.sys.Fs.make_dir_all("/data")?
+            std.sys.Fs.write("/data/a.pot.json", std.bytes.of_str("{\"is_hot\":fal"))?
+            provide { Live("/data") } {
+                for _ in 0..2 { assert (try POT.get()) is .Err(e) && e.code == store.DAMAGED && e.next.contains("change or confirm it once") }
+                std.test.assert_eq("shown", POT.or_default(), Pot {})
+                let after = if is_confirmed { POT.change(action.Patch { fields: "{}" })? } else { POT.edit({ mut p => p.is_hot = false })? }
+                std.test.assert_eq("from the defaults", after, Pot { is_hot: is_confirmed })
+                std.test.assert_eq("healed", POT.get()?, after)
+            }
+            std.test.assert_eq("kept", std.sys.Fs.read_text("/data/a.pot.json.damaged")?, "{\"is_hot\":fal")
+        }
+    }
+}
+
 test "two damages keep both files" {
     provide { std.sys.MemFs, std.Log.Null } {
         std.sys.Fs.make_dir_all("/data")?
         provide { Live("/data") } {
             for text in ["{one", "{two"] {
                 std.sys.Fs.write("/data/a.b.json", std.bytes.of_str(text))?
-                assert store.Store.load("a.b")? is .None
+                assert store.Store.save("a.b", "1", 0)?
             }
         }
         std.test.assert_eq("first", std.sys.Fs.read_text("/data/a.b.json.damaged")?, "{one")

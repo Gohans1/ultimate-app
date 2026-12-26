@@ -1,0 +1,72 @@
+namespace win.http
+
+/// A request to a server on this computer. There is no host to give: it always goes to 127.0.0.1, which is
+/// why the live layer may accept the self-signed certificate of a local server.
+pub struct HttpRequest {
+    /// `GET`, `POST` or `PATCH`.
+    pub method: str,
+    /// `https` if true, `http` if not.
+    pub secure: bool,
+    pub port: u16,
+    /// Starts with `/`.
+    pub path: str,
+    /// The value of the `Authorization` header, or empty for none. Never logged.
+    pub authorization: str,
+    /// Sent with `Content-Type: application/json`.
+    pub json: Option<str> = .None,
+}
+
+/// Why there is no answer to read.
+@derive(Eq, Show)
+pub enum HttpError {
+    /// The server answered, with a status outside 200 to 299. A redirect is one too: it is not followed.
+    Status { code: u16 },
+    /// No whole answer came. `text` says why, for example `no answer within 3 seconds`.
+    Failed { text: str },
+}
+
+pub shareable service LocalHttp {
+    /// The body of the answer, 16 MB at most. Waits up to 3 seconds for each step and 10 for the whole,
+    /// and keeps one thread of the task pool meanwhile.
+    fn send(request: HttpRequest) -> Vec<u8> fails { HttpError };
+}
+
+/// Steers a [[win.http.LocalHttp.Test]].
+pub shareable service LocalHttp.TestControl {
+    /// From now on `method path` is answered with `status` and `body`.
+    fn answer(method: str, path: str, status: u16, body: str);
+    /// From now on `method path` fails with `text`.
+    fn break_off(method: str, path: str, text: str);
+    /// Every request so far, as `GET /path` or `PATCH /path {"a": 1}`.
+    fn requests() -> Vec<str>;
+}
+
+priv struct TestAnswer { call: str, status: u16, text: str }
+priv struct TestServer { answers: Vec<TestAnswer> = [], requests: Vec<str> = [] }
+
+/// Answers from memory. A request nobody prepared for fails as it does with no server running.
+pub layer LocalHttp.Test: LocalHttp, LocalHttp.TestControl {
+    let state: std.sync.Mutex<TestServer> = std.sync.Mutex.new(TestServer {})
+
+    fn send(request: HttpRequest) -> Vec<u8> fails { HttpError } {
+        state.with { mut s =>
+            let call = "${request.method} ${request.path}"
+            s.requests.push(match request.json { .Some(json) => "$call $json", .None => call.clone() })
+            for answer in s.answers {
+                if answer.call != call { continue }
+                if answer.status == 0 { fail .Failed { text: answer.text.clone() } }
+                if answer.status < 200 || answer.status > 299 { fail .Status { code: answer.status } }
+                return std.bytes.of_str(answer.text)
+            }
+            fail .Failed { text: "no server listens" }
+        }
+    }
+    fn answer(method: str, path: str, status: u16, body: str) { state.with { mut s => s.set("$method $path", status, body) } }
+    fn break_off(method: str, path: str, text: str) { state.with { mut s => s.set("$method $path", 0, text) } }
+    fn requests() -> Vec<str> { state.with { mut s => s.requests.clone() } }
+}
+
+priv fn TestServer.set(mut s: TestServer, call: str, status: u16, text: str) {
+    s.answers.retain { a => a.call != call }
+    s.answers.push(TestAnswer { call: call.clone(), status, text: text.clone() })
+}
