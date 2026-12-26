@@ -8,7 +8,7 @@ What is unfair, and to whom:
 - Electron and Tauri bring a browser: text you can select, zoom, print, links, screen readers. The others lack most of it.
 - Windows' own controls are already in memory for other programs, so the C version pays little for them.
 - Tauri uses the browser that comes with Windows. Its memory is counted, its size on disk is not.
-- A browser stops drawing when nobody can see its window, as at night when the screen sleeps. Electron, Tauri and VSCodium are therefore started with `--disable-features=CalculateNativeWinOcclusion`, which their users do not have.
+- A browser stops drawing when nobody can see its window, as at night when the screen sleeps. Electron and VSCodium are therefore started with `--disable-features=CalculateNativeWinOcclusion`, which their users do not have.
 - The Blood version draws on the graphics card. The driver's memory is in its numbers.
 
 **One page or ten**: `window-page` takes `?pages=10`, which loads all ten at the start, and `?pages=10&lazy`, which loads each when it is first opened. Each page has code and 5,000 rows of its own.
