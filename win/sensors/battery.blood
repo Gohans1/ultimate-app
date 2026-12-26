@@ -1,0 +1,73 @@
+namespace win.sensors
+
+@derive(Copy, Eq, Show)
+pub struct Battery {
+    pub percent: Option<u32>
+    pub is_plugged_in: Option<bool>
+    pub is_charging: bool
+    /// None while plugged in, and until Windows has watched it for a while.
+    pub seconds_left: Option<u32>
+    /// Watts that flow in, or out when below 0.
+    pub watts: Option<f64>
+}
+
+/// `SYSTEM_POWER_STATUS` and `SYSTEM_BATTERY_STATE`. None when there is no battery.
+pub fn parse_battery(status: [u8], state: [u8]) -> Option<Battery> {
+    if !holds(status, 0, 12) { return .None }
+    let flags = status[1]
+    if flags == 255 || flags & 128 != 0 { return .None }
+    let percent = status[2].to_u32()
+    let seconds = u32_at(status, 4)
+    let flow = if holds(state, 16, 4) { std.bytes.load_i32_le(state, 16) } else { 0 } // milliwatts, and the smallest number for unknown
+    .Some(Battery {
+        percent: if percent > 100 { .None } else { .Some(percent) }
+        is_plugged_in: match status[0] { 0 => .Some(false), 1 => .Some(true), _ => .None }
+        is_charging: flags & 8 != 0
+        seconds_left: if seconds == std.u32.MAX { .None } else { .Some(seconds) }
+        watts: if flow == 0 || flow == std.i32.MIN { .None } else { .Some(flow.to_f64() / 1000.0) }
+    })
+}
+
+pub fn battery() -> Option<Battery> needs { Raw } { parse_battery(Raw.power_status() ?? return .None, Raw.battery_state() ?? []) }
+
+/// What a battery notes about its life. Watt hours.
+@derive(Copy, Eq, Show)
+pub struct BatteryHealth {
+    pub new: f64
+    pub full: f64
+    /// Times it was emptied and filled. None when it does not count them.
+    pub cycles: Option<u32>
+}
+
+/// `BATTERY_INFORMATION`.
+pub fn parse_battery_health(d: [u8]) -> Option<BatteryHealth> {
+    let new = u32_at(d, 12)
+    let full = u32_at(d, 16)
+    let cycles = u32_at(d, 32)
+    let is_relative = u32_at(d, 0) & 0x40000000 != 0 // percent and not milliwatt hours
+    if new == 0 || new == std.u32.MAX || full == std.u32.MAX || is_relative { return .None }
+    .Some(BatteryHealth { new: new.to_f64() / 1000.0, full: full.to_f64() / 1000.0, cycles: if cycles == 0 { .None } else { .Some(cycles) } })
+}
+
+/// `{72631e54-78a4-11d0-bcf7-00aa00b7b32a}`.
+priv const BATTERIES: [u8; 16] = [0x54, 0x1e, 0x63, 0x72, 0xa4, 0x78, 0xd0, 0x11, 0xbc, 0xf7, 0x00, 0xaa, 0x00, 0xb7, 0xb3, 0x2a]
+
+/// Every battery that tells.
+pub fn battery_health() -> Vec<BatteryHealth> needs { Raw } {
+    let list: Vec<BatteryHealth> = []
+    for path in Raw.device_paths(BATTERIES) {
+        let device = Raw.device_open(path, 0xC0000000) ?? continue // reading alone does not suffice for its questions
+        if health_of(device) is .Some(h) { list.push(h) }
+        Raw.device_close(device)
+    }
+    list
+}
+
+priv fn health_of(device: u64) -> Option<BatteryHealth> needs { Raw } {
+    let wait = Vec.filled<u8>(4, 0)
+    let tag = u32_at(Raw.device_ask(device, 0x294040, wait, 4) ?? [], 0)
+    if tag == 0 { return .None } // the place for it is empty
+    let ask: Vec<u8> = []
+    for word in [tag, 0, 0] { ask.push_u32_le(word) }
+    parse_battery_health(Raw.device_ask(device, 0x294044, ask, 36) ?? return .None)
+}

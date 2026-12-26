@@ -1,0 +1,145 @@
+/// Programs that Windows starts when somebody signs in.
+namespace win.sensors
+
+/// Where such an entry stands.
+@derive(Copy, Eq, Show)
+pub enum StartupPlace { PersonRun, ComputerRun, ComputerRun32, PersonFolder, ComputerFolder, Store }
+
+@derive(Eq, Show)
+pub struct StartupEntry {
+    pub place: StartupPlace
+    /// Name of the value, or of the file in the folder, or `app\task` for an app of the Store.
+    pub name: str
+    /// For an app of the Store what it calls itself, or a name that Windows has the text for.
+    priv store_title: str = ""
+    /// The path of the file that is started, as far as it can be told.
+    pub program: str
+    /// Changes when the entry starts something else, or in another way. None when nobody can read what it starts.
+    /// Who knows most of a command can find out the rest from this, so it stays inside the program.
+    pub mark: Option<str> = .None
+    /// None when Windows keeps the answer in a form that nobody has explained.
+    pub is_on: Option<bool>
+    /// Not by a person: who manages the computer, such as a company, decided it.
+    pub is_fixed: bool = false
+}
+
+priv const RUN: str = r"Software\Microsoft\Windows\CurrentVersion\Run"
+priv const APPROVED: str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved"
+priv const FOLDERS: str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders"
+
+/// Under here each app of the Store has a key, and in it one for each thing that it starts.
+priv const STORE: str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData"
+priv const PACKAGES: str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"
+
+/// Where Task Manager keeps whether an entry is on. An app of the Store has a key of its own below that.
+pub fn StartupPlace.approval(p: StartupPlace) -> (Place, str) {
+    match p {
+        .PersonRun => (.Person, "$APPROVED\\Run")
+        .ComputerRun => (.Computer, "$APPROVED\\Run")
+        .ComputerRun32 => (.Computer, "$APPROVED\\Run32")
+        .PersonFolder => (.Person, "$APPROVED\\StartupFolder")
+        .ComputerFolder => (.Computer, "$APPROVED\\StartupFolder")
+        .Store => (.Person, STORE)
+    }
+}
+
+/// Whether an entry with these bytes beside it is on. Microsoft describes them nowhere: 12 bytes, the first
+/// one 2 or 6 for on, 1, 3 or 7 for off, and the time it was turned off, which is 0 for one that is on.
+pub fn parse_approval(d: [u8]) -> Option<bool> {
+    if d.len < 4 { return .None }
+    match d[0] { 2 | 6 => .Some(true), 1 | 3 | 7 => .Some(false), _ => .None }
+}
+
+pub fn startup_entries() -> Vec<StartupEntry> needs { Raw } {
+    let list: Vec<StartupEntry> = []
+    for (place, root) in [(StartupPlace.PersonRun, Place.Person), (.ComputerRun, .Computer), (.ComputerRun32, .Computer32)] {
+        let approvals = approvals_of(place)
+        for v in Raw.values(root, RUN) {
+            let command = if v.kind == 2 { Raw.expand(v.to_text()) } else { v.to_text() }
+            if v.name != "" && command != "" { list.push(StartupEntry { place, name: v.name.clone(), program: program_of(command), mark: .Some(mark_of(v.data)), is_on: approval_of(approvals, v.name) }) }
+        }
+    }
+    for (place, root, folder) in [(StartupPlace.PersonFolder, Place.Person, "Startup"), (.ComputerFolder, .Computer, "Common Startup")] {
+        let path = text_value(Raw.values(root, FOLDERS), folder)
+        if !is_near(path) { continue }
+        let approvals = approvals_of(place)
+        for file in Raw.files(path) {
+            if std.text.lower(file) == "desktop.ini" { continue }
+            let full = "$path\\$file"
+            let start = Raw.file_start(full, 65536)
+            let mark: Option<str> = match start { .Some(d) => .Some(mark_of(d)), .None => .None }
+            list.push(StartupEntry { place, name: file.clone(), program: target_of(full, start ?? []), mark, is_on: approval_of(approvals, file) })
+        }
+    }
+    for e in store_entries() { list.push(e.clone()) }
+    list
+}
+
+priv fn mark_of(what: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(what)[..8]) }
+
+/// `StartupTaskState`: 0 off, 1 turned off by a person, 2 on, 3 and 4 off and on by who manages the computer.
+priv fn store_entries() -> Vec<StartupEntry> needs { Raw } {
+    let list: Vec<StartupEntry> = []
+    let packages: Vec<str> = []
+    for app in Raw.children(.Person, STORE) {
+        for task in Raw.children(.Person, "$STORE\\$app") {
+            let state = number_value(Raw.values(.Person, "$STORE\\$app\\$task"), "State") ?? continue
+            if packages.is_empty() { packages = Raw.children(.Person, PACKAGES) }
+            let is_on: Option<bool> = match state { 0 | 1 | 3 => .Some(false), 2 | 4 => .Some(true), _ => .None }
+            list.push(StartupEntry { place: .Store, name: "$app\\$task", store_title: store_title(app, packages), program: "", mark: .Some(""), is_on, is_fixed: state is 3 | 4 })
+        }
+    }
+    list
+}
+
+/// What an entry calls itself, then its maker. Empty for one that does not tell. Windows has to look into the
+/// file for it, which takes up to a second for one that it has not seen for long.
+pub fn StartupEntry.words(e: StartupEntry) -> (str, str) needs { Raw } {
+    if e.place != .Store { return words_of(e.program) }
+    let title = if e.store_title.starts_with("@") { Raw.resource_text(e.store_title) ?? "" } else { e.store_title.clone() }
+    (if title != "" { without_addresses(title) } else { e.short_name() }, "")
+}
+
+/// The name of an entry as far as it says something: of `Maker.App_8wekyb3d8bbwe` that is `App`.
+pub fn StartupEntry.short_name(e: StartupEntry) -> str {
+    if e.place != .Store { return without_addresses(e.name) }
+    let app = e.name[..e.name.find("_") ?? e.name.len()].clone()
+    let parts = app.split(".")
+    parts[parts.len() - 1].clone()
+}
+
+/// `Maker.App_8wekyb3d8bbwe` is installed as `Maker.App_1.2.3.0_x64__8wekyb3d8bbwe`, which knows its title.
+priv fn store_title(app: str, packages: [str]) -> str needs { Raw } {
+    let end = app.find("_") ?? return ""
+    for full in packages {
+        if !full.starts_with(app[..end + 1]) || !full.ends_with(app[end..]) { continue }
+        let name = text_value(Raw.values(.Person, "$PACKAGES\\$full"), "DisplayName")
+        let title = title_name(full, name)
+        if title != "" { return title }
+    }
+    ""
+}
+
+/// The title of an app, or the form `@{package?ms-resource://...}` in which Windows is asked for it. Nothing
+/// for a name that would have Windows look into a file: that can lie on another computer.
+priv fn title_name(full: str, name: str) -> str {
+    if (try name.strip_prefix("ms-resource:")) is .Ok(rest) {
+        if rest.starts_with("//") { return "@{$full?$name}" }
+        let package = full[..full.find("_") ?? full.len()].clone()
+        let place = if rest.starts_with("/") { rest[1..].clone() } else if rest.contains("/") { rest.clone() } else { "Resources/$rest" }
+        return "@{$full?ms-resource://$package/$place}"
+    }
+    if !name.starts_with("@") { return name.clone() }
+    let from = name[..name.find("?") ?? name.len()].clone()
+    if from.starts_with("@{") && !is_path(from) { name.clone() } else { "" }
+}
+
+priv fn approvals_of(place: StartupPlace) -> Vec<Value> needs { Raw } {
+    let (root, path) = place.approval()
+    Raw.values(root, path)
+}
+
+/// Without a word about it an entry is on.
+priv fn approval_of(approvals: [Value], name: str) -> Option<bool> {
+    match value_at(approvals, name) { .Some(i) => parse_approval(approvals[i].data), .None => .Some(true) }
+}

@@ -1,0 +1,191 @@
+namespace win.sensors
+
+/// `{978c167d-4764-4d9c-9824-14747351dc81}`, "GPU Engine".
+pub const GRAPHICS_ENGINE: Family = Family { guid: [0x7d, 0x16, 0x8c, 0x97, 0x64, 0x47, 0x9c, 0x4d, 0x98, 0x24, 0x14, 0x74, 0x73, 0x51, 0xdc, 0x81] }
+/// `{f802502b-77b4-4713-81b3-3be05759da5d}`, "GPU Process Memory".
+pub const GRAPHICS_MEMORY: Family = Family { guid: [0x2b, 0x50, 0x02, 0xf8, 0xb4, 0x77, 0x13, 0x47, 0x81, 0xb3, 0x3b, 0xe0, 0x57, 0x59, 0xda, 0x5d] }
+
+/// A graphics card, or the part of the processor that does its work.
+pub linear struct Card { priv handle: u32, priv id: u64, priv segments: u32 }
+
+/// Names the card until Windows starts again.
+pub fn Card.id(c: Card) -> u64 { c.id }
+
+/// Every card but the one that Windows makes up to draw without one.
+pub fn cards() -> Vec<Card> needs { Raw } {
+    let list: Vec<Card> = Vec.new_linear<Card>()
+    let d = Raw.cards() ?? []
+    for i in 0..d.len() / 20 {
+        let handle = u32_at(d, i * 20)
+        let id = u64_at(d, i * 20 + 4)
+        let kind = u32_at(Raw.card_info(handle, 15, 4) ?? [], 0)
+        if kind & 1 == 0 || kind & 4 != 0 { // cannot draw, or is software
+            Raw.card_close(handle)
+            continue
+        }
+        let about = statistics(id, 0, 0) ?? []
+        list.push_linear(Card { handle, id, segments: std.num.min(u32_at(about, 24), 64) })
+    }
+    move list
+}
+
+/// Bus and place on it, by which the maker's own library knows the card.
+pub fn Card.place(c: Card) -> Option<(u32, u32)> needs { Raw } {
+    let d = Raw.card_info(c.handle, 6, 12) ?? return .None
+    .Some((u32_at(d, 0), u32_at(d, 4)))
+}
+
+pub fn Card.close(move c: Card) needs { Raw } {
+    let Card { handle, .. } = move c
+    Raw.card_close(handle)
+}
+
+/// `D3DKMT_QUERYSTATISTICS`: the kind at 0, the card at 4, the result at 24, the index at 800.
+priv fn statistics(card: u64, kind: u32, index: u32) -> Option<Vec<u8>> needs { Raw } {
+    let request: Vec<u8> = []
+    request.push_u32_le(kind)
+    request.push_u64_le(card)
+    request.resize_u8(800, 0)
+    request.push_u32_le(index)
+    request.push_u32_le(0)
+    Raw.card_statistics(request)
+}
+
+@derive(Copy, Eq, Show)
+pub struct CardMemory {
+    pub own_used: u64
+    pub own_total: u64
+    /// Memory of the computer that the card borrows.
+    pub shared_used: u64
+    pub shared_total: u64
+}
+
+pub fn Card.memory(c: Card) -> Option<CardMemory> needs { Raw } {
+    let sizes = Raw.card_info(c.handle, 3, 24) ?? return .None
+    let memory = CardMemory { own_used: 0, own_total: plus(u64_at(sizes, 0), u64_at(sizes, 8)), shared_used: 0, shared_total: u64_at(sizes, 16) }
+    for i in 0..c.segments {
+        let d = statistics(c.id, 3, i) ?? continue
+        let used = u64_at(d, 40)
+        if u32_at(d, 64) == 0 { memory.own_used = plus(memory.own_used, used) } else { memory.shared_used = plus(memory.shared_used, used) }
+    }
+    .Some(memory)
+}
+
+/// What the card's driver tells Windows. It writes 0 for what it does not know, and that is none here.
+@derive(Copy, Eq, Show)
+pub struct CardSensors {
+    pub temperature: Option<f64>
+    pub fan_rpm: Option<u32>
+    /// Percent of what the card may take.
+    pub power: Option<f64>
+    pub memory_mhz: Option<u64>
+}
+
+/// `D3DKMT_ADAPTER_PERFDATA`.
+pub fn parse_card_sensors(d: [u8]) -> Option<CardSensors> {
+    if !holds(d, 0, 60) { return .None }
+    let fan = u32_at(d, 48)
+    let clock = u64_at(d, 8) / 1_000_000
+    .Some(CardSensors {
+        temperature: tenths(u32_at(d, 56)), power: tenths(u32_at(d, 52))
+        fan_rpm: if fan == 0 || fan > 100_000 { .None } else { .Some(fan) }
+        memory_mhz: if clock == 0 { .None } else { .Some(clock) }
+    })
+}
+
+priv fn tenths(x: u32) -> Option<f64> { if x == 0 || x > 5000 { .None } else { .Some(x.to_f64() / 10.0) } }
+
+pub fn Card.sensors(c: Card) -> Option<CardSensors> needs { Raw } { parse_card_sensors(Raw.card_info(c.handle, 62, 64) ?? return .None) }
+
+@derive(Eq, Show)
+pub struct CardFacts { pub name: str, pub driver: str, pub driver_date: str }
+
+pub fn Card.facts(c: Card) -> CardFacts needs { Raw } {
+    let name = text_at(Raw.card_info(c.handle, 8, 2080) ?? [], 0, 260)
+    let (driver, driver_date) = driver_of(name)
+    CardFacts { name, driver, driver_date }
+}
+
+priv const DISPLAY_CLASS: str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+
+priv fn driver_of(name: str) -> (str, str) needs { Raw } {
+    for child in Raw.children(.Computer, DISPLAY_CLASS) {
+        if child.len() != 4 { continue } // the others are not drivers
+        let values = Raw.values(.Computer, "$DISPLAY_CLASS\\$child")
+        if text_value(values, "DriverDesc") == name { return (text_value(values, "DriverVersion"), text_value(values, "DriverDate")) }
+    }
+    ("", "")
+}
+
+/// The work of one program on one engine of a card.
+@derive(Eq, Show)
+pub struct EngineTime {
+    pub process: u32
+    pub card: u64
+    pub engine: u32
+    /// `3D`, `Copy`, `VideoDecode` and others, in the words of the card's driver.
+    pub kind: str
+    /// Running total in 100 ns.
+    pub time: u64
+}
+
+pub fn graphics_counters() -> Vec<(Counter, str)> {
+    [
+        (Counter { family: GRAPHICS_ENGINE, number: 1 }, "*")
+        (Counter { family: GRAPHICS_MEMORY, number: 4 }, "*"), (Counter { family: GRAPHICS_MEMORY, number: 5 }, "*")
+    ]
+}
+
+/// Engines that never did anything for a program are left out.
+pub fn engine_times(readings: [Reading]) -> Vec<EngineTime> {
+    let list: Vec<EngineTime> = []
+    for r in readings {
+        if r.counter.family != GRAPHICS_ENGINE || r.value == 0 { continue }
+        let (process, card, words) = parse_owner(r.instance) ?? continue
+        if words.len() < 11 || words[7] != "eng" { continue }
+        let engine = (try words[8].parse_u64()).ok() ?? continue
+        list.push(EngineTime { process, card, engine: engine.to_u32(), kind: std.text.join(words[10..].to_vec(), " "), time: r.value })
+    }
+    list
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProgramMemory { pub process: u32, pub own: u64, pub shared: u64 }
+
+/// What each program holds on all cards together.
+pub fn program_memory(readings: [Reading]) -> Vec<ProgramMemory> {
+    let list: Vec<ProgramMemory> = []
+    for r in readings {
+        if r.counter.family != GRAPHICS_MEMORY || r.value == 0 { continue }
+        let (process, _, _) = parse_owner(r.instance) ?? continue
+        let i = list.find_index({ p => p.process == process }) ?? {
+            list.push(ProgramMemory { process, own: 0, shared: 0 })
+            list.len() - 1
+        }
+        if r.counter.number == 4 { list[i].own = plus(list[i].own, r.value) } else { list[i].shared = plus(list[i].shared, r.value) }
+    }
+    list
+}
+
+/// The process, the card and all words of a name such as
+/// `pid_4_luid_0x00000000_0x0000F1E2_phys_0_eng_0_engtype_3D`.
+priv fn parse_owner(name: str) -> Option<(u32, u64, Vec<str>)> {
+    let words = name.split("_")
+    if words.len() < 7 || words[0] != "pid" || words[2] != "luid" { return .None }
+    let process = (try words[1].parse_u64()).ok() ?? return .None
+    let high = hex_word(words[3]) ?? return .None
+    let low = hex_word(words[4]) ?? return .None
+    .Some((process.to_u32(), high << 32 | low, words))
+}
+
+/// `0x0000F1E2`.
+priv fn hex_word(word: str) -> Option<u64> {
+    if word.len() != 10 || !word.starts_with("0x") { return .None }
+    let n: u64 = 0
+    for i in 2..10u64 {
+        let c = word.byte(i)
+        let digit = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        n = n << 4 | digit.to_u64()
+    }
+    .Some(n)
+}

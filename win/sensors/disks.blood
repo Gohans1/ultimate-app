@@ -1,0 +1,218 @@
+namespace win.sensors
+
+/// A disk whose totals can be read as often as wanted.
+pub linear struct Disk { priv number: u32, priv handle: u64 }
+
+pub fn Disk.number(d: Disk) -> u32 { d.number }
+
+/// `PhysicalDrive0` and up, opened with no rights at all, which a normal user may do.
+pub fn Disk.open(number: u32) -> Option<Disk> needs { Raw } {
+    let handle = Raw.device_open("\\\\.\\PhysicalDrive$number", 0) ?? return .None
+    .Some(Disk { number, handle })
+}
+
+pub fn Disk.close(move d: Disk) needs { Raw } {
+    let Disk { handle, .. } = move d
+    Raw.device_close(handle)
+}
+
+/// Every disk there is. Numbers can have gaps after one was taken out.
+pub fn disks() -> Vec<Disk> needs { Raw } {
+    let list: Vec<Disk> = Vec.new_linear<Disk>()
+    for i in 0..32u32 {
+        match Disk.open(i) { .Some(disk) => list.push_linear(disk), .None => {} }
+    }
+    move list
+}
+
+/// Running totals; times in 100 ns.
+@derive(Copy, Eq, Show)
+pub struct DiskTotals {
+    pub read: u64
+    pub written: u64
+    /// Time that all requests waited, added up.
+    pub waited: u64
+    pub idle: u64
+    pub reads: u32
+    pub writes: u32
+    pub queue: u32
+    /// When this was read.
+    pub at: u64
+}
+
+/// `DISK_PERFORMANCE`.
+pub fn parse_disk_totals(d: [u8]) -> Option<DiskTotals> {
+    if !holds(d, 0, 64) { return .None }
+    .Some(DiskTotals {
+        read: u64_at(d, 0), written: u64_at(d, 8), waited: plus(u64_at(d, 16), u64_at(d, 24)), idle: u64_at(d, 32)
+        reads: u32_at(d, 40), writes: u32_at(d, 44), queue: u32_at(d, 48), at: u64_at(d, 56)
+    })
+}
+
+pub fn Disk.totals(d: Disk) -> Option<DiskTotals> needs { Raw } { parse_disk_totals(Raw.device_ask(d.handle, 0x70020, [], 88) ?? return .None) }
+
+@derive(Copy, Eq, Show)
+pub struct DiskLoad {
+    pub busy: f64
+    /// Bytes a second.
+    pub read: f64
+    pub written: f64
+    /// Requests a second.
+    pub reads: f64
+    pub writes: f64
+    /// None when nothing was asked of it.
+    pub answer_ms: Option<f64>
+    pub queue: u32
+}
+
+/// None when a total went back or no time passed.
+pub fn disk_load(before: DiskTotals, now: DiskTotals) -> Option<DiskLoad> {
+    let time = growth(now.at, before.at) ?? return .None
+    if time == 0 { return .None }
+    let seconds = time.to_f64() / 1e7
+    let idle = growth(now.idle, before.idle) ?? return .None
+    let waited = growth(now.waited, before.waited) ?? return .None
+    let reads = now.reads.wrapping_sub(before.reads).to_u64()
+    let writes = now.writes.wrapping_sub(before.writes).to_u64()
+    .Some(DiskLoad {
+        busy: percent(time - std.num.min(idle, time), time)
+        read: (growth(now.read, before.read) ?? return .None).to_f64() / seconds
+        written: (growth(now.written, before.written) ?? return .None).to_f64() / seconds
+        reads: reads.to_f64() / seconds, writes: writes.to_f64() / seconds
+        answer_ms: if reads + writes == 0 { .None } else { .Some(waited.to_f64() / (reads + writes).to_f64() / 1e4) }
+        queue: now.queue
+    })
+}
+
+priv const ASK_PROPERTY: u32 = 0x2D1400
+
+/// `STORAGE_PROPERTY_QUERY`.
+priv fn property(number: u32, extra: [u8]) -> Vec<u8> {
+    let ask: Vec<u8> = []
+    ask.push_u32_le(number)
+    ask.push_u32_le(0)
+    ask.push_bytes(extra)
+    if ask.len() < 12 { ask.resize_u8(12, 0) }
+    ask
+}
+
+/// `STORAGE_TEMPERATURE_DATA_DESCRIPTOR`: the first sensor, in degrees Celsius.
+pub fn parse_disk_temperature(d: [u8]) -> Option<f64> {
+    if u16_at(d, 12) == 0 || !holds(d, 26, 2) { return .None }
+    let degrees = std.bytes.load_i16_le(d, 26)
+    if degrees <= -100 || degrees > 200 { .None } else { .Some(degrees.to_f64()) }
+}
+
+/// Takes 25 ms on a hard disk, and seconds on a sleeping or dying one.
+pub fn Disk.temperature(d: Disk) -> Option<f64> needs { Raw } {
+    parse_disk_temperature(Raw.device_ask(d.handle, ASK_PROPERTY, property(52, []), 512) ?? return .None)
+}
+
+/// What an NVMe disk notes about its life.
+@derive(Copy, Eq, Show)
+pub struct DiskHealth {
+    /// Percent of the life it was made for. Can pass 100.
+    pub worn: u32
+    pub written: u64
+    pub hours: u64
+    /// It says itself that something is wrong.
+    pub warns: bool
+}
+
+/// `STORAGE_PROTOCOL_DATA_DESCRIPTOR` with the NVMe health page behind it.
+pub fn parse_disk_health(d: [u8]) -> Option<DiskHealth> {
+    if !holds(d, 48, 512) { return .None }
+    let written = times(u64_at(d, 96), 512000)
+    let hours = u64_at(d, 176)
+    if hours == 0 && written == 0 { return .None }
+    .Some(DiskHealth { warns: d[48] != 0, worn: d[53].to_u32(), written, hours })
+}
+
+pub fn Disk.health(d: Disk) -> Option<DiskHealth> needs { Raw } {
+    let page: Vec<u8> = []
+    for word in [3u32, 2, 2, 0, 40, 512, 0, 0, 0, 0] { page.push_u32_le(word) } // NVMe, a log page, number 2
+    parse_disk_health(Raw.device_ask(d.handle, ASK_PROPERTY, property(50, page), 560) ?? return .None)
+}
+
+@derive(Copy, Eq, Show)
+pub enum DiskKind { Ssd, HardDisk }
+
+@derive(Eq, Show)
+pub struct DiskFacts {
+    pub model: str
+    /// `NVMe`, `SATA`, `USB`, or empty for what nobody has at home.
+    pub connection: str
+    pub kind: Option<DiskKind>
+    pub size: Option<u64>
+}
+
+/// `STORAGE_DEVICE_DESCRIPTOR`: the model with its maker, and the bus. The serial number in it stays there.
+pub fn parse_disk_words(d: [u8]) -> (str, str) {
+    let maker = ascii_at(d, u32_at(d, 12).to_u64())
+    let model = ascii_at(d, u32_at(d, 16).to_u64())
+    let connection = match u32_at(d, 28) {
+        1 => "SCSI", 3 => "ATA", 7 => "USB", 8 => "RAID", 10 => "SAS", 11 => "SATA", 12 | 13 => "SD", 14 | 15 => "Virtual", 17 => "NVMe", _ => ""
+    }
+    (if maker == "" { model } else { "$maker $model" }, connection)
+}
+
+/// Text at an offset where 0 stands for none.
+priv fn ascii_at(d: [u8], at: u64) -> str {
+    let end = at
+    while end < d.len && d[end] != 0 { end += 1 }
+    if at == 0 || at >= end { "" } else { std.text.from_utf8_lossy(d[at..end]).trim() }
+}
+
+pub fn Disk.facts(d: Disk) -> DiskFacts needs { Raw } {
+    let (model, connection) = parse_disk_words(Raw.device_ask(d.handle, ASK_PROPERTY, property(0, []), 1024) ?? [])
+    let seeks = Raw.device_ask(d.handle, ASK_PROPERTY, property(7, []), 12) ?? []
+    let size = u64_at(Raw.device_ask(d.handle, 0x700A0, [], 256) ?? [], 24)
+    DiskFacts {
+        model, connection
+        kind: if seeks.len() < 9 { .None } else if seeks[8] != 0 { .Some(.HardDisk) } else { .Some(.Ssd) }
+        size: if size == 0 { .None } else { .Some(size) }
+    }
+}
+
+/// A drive letter of a disk in this computer. Drives over the network are left out: a server that is
+/// gone would hold the question for a minute.
+@derive(Eq, Show)
+pub struct Drive {
+    pub letter: str
+    pub name: str
+    pub format: str
+    pub free: u64
+    pub total: u64
+    /// The disk in this computer that it lies on. None for one that a program makes up, such as a cloud drive.
+    pub disk: Option<u32>
+}
+
+/// Letters of the drives in this computer. Asks none of them.
+pub fn drive_letters() -> Vec<str> needs { Raw } {
+    let letters = Raw.drives()
+    [letter_of(i) for i in 0..26u32 if letters >> i & 1 != 0 && Raw.drive_kind("${letter_of(i)}:\\") is 2 | 3] // removable, fixed
+}
+
+/// A drive as it is now, or none without a medium in it. A program can answer for it, such as a cloud drive's,
+/// and nothing limits how long that takes.
+pub fn drive_at(letter: str) -> Option<Drive> needs { Raw } {
+    let root = "$letter:\\"
+    let (free, total) = Raw.drive_space(root) ?? return .None
+    let (name, format) = Raw.drive_words(root) ?? ("", "")
+    .Some(Drive { disk: disk_of(letter), letter: letter.clone(), name: without_addresses(name), format, free, total })
+}
+
+priv fn disk_of(letter: str) -> Option<u32> needs { Raw } {
+    let handle = Raw.device_open("\\\\.\\$letter:", 0) ?? return .None
+    let d = Raw.device_ask(handle, 0x2D1080, [], 12) ?? []
+    Raw.device_close(handle)
+    // Kind of device, its number, and the partition: a made-up drive has another kind, or no partition.
+    if holds(d, 0, 12) && u32_at(d, 0) == 7 && u32_at(d, 8) != std.u32.MAX { .Some(u32_at(d, 4)) } else { .None }
+}
+
+/// 0 is A.
+pub fn letter_of(i: u32) -> str {
+    let letter = ""
+    letter.push_byte((65 + i).to_u8() & 127)
+    letter
+}
