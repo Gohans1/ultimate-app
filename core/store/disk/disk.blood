@@ -5,8 +5,8 @@ namespace store.disk
 priv const SHARDS: u64 = 16
 
 /// Every write goes to a new file that then takes the old one's place, so a power cut leaves the old
-/// text or the new one. A file that holds no JSON, which only a hand or a broken disk can bring about, is
-/// set aside as `<name>.json.damaged` and counts as not there.
+/// text or the new one. A file that holds no JSON, which only a hand or a broken disk can bring about, stays
+/// until something new is saved, and is then kept as `<name>.json.damaged`.
 ///
 /// One program at a time may write to a folder, since between two of them the look at the version and the write
 /// are not one step. `host.own_folder` sees to that.
@@ -22,8 +22,15 @@ pub layer Live(move folder: str): store.Store needs { std.sys.Fs, std.Log } {
         store.check_name(name)?
         store.check_text(name, text)?
         shards[shard_of(name)].with { _ =>
-            let now: u64 = match load_file(folder, name)? { .Some(entry) => entry.version, .None => 0 }
+            let is_damaged = false
+            let found = load_file(folder, name) catch { e => {
+                if e.code != store.DAMAGED { fail e }
+                is_damaged = true
+                .None
+            } }
+            let now: u64 = match found { .Some(entry) => entry.version, .None => 0 }
             if now != seen { return false }
+            if is_damaged { keep_copy(folder, name)? }
             write_file(folder, name, text)?
             then()
             true
@@ -73,7 +80,7 @@ priv fn load_file(folder: str, name: str) -> Option<store.Entry> needs { std.sys
     let path = path_of(folder, name)
     let read = try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { kind: .NotFound, .. } => return .None
-        std.Malformed { .. } => "no text"
+        std.Malformed { .. } => fail damaged(name)
         std.sys.IoError { kind, .. } => {
             std.Log.log(.Error, "store", "a file cannot be read", [.Str("name", name)])
             fail failed("read", name, kind)
@@ -81,23 +88,28 @@ priv fn load_file(folder: str, name: str) -> Option<store.Entry> needs { std.sys
     }
     // Some editors of Windows put a mark in front.
     let text = if read.starts_with("\u{feff}") { read[3..].clone() } else { read }
-    if !store.is_json(text) {
-        set_aside(path) catch { std.sys.IoError { kind, .. } => fail failed("set aside", name, kind) }
-        std.Log.log(.Error, "store", "a file held no JSON and was set aside", [.Str("name", name)])
-        return .None
-    }
+    if !store.is_json(text) { fail damaged(name) }
     .Some(store.Entry { version: store.version_of(text), text })
 }
 
-/// Never over an earlier one that was set aside.
-priv fn set_aside(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let aside = "$path.damaged"
-    let n: u32 = 1
-    while std.sys.Fs.exists(aside)? {
-        n += 1
-        aside = "$path.damaged-$n"
-    }
-    std.sys.Fs.rename(path, aside)?
+priv fn damaged(name: str) -> action.Error {
+    action.Error { reason: .Broken, message: "`$name` is damaged and could not be read", next: "change or confirm it once in the settings of `${action.app_of(name)}`: then it begins anew, and the damaged file is kept beside it", code: store.DAMAGED }
+}
+
+/// Copies the damaged file, never over an earlier copy. The file itself stays until the new one takes its place:
+/// so whatever interrupts this, it is never missing.
+priv fn keep_copy(folder: str, name: str) needs { std.sys.Fs, std.Log } fails { action.Error } {
+    let path = path_of(folder, name)
+    try {
+        let aside = "$path.damaged"
+        let n: u32 = 1
+        while std.sys.Fs.exists(aside)? {
+            n += 1
+            aside = "$path.damaged-$n"
+        }
+        std.sys.Fs.write(aside, std.sys.Fs.read(path)?)?
+    } catch { std.sys.IoError { kind, .. } => fail failed("copy", name, kind) }
+    std.Log.log(.Error, "store", "a damaged file was kept aside", [.Str("name", name)])
 }
 
 priv fn write_file(folder: str, name: str, text: str) needs { std.sys.Fs } fails { action.Error } {
