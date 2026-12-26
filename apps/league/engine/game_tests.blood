@@ -23,50 +23,67 @@ priv struct Game {
 }
 
 /// The stand-in, for the test.
-priv shareable service Client.Control {
+priv shareable service StandIn {
     fn game() -> Game;
     fn play(move game: Game);
     /// STOP is pressed while request number `n` is on its way, counted from 1.
     fn stop_during(n: u64);
+    /// The settings change to these while request number `n` is on its way.
+    fn change_during(n: u64, settings: league.Settings);
     fn requests() -> Vec<str>;
 }
 
-/// What the engine said, in order: `event`, `status`, `moment`, `tell` and `ring`.
+/// The settings, which the player may change at any time.
+priv shareable service Setup {
+    fn now() -> league.Settings;
+    fn change(settings: league.Settings);
+}
+
+/// What the engine said, in order: `event`, `status`, `moment`, `tell` and `alarm`.
 priv shareable service Notes {
     fn add(line: str);
     fn all() -> Vec<str>;
 }
 
-priv struct ClientState { game: Game = Game {}, requests: Vec<str> = [], stop_during: u64 = 0 }
+priv struct ClientState { game: Game = Game {}, requests: Vec<str> = [], stop_during: u64 = 0, change_during: u64 = 0, settings: league.Settings = league.Settings {} }
 
 priv fn new_client_state() -> std.sync.Shared<std.sync.Mutex<ClientState>> { std.sync.Shared.new_mutex<ClientState>(ClientState {}) }
 priv fn new_notes() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new<Vec<str>>([]) }
 
-priv layer Notes.Kept: Notes {
+priv layer KeptNotes: Notes {
     let notes: std.sync.Mutex<Vec<str>> = new_notes()
     fn add(line: str) { notes.with { mut notes => notes.push(line.clone()) } }
     fn all() -> Vec<str> { notes.with { mut notes => notes.clone() } }
 }
 
-priv layer Client.Fake: win.http.LocalHttp, Client.Control needs { Switch } {
+priv layer FakeClient: win.http.LocalHttp, StandIn needs { Switch, Setup } {
     let state: std.sync.Shared<std.sync.Mutex<ClientState>> = new_client_state()
 
     fn send(request: win.http.HttpRequest) -> Vec<u8> fails { win.http.HttpError } {
-        let presses_stop = std.sync.Shared.with_mutex(state) { mut s =>
+        let (presses_stop, changes) = std.sync.Shared.with_mutex(state) { mut s =>
             let body = match request.json { .Some(json) => " $json", .None => "" }
             s.requests.push("${request.method} ${request.path}$body")
-            s.requests.len() == s.stop_during
+            let n = s.requests.len()
+            let settings: Option<league.Settings> = if n == s.change_during { .Some(s.settings) } else { .None }
+            (n == s.stop_during, settings)
         }
+        if changes is .Some(settings) { Setup.change(settings) }
         if presses_stop { let _ = Switch.stop() }
-        std.sync.Shared.with_mutex(state) { mut s => std.bytes.of_str(s.game.answer(request)?) }
+        std.sync.Shared.with_mutex(state) { mut s => std.bytes.of_str(answer_as(mut s.game, request)?) }
     }
     fn game() -> Game { std.sync.Shared.with_mutex(state) { mut s => s.game.clone() } }
     fn play(move game: Game) { std.sync.Shared.with_mutex(state) { mut s => s.game = game.clone() } }
     fn stop_during(n: u64) { std.sync.Shared.with_mutex(state) { mut s => s.stop_during = n } }
+    fn change_during(n: u64, settings: league.Settings) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.change_during = n
+            s.settings = settings
+        }
+    }
     fn requests() -> Vec<str> { std.sync.Shared.with_mutex(state) { mut s => s.requests.clone() } }
 }
 
-priv fn Game.answer(mut g: Game, request: win.http.HttpRequest) -> str fails { win.http.HttpError } {
+priv fn answer_as(mut g: Game, request: win.http.HttpRequest) -> str fails { win.http.HttpError } {
     if g.is_closed { fail .Failed { text: "no server listens" } }
     if request.method != "GET" {
         if g.refuses != 0 { fail .Status { code: g.refuses } }
@@ -116,7 +133,7 @@ priv fn bans_open(cells: Vec<u64>) -> Game {
 }
 
 /// The bans are over and shown, and everybody picks at once.
-priv fn Game.open_picks(mut g: Game) {
+priv fn open_picks(mut g: Game) {
     for i in 0..g.turns.len() {
         let is_ban = g.turns[i].kind == "ban"
         g.turns[i].is_locked = is_ban
@@ -127,40 +144,39 @@ priv fn Game.open_picks(mut g: Game) {
     g.their_bans = [200]
 }
 
-priv fn Game.put(mut g: Game, turn: u64, champion: u64) {
+priv fn put(mut g: Game, turn: u64, champion: u64) {
     for i in 0..g.turns.len() { if g.turns[i].id == turn { g.turns[i].champion = champion } }
 }
 
-priv layer NotedOutside(settings: league.Settings): Outside needs { Notes } {
-    fn settings() -> league.Settings { settings }
+priv fn new_setup(settings: league.Settings) -> std.sync.Mutex<league.Settings> { std.sync.Mutex.new<league.Settings>(settings) }
+
+priv layer NotedOutside(settings: league.Settings): Outside, Setup needs { Notes } {
+    let present: std.sync.Mutex<league.Settings> = new_setup(settings)
+
+    fn now() -> league.Settings { present.with { mut s => s } }
+    fn change(settings: league.Settings) { present.with { mut s => s = settings } }
+    fn settings() -> league.Settings { present.with { mut s => s } }
+    fn change_settings(patch: action.Patch<league.Settings>) -> league.Settings { present.with { mut s => s } }
     fn status(status: Status) { Notes.add("status ${status.words().en}") }
+    fn alarm(_run: Run, _alarm: Alarm) { Notes.add("alarm") }
+    fn standing() -> Option<Alarm> { .None }
+    fn answered(_is_answered: bool) {}
+    fn calm() {}
     fn event(event: Event) { Notes.add("event ${event.words().en}") }
+    fn news(news: News) { Notes.add("tell ${news.words().vi}") }
     fn connection(is_connected: bool) { Notes.add("connection $is_connected") }
-    fn roster(_roster: league.Roster, _owned: Vec<league.Champion>) {}
+    fn question() -> u64 { 1 }
+    fn roster(_question: u64, _roster: league.Roster, _owned: Vec<league.Champion>) {}
     fn chosen(field: league.Field, champion: league.ChampionId) {}
     fn moment(moment: Moment) { Notes.add("moment $moment".replace("Moment.", "")) }
-    fn closed() {}
+    fn rests() {}
+    fn forget() {}
     fn state() -> league.State { league.State {} }
     fn champions() -> league.Champions { league.Champions {} }
 }
 
-priv layer NotedBell: Bell needs { Notes } {
-    fn ring() { Notes.add("ring") }
-    fn next() fails { std.sync.ChannelClosed } {}
-}
-
-priv layer NotedNotifier: Notifier needs { Notes } {
-    fn notify(news: News, text: str, key: str) -> bool {
-        Notes.add("tell $text")
-        true
-    }
-    fn set_wanted(news: News, is_wanted: bool) {}
-    fn next() -> Message fails { std.sync.ChannelClosed } { fail std.sync.ChannelClosed {} }
-    fn is_wanted(message: Message) -> bool { true }
-}
-
 priv bundle Played = {
-    std.sys.MemFs, std.sys.Clock.Test, std.Log.Null, Notes.Kept, Switch.Live, Feed.Live, NotedBell, NotedNotifier, Client.Fake, Connection.Live,
+    std.sys.MemFs, std.sys.Clock.Test, std.Log.Null, KeptNotes, Switch.Live, Feed.Live, FakeClient, Connection.Live,
 }
 
 /// Ban Blitzcrank, pick Annie, then Olaf, then Galio.
@@ -183,18 +199,18 @@ priv fn rounds(mut w: Watch, count: u64) needs { Watching, std.sys.Clock.TestCon
 }
 
 /// Changes the stand-in's game.
-priv fn play(change: (mut Game) -> ()) needs { Client.Control } {
-    let game = Client.Control.game()
+priv fn play(change: (mut Game) -> ()) needs { StandIn } {
+    let game = StandIn.game()
     change(mut game)
-    Client.Control.play(move game)
+    StandIn.play(move game)
 }
 
 /// The changes sent to League since request `from`.
-priv fn writes(from: u64) -> Vec<str> needs { Client.Control } {
-    [r.replace("/lol-champ-select/v1/session/actions", "") for r in Client.Control.requests()[from..] if !r.starts_with("GET")]
+priv fn writes(from: u64) -> Vec<str> needs { StandIn } {
+    [r.replace("/lol-champ-select/v1/session/actions", "") for r in StandIn.requests()[from..] if !r.starts_with("GET")]
 }
 
-priv fn count_requests() -> u64 needs { Client.Control } { Client.Control.requests().len() }
+priv fn count_requests() -> u64 needs { StandIn } { StandIn.requests().len() }
 
 priv fn count_notes(line: str) -> u64 needs { Notes } {
     let count: u64 = 0
@@ -203,10 +219,10 @@ priv fn count_notes(line: str) -> u64 needs { Notes } {
 }
 
 /// A game in which nothing goes wrong, up to the picks that hold.
-priv fn good_game(mut w: Watch, cells: Vec<u64>) needs { Watching, Client.Control, std.sys.Clock.TestControl } {
-    Client.Control.play(bans_open(cells))
+priv fn good_game(mut w: Watch, cells: Vec<u64>) needs { Watching, StandIn, std.sys.Clock.TestControl } {
+    StandIn.play(bans_open(cells))
     rounds(mut w, 3)
-    play { mut g => g.open_picks() }
+    play { mut g => open_picks(mut g) }
     rounds(mut w, 3)
 }
 
@@ -224,8 +240,17 @@ test "only the user's own turns are touched, wherever they stand among open ones
             good_game(mut watch, cells)
             std.test.assert_eq("writes", writes(0), [BAN, PICK])
             std.test.assert_eq("told", count_notes("tell BAN đã xác minh: Blitzcrank") + count_notes("tell PICK đã xác minh: Annie"), 2)
-            std.test.assert_eq("alarms", count_notes("ring"), 0)
+            std.test.assert_eq("alarms", count_notes("alarm"), 0)
         }
+    }
+}
+
+test "the same news is told once in a champion select" {
+    provide { Played, NotedOutside(arena_settings()), win.process.Processes.Fixed([PROGRAM]) } {
+        let watch = Watch {}
+        for turn in [12u64, 12, 13] { tell_news(mut watch, turn, .Banned { champion: "Annie" }) }
+        tell_news(mut watch, 12, .Banned { champion: "Olaf" })
+        std.test.assert_eq("told", Notes.all(), ["tell BAN đã xác minh: Annie", "tell BAN đã xác minh: Annie", "tell BAN đã xác minh: Olaf"])
     }
 }
 
@@ -235,14 +260,14 @@ test "what other players ban and pick is not taken for the user's" {
         let _ = Switch.start()?
         let watch = Watch {}
         let game = bans_open([0, 2, 4])
-        game.put(10, 99)
+        put(mut game, 10, 99)
         game.turns[0].is_locked = true
-        Client.Control.play(move game)
+        StandIn.play(move game)
         rounds(mut watch, 2)
         std.test.assert_eq("a mate has locked a ban", writes(0), [BAN])
         play { mut g =>
-            g.open_picks()
-            g.put(20, 1)
+            open_picks(mut g)
+            put(mut g, 20, 1)
         }
         rounds(mut watch, 2)
         std.test.assert_eq("a mate shows the main champion", writes(0), [BAN, PICK_NEXT])
@@ -253,29 +278,29 @@ test "what other players ban and pick is not taken for the user's" {
 @derive(Copy, Eq, Show)
 priv enum Before { Good, Lost, Refused, NothingLeft, BansHidden, Emptied, ByPlayer, BanRefused, BanGone }
 
-priv fn first_game(mut w: Watch, before: Before) needs { Watching, Client.Control, std.sys.Clock.TestControl } {
+priv fn first_game(mut w: Watch, before: Before) needs { Watching, StandIn, std.sys.Clock.TestControl } {
     match before {
         .Good => good_game(mut w, [0, 2, 4]),
         .Lost => {
             good_game(mut w, [0, 2, 4])
-            play { mut g => g.put(20, 1) }
+            play { mut g => put(mut g, 20, 1) }
             rounds(mut w, 3)
         },
         .Emptied => {
             good_game(mut w, [0, 2, 4])
-            play { mut g => g.put(22, 0) }
+            play { mut g => put(mut g, 22, 0) }
             rounds(mut w, 6)
         },
         .ByPlayer => {
             good_game(mut w, [0, 2, 4])
-            play { mut g => g.put(22, 4) }
+            play { mut g => put(mut g, 22, 4) }
             rounds(mut w, 3)
         },
         .Refused | .NothingLeft | .BansHidden => {
-            Client.Control.play(bans_open([0, 2, 4]))
+            StandIn.play(bans_open([0, 2, 4]))
             rounds(mut w, 3)
             play { mut g =>
-                g.open_picks()
+                open_picks(mut g)
                 if before is .Refused { g.refuses = 500 }
                 if before is .NothingLeft { g.their_bans = [1, 2, 3] }
                 if before is .BansHidden { g.their_bans = [0] }
@@ -285,9 +310,9 @@ priv fn first_game(mut w: Watch, before: Before) needs { Watching, Client.Contro
         .BanRefused | .BanGone => {
             let game = bans_open([0, 2, 4])
             if before is .BanRefused { game.refuses = 500 } else { game.owned = r#"[{"id":1,"name":"Annie"}]"# }
-            Client.Control.play(move game)
+            StandIn.play(move game)
             rounds(mut w, 5)
-            play { mut g => g.open_picks() }
+            play { mut g => open_picks(mut g) }
             rounds(mut w, 3)
         },
     }
@@ -300,10 +325,10 @@ test "the second game of a run is played as if there had been none before" {
         (Before.Refused, "event Pick of Annie failed, trying again (5/5)", 1),
         (Before.NothingLeft, "event The automatic pick has stopped.", 1),
         (Before.BansHidden, "event The list of banned champions did not come.", 1),
-        (Before.Emptied, "event Working on the pick.", 1),
-        (Before.ByPlayer, "event You picked TwistedFate yourself, the automation stops", 0),
-        (Before.BanRefused, "event Ban of Blitzcrank failed, trying again (try 2)", 1),
-        (Before.BanGone, "event Cannot ban: Tướng #53 is no longer in the game", 1),
+        (Before.Emptied, "event The pick is left to you.", 1),
+        (Before.ByPlayer, "event You picked TwistedFate yourself, nothing is changed", 0),
+        (Before.BanRefused, "event Your ban may be missing. The pick goes on by itself.", 0),
+        (Before.BanGone, "event Cannot ban #53: it is not in your champion list", 1),
     ] {
         for between in ["InProgress", "Matchmaking"] {
             provide { Played, NotedOutside(arena_settings()), win.process.Processes.Fixed([PROGRAM]) } {
@@ -312,15 +337,15 @@ test "the second game of a run is played as if there had been none before" {
                 let watch = Watch {}
                 first_game(mut watch, before)
                 std.test.assert_eq("$before happened", count_notes(sign) > 0, true)
-                std.test.assert_eq("$before, alarms", count_notes("ring"), alarms)
-                Client.Control.play(Game { phase: between.clone() })
+                std.test.assert_eq("$before, alarms", count_notes("alarm"), alarms)
+                StandIn.play(Game { phase: between.clone() })
                 rounds(mut watch, 12)
                 let from = count_requests()
                 let told = count_notes("tell PICK đã xác minh: Annie")
                 good_game(mut watch, [0, 2, 4])
                 std.test.assert_eq("$before, $between, the second game", writes(from), [BAN, PICK])
                 std.test.assert_eq("$before, told again", count_notes("tell PICK đã xác minh: Annie"), told + 1)
-                std.test.assert_eq("$before, no new alarm", count_notes("ring"), alarms)
+                std.test.assert_eq("$before, no new alarm", count_notes("alarm"), alarms)
             }
         }
     }
@@ -335,6 +360,7 @@ priv fn restart(mut w: Watch) needs { Watching, std.sys.Clock.TestControl } fail
     let _ = Switch.start()?
 }
 
+@derive(Copy)
 priv enum StopAt { Lobby, BanSeen, BanSet, PickSeen, PickSet }
 
 test "after STOP and START the automation works on, and takes what stands on the board for the player's choice" {
@@ -356,7 +382,7 @@ test "after STOP and START the automation works on, and takes what stands on the
 
             let game = bans_open([0, 2, 4])
             if stop_at is .BanSeen { for i in 0..game.turns.len() { game.turns[i].is_active = false } }
-            Client.Control.play(move game)
+            StandIn.play(move game)
             rounds(mut watch, 2)
             if stop_at is .BanSeen || stop_at is .BanSet {
                 std.test.assert_eq("before STOP", writes(0), before)
@@ -366,7 +392,7 @@ test "after STOP and START the automation works on, and takes what stands on the
                 rounds(mut watch, 2)
             }
             play { mut g =>
-                g.open_picks()
+                open_picks(mut g)
                 if stop_at is .PickSeen { g.turns[4].is_active = false }
             }
             rounds(mut watch, 2)
@@ -380,10 +406,10 @@ test "after STOP and START the automation works on, and takes what stands on the
             std.test.assert_eq("after START", writes(from), after)
             std.test.assert_eq("BAN told", count_notes("tell BAN đã xác minh: Blitzcrank"), 1)
             std.test.assert_eq("PICK told", count_notes("tell PICK đã xác minh: Annie"), 1)
-            std.test.assert_eq("alarms", count_notes("ring"), 0)
+            std.test.assert_eq("alarms", count_notes("alarm"), 0)
 
             // The game after it knows nothing of all this.
-            Client.Control.play(Game { phase: "InProgress" })
+            StandIn.play(Game { phase: "InProgress" })
             rounds(mut watch, 3)
             std.test.assert_eq("game told", count_notes("tell Đã vào trận Arena"), 1)
             from = count_requests()
@@ -401,23 +427,23 @@ test "in the second game a pick the player cleared stays theirs" {
                 let _ = Switch.start()?
                 let watch = Watch {}
                 first_game(mut watch, before)
-                Client.Control.play(Game { phase: "InProgress" })
+                StandIn.play(Game { phase: "InProgress" })
                 rounds(mut watch, 12)
-                let (from, rings, notes) = (count_requests(), count_notes("ring"), Notes.all().len())
-                Client.Control.play(bans_open([0, 2, 4]))
+                let (from, rings, notes) = (count_requests(), count_notes("alarm"), Notes.all().len())
+                StandIn.play(bans_open([0, 2, 4]))
                 rounds(mut watch, 3)
                 play { mut g =>
-                    g.open_picks()
-                    g.put(22, 3)
+                    open_picks(mut g)
+                    put(mut g, 22, 3)
                 }
                 rounds(mut watch, 1)
                 play { mut g =>
-                    g.put(22, 0)
-                    if is_first_pick_taken { g.put(20, 1) }
+                    put(mut g, 22, 0)
+                    if is_first_pick_taken { put(mut g, 20, 1) }
                 }
                 rounds(mut watch, 8)
                 std.test.assert_eq("$before, writes", writes(from), [BAN])
-                std.test.assert_eq("$before, alarms", count_notes("ring"), rings)
+                std.test.assert_eq("$before, alarms", count_notes("alarm"), rings)
                 for note in Notes.all()[notes..] { std.test.assert_eq(note, note.contains("PICK"), false) }
             }
         }
@@ -433,7 +459,7 @@ test "every message is sent once in a whole evening" {
             good_game(mut watch, [0, 2, 4])
             rounds(mut watch, 5)
             for phase in ["GameStart", "InProgress", "EndOfGame", "Lobby"] {
-                Client.Control.play(Game { phase: phase.clone() })
+                StandIn.play(Game { phase: phase.clone() })
                 rounds(mut watch, 4)
             }
             for text in ["BAN đã xác minh: Blitzcrank", "PICK đã xác minh: Annie", "Đã vào trận Arena"] {
@@ -452,12 +478,12 @@ test "once the player has locked the pick, it is not watched any more" {
         play { mut g => for i in 0..g.turns.len() { if g.turns[i].id == 22 { g.turns[i].is_locked = true } } }
         rounds(mut watch, 2)
         play { mut g =>
-            g.put(20, 1)
-            g.put(22, 0)
+            put(mut g, 20, 1)
+            put(mut g, 22, 0)
         }
         rounds(mut watch, 6)
         std.test.assert_eq("writes", writes(0), [BAN, PICK])
-        std.test.assert_eq("alarms", count_notes("ring"), 0)
+        std.test.assert_eq("alarms", count_notes("alarm"), 0)
     }
 }
 
@@ -468,24 +494,24 @@ test "a ban the player sets while the automation's own does not show is left to 
         let watch = Watch {}
         let game = bans_open([0, 2, 4])
         game.is_deaf = true
-        Client.Control.play(move game)
+        StandIn.play(move game)
         rounds(mut watch, 1)
         play { mut g =>
             g.is_deaf = false
-            g.put(12, 4)
+            put(mut g, 12, 4)
         }
         rounds(mut watch, 3)
-        play { mut g => g.open_picks() }
+        play { mut g => open_picks(mut g) }
         rounds(mut watch, 3)
         std.test.assert_eq("writes", writes(0), [BAN, PICK])
-        std.test.assert_eq("alarms", count_notes("ring"), 0)
+        std.test.assert_eq("alarms", count_notes("alarm"), 0)
         std.test.assert_eq("BAN told", count_notes("tell BAN đã xác minh: Blitzcrank"), 0)
     }
 }
 
 /// Counts the requests of a good game, or stops the automation during one of them.
-priv fn stopped_game(stop_during: u64) needs { Watching, Client.Control, std.sys.Clock.TestControl } {
-    Client.Control.stop_during(stop_during)
+priv fn stopped_game(stop_during: u64) needs { Watching, StandIn, std.sys.Clock.TestControl } {
+    StandIn.stop_during(stop_during)
     let watch = Watch {}
     good_game(mut watch, [0, 2, 4])
 }
@@ -517,12 +543,12 @@ test "a round with broken answers does not end the watcher" {
             let watch = Watch {}
             let game = bans_open([0, 2, 4])
             game.broken = .Some(text.clone())
-            Client.Control.play(move game)
+            StandIn.play(move game)
             rounds(mut watch, 4)
             std.test.assert_eq("`$text`", writes(0), [])
-            Client.Control.play(Game { is_closed: true })
+            StandIn.play(Game { is_closed: true })
             rounds(mut watch, 4)
-            Client.Control.play(Game {})
+            StandIn.play(Game {})
             rounds(mut watch, 6)
             good_game(mut watch, [0, 2, 4])
             std.test.assert_eq("after `$text`", writes(0), [BAN, PICK])
@@ -531,14 +557,14 @@ test "a round with broken answers does not end the watcher" {
 }
 
 /// Lets the automation accept while the client goes through `steps`, one a second.
-priv fn accept_through(steps: Vec<Game>) needs { Accepting, Client.Control, std.sys.Clock.TestControl } fails { StillStopping } {
+priv fn accept_through(steps: Vec<Game>) needs { Accepting, StandIn, std.sys.Clock.TestControl } fails { StillStopping } {
     let run = Switch.start()?
     let next: u64 = 1
-    Client.Control.play(steps[0].clone())
+    StandIn.play(steps[0].clone())
     let _ = accept_matches(run) { time =>
         std.sys.Clock.Test.advance(time)
         if next >= steps.len() || !Switch.is_on(run) { return false }
-        Client.Control.play(steps[next].clone())
+        StandIn.play(steps[next].clone())
         next += 1
         true
     }
@@ -565,7 +591,7 @@ test "a connection lost in champion select comes back without a second announcem
             } for step in "lssxxsssssslss".chars()
         ])?
         std.test.assert_eq("notes", statuses(), [
-            "status Looking at the client", "status Ready, not in a queue", "status Champion select", "moment MatchJoined",
+            "status Connecting to League", "status Ready, not in a queue", "status Champion select", "moment MatchJoined",
             "status League of Legends is not running", "status Champion select", "status Ready, not in a queue", "status Champion select",
             "moment MatchJoined",
         ])
@@ -577,7 +603,7 @@ test "after STOP no match is accepted" {
     for n in 0u64..8 {
         provide { Played, NotedOutside(league.Settings {}), win.process.Processes.Fixed([PROGRAM]) } {
             make_lockfile()?
-            Client.Control.stop_during(n)
+            StandIn.stop_during(n)
             accept_through(steps)?
             let accepts = writes(0).len()
             if n == 0 { std.test.assert_eq("never stopped", accepts >= 1, true) } else { std.test.assert_eq("$n", writes(n), []) }
@@ -612,5 +638,22 @@ test "after STOP and START an accepted match of the last run is not awaited any 
         std.test.assert_eq("accepted", writes(0).len(), 2)
         std.test.assert_eq("first words", Notes.all()[notes + 1].clone(), "status Searching for a match")
         std.test.assert_eq("joined", count_notes("moment MatchJoined"), 1)
+    }
+}
+
+test "a match is announced whatever the settings say, champion select and end once each" {
+    let quiet = league.Settings { auto_accept: false }
+    for settings in [arena_settings(), quiet, league.Settings {}] {
+        provide { Played, NotedOutside(settings), win.process.Processes.Fixed([PROGRAM]) } {
+            make_lockfile()?
+            let watch = Watch {}
+            for phase in ["Lobby", "ChampSelect", "InProgress", "EndOfGame"] {
+                StandIn.play(Game { phase: phase.clone() })
+                rounds(mut watch, 3)
+            }
+            std.test.assert_eq("without START", [note.clone() for note in Notes.all() if note.starts_with("moment")], ["moment NoGame", "moment GameBegan", "moment GameEnded"])
+            accept_through([Game { phase: phase.clone() } for phase in ["Lobby", "ChampSelect", "ChampSelect", "InProgress"]])?
+            std.test.assert_eq("with START", count_notes("moment MatchJoined"), 1)
+        }
     }
 }

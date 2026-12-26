@@ -1,0 +1,394 @@
+/// League costs nothing while nobody needs it, and no more than what is needed while somebody does.
+namespace league.engine
+
+/// The list of Windows processes, with a note for each look at it.
+priv layer CountedProcesses: win.process.Processes needs { Notes } {
+    fn paths_of(name: str) -> Vec<str> {
+        Notes.add("look for $name")
+        [PROGRAM]
+    }
+}
+
+priv const LOOK: str = "look for LeagueClient.exe"
+priv const PHASE: str = "GET /lol-gameflow/v1/gameflow-phase"
+
+/// The work that the engine asked the host to start.
+priv fn asked_for() -> Vec<str> needs { action.Orders } {
+    let works: Vec<str> = []
+    loop {
+        match action.Orders.next(std.time.millis(1)) {
+            .Some(.Start { work }) => works.push(work),
+            .Some(_) => {},
+            .None => return works,
+        }
+    }
+}
+
+test "with the automation off and nobody watching nothing looks at League, whatever League does" {
+    let games: Vec<(str, Game)> = [("closed", Game { is_closed: true }), ("open", Game {}), ("champion select", bans_open([0, 2, 4]))]
+    for (name, game) in games {
+        provide { EveningAround } { provide { Evening, CountedProcesses } {
+            if name != "closed" { make_lockfile()? }
+            StandIn.play(game.clone())
+            // As when the program starts. Both come back, so they leave no thread and no timer.
+            run_engine { _ => { Notes.add("rest"); false } }
+            accept_run() { Notes.add("rest"); false }
+            std.test.assert_eq("$name: looks and rests", Notes.all(), [])
+            std.test.assert_eq("$name: requests", StandIn.requests(), [])
+            std.test.assert_eq("$name: work", asked_for(), [])
+            std.test.assert_eq("$name: said", action.Host.statuses().len(), 0)
+        } }
+    }
+}
+
+/// Rests three times; then nobody follows any more.
+priv fn three_seconds(time: std.time.Duration, follower: u64) -> bool needs { Notes, action.Host, std.sys.Clock.TestControl, std.tasks.Tasks } {
+    if time.ns < ROUND.ns {
+        pause()
+        return true
+    }
+    Notes.add("second")
+    if count_notes("second") % 3 == 0 { action.Host.unfollow(follower) }
+    std.sys.Clock.Test.advance(time)
+    true
+}
+
+test "whoever follows a topic gets what it needs and no more, and the work ends with the last one" {
+    let items = std.sync.Channel.unbounded<action.Message>()
+    defer std.sync.Channel.release(move items)
+    for (topic, asks_list, asks_mode) in [
+        (league.MATCH.name, false, false), (league.STATE.name, false, true), (league.CHAMPIONS.name, true, true),
+    ] {
+        provide { EveningAround } { provide { Evening, CountedProcesses } {
+            make_lockfile()?
+            StandIn.play(bans_open([0, 2, 4]))
+            let follower = follow_one(topic, 0, items)
+            run_engine { time => three_seconds(time, follower) }
+            let requests = StandIn.requests()
+            std.test.assert_eq("$topic: seconds", count_notes("second"), 3)
+            std.test.assert_eq("$topic: phase", [1u64 for request in requests if request == PHASE].len(), 3)
+            std.test.assert_eq("$topic: list", requests.contains("GET $LIST"), asks_list)
+            std.test.assert_eq("$topic: mode", requests.contains("GET /lol-gameflow/v1/session"), asks_mode)
+            std.test.assert_eq("$topic: only this", requests.len() == 3, !asks_list && !asks_mode)
+            std.test.assert_eq("$topic: one look", count_notes(LOOK), 1)
+            std.test.assert_eq("$topic: League is unknown", league.Actions.now().is_connected, false)
+            // The way into League is forgotten, so it has to be looked for again.
+            let _ = Connection.link()
+            std.test.assert_eq("$topic: a new look", count_notes(LOOK), 2)
+        } }
+    }
+}
+
+test "with League closed a look every five seconds is enough for the match" {
+    let items = std.sync.Channel.unbounded<action.Message>()
+    defer std.sync.Channel.release(move items)
+    provide { EveningAround } { provide { Evening, CountedProcesses } {
+        let follower = follow_one(league.MATCH.name, 0, items)
+        run_engine { time => three_seconds(time, follower) }
+        std.test.assert_eq("looks", (count_notes(LOOK), std.sys.Clock.now()), (3u64, 15_000_000_000u64))
+    } }
+}
+
+priv fn match_json(is_on: str) -> str { "{\"is_on\":$is_on,\"joined\":0}" }
+
+/// What the followers got, each with their number.
+priv fn received(items: std.sync.Channel<action.Message>) -> Vec<(u64, str)> {
+    let got: Vec<(u64, str)> = []
+    while items.recv_timeout(0) is .Ok(.Item { call, item }) { got.push((call, item)) }
+    got
+}
+
+test "each time the work is woken its first look tells how things stand, and its end that nothing is known" {
+    let items = std.sync.Channel.unbounded<action.Message>()
+    defer std.sync.Channel.release(move items)
+    // A channel closes with its last sink, and followers come and go below.
+    let open = items.sink()
+    defer std.sync.Sink.release(move open)
+    provide { EveningAround } { provide { Evening, CountedProcesses } {
+        make_lockfile()?
+        let (yes, no, unknown) = ((1u64, match_json("true")), (1u64, match_json("false")), (1u64, match_json("null")))
+        // Woken in the middle of champion select, in a match, with League closed, and in the lobby twice.
+        let steps: Vec<(str, Vec<(u64, str)>)> = [
+            ("champion select", [yes.clone()]), ("game", [unknown.clone(), yes]), ("closed", [unknown.clone(), no.clone()]),
+            ("lobby", [unknown.clone(), no.clone()]), ("lobby again", [unknown.clone(), no]),
+        ]
+        for (step, want) in steps {
+            StandIn.play(match step {
+                "champion select" => bans_open([0, 2, 4]),
+                "game" => Game { phase: "InProgress" },
+                _ => Game {},
+            })
+            if step == "closed" { std.sys.Fs.remove("C:\\Games\\lockfile")? }
+            if step == "lobby" { make_lockfile()? }
+            let follower = follow_one(league.MATCH.name, 1, items)
+            run_engine { time => three_seconds(time, follower) }
+            std.test.assert_eq(step, received(items), want)
+            std.sys.Clock.Test.advance(std.time.seconds(5))
+        }
+        let _ = follow_one(league.MATCH.name, 1, items)
+        std.test.assert_eq("at rest", received(items), [unknown])
+    } }
+}
+
+/// Screen's part: follows the match, and wakes League when nothing is known.
+priv fn follow_as_screen(stop: action.Stop) needs { action.Host, Notes, std.tasks.Tasks } {
+    league.MATCH.each(stop) { now =>
+        match now.is_on {
+            .Some(is_on) => Notes.add("screen $is_on"),
+            .None => {
+                Notes.add("screen unknown")
+                wake()
+            },
+        }
+    }
+}
+
+/// The host's part: the first run at the start of the program, and one more after it when it was asked for.
+priv fn follow_when_asked() needs { Engine, action.Host, action.Orders, Notes, std.sys.Clock.TestControl, std.tasks.Tasks } {
+    let is_due = true
+    while count_notes("over") == 0 {
+        if is_due {
+            Notes.add("run")
+            run_engine { time =>
+                pause()
+                if time.ns >= ROUND.ns {
+                    Notes.add("second")
+                    std.sys.Clock.Test.advance(time)
+                }
+                count_notes("over") == 0
+            }
+            Notes.add("ended")
+        }
+        is_due = asked_for().contains(league.Actions.Api.follow())
+    }
+}
+
+/// With the note "slow end", the work waits at its first end, after its last look for a reason, until somebody follows.
+priv layer SlowEnd: Connection needs { Connection, Notes, action.Host, std.tasks.Tasks } {
+    fn link() -> Option<Link> { Connection.link() }
+    fn is_closed() -> bool { Connection.is_closed() }
+    fn lost(link: Link) { Connection.lost(link) }
+    fn may_complain() -> bool { Connection.may_complain() }
+    fn forget() {
+        Connection.forget()
+        if count_notes("slow end") == 0 || count_notes("ending") > 0 { return }
+        Notes.add("ending")
+        for _ in 0..5000 {
+            if action.Host.is_followed(league.MATCH.name) { return }
+            pause()
+        }
+    }
+}
+
+priv fn wait_for(note: str, count: u64) needs { Notes, std.tasks.Tasks } {
+    for _ in 0..5000 {
+        if count_notes(note) >= count { return }
+        pause()
+    }
+    Notes.add("no $note")
+}
+
+@timeout(ms: 60000) test "whoever follows the match wakes League by what it hears first, whenever it begins to" {
+    let cases: Vec<(str, u64, Vec<str>)> = [
+        ("before the first run", 1, ["screen true"]),
+        ("after it", 2, ["screen unknown", "screen true"]),
+        ("while it ends", 2, ["screen unknown", "screen true"]),
+    ]
+    for (begins, runs, heard) in cases {
+        provide { EveningAround } { provide { Evening, CountedProcesses } { provide { SlowEnd } {
+            make_lockfile()?
+            StandIn.play(bans_open([0, 2, 4]))
+            let source = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move source)
+            if begins == "while it ends" { Notes.add("slow end") }
+            if begins == "before the first run" { Notes.add("start") }
+            scope {
+                let screen = fork {
+                    wait_for("start", 1)
+                    follow_as_screen(action.Stop.of(source))
+                }
+                let host = fork {
+                    if begins == "before the first run" { while !action.Host.is_followed(league.MATCH.name) { pause() } }
+                    follow_when_asked()
+                }
+                if begins == "after it" { wait_for("ended", 1) }
+                if begins == "while it ends" { wait_for("ending", 1) }
+                Notes.add("start")
+                wait_for("second", 20)
+                // Nothing is compared in here: a test that fails would wait for the host for ever.
+                Notes.add("then ${count_notes("run")} runs, asked ${count_requests() >= 20}")
+                source.cancel()
+                screen.join()
+                wait_for("ended", runs)
+                for _ in 0..20 { pause() }
+                Notes.add("over")
+                host.join()
+            }
+            std.test.assert_eq("$begins: after 20 seconds", newest("then "), .Some("$runs runs, asked true"))
+            std.test.assert_eq("$begins: runs in all", count_notes("run"), runs)
+            std.test.assert_eq("$begins: heard", [note.clone() for note in Notes.all() if note.starts_with("screen ")], heard)
+        } } }
+    }
+}
+
+test "a client that does not answer yet is not taken for no match" {
+    let items = std.sync.Channel.unbounded<action.Message>()
+    defer std.sync.Channel.release(move items)
+    provide { EveningAround } { provide { Evening, CountedProcesses } {
+        make_lockfile()?
+        let game = bans_open([0, 2, 4])
+        game.is_closed = true
+        StandIn.play(move game)
+        let follower = follow_one(league.MATCH.name, 1, items)
+        run_engine { time =>
+            if time.ns >= ROUND.ns && count_notes("second") == 1 { play { mut g => g.is_closed = false } }
+            three_seconds(time, follower)
+        }
+        std.test.assert_eq("told", received(items), [(1u64, match_json("true"))])
+    } }
+}
+
+test "who follows while the work runs gets first how things stand, and then the same changes as the others" {
+    let items = std.sync.Channel.unbounded<action.Message>()
+    defer std.sync.Channel.release(move items)
+    provide { EveningAround } { provide { Evening, CountedProcesses } {
+        make_lockfile()?
+        let first = follow_one(league.MATCH.name, 1, items)
+        run_engine { time =>
+            if time.ns >= ROUND.ns && count_notes("second") == 0 {
+                let _ = follow_one(league.MATCH.name, 2, items)
+                wake()
+                StandIn.play(bans_open([0, 2, 4]))
+            }
+            if time.ns >= ROUND.ns && count_notes("second") == 2 { return false }
+            three_seconds(time, first)
+        }
+        let got = received(items)
+        for call in [1u64, 2] {
+            std.test.assert_eq("follower $call", [item.clone() for (whose, item) in got if whose == call], [match_json("false"), match_json("true"), match_json("null")])
+        }
+    } }
+}
+
+/// The work that this action wakes. Its caller has gone already, so it does not go on.
+priv fn woken_by(name: str) -> Vec<str> needs { league.Actions, action.Orders } {
+    let items = std.sync.Channel.unbounded<action.Message>()
+    defer std.sync.Channel.release(move items)
+    let line = action.Line.new(1, items.sink(), std.tasks.CancelSource.new())
+    defer action.Line.close(move line)
+    line.stop()
+    let _ = (try league.Actions.ByName.run(name, "{}", line)).is_ok()
+    asked_for()
+}
+
+test "a start while it works lets it work once more, and then it stays ended" {
+    let items = std.sync.Channel.unbounded<action.Message>()
+    defer std.sync.Channel.release(move items)
+    provide { EveningAround } { provide { Evening, CountedProcesses } {
+        make_lockfile()?
+        StandIn.play(bans_open([0, 2, 4]))
+        let follower = follow_one(league.CHAMPIONS.name, 0, items)
+        run_engine { time =>
+            if time.ns >= ROUND.ns && count_notes("second") == 1 { wake() }
+            three_seconds(time, follower)
+        }
+        std.test.assert_eq("during the run", asked_for(), [league.Actions.Api.follow()])
+        let requests = count_requests()
+        run_engine { time => three_seconds(time, follower) }
+        std.test.assert_eq("once more", (count_requests(), count_notes("second")), (requests, 3u64))
+        std.test.assert_eq("and no more", asked_for(), [])
+    } }
+}
+
+test "START and an open page wake the work" {
+    provide { EveningAround } { provide { Evening, CountedProcesses } {
+        let (follow, accept) = (league.Actions.Api.follow(), league.Actions.Api.accept())
+        std.test.assert_eq("the state", woken_by("league.watch"), [follow.clone()])
+        std.test.assert_eq("the champions", woken_by("league.champions"), [follow.clone()])
+        let _ = league.Actions.set(patch(r#"{"auto_ban":true}"#))?
+        std.test.assert_eq("refused", error_of(try league.Actions.start()), "Invalid league.setup")
+        std.test.assert_eq("nothing to do", asked_for(), [])
+        let _ = league.Actions.set(patch(r#"{"auto_ban":false}"#))?
+        let _ = league.Actions.start()?
+        std.test.assert_eq("START", asked_for(), [follow, accept])
+    } }
+}
+
+test "START asks which champions the player owns when nobody has yet, and keeps no way into League when it refuses" {
+    provide { EveningAround } { provide { Evening, CountedProcesses } {
+        make_lockfile()?
+        let _ = league.Actions.set(patch(r#"{"auto_ban":true,"ban":999}"#))?
+        std.test.assert_eq("not owned", error_of(try league.Actions.start()), "Invalid league.setup")
+        std.test.assert_eq("asked", StandIn.requests(), ["GET $LIST"])
+        let looks = count_notes(LOOK)
+        let _ = Connection.link()
+        std.test.assert_eq("forgotten", count_notes(LOOK), looks + 1)
+    } }
+}
+
+priv fn start_while_followed(second: u64, page: u64) -> bool needs { league.Actions, action.Host, StandIn, Notes } {
+    match second {
+        3 => { let _ = (try league.Actions.start()).is_ok() },
+        // The page is closed, and the automation works on.
+        5 => action.Host.unfollow(page),
+        7 => play { mut g => open_picks(mut g) },
+        10 => { let _ = league.Actions.stop() },
+        12 => Notes.add("requests ${count_requests()}"),
+        15 => return false,
+        _ => {},
+    }
+    true
+}
+
+@timeout(ms: 60000) test "START while only the match is followed, and a page that closes, tear nothing" {
+    let items = std.sync.Channel.unbounded<action.Message>()
+    defer std.sync.Channel.release(move items)
+    // A channel closes with its last sink, and followers come and go below.
+    let open = items.sink()
+    defer std.sync.Sink.release(move open)
+    for has_page in [true, false] {
+        provide { EveningAround } { provide { Evening, win.process.Processes.Fixed([PROGRAM]) } {
+            make_lockfile()?
+            let _ = league.Actions.set(patch(r#"{"auto_ban":true,"auto_pick":true,"ban":53,"main":1}"#))?
+            StandIn.play(bans_open([0, 2, 4]))
+            let _ = follow_one(league.MATCH.name, MATCH_CALL, items)
+            let page = if has_page { follow_one(league.STATE.name, 0, items) } else { 0 }
+            scope {
+                let accepting = fork { accept_when_asked() }
+                run_engine { time => beat(time, items) { second => start_while_followed(second, page) } }
+                accepting.join()
+            }
+            look(items)
+            std.test.assert_eq("page $has_page: sent", writes(0), [BAN, PICK])
+            let matches = [note.clone() for note in Notes.all() if note.starts_with("match ")]
+            std.test.assert_eq("page $has_page: the match", matches, [
+                r#"match {"is_on":true,"joined":0}"#, r#"match {"is_on":true,"joined":1}"#, r#"match {"is_on":null,"joined":1}"#,
+            ])
+            // Work that asked for itself would never end.
+            std.test.assert_eq("page $has_page: orders", [note.clone() for note in Notes.all() if note.starts_with("order ")], ["order league.follow", "order league.accept"])
+            let after = std.text.parse_u64(newest("requests ") ?? "") ?? 0
+            std.test.assert_eq("page $has_page: after STOP only the phase", StandIn.requests()[after..].to_vec(), [PHASE, PHASE, PHASE])
+        } }
+    }
+}
+
+test "settings that are lost or held are reported when the page opens, and held ones are forgotten with it" {
+    let items = std.sync.Channel.unbounded<action.Message>()
+    defer std.sync.Channel.release(move items)
+    for is_held in [true, false] {
+        provide { Held, win.process.Processes.Fixed([PROGRAM]) } {
+            let _ = SETTINGS.change(patch("{}"))?
+            if is_held { Hold.hold(true) } else { Hold.damage() }
+            let follower = follow_one(league.STATE.name, 0, items)
+            run_engine { time => {
+                if time.ns >= ROUND.ns {
+                    Notes.add("said ${action.Host.statuses().len()}")
+                    action.Host.unfollow(follower)
+                }
+                true
+            } }
+            std.test.assert_eq("while the page is open", newest("said "), .Some("1"))
+            std.test.assert_eq("afterwards", action.Host.statuses().len(), if is_held { 0 } else { 1 })
+        }
+    }
+}

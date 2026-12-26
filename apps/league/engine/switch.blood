@@ -28,8 +28,6 @@ pub shareable service Switch {
     fn ended(run: Run);
     /// The run ends by itself. False when STOP was faster; then `interrupt` still comes.
     fn give_up(run: Run) -> bool;
-    /// Waits for the next START.
-    fn next_run() -> Run fails { std.sync.ChannelClosed };
     /// Rests for `time`. False as soon as the run is stopped.
     fn rest(time: std.time.Duration) -> bool;
     /// Asks to change something in League. After `true`, `sent` must follow; `false` means the run is over.
@@ -43,10 +41,6 @@ pub fn Switch.run() -> Option<Run> needs { Switch } { if Switch.position() is .O
 
 pub fn Switch.is_on(run: Run) -> bool needs { Switch } { Switch.position() == .On { run } }
 
-/// What START and STOP tell the task that does the work.
-@derive(Copy)
-priv enum Order { Start { run: Run }, Stop }
-
 @derive(Copy)
 priv struct SwitchState { position: Position = .Off, runs: u64 = 0 }
 
@@ -54,13 +48,14 @@ priv struct SwitchState { position: Position = .Off, runs: u64 = 0 }
 priv const SENDERS: u64 = 2
 
 priv fn new_switch_state() -> std.sync.Mutex<SwitchState> { std.sync.Mutex.new(SwitchState {}) }
-priv fn new_orders() -> std.sync.Channel<Order> { std.sync.Channel.unbounded<Order>() }
-priv fn release_orders(move orders: std.sync.Channel<Order>) { std.sync.Channel.release(move orders) }
+priv fn new_stops() -> std.sync.Channel<bool> { std.sync.Channel.unbounded<bool>() }
+priv fn release_stops(move stops: std.sync.Channel<bool>) { std.sync.Channel.release(move stops) }
 
 pub layer Switch.Live: Switch {
     let state: std.sync.Mutex<SwitchState> = new_switch_state()
-    let orders: std.sync.Channel<Order> = new_orders()
-    defer release_orders(move orders)
+    // One message for each run that was stopped. The run takes it before it ends.
+    let stops: std.sync.Channel<bool> = new_stops()
+    defer release_stops(move stops)
     let senders: std.sync.Semaphore = std.sync.Semaphore.new(SENDERS)
 
     fn position() -> Position { state.with { mut s => s.position } }
@@ -73,7 +68,6 @@ pub layer Switch.Live: Switch {
                     s.runs += 1
                     let run = Run { number: s.runs }
                     s.position = .On { run }
-                    let _ = orders.send(.Start { run })
                     run
                 },
             }
@@ -86,7 +80,7 @@ pub layer Switch.Live: Switch {
             true
         }
     }
-    fn interrupt() { let _ = orders.send(.Stop) }
+    fn interrupt() { let _ = stops.send(true) }
     fn ended(run: Run) {
         state.with { mut s => if s.position == (.Stopping { run }) { s.position = .Off } }
     }
@@ -97,13 +91,7 @@ pub layer Switch.Live: Switch {
             true
         }
     }
-    fn next_run() -> Run fails { std.sync.ChannelClosed } {
-        loop {
-            if orders.recv()? is .Start { run } { break run }
-            continue
-        }
-    }
-    fn rest(time: std.time.Duration) -> bool { orders.recv_timeout(time.ns.to_u64()) is .Err(.Timeout) }
+    fn rest(time: std.time.Duration) -> bool { stops.recv_timeout(time.ns.to_u64()) is .Err(.Timeout) }
     fn may_send(run: Run) -> bool {
         senders.acquire(1)
         let is_on = state.with { mut s => s.position == .On { run } }

@@ -1,6 +1,5 @@
-/// Replays what the program before this one did in 189 sessions, and what its client for League did
-/// with every kind of answer, line by line: every request, every answer,
-/// every text, and when. The tapes in `fixtures` were recorded from it with a scripted League client.
+/// Replays recorded sessions of the program before this one, line by line: every request, every answer,
+/// every text, and when; also what its client for League did. The tapes in `fixtures` were recorded from it with a scripted League client.
 ///
 /// `# 3 {...}` is answer 3 of the file, `== name` begins a session. Then come, in the order of events:
 /// what the tape gives (`settings`, `start`, `stop`, `round`, `< 200 #3` or `! error`, `takes 300`, `at 101000` for the
@@ -133,9 +132,16 @@ priv fn colour(mood: action.Mood) -> str {
 
 /// Does what the tape does to the engine at this point.
 priv fn obey_tape() needs { Tape, Switch, Feed, std.Log } {
-    if Tape.takes("start") { let _ = (try Switch.start()).is_ok() }
-    if Tape.takes("close") { let _ = Switch.stop() }
-    if !Tape.takes("stop") || !Switch.stop() { return }
+    loop {
+        if Tape.takes("start") { let _ = (try Switch.start()).is_ok() }
+        else if Tape.takes("close") { let _ = Switch.stop() }
+        else if Tape.takes("stop") { stop_for_tape() }
+        else { return }
+    }
+}
+
+priv fn stop_for_tape() needs { Tape, Switch, Feed, std.Log } {
+    if !Switch.stop() { return }
     // Accepting alone was recorded without the watcher, which says this.
     if Tape.settings().auto_ban || Tape.settings().auto_pick {
         let event = Event.AutomationStopped
@@ -150,6 +156,7 @@ priv layer TapedLog: std.Log needs { Tape } {
     fn enabled(_level: std.log.Level, _target: str) -> bool { true }
     fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
         let name = match level { .Info => "INFO", .Warn => "WARNING", .Error => "ERROR", _ => "DEBUG" }
+        if level is .Debug { return }
         Tape.did("log $name ${msg.replace("\n", "\\n")}")
     }
     fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
@@ -158,45 +165,48 @@ priv layer TapedLog: std.Log needs { Tape } {
 
 priv layer TapedOutside: Outside needs { Tape, Switch, Feed, std.Log } {
     fn settings() -> league.Settings { Tape.settings() }
+    fn change_settings(patch: action.Patch<league.Settings>) -> league.Settings { Tape.settings() }
+    fn question() -> u64 { 1 }
     fn status(status: Status) {
-        let mark: str = if status is .Alarm { .. } { "⚠️ " } else { "" }
         let left: str = if status is .Joining { seconds } { " — còn $seconds giây" } else { "" }
-        Tape.did("status ${colour(status.mood())} $mark${status.words().vi}$left")
+        Tape.did("status ${colour(status.mood())} ${status.words().vi}$left")
         obey_tape()
     }
+    fn alarm(_run: Run, alarm: Alarm) {
+        Tape.did("status red ⚠️ ${alarm.words().vi}")
+        obey_tape()
+        // The old program made its sound right after, and each time.
+        Tape.did("ring")
+        obey_tape()
+    }
+    fn standing() -> Option<Alarm> { .None }
+    fn answered(_is_answered: bool) {}
+    fn calm() {}
     fn event(event: Event) {
         Tape.did("event ${colour(event.mood())} ${event.log_line()} | ${event.topic().words().vi}: ${event.words().vi}")
         obey_tape()
     }
+    fn news(news: News) {
+        Tape.did("news ${news.words().vi}")
+        obey_tape()
+    }
     fn connection(is_connected: bool) { Tape.did("connection $is_connected") }
-    fn roster(_roster: league.Roster, owned: Vec<league.Champion>) { Tape.did("roster ${owned.len()}") }
-    fn closed() {}
+    fn roster(_question: u64, _roster: league.Roster, owned: Vec<league.Champion>) { Tape.did("roster ${owned.len()}") }
+    fn rests() {}
+    fn forget() {}
     fn chosen(field: league.Field, champion: league.ChampionId) {}
     fn state() -> league.State { league.State {} }
     fn champions() -> league.Champions { league.Champions {} }
     fn moment(moment: Moment) {
-        let name: str = match moment { .GameBegan => "GameBegan", .GameEnded => "GameEnded", .MatchJoined => "MatchJoined" }
+        let name: str = match moment {
+            // The program before this one said nothing then.
+            .NoGame => return,
+            .GameBegan => "GameBegan",
+            .GameEnded => "GameEnded",
+            .MatchJoined => "MatchJoined",
+        }
         Tape.did("moment $name")
     }
-}
-
-priv layer TapedBell: Bell needs { Tape, Switch, Feed, std.Log } {
-    fn ring() {
-        Tape.did("ring")
-        obey_tape()
-    }
-    fn next() fails { std.sync.ChannelClosed } {}
-}
-
-priv layer TapedNotifier: Notifier needs { Tape, Switch, Feed, std.Log } {
-    fn notify(news: News, text: str, key: str) -> bool {
-        Tape.did("notify ${news.log_name()} | $text | $key")
-        obey_tape()
-        true
-    }
-    fn set_wanted(news: News, is_wanted: bool) {}
-    fn next() -> Message fails { std.sync.ChannelClosed } { fail std.sync.ChannelClosed {} }
-    fn is_wanted(message: Message) -> bool { true }
 }
 
 priv layer TapedHttp: win.http.LocalHttp needs { Tape, Switch, Feed, std.sys.Clock, std.Log } {
@@ -245,17 +255,22 @@ priv fn replay_accept() -> Option<str> needs { Accepting, Feed, Tape, std.sys.Cl
     std.sys.Clock.Test.advance(std.time.seconds(100))
     let _ = Tape.settings()
     obey_tape()
-    let run = Switch.run() ?? return .Some("the tape does not start")
-    let gave_up = accept_matches(run) { time =>
-        if !Switch.is_on(run) || Tape.is_over() { return false }
-        std.sys.Clock.Test.advance(time)
-        let _ = Tape.is_over()
+    loop {
+        let run = Switch.run() ?? return .Some(if Tape.is_over() { "the tape does not start" } else { "the tape goes on" })
+        let gave_up = accept_matches(run) { time =>
+            if !Switch.is_on(run) || Tape.is_over() { return false }
+            std.sys.Clock.Test.advance(time)
+            let _ = Tape.is_over()
+            obey_tape()
+            Switch.is_on(run)
+        }
+        let _ = gave_up && Switch.give_up(run)
+        let end: Status = if gave_up { .GaveUp } else { .Stopped }
+        Tape.did("stopped ${colour(end.mood())} ${end.words().vi}")
+        if Tape.is_over() { return Tape.problem() }
+        std.sys.Clock.Test.advance(std.time.nanos((Tape.due() * 1_000_000).saturating_sub(std.sys.Clock.now())))
         obey_tape()
-        Switch.is_on(run)
     }
-    let end: Status = if gave_up { .GaveUp } else { .Stopped }
-    Tape.did("stopped ${colour(end.mood())} ${end.words().vi}")
-    if Tape.is_over() { Tape.problem() } else { .Some("the tape goes on") }
 }
 
 /// The session is named after the call that it makes again and again.
@@ -287,7 +302,7 @@ priv fn owned_text() -> str needs { Client } {
 
 /// The parts of the engine that work together, with stand-ins for all that is outside.
 priv bundle Replayed = {
-    std.sys.MemFs, std.sys.Clock.Test, TapedLog, Switch.Live, Feed.Live, TapedOutside, TapedBell, TapedNotifier, TapedHttp,
+    std.sys.MemFs, std.sys.Clock.Test, TapedLog, Switch.Live, Feed.Live, TapedOutside, TapedHttp,
     Connection.Live,
 }
 

@@ -3,7 +3,7 @@ namespace league.engine
 
 priv bundle Around = {
     action.Host.Live, std.sys.MemFs, std.sys.Clock.Test, std.Log.Null, std.tasks.PoolTasks,
-    win.process.Programs.Test, win.desktop.Desktop.Test, win.http.LocalHttp.Test,
+    win.http.LocalHttp.Test,
 }
 
 priv fn id(number: u64) -> league.ChampionId { league.ChampionId.new(number) }
@@ -17,17 +17,17 @@ priv fn patch(fields: str) -> action.Patch<league.Settings> { action.Patch { fie
 test "START names everything that is missing at once, and what the player does not own" {
     provide { Live, Around, win.process.Processes.Fixed([PROGRAM]), store.Store.Memory } {
         let _ = league.Actions.set(patch(r#"{"auto_ban":true,"auto_pick":true}"#))?
-        std.test.assert_eq("missing", [problem.issue.kind for problem in league.Actions.check()], [league.IssueKind.MissingBan, .MissingMain])
+        std.test.assert_eq("missing", [problem.issue.kind for problem in league.Actions.check()?], [league.IssueKind.MissingBan, .MissingMain])
         std.test.assert_eq("start", error_of(try league.Actions.start()), "Invalid league.setup")
         std.test.assert_eq("still off", league.Actions.now().running, .Off)
 
         let _ = league.Actions.choose(league.Choice { field: .Ban, champion: id(53) })?
         let _ = league.Actions.choose(league.Choice { field: .Main, champion: id(1) })?
-        Outside.roster(.Known, [league.Champion { id: id(1), name: "Annie" }])
-        std.test.assert_eq("not owned", [problem.issue.kind for problem in league.Actions.check()], [league.IssueKind.BanNotOwned])
+        Outside.roster(Outside.question(), .Known, [league.Champion { id: id(1), name: "Annie" }])
+        std.test.assert_eq("not owned", [problem.issue.kind for problem in league.Actions.check()?], [league.IssueKind.BanNotOwned])
         std.test.assert_eq("start", error_of(try league.Actions.start()), "Invalid league.setup")
 
-        Outside.roster(.Known, [league.Champion { id: id(1), name: "Annie" }, league.Champion { id: id(53), name: "Blitzcrank" }])
+        Outside.roster(Outside.question(), .Known, [league.Champion { id: id(1), name: "Annie" }, league.Champion { id: id(53), name: "Blitzcrank" }])
         std.test.assert_eq("start", league.Actions.start()?.running, .On)
         std.test.assert_eq("again", league.Actions.start()?.running, .On)
     }
@@ -49,10 +49,10 @@ test "after STOP it starts again only when the work has ended" {
 
 test "at the first start both Arena switches are off, no champion is chosen, and it can be started" {
     provide { Live, Around, win.process.Processes.Fixed([PROGRAM]), store.Store.Memory } {
-        let settings = SETTINGS.get()
+        let settings = SETTINGS.get()?
         assert settings.auto_accept && !settings.auto_ban && !settings.auto_pick
         for i in 0..league.FIELDS.len { assert settings.champion(league.FIELDS[i]).is_none() }
-        std.test.assert_eq("nothing missing", league.Actions.check().len(), 0)
+        std.test.assert_eq("nothing missing", league.Actions.check()?.len(), 0)
         std.test.assert_eq("not started", league.Actions.now().running, .Off)
     }
 }
@@ -79,6 +79,23 @@ test "switching League off gives back what ran, and Undo starts that again if it
     }
 }
 
+test "off and on without Undo keeps all settings, and League stands as after a program start" {
+    provide { Live, Around, win.process.Processes.Fixed([PROGRAM]), store.Store.Memory } {
+        let _ = league.Actions.choose(league.Choice { field: .Ban, champion: id(53) })?
+        let _ = league.Actions.choose(league.Choice { field: .Main, champion: id(1) })?
+        let made = league.Actions.set(patch(r#"{"auto_ban":true,"auto_pick":true,"auto_accept":false}"#))?
+        Outside.roster(Outside.question(), .Known, [league.Champion { id: id(1), name: "Annie" }, league.Champion { id: id(53), name: "Blitzcrank" }])
+        let _ = league.Actions.start()?
+        let _ = league.Actions.off()
+        // The program ends `accept` and starts it again when League is switched on.
+        for _ in 0..2 { accept_run() { true } }
+        std.test.assert_eq("settings", SETTINGS.get()?, made)
+        std.test.assert_eq("lately", Outside.champions().memory.recent(.Ban), [id(53)])
+        std.test.assert_eq("not started", league.Actions.now().running, .Off)
+        std.test.assert_eq("can start", league.Actions.start()?.running, .On)
+    }
+}
+
 test "a choice is kept with the setting and among those used lately" {
     provide { Live, Around, win.process.Processes.Fixed([PROGRAM]), store.Store.Memory } {
         let _ = league.Actions.choose(league.Choice { field: .Backup1, champion: id(2) })?
@@ -92,38 +109,37 @@ test "a choice is kept with the setting and among those used lately" {
 test "a switch that cannot be saved stays as it was" {
     provide { Live, Around, win.process.Processes.Fixed([PROGRAM]), store.Store.Refusing } {
         std.test.assert_eq("set", error_of(try league.Actions.set(patch(r#"{"auto_accept":false}"#))), "Unavailable store.save")
-        std.test.assert_eq("unchanged", SETTINGS.get(), league.Settings {})
+        std.test.assert_eq("unchanged", SETTINGS.get()?, league.Settings {})
         std.test.assert_eq("choose", error_of(try league.Actions.choose(league.Choice { field: .Main, champion: id(1) })), "Unavailable store.save")
         // A name that cannot be remembered must not stop the engine.
-        Outside.roster(.Known, [league.Champion { id: id(1), name: "Annie" }])
+        Outside.roster(Outside.question(), .Known, [league.Champion { id: id(1), name: "Annie" }])
         std.test.assert_eq("known", Outside.champions().owned.len(), 1)
     }
 }
 
-test "the status line offers what can be done, and calls the player for an alarm" {
+test "the status line offers what can be done, and none of them rings" {
     provide { Live, Around, win.process.Processes.Fixed([PROGRAM]), store.Store.Memory } {
-        for (status, stage, offer, is_alarm) in [
-            (Status.Starting, league.Stage.LeagueClosed, "league.stop", false),
-            (Status.NoClient, league.Stage.LeagueClosed, "league.stop", false),
-            (Status.Ready, league.Stage.Lobby, "league.stop", false),
-            (Status.CheckingQueue { in_queue: false }, league.Stage.Lobby, "league.stop", false),
-            (Status.Searching, league.Stage.InQueue, "league.stop", false),
-            (Status.MatchFound, league.Stage.MatchFound, "league.stop", false),
-            (Status.AcceptFailed, league.Stage.AcceptFailed, "league.stop", false),
-            (Status.Joining { seconds: 20 }, league.Stage.Joining, "league.stop", false),
-            (Status.ChampSelect, league.Stage.ChampSelect, "league.stop", false),
-            (Status.Alarm { alarm: .BanGone }, league.Stage.ChampSelect, "league.stop", true),
-            (Status.InGame, league.Stage.InGame, "league.stop", false),
-            (Status.Stopping, league.Stage.Stopping, "", false),
-            (Status.GaveUp, league.Stage.GaveUp, "league.start", false),
-            (Status.Stopped, league.Stage.NotStarted, "league.start", false),
+        for (status, stage, offer) in [
+            (Status.Starting, league.Stage.LeagueClosed, "league.stop"),
+            (Status.NoClient, league.Stage.LeagueClosed, "league.stop"),
+            (Status.Ready, league.Stage.Lobby, "league.stop"),
+            (Status.CheckingQueue { in_queue: false }, league.Stage.Lobby, "league.stop"),
+            (Status.Searching, league.Stage.InQueue, "league.stop"),
+            (Status.MatchFound, league.Stage.MatchFound, "league.stop"),
+            (Status.AcceptFailed, league.Stage.AcceptFailed, "league.stop"),
+            (Status.Joining { seconds: 20 }, league.Stage.Joining, "league.stop"),
+            (Status.ChampSelect, league.Stage.ChampSelect, "league.stop"),
+            (Status.InGame, league.Stage.InGame, "league.stop"),
+            (Status.Stopping, league.Stage.Stopping, ""),
+            (Status.GaveUp, league.Stage.GaveUp, "league.start"),
+            (Status.Stopped, league.Stage.NotStarted, "league.start"),
         ] {
             Outside.status(status)
             let shown = action.Host.statuses()
             std.test.assert_eq("one line", shown.len(), 1)
             std.test.assert_eq("text", shown[0].text, status.words())
             std.test.assert_eq("offer", if shown[0].offers.is_empty() { "" } else { shown[0].offers[0].action.clone() }, offer)
-            std.test.assert_eq("alarm", shown[0].alarm, is_alarm)
+            std.test.assert_eq("alarm", shown[0].alarm is .None, true)
             std.test.assert_eq("stage", league.Actions.now().stage, stage)
         }
         Outside.status(.Joining { seconds: 20 })
@@ -132,8 +148,27 @@ test "the status line offers what can be done, and calls the player for an alarm
         std.sys.Clock.Test.advance(std.time.seconds(1))
         Outside.status(.Joining { seconds: 19 })
         std.test.assert_eq("not told every second", action.Host.statuses()[0] == first, true)
-        Outside.closed()
+        Outside.forget()
         std.test.assert_eq("gone", action.Host.statuses().len(), 0)
+    }
+}
+
+test "every alarm makes the program ring again, also right after another one" {
+    provide { Live, Around, win.process.Processes.Fixed([PROGRAM]), store.Store.Memory } {
+        let run = Switch.start()?
+        Outside.status(.ChampSelect)
+        // The same alarm in two champion selects, and two alarms in one.
+        for alarm in [Alarm.NothingLeft, .NothingLeft, .BanGone] {
+            Outside.alarm(run, alarm)
+            let shown = action.Host.statuses()[0].clone()
+            std.test.assert_eq("calls", (shown.text, shown.mood, shown.alarm), (alarm.words(), action.Mood.Alert, .Some(action.Alarm.Thrice)))
+            std.test.assert_eq("agents learn it too", league.Actions.now().stage, .NeedsPlayer)
+            let rings: u64 = 0
+            while action.Orders.next_ring() is .Some(_) { rings += 1 }
+            std.test.assert_eq("${alarm.words().en}", rings, 3)
+        }
+        Outside.calm()
+        std.test.assert_eq("quiet", action.Orders.next_ring() is .None, true)
     }
 }
 
@@ -159,14 +194,42 @@ test "others learn when a match begins and ends, also those that come late" {
         Outside.moment(.MatchJoined)
         Outside.moment(.GameEnded)
         Outside.moment(.GameBegan)
-        Outside.closed()
+        Outside.rests()
         action.Host.unfollow(follower)
         for want in [
             r#"{"is_on":true,"joined":0}"#, r#"{"is_on":true,"joined":1}"#, r#"{"is_on":false,"joined":1}"#, r#"{"is_on":true,"joined":1}"#,
-            r#"{"is_on":false,"joined":1}"#,
+            r#"{"is_on":null,"joined":1}"#,
         ] {
             let got: str = if items.recv_timeout(1_000_000_000) is .Ok(.Item { item, .. }) { item } else { "nothing" }
             std.test.assert_eq("match", got, want)
+        }
+    }
+}
+
+test "ban, pick and the start of the game reach the player away from the computer, the rest does not" {
+    let items = std.sync.Channel.new<action.Message>(16)
+    defer std.sync.Channel.release(move items)
+    let line = action.Line.new(1, items.sink(), std.tasks.CancelSource.new())
+    defer action.Line.close(move line)
+    provide { Live, Around, win.process.Processes.Fixed([PROGRAM]), store.Store.Memory } {
+        let follower = action.Host.follow(action.NOTICES.name, line)
+        action.Host.begin(follower)
+        Outside.news(.Banned { champion: "Teemo" })
+        Outside.news(.Picked { champion: "Brand" })
+        Outside.news(.GameStarted)
+        Outside.moment(.MatchJoined)
+        Outside.alarm(Switch.start()?, .PickRefused)
+        action.Host.unfollow(follower)
+        for (en, vi, reaches) in [
+            ("Ban confirmed: Teemo", "BAN đã xác minh: Teemo", true),
+            ("Pick confirmed: Brand", "PICK đã xác minh: Brand", true),
+            ("Arena game started", "Đã vào trận Arena", true),
+            ("Champion select has begun.", "Đã vào màn hình chọn tướng.", false),
+            ("Choose a champion yourself: the automatic pick did not work.", "Hãy tự chọn tướng: không đặt được tướng tự động.", false),
+        ] {
+            let got: str = if items.recv_timeout(1_000_000_000) is .Ok(.Item { item, .. }) { item } else { "nothing" }
+            let notice = std.json.decode<action.Notice>(got)?
+            std.test.assert_eq("notice", (notice.text.en, notice.text.vi, notice.reaches), (en.clone(), vi.clone(), reaches))
         }
     }
 }
@@ -198,7 +261,7 @@ test "the champions League lists are shown by name, and stay known by name after
         std.test.assert_eq("whole name", champions.named("ANNIE"), .Some(id(1)))
         win.http.LocalHttp.TestControl.break_off("GET", "/lol-champions/v1/owned-champions-minimal", "no server listens")
         league.Actions.refresh()
-        std.test.assert_eq("lost", (Outside.champions().roster, Outside.champions().owned.len()), (league.Roster.Failed, 0u64))
+        std.test.assert_eq("lost", (Outside.champions().roster, Outside.champions().owned.len()), (league.Roster.Failed, 2u64))
         std.test.assert_eq("still named", Outside.champions().name(id(2)), .Some("olaf"))
     }
 }

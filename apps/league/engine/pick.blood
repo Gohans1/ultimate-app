@@ -15,6 +15,9 @@ priv struct Pick {
     /// It was said which champion comes instead of the main one, or need not be.
     has_told_next: bool = false,
     cleared_at: Option<u64> = .None,
+    /// The player was called because nothing can be picked. Once in a champion select is enough, also when a
+    /// champion that was still pending is lost afterwards.
+    has_called: bool = false,
 }
 
 /// How long the bans may stay hidden, counted from the beginning of champion select.
@@ -22,8 +25,8 @@ priv const BANS_WITHIN: std.time.Duration = std.time.seconds(40)
 /// How long the own pick may be empty before it counts as cleared for good.
 priv const REFILL_WITHIN: std.time.Duration = std.time.seconds(3)
 
-/// One round of picking the first possible champion of `chain`, and then of watching over it.
-priv fn pick_round(mut w: Watch, run: Run, chain: [league.ChampionId; 4], board: Board) needs { Watching } {
+/// One round of picking the first possible champion of the setup, and then of watching over it.
+priv fn pick_round(mut w: Watch, run: Run, board: Board) needs { Watching } {
     if w.arena.pick.pending is .Some(pending) && board.is_taken(pending.champion) {
         lose_pick(mut w, run, pending.champion)
     } else if confirm_late_pick(mut w, run, board) {
@@ -54,6 +57,9 @@ priv fn pick_round(mut w: Watch, run: Run, chain: [league.ChampionId; 4], board:
     tell(.Banned { champions: [name_of(w, id) for id in banned] })
 
     let owned = fresh_owned(mut w) ?? return tell(.OwnedUnknown { kind: .Pick })
+    let settings = (try Outside.settings()).ok() ?? return
+    let picks = settings.picks()
+    let chain = [picks[i] for i in 0..picks.len if !picks[i].is_none()]
     let next = next_pick(chain, owned, banned, board.taken(), w.arena.pick.lost) ?? {
         tell(.NothingLeft)
         return give_up_pick(mut w, run, .NothingLeft)
@@ -72,6 +78,8 @@ priv fn pick_round(mut w: Watch, run: Run, chain: [league.ChampionId; 4], board:
     let now = read_board() ?? return tell(.ActionUnreadable { kind: .Pick })
     let live = now.own(.Pick, id)
     let shown = match live { .Some(action) => action.champion, .None => league.ChampionId.none() }
+    // The champion that somebody took may still stand in the field. The player did not choose it.
+    let was_ours = board.is_taken(shown) && w.arena.pick.lost.contains(shown)
     if w.arena.pick.pending is .Some(pending) && pending.action == id {
         if live is .None { return tell(.PendingUnreadable) }
         if shown.is_none() { return tell(.PendingEmpty) }
@@ -79,9 +87,8 @@ priv fn pick_round(mut w: Watch, run: Run, chain: [league.ChampionId; 4], board:
             let _ = finish_pick(mut w, run, pending)
             return
         }
-        if shown != pending.champion { return leave_pick_to_player(mut w, run, .ActionChanged { kind: .Pick }) }
+        if shown != pending.champion && !was_ours { return leave_pick_to_player(mut w, run, .ActionChanged { kind: .Pick }) }
     } else {
-        let was_ours = board.is_taken(shown) && w.arena.pick.lost.contains(shown)
         if live is .None || !(shown.is_none() || was_ours) {
             return leave_pick_to_player(mut w, run, .ActionChanged { kind: .Pick })
         }
@@ -98,7 +105,7 @@ priv fn pick_round(mut w: Watch, run: Run, chain: [league.ChampionId; 4], board:
             tell(.WillRetry { kind: .Pick, champion: name_of(w, next), tries: w.arena.pick.failures })
             if w.arena.pick.failures < PICK_TRIES || !Switch.is_on(run) { return }
             w.arena.pick.pending = .None
-            raise_alarm(.PickRefused)
+            raise_alarm(run, .PickRefused)
             w.arena.pick.is_done = true
         },
     }
@@ -107,14 +114,13 @@ priv fn pick_round(mut w: Watch, run: Run, chain: [league.ChampionId; 4], board:
 /// The first champion of the chain that the player owns and that is neither banned, nor held by
 /// somebody else, nor lost before.
 priv fn next_pick(
-    chain: [league.ChampionId; 4],
+    chain: Vec<league.ChampionId>,
     owned: Vec<league.ChampionId>,
     banned: Vec<league.ChampionId>,
     taken: Vec<league.ChampionId>,
     lost: Vec<league.ChampionId>,
 ) -> Option<league.ChampionId> {
-    for i in 0..chain.len {
-        let id = chain[i]
+    for id in chain {
         if owned.contains(id) && !banned.contains(id) && !taken.contains(id) && !lost.contains(id) { return .Some(id) }
     }
     .None
@@ -154,9 +160,10 @@ priv fn has_other_pick(board: Board, id: u64) -> bool {
 priv fn finish_pick(mut w: Watch, run: Run, pick: Pending) -> bool needs { Watching } {
     if !still_holds(.Pick, pick) || !Switch.is_on(run) { return false }
     let name = name_of(w, pick.champion)
-    w.arena.pick = Pick { is_done: true, holding: pick.champion, lost: w.arena.pick.lost.clone() }
+    let before = std.mem.replace(mut w.arena.pick, Pick {})
+    w.arena.pick = Pick { is_done: true, holding: pick.champion, lost: before.lost.clone(), has_called: before.has_called }
     tell(.PickVerified { champion: name.clone() })
-    let _ = Notifier.notify(.Picked, "PICK đã xác minh: $name", event_key(w, "pick_verified:${pick.action}:${pick.champion}"))
+    tell_news(mut w, pick.action, .Picked { champion: name })
     true
 }
 
@@ -169,7 +176,8 @@ priv fn leave_pick_to_player(mut w: Watch, run: Run, reason: Event) needs { Watc
 
 priv fn give_up_pick(mut w: Watch, run: Run, reason: Alarm) needs { Watching } {
     if !Switch.is_on(run) { return }
-    raise_alarm(reason)
+    if !w.arena.pick.has_called { raise_alarm(run, reason) }
+    w.arena.pick.has_called = true
     w.arena.pick.is_done = true
 }
 
@@ -229,5 +237,5 @@ priv fn wait_for_refill(mut w: Watch, run: Run) needs { Watching } {
     w.arena.pick.cleared_at = .None
     w.arena.pick.holding = league.ChampionId.none()
     tell_always(.PickLost)
-    if Switch.is_on(run) { raise_alarm(.PickCleared) }
+    raise_alarm(run, .PickCleared)
 }

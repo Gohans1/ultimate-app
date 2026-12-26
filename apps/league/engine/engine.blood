@@ -1,70 +1,98 @@
-/// The whole engine at work.
+/// The background work: one part follows League for as long as somebody needs that, the other accepts matches while
+/// the automation is on. Both end by themselves; whoever makes a reason for them starts them again.
 namespace league.engine
 
 pub bundle Engine = {
-    Outside, Switch, Feed, Bell, Notifier, Connection, win.http.LocalHttp, win.desktop.Desktop, win.process.Programs, std.sys.Clock, std.Log
+    Outside, Switch, Feed, Connection, win.http.LocalHttp, std.sys.Clock, std.Log
 }
 
 priv const ROUND: std.time.Duration = std.time.seconds(1)
+/// A wait for the end of the program cannot be called off, so it is made of short ones.
+priv const CLOSING_WAIT: std.time.Duration = std.time.millis(500)
 
-/// Works until `rest` says that it is over. `rest` waits for the time given and then answers whether to go on.
-priv fn run_engine(rest: (std.time.Duration) -> bool) needs { Engine, std.tasks.Tasks } {
-    want_news(Outside.settings())
+/// Wakes [[run_engine]]. The reason for it must be there already.
+priv fn wake() needs { action.Host } { action.Host.start(league.Actions.Api.follow()) }
+
+priv fn has_page() -> bool needs { action.Host } {
+    action.Host.is_followed(league.STATE.name) || action.Host.is_followed(league.CHAMPIONS.name)
+}
+
+priv fn has_reason() -> bool needs { Switch, action.Host } {
+    !(Switch.position() is .Off) || has_page() || action.Host.is_followed(league.MATCH.name)
+}
+
+/// Follows League while there is a reason. `rest` waits for the time given and answers whether to go on, at once
+/// when not.
+priv fn run_engine(rest: (std.time.Duration) -> bool) needs { Engine, action.Host, std.tasks.Tasks } {
+    if has_reason() { follow_league(rest) }
+    Connection.forget()
+    Outside.rests()
+}
+
+priv fn follow_league(rest: (std.time.Duration) -> bool) needs { Engine, action.Host, std.tasks.Tasks } {
+    let is_over: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
     scope {
-        let accepting = fork { accept_runs() }
-        let sending = fork { send_messages() }
-        let ringing = fork { ring_alarms() }
-        let watch = Watch {}
-        let has_roster = false
-        loop {
-            let was_connected = watch.is_connected == .Some(true)
-            watch_round(mut watch)
-            if watch.is_connected == .Some(true) && !was_connected && !has_roster { has_roster = refresh_roster() }
-            if !rest(ROUND) { break }
+        // A round may be waiting for League just then. Nothing new follows what is on its way.
+        let closing = fork {
+            loop {
+                if !rest(CLOSING_WAIT) {
+                    stop()
+                    break
+                }
+                if is_over.load(.Acquire) { break }
+            }
         }
-        stop()
-        std.tasks.scope_token().cancel()
-        let _ = accepting.join()
-        let _ = sending.join()
-        let _ = ringing.join()
-    }
-    // What still waits is never sent.
-    for i in 0..ALL_NEWS.len { Notifier.set_wanted(ALL_NEWS[i], false) }
-}
-
-priv fn accept_runs() needs { Accepting, Feed } {
-    loop {
-        let run = Switch.next_run() catch { std.sync.ChannelClosed { .. } => return }
-        accept_run(run)
+        let watch = Watch {}
+        loop {
+            let time = engine_round(mut watch)
+            if !rest(time) || !has_reason() { break }
+        }
+        is_over.store(true, .Release)
+        let _ = closing.join()
     }
 }
 
-priv fn send_messages() needs { Notifier, win.process.Programs, std.Log, std.tasks.Tasks } {
-    loop {
-        let message = Notifier.next() catch { std.sync.ChannelClosed { .. } => return }
-        deliver(message) { time => (try std.tasks.sleep(time)).is_ok() }
+/// One look at League, no deeper than somebody needs. Answers how long to rest after it.
+priv fn engine_round(mut w: Watch) -> std.time.Duration needs { Engine, action.Host } {
+    let is_running = !(Switch.position() is .Off)
+    if !is_running && !has_page() {
+        phase_round(mut w)
+        return if w.is_connected == .Some(true) { ROUND } else { LOOK_AGAIN }
     }
+    // Settings that could not be read are reported, and asked for again until they can.
+    let settings = (try Outside.settings()).ok()
+    watch_round(mut w)
+    let is_arena = is_running && settings is .Some(s) && (s.auto_ban || s.auto_pick)
+    if w.is_connected == .Some(true) && (is_arena || action.Host.is_followed(league.CHAMPIONS.name)) {
+        if !w.has_asked_list && !(Outside.champions().roster is .Known) { refresh_roster() }
+        w.has_asked_list = true
+    } else {
+        w.has_asked_list = false
+    }
+    ROUND
 }
 
-priv fn ring_alarms() needs { Bell, win.desktop.Desktop, std.sys.Clock, std.Log } {
-    loop {
-        Bell.next() catch { std.sync.ChannelClosed { .. } => return }
-        play_alarm()
+/// One stretch of automatic accepting, from START to the end. Returns at once when the automation is off.
+priv fn accept_run(is_closing: || -> bool) needs { Accepting, Feed } {
+    let run = match Switch.position() {
+        .Off => return,
+        .On { run } | .Stopping { run } => run,
     }
-}
-
-/// One stretch of automatic accepting, from START to the end.
-priv fn accept_run(run: Run) needs { Accepting, Feed } {
-    let is_stopped = Switch.is_on(run) && !accept_matches(run) { time => Switch.rest(time) }
+    let is_stopped = Switch.is_on(run) && !accept_matches(run) { time => rest_in_run(time, is_closing()) }
     if !is_stopped {
         if Switch.give_up(run) {
-            Outside.status(.GaveUp)
-            return tell_always(.AutomationStopped)
+            tell_always(.AutomationStopped)
+            return Outside.status(.GaveUp)
         }
         // STOP came at the same moment: take its order, so that the next run does not find it.
-        while Switch.rest(ROUND) {}
+        while rest_in_run(ROUND, is_closing()) {}
     }
     Switch.settle()
     Switch.ended(run)
-    Outside.status(.Stopped)
+    if !is_closing() { Outside.status(.Stopped) }
+}
+
+priv fn rest_in_run(time: std.time.Duration, is_closing: bool) -> bool needs { Switch, Feed, Outside, std.Log } {
+    if is_closing { stop() }
+    Switch.rest(time)
 }
