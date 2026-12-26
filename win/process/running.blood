@@ -1,0 +1,64 @@
+namespace win.process
+
+pub shareable service Processes {
+    /// The full paths of the running programs whose file is called `name`, with capitals from A to Z or not. A program that
+    /// has just ended, or whose path Windows keeps back, is left out.
+    fn paths_of(name: str) -> Vec<str>;
+}
+
+/// The programs at `paths` run, and no other.
+pub layer Processes.Fixed(move paths: Vec<str>): Processes {
+    fn paths_of(name: str) -> Vec<str> {
+        [path.clone() for path in paths if std.text.eq_ignore_ascii_case(std.path.file_name_view_in(.Windows, path) ?? "", name)]
+    }
+}
+
+priv shareable extern service ProcessApi {
+    fn snapshot(what: u32, id: u32) -> u64 = "CreateToolhelp32Snapshot";
+    fn first(snapshot: u64, @ptr mut entry: [u8]) -> i32 = "Process32FirstW";
+    fn next(snapshot: u64, @ptr mut entry: [u8]) -> i32 = "Process32NextW";
+    fn open(access: u32, inherit: i32, id: u32) -> u64 = "OpenProcess";
+    fn image(process: u64, form: u32, @ptr mut path: [u16], @ptr mut size: [u32]) -> i32 = "QueryFullProcessImageNameW";
+}
+
+// `PROCESSENTRY32W`: its size first, the process id at 8, the file name at 44.
+priv const ENTRY_SIZE: u64 = 568
+priv const ENTRY_ID: u64 = 8
+priv const ENTRY_NAME: u64 = 44
+
+priv fn ids_of(name: str) -> Vec<u32> needs { ProcessApi, win.sys.Kernel } {
+    let snapshot = ProcessApi.snapshot(2, 0) // TH32CS_SNAPPROCESS
+    if snapshot == 0xFFFFFFFFFFFFFFFF { return [] }
+    defer win.sys.Kernel.close_handle(snapshot)
+    let entry: Vec<u8> = Vec.filled(ENTRY_SIZE, 0u8)
+    std.bytes.store_u32_le_slice(mut entry, 0, ENTRY_SIZE.to_u32())
+    let ids: Vec<u32> = []
+    let has_entry = ProcessApi.first(snapshot, mut entry) != 0
+    while has_entry {
+        let found = win.sys.from_wide(win.sys.units_of(entry.view_of()[ENTRY_NAME..]))
+        if std.text.eq_ignore_ascii_case(found, name) { ids.push(std.bytes.load_u32_le(entry, ENTRY_ID)) }
+        has_entry = ProcessApi.next(snapshot, mut entry) != 0
+    }
+    ids
+}
+
+priv fn path_of(id: u32) -> Option<str> needs { ProcessApi, win.sys.Kernel } {
+    let process = ProcessApi.open(0x1000, 0, id) // PROCESS_QUERY_LIMITED_INFORMATION
+    if process == 0 { return .None }
+    defer win.sys.Kernel.close_handle(process)
+    let path: Vec<u16> = Vec.filled(32768, 0u16)
+    let size = [32768u32]
+    if ProcessApi.image(process, 0, mut path, mut size) == 0 { return .None }
+    .Some(win.sys.from_wide(path))
+}
+
+pub layer Processes.Live: Processes needs { ProcessApi, win.sys.Kernel } {
+    fn paths_of(name: str) -> Vec<str> {
+        let paths: Vec<str> = []
+        for id in ids_of(name) { if path_of(id) is .Some(path) { paths.push(path) } }
+        paths
+    }
+}
+
+/// What a program provides to get this package on the real Windows, beside [[win.sys.Kernel]], `std.sys.Process` and `std.sys.Clock`.
+pub bundle Live = { ProcessApi, Processes.Live, Programs.Live }
