@@ -73,5 +73,5 @@ them. A device sends a `PinChange`, never the whole list, so what two devices do
 - The review and the steps go to the PC before the text. A device that has not seen the PC's newest text keeps its own
   ones until it has, or until `Note.text_saved` says that the PC took its text.
 - A note has one history on the PC. Where the histories of two devices parted, the one that is sent last stays there; the
-  other one stays on its device until the note is closed. Text that is only in the steps of that one goes with it: what a
-  person deleted there, and what a program deleted while that device had typed it.
+  other one stays on its device until the note is closed. Text that is only in the steps of that one goes with it, also
+  what a program or an answer to a conflict took out. Steps that never were on the PC outlive closing (`Note.pending`).
