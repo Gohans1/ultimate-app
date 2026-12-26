@@ -602,6 +602,19 @@ priv fn hover_cause<Msg>(w: ui.Scene<Msg>) -> ui.engine.Cause {
     if w.slab.v.springs.slides() || w.draft.springs.slides() { .Motion } else { .Msg }
 }
 
+/// Why `draw` has to run for a hover, a press or a focus it has not seen. No slide presses or focuses.
+@budget(max_heap_allocs: 0)
+priv fn pointer_stale<Msg>(w: ui.Scene<Msg>) -> Option<ui.engine.Cause> {
+    let (hover, held) = if w.staged { (w.draft.is_hover_stale(w.eph), w.draft.is_held_stale(w.eph)) }
+        else { (w.slab.v.is_hover_stale(w.eph), w.slab.v.is_held_stale(w.eph)) }
+    if held { .Some(.Msg) } else if hover { .Some(hover_cause(w)) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn note_pointer_stale<Msg>(mut w: ui.Scene<Msg>) {
+    if pointer_stale(w) is .Some(cause) { w.pending = w.pending.join(ui.engine.FrameKind.Rebuild { cause }) }
+}
+
 @budget(max_heap_allocs: 0)
 priv fn moving<Msg>(w: ui.Scene<Msg>) -> bool {
     springing(w) || w.motion.busy(w.shown_ns) || w.eph.scroll_busy(w.shown_ns) || w.eph.scroll_clock != w.last_commit_scroll_clock || w.slab.v.decl.drifting()
@@ -636,7 +649,7 @@ priv fn prepare_build_view<Msg>(mut w: Scene<Msg>) -> bool {
     let measure_dropped = w.staged_measure_dropped
     w.staged_measure_dropped = false
     if w.staged && !measure_dropped && w.draft.now_ns == w.now_ns && w.draft.vw == w.slab.v.vw && w.draft.vh == w.slab.v.vh
-        && (!w.draft.reads_hover || w.draft.hovered == w.eph.hover)
+        && !w.draft.is_pointer_stale(w.eph)
         && !w.draft.measure_stale() && !(w.draft.springs.moving && w.draft.springs.pref != w.motion.pref) {
         swap_draw_target(mut w)
         w.staged = false
@@ -655,7 +668,7 @@ priv fn prepare_build_view<Msg>(mut w: Scene<Msg>) -> bool {
         w.slab.v.advance_measure_frame()
         w.slab.v.clear_simple_field_rollback()
         w.slab.v.purge_retired_simple_fields(w.authority, w.routing.window)
-        w.slab.v.begin_with_hover(w.eph.hover)
+        w.slab.v.begin_with_pointer(w.eph)
         w.slab.v.window = w.routing.window
         w.slab.v.now_ns = w.now_ns
         true
@@ -687,9 +700,7 @@ fn step_end_draw<Msg>(mut w: Scene<Msg>, kind: ui.engine.FrameKind) {
         w.refresh_pending_input_leave()
         w.drag_cleared_leave_target = if w.eph.pointer is .Touches { .. } { .None } else { w.eph.input_hover }
     }
-    if w.slab.v.reads_hover && w.eph.hover != w.slab.v.hovered {
-        w.pending = w.pending.join(ui.engine.FrameKind.Rebuild { cause: hover_cause(w) })
-    }
+    note_pointer_stale(mut w)
     validate_pending_focus(mut w)
     let _ = ui.engine.reconcile_field_selection(mut w)
     w.live_routes_hash = members_fingerprint(w.members, w.slab.v.decl, w.slab.v.fields.view_of())
@@ -711,7 +722,7 @@ fn begin_draft<Msg>(mut w: Scene<Msg>) {
     w.draft.advance_measure_frame()
     w.draft.purge_retired_simple_fields(w.authority, w.routing.window)
     w.draft.begin()
-    w.draft.seed_hover(w.slab.v.decl, w.eph.hover)
+    w.draft.seed_pointer(w.slab.v.decl, w.eph)
     w.draft.window = w.routing.window
     w.draft.vw = w.slab.v.vw
     w.draft.vh = w.slab.v.vh
@@ -800,7 +811,7 @@ priv fn begin_probe_draw<Msg>(mut w: Scene<Msg>, target: ui.Id, include_self: bo
     w.draft.springs.probing = true
     w.draft.begin()
     w.draft.is_probe = true
-    w.draft.seed_hover(w.slab.v.decl, w.eph.hover)
+    w.draft.seed_pointer(w.slab.v.decl, w.eph)
     let can_prune = !target.is_none()
     if w.has_staged_backup {
         let backed = move w.probe_view
@@ -810,7 +821,7 @@ priv fn begin_probe_draw<Msg>(mut w: Scene<Msg>, target: ui.Id, include_self: bo
                 if can_prune {
                     let stale = (w.pending is ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open })
                         || (w.pending is ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Viewport })
-                        || (pv.reads_hover && pv.hovered != w.eph.hover)
+                        || pv.is_pointer_stale(w.eph)
                         || (pv.reads_viewport && (pv.vw != w.slab.v.vw || pv.vh != w.slab.v.vh))
                     if !stale {
                         w.draft.seed_probe(pv.decl, target, include_self)
@@ -822,7 +833,7 @@ priv fn begin_probe_draw<Msg>(mut w: Scene<Msg>, target: ui.Id, include_self: bo
         }
     } else if can_prune {
         let stale = (w.pending is ui.engine.FrameKind.Rebuild { cause: _ })
-            || (w.slab.v.reads_hover && w.slab.v.hovered != w.eph.hover)
+            || w.slab.v.is_pointer_stale(w.eph)
         if !stale {
             w.draft.seed_probe(w.slab.v.decl, target, include_self)
         }
@@ -1039,13 +1050,8 @@ fn step_begin<Msg, S: ui.engine.Backend>(mut w: ui.Scene<Msg>, mut shell: S) -> 
         hover_only = false
         w.scroll_moved = true
     }
-    let hover_stale = if w.staged {
-        w.draft.reads_hover && w.eph.hover != w.draft.hovered
-    } else {
-        w.slab.v.reads_hover && w.eph.hover != w.slab.v.hovered
-    }
-    if hover_stale {
-        kind = kind.join(ui.engine.FrameKind.Rebuild { cause: hover_cause(w) })
+    if pointer_stale(w) is .Some(cause) {
+        kind = kind.join(ui.engine.FrameKind.Rebuild { cause })
         hover_only = false
     }
     w.slab.ran.clear()
@@ -1296,7 +1302,7 @@ priv fn can_reuse_shown_pose<Msg>(
         && w.eph.focus == w.last_commit_focus
         && w.eph.press == w.last_commit_press
         && w.eph.pointer_focus == w.last_commit_pointer_focus
-        && (!w.slab.v.reads_hover || w.eph.hover == w.slab.v.hovered)
+        && !w.slab.v.is_pointer_stale(w.eph)
         && !w.eph.cancel_ime
         && w.eph.caret is .None
         && w.eph.selection is .None
@@ -1516,6 +1522,8 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
         w.motion.sweep(w.now_ns)
         w.shown_ns = w.now_ns
     }
+    // The focus asked for by a command arrives while the frame is made, after `draw`.
+    note_pointer_stale(mut w)
     w.frames = w.frames + 1
     w.last_step_frames = w.frames
     kind
