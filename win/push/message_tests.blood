@@ -1,0 +1,65 @@
+namespace win.push
+
+priv bundle Windows = { win.sys.Kernel, CryptoApi }
+
+priv fn bytes(text: str) -> Vec<u8> fails { std.Malformed } { std.enc.base64_decode_vec(std.bytes.of_str(text), .UrlNoPad)? }
+
+/// The browser of RFC 8291, appendix A.
+priv const PHONE_KEY: str = "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4"
+priv const PHONE_SECRET: str = "q1dXpw3UpT5VOmu_cf_v6ih07Aems3njxI-JWgLcM94"
+priv const PHONE_AUTH: str = "BTBZMqHH6r4Tts7J_aSIgg"
+
+test "the example of RFC 8291, appendix A, byte for byte" {
+    provide { Windows } {
+        let sender = Pair {
+            public: bytes("BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8")?,
+            secret: bytes("yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw")?,
+        }
+        std.test.assert_eq("shared secret", base64(agree(sender, bytes(PHONE_KEY)?)?), "kyrL1jIIOHEzg3sM2ZWRHDRB62YACZhhSlknJ672kSs")
+        let data = std.bytes.of_str("When I grow up, I want to be a watermelon")
+        data.push(2)
+        let body = seal(data, bytes(PHONE_KEY)?, bytes(PHONE_AUTH)?, sender, bytes("DGv6ra1nlYgDCS1FRnbzlw")?)?
+        std.test.assert_eq("body", base64(body), "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN")
+    }
+}
+
+test "every message has one length, whatever it says" {
+    let most = MOST_BYTES + 1
+    for text in ["", "a", "Tướng 🎮", "x".repeat(MOST_BYTES)] {
+        let data = padded(text)
+        std.test.assert_eq("length", data.len(), most)
+        std.test.assert_eq("mark", data[text.len()], 2)
+        assert data.slice(0, text.len()) == std.bytes.of_str(text)
+        for i in text.len() + 1..most { assert data[i] == 0 }
+    }
+}
+
+priv shareable extern service VerifyApi {
+    fn verify(key: u64, padding: u64, @ptr digest: [u8], digest_size: u32, @ptr signature: [u8], size: u32, flags: u32) -> u32 = "BCryptVerifySignature";
+}
+
+/// Whether `token` was signed with the secret of `public`.
+priv fn is_signed(token: str, public: str) -> bool needs { CryptoApi, VerifyApi } fails { win.sys.OsError, std.Malformed } {
+    let parts = token.split(".")
+    if parts.len() != 3 { return false }
+    let key = open_public(SIGNING, bytes(public)?)?
+    defer CryptoApi.close(key)
+    let digest = hash(0x41, .None, std.bytes.of_str("${parts[0]}.${parts[1]}"))?
+    let signature = bytes(parts[2])?
+    VerifyApi.verify(key, 0, digest, 32, signature, signature.len().to_u32(), 0) == 0
+}
+
+test "the example of RFC 8292 is signed as our tokens are" {
+    provide { Windows, VerifyApi } {
+        let public = "BA1Hxzyi1RUM1b5wjxsn7nGxAszw2u61m164i3MrAIxHF6YK5h4SDYic-dRuU_RCPCfA5aq9ojSwk5Y2EmClBPs"
+        let token = "eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiJ9.eyJhdWQiOiJodHRwczovL3B1c2guZXhhbXBsZS5uZXQiLCJleHAiOjE0NTM1MjM3NjgsInN1YiI6Im1haWx0bzpwdXNoQGV4YW1wbGUuY29tIn0.i3CYb7t4xfxCDquptFOepC9GAu_HLGkMlMuCGSK2rpiUfnK9ojFwDXb1JrErtmysazNjjvW2L9OkSSHzvoD1oA"
+        assert is_signed(token, public)?
+        let pair = new_pair(SIGNING)?
+        let ours = new_token(pair, "https://push.example.net", 1453523768)?
+        assert is_signed(ours, base64(pair.public))?
+        assert !is_signed(ours, public)?
+        let parts = ours.split(".")
+        std.test.assert_eq("head", std.text.from_utf8_lossy(bytes(parts[0])?), r#"{"typ":"JWT","alg":"ES256"}"#)
+        std.test.assert_eq("claims", std.text.from_utf8_lossy(bytes(parts[1])?), r#"{"aud":"https://push.example.net","exp":1453523768}"#)
+    }
+}
