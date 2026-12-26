@@ -14,6 +14,22 @@ priv fn flat(format: u32, size: lumen.Size, between: Between) -> Texture needs {
     t
 }
 
+/// With `levels` smaller and smaller copies of itself, for things far away. [[Texture.shrink]] draws them.
+priv fn layered(
+    target: u32, format: u32, size: lumen.Size, levels: i32,
+) -> Texture needs { lumen.gl.Gl } {
+    let t = Texture { id: lumen.gl.Gl.create_texture(), target }
+    t.prepare(.Smooth)
+    lumen.gl.Gl.tex_parameter_i(target, lumen.gl.TEXTURE_MIN_FILTER, lumen.gl.LINEAR_MIPMAP_LINEAR)
+    lumen.gl.Gl.tex_storage_2d(target, levels, format, size.width.to_i32(), size.height.to_i32())
+    t
+}
+
+pub fn Texture.shrink(t: Texture) needs { lumen.gl.Gl } {
+    lumen.gl.Gl.bind_texture(t.target, t.id)
+    lumen.gl.Gl.generate_mipmap(t.target)
+}
+
 priv fn cube(format: u32, width: u64, height: u64, depth: u64, between: Between) -> Texture needs { lumen.gl.Gl } {
     let t = Texture { id: lumen.gl.Gl.create_texture(), target: lumen.gl.TEXTURE_3D }
     t.prepare(between)
@@ -37,12 +53,13 @@ priv fn Texture.prepare(t: Texture, between: Between) needs { lumen.gl.Gl } {
 pub struct Target { framebuffer: u32, texture: Texture, size: lumen.Size }
 
 pub fn Target.new(format: u32, size: lumen.Size, between: Between) -> Target needs { lumen.gl.Gl } {
-    let texture = flat(format, size, between)
+    Target.on(flat(format, size, between), size, lumen.gl.COLOR_ATTACHMENT0)
+}
+
+pub fn Target.on(texture: Texture, size: lumen.Size, attachment: u32) -> Target needs { lumen.gl.Gl } {
     let framebuffer = lumen.gl.Gl.create_framebuffer()
     lumen.gl.Gl.bind_framebuffer(lumen.gl.FRAMEBUFFER, framebuffer)
-    lumen.gl.Gl.framebuffer_texture_2d(
-        lumen.gl.FRAMEBUFFER, lumen.gl.COLOR_ATTACHMENT0, lumen.gl.TEXTURE_2D, texture.id, 0,
-    )
+    lumen.gl.Gl.framebuffer_texture_2d(lumen.gl.FRAMEBUFFER, attachment, lumen.gl.TEXTURE_2D, texture.id, 0)
     Target { framebuffer, texture, size }
 }
 
@@ -56,18 +73,18 @@ pub fn Target.delete(t: Target) needs { lumen.gl.Gl } {
     lumen.gl.Gl.delete_texture(t.texture.id)
 }
 
-/// A picture whose edges are smooth because every dot is asked four times.
-pub struct Film { framebuffer: u32, colour: u32, depth: u32, smooth: Target }
+/// Colour and depth to draw into with four samples for each dot, which makes edges smooth.
+@derive(Copy)
+pub struct Layers { framebuffer: u32, colour: u32, depth: u32, size: lumen.Size }
 
 priv const SAMPLES: i32 = 4
 
-pub fn Film.new(size: lumen.Size) -> Film needs { lumen.gl.Gl } {
-    let smooth = Target.new(lumen.gl.RGBA16F, size, .Smooth)
+pub fn Layers.new(format: u32, size: lumen.Size) -> Layers needs { lumen.gl.Gl } {
     let framebuffer = lumen.gl.Gl.create_framebuffer()
     lumen.gl.Gl.bind_framebuffer(lumen.gl.FRAMEBUFFER, framebuffer)
-    let colour = layer(lumen.gl.RGBA16F, lumen.gl.COLOR_ATTACHMENT0, size)
+    let colour = layer(format, lumen.gl.COLOR_ATTACHMENT0, size)
     let depth = layer(lumen.gl.DEPTH_COMPONENT24, lumen.gl.DEPTH_ATTACHMENT, size)
-    Film { framebuffer, colour, depth, smooth }
+    Layers { framebuffer, colour, depth, size }
 }
 
 priv fn layer(format: u32, attachment: u32, size: lumen.Size) -> u32 needs { lumen.gl.Gl } {
@@ -80,17 +97,39 @@ priv fn layer(format: u32, attachment: u32, size: lumen.Size) -> u32 needs { lum
     id
 }
 
-/// Makes one dot of every four.
-pub fn Film.finish(f: Film) needs { lumen.gl.Gl } {
-    let (w, h) = (f.smooth.size.width.to_i32(), f.smooth.size.height.to_i32())
-    lumen.gl.Gl.bind_framebuffer(lumen.gl.READ_FRAMEBUFFER, f.framebuffer)
-    lumen.gl.Gl.bind_framebuffer(lumen.gl.DRAW_FRAMEBUFFER, f.smooth.framebuffer)
+/// Starts a new picture.
+pub fn Layers.begin(l: Layers) needs { lumen.gl.Gl } {
+    lumen.gl.Gl.bind_framebuffer(lumen.gl.FRAMEBUFFER, l.framebuffer)
+    lumen.gl.Gl.viewport(0, 0, l.size.width.to_i32(), l.size.height.to_i32())
+    lumen.gl.Gl.enable(lumen.gl.DEPTH_TEST)
+    lumen.gl.Gl.depth_func(lumen.gl.LEQUAL)
+    lumen.gl.Gl.clear(lumen.gl.COLOR_BUFFER_BIT | lumen.gl.DEPTH_BUFFER_BIT)
+}
+
+/// Makes one dot of every four, onto another framebuffer.
+pub fn Layers.finish(l: Layers, onto: u32) needs { lumen.gl.Gl } {
+    let (w, h) = (l.size.width.to_i32(), l.size.height.to_i32())
+    lumen.gl.Gl.bind_framebuffer(lumen.gl.READ_FRAMEBUFFER, l.framebuffer)
+    lumen.gl.Gl.bind_framebuffer(lumen.gl.DRAW_FRAMEBUFFER, onto)
     lumen.gl.Gl.blit_framebuffer(0, 0, w, h, 0, 0, w, h, lumen.gl.COLOR_BUFFER_BIT, lumen.gl.NEAREST)
 }
 
+pub fn Layers.delete(l: Layers) needs { lumen.gl.Gl } {
+    lumen.gl.Gl.delete_framebuffer(l.framebuffer)
+    lumen.gl.Gl.delete_renderbuffer(l.colour)
+    lumen.gl.Gl.delete_renderbuffer(l.depth)
+}
+
+/// A picture with smooth edges that can be read afterwards.
+pub struct Film { layers: Layers, smooth: Target }
+
+pub fn Film.new(size: lumen.Size) -> Film needs { lumen.gl.Gl } {
+    Film { layers: Layers.new(lumen.gl.RGBA16F, size), smooth: Target.new(lumen.gl.RGBA16F, size, .Smooth) }
+}
+
+pub fn Film.finish(f: Film) needs { lumen.gl.Gl } { f.layers.finish(f.smooth.framebuffer) }
+
 pub fn Film.delete(f: Film) needs { lumen.gl.Gl } {
-    lumen.gl.Gl.delete_framebuffer(f.framebuffer)
-    lumen.gl.Gl.delete_renderbuffer(f.colour)
-    lumen.gl.Gl.delete_renderbuffer(f.depth)
+    f.layers.delete()
     f.smooth.delete()
 }

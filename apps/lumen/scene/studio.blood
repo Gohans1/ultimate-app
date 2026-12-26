@@ -1,0 +1,324 @@
+/// The studio from outside: the set in its light, the equipment around it and the marks of the maker.
+namespace lumen.scene
+
+/// Somebody who looks at the studio.
+@derive(Copy)
+pub struct Eye { pub position: math.Vec3, pub projection: math.Mat4, pub view: math.Mat4 }
+
+/// What a hand does with the camera.
+@derive(Copy, Eq)
+pub enum Touch { Away, Over, Moves }
+
+/// Everything one picture of the studio shows.
+pub struct Scenery {
+    /// Placed with [[lumen.Rig.in_room]].
+    pub rig: lumen.Rig,
+    pub eye: Eye,
+    pub from_top: bool = false,
+    /// 1 without any colour.
+    pub monochrome: f32 = 0.0,
+    /// Lamps by their number in the rig.
+    pub selected: Option<u64> = .None,
+    pub hovered: Option<u64> = .None,
+    /// A hand moves the selected lamp.
+    pub is_dragged: bool = false,
+    pub camera: Touch = Touch.Away,
+}
+
+pub struct Studio {
+    priv programs: Programs,
+    priv pictures: Pictures,
+    priv shade: Shade,
+    priv feed: Feed,
+    priv equipment: Equipment,
+    priv marks: Marks,
+    priv bust: Mesh,
+    priv plinth: Mesh,
+    priv cove: Mesh,
+    priv floor: Mesh,
+    priv layers: Layers,
+    priv room: lumen.Room,
+    /// What the feed and the map of shadows were drawn for.
+    priv fed: Option<(lumen.Rig, f32)>,
+    priv shaded: Option<lumen.Rig>,
+}
+
+pub fn StudioShaders.open(
+    s: StudioShaders, files: StudioDownloads,
+) -> Studio needs { lumen.gl.Gl, lumen.model.Files } fails { Refused } {
+    lumen.gl.Gl.pixel_store_i(lumen.gl.UNPACK_ALIGNMENT, 1)
+    let (pictures, bust) = try { (Pictures.load(files)?, lumen.model.StandIn.open(files.stand_in)?) } catch {
+        lumen.model.Broken { what } => fail Refused { what }
+    }
+    Studio {
+        programs: s.finish()?
+        pictures
+        shade: Shade.new()
+        feed: Feed.new()
+        equipment: Equipment.new()
+        marks: Marks.new()
+        bust: bust_mesh(bust)
+        plinth: mesh_of(lumen.model.plinth())
+        cove: mesh_of(lumen.model.cove())
+        floor: mesh_of(lumen.model.floor(28.0))
+        // The size of a canvas that nobody has sized yet.
+        layers: Layers.new(lumen.gl.RGBA8, lumen.Size { width: 300, height: 150 })
+        room: lumen.Room.new()
+        fed: .None
+        shaded: .None
+    }
+}
+
+priv fn bust_mesh(b: lumen.model.StandIn) -> Mesh needs { lumen.gl.Gl } {
+    let colours = b.shape.len() * 24
+    let m = mesh(
+        colours + b.shape.len() * 4, b.shape.corners.len()
+        [floats(POSITION, 3, 24, 0), floats(NORMAL, 3, 24, 12), bytes_of(COLOUR, 3, 4, colours)]
+    )
+    fill(0, b.shape.points)
+    lumen.gl.Gl.buffer_sub_data_words(lumen.gl.ARRAY_BUFFER, colours.to_u32(), b.colours)
+    lumen.gl.Gl.buffer_sub_data_words(lumen.gl.ELEMENT_ARRAY_BUFFER, 0, b.shape.corners)
+    m
+}
+
+/// The canvas has this many dots from now on.
+pub fn Studio.resize(mut s: Studio, size: lumen.Size) needs { lumen.gl.Gl } {
+    if s.layers.size == size { return }
+    s.layers.delete()
+    s.layers = Layers.new(lumen.gl.RGBA8, size)
+}
+
+pub fn Studio.draw(mut s: Studio, v: Scenery) needs { lumen.gl.Gl } {
+    let set = math.Mat4.from_rotation_y(lumen.radians(v.rig.scene_turn))
+    let turn = math.Mat4.from_rotation_y(lumen.radians(v.rig.turn))
+    let standing = s.equipment.stand(v.rig)
+    let light = SetLight {
+        lighting: lumen.Lighting.of(v.rig, s.room), display: s.pictures.display, exposure: v.rig.exposure
+        monochrome: v.monochrome
+    }
+    lumen.gl.Gl.enable(lumen.gl.CULL_FACE)
+    lumen.gl.Gl.cull_face(lumen.gl.BACK)
+    let is_fed = if s.fed is .Some((rig, monochrome)) { rig == v.rig && monochrome == v.monochrome } else { false }
+    if !is_fed {
+        s.draw_feed(v.rig, light, set, turn)
+        s.fed = .Some((v.rig.clone(), v.monochrome))
+    }
+    let shape = shape_of(v.rig)
+    let is_shaded = if s.shaded is .Some(before) { before == shape } else { false }
+    if !is_shaded {
+        s.draw_shade(v.rig, standing, set, turn)
+        s.shaded = .Some(move shape)
+    }
+    lumen.gl.Gl.clear_color(0.0902, 0.09804, 0.12157, 1.0)
+    s.layers.begin()
+    let spills = [Spill.of(l, v.monochrome) for l in v.rig.lamps]
+    s.draw_equipment(v, standing, spills)
+    s.draw_set(v, light, spills, set, turn)
+    lumen.gl.Gl.enable(lumen.gl.BLEND)
+    lumen.gl.Gl.depth_mask(0)
+    mix_colours()
+    s.draw_front(v, light, set, turn)
+    s.draw_marks(v, standing, set)
+    lumen.gl.Gl.depth_mask(1)
+    lumen.gl.Gl.disable(lumen.gl.BLEND)
+    lumen.gl.Gl.disable(lumen.gl.DEPTH_TEST)
+    s.layers.finish(0)
+}
+
+priv fn mix_colours() needs { lumen.gl.Gl } {
+    lumen.gl.Gl.blend_func_separate(
+        lumen.gl.SRC_ALPHA, lumen.gl.ONE_MINUS_SRC_ALPHA, lumen.gl.ONE, lumen.gl.ONE_MINUS_SRC_ALPHA,
+    )
+}
+
+/// Only what throws shadows: without colours and power.
+priv fn shape_of(rig: lumen.Rig) -> lumen.Rig {
+    let black = lumen.Colour.from_hex(0)
+    let lamps = [lumen.Lamp { colour: black, power: 0.0, on: true, kelvin: .None, beam: 0.0, ..l } for l in rig.lamps]
+    lumen.Rig {
+        lamps: move lamps, sweep: black, turn: rig.turn, zoom: rig.zoom, scene_turn: rig.scene_turn
+        camera_turn: rig.camera_turn
+    }
+}
+
+/// Where the tripod stands, and where the body on top of it looks: to what the feed shows.
+priv fn camera_places(rig: lumen.Rig) -> (math.Mat4, math.Mat4) {
+    let at = lumen.camera_position_at(rig.camera_turn)
+    let tripod = math.Mat4.from_translation(math.Vec3.new(at.x, 0.0, at.z))
+        .mul(math.Mat4.from_rotation_y(lumen.radians(rig.camera_turn)))
+    // A view turns the room before the lens; backwards it turns the lens in the room
+    let turned = math.Mat3.from_mat4(lumen.view_from(rig.camera_turn, rig.turn, rig.zoom)).transpose()
+    (tripod, math.Mat4.from_mat3_translation(turned, at))
+}
+
+priv fn Studio.draw_shade(
+    mut s: Studio, rig: lumen.Rig, standing: Vec<Standing>, set: math.Mat4, turn: math.Mat4,
+) needs { lumen.gl.Gl } {
+    let (tripod, body) = camera_places(rig)
+    s.shade.map.begin()
+    lumen.gl.Gl.enable(lumen.gl.DEPTH_TEST)
+    lumen.gl.Gl.depth_func(lumen.gl.LEQUAL)
+    lumen.gl.Gl.clear(lumen.gl.DEPTH_BUFFER_BIT)
+    s.programs.shade.begin(Eye { position: math.Vec3.ZERO, projection: s.shade.projection, view: s.shade.view })
+    // The far sides of closed things, so that no surface darkens itself
+    lumen.gl.Gl.cull_face(lumen.gl.FRONT)
+    s.programs.shade.put(s.plinth, set)
+    s.programs.shade.put(s.bust, turn)
+    lumen.gl.Gl.cull_face(lumen.gl.BACK)
+    lumen.gl.Gl.disable(lumen.gl.CULL_FACE)
+    s.programs.shade.put(s.equipment.tripod, tripod)
+    s.programs.shade.put(s.equipment.camera, body)
+    for i in 0..standing.len() { s.equipment.draw_lamp(mut s.programs.shade, standing[i], i) }
+    lumen.gl.Gl.enable(lumen.gl.CULL_FACE)
+}
+
+priv fn Studio.draw_equipment(
+    mut s: Studio, v: Scenery, standing: Vec<Standing>, spills: Vec<Spill>,
+) needs { lumen.gl.Gl } {
+    let (tripod, body) = camera_places(v.rig)
+    // Cloth and leaves are thin and seen from both sides
+    lumen.gl.Gl.disable(lumen.gl.CULL_FACE)
+    s.programs.gear.begin(v.eye)
+    s.programs.gear.set_work_light(s.pictures, s.shade, spills)
+    s.programs.gear.set_texture("prints", 3, s.pictures.prints)
+    s.programs.gear.set_whole("isPrinted", 0)
+    s.programs.gear.set_whole("isCamera", 0)
+    s.programs.gear.put(s.equipment.tripod, tripod)
+    for i in 0..standing.len() { s.equipment.draw_lamp(mut s.programs.gear, standing[i], i) }
+    s.programs.gear.set_whole("isCamera", 1)
+    s.programs.gear.put(s.equipment.camera, body)
+    s.programs.cloth.begin(v.eye)
+    s.programs.cloth.set_work_light(s.pictures, s.shade, spills)
+    s.programs.shining.begin(v.eye)
+    for one in standing {
+        s.equipment.draw_light(mut s.programs.shining, mut s.programs.cloth, one, v.monochrome)
+    }
+    s.programs.flat.begin(v.eye)
+    s.programs.flat.set("dashed", 0.0)
+    for i in 0..standing.len() {
+        let is_selected = v.selected == .Some(i)
+        if !is_selected && v.hovered != .Some(i) { continue }
+        let foot = standing[i].pose.foot
+        s.programs.flat.paint(if is_selected { AMBER } else { PALE }, 1.0, true)
+        s.programs.flat.put(s.marks.collar, math.Mat4.from_translation(math.Vec3.new(foot.x, 0.01, foot.z)))
+    }
+    lumen.gl.Gl.enable(lumen.gl.CULL_FACE)
+    lumen.gl.Gl.use_program(s.programs.gear.id)
+    s.programs.gear.set_whole("isCamera", 0)
+    s.programs.gear.set_whole("isPrinted", 1)
+    s.programs.gear.put(s.equipment.prints, body)
+    s.programs.monitor.begin(v.eye)
+    s.programs.monitor.set_texture("feed", 4, s.feed.small.texture)
+    s.programs.monitor.put(s.equipment.glass, body)
+}
+
+priv fn Studio.draw_set(
+    mut s: Studio, v: Scenery, light: SetLight, spills: Vec<Spill>, set: math.Mat4, turn: math.Mat4,
+) needs { lumen.gl.Gl } {
+    s.programs.stage.begin_set(v.eye, light)
+    s.programs.stage.set_work_light(s.pictures, s.shade, spills)
+    s.programs.stage.set_whole("isCove", 0)
+    s.programs.stage.put(s.floor, set)
+    s.programs.stone.begin_set(v.eye, light)
+    s.programs.stone.set_work_light(s.pictures, s.shade, spills)
+    s.programs.stone.put(s.plinth, set)
+    s.programs.bust.begin_set(v.eye, light)
+    s.programs.bust.set_whole("isEmpty", if v.rig.lamps.is_empty() { 1 } else { 0 })
+    s.programs.bust.set("alpha", 1.0)
+    s.programs.bust.put(s.bust, turn)
+}
+
+/// The wall behind the set, and the bust once more, so that nothing hides it.
+priv fn Studio.draw_front(
+    mut s: Studio, v: Scenery, light: SetLight, set: math.Mat4, turn: math.Mat4,
+) needs { lumen.gl.Gl } {
+    lumen.gl.Gl.use_program(s.programs.stage.id)
+    s.programs.stage.set_whole("isCove", 1)
+    s.programs.stage.put(s.cove, set)
+    s.programs.feather.begin(v.eye)
+    lumen.gl.Gl.depth_func(lumen.gl.GREATER)
+    lumen.gl.Gl.cull_face(lumen.gl.FRONT)
+    for (width, alpha) in [(0.049f32, 0.07f32), (0.029, 0.13), (0.013, 0.18)] {
+        s.programs.feather.set("width", width)
+        s.programs.feather.set("alpha", alpha)
+        s.programs.feather.put(s.bust, turn)
+    }
+    lumen.gl.Gl.cull_face(lumen.gl.BACK)
+    lumen.gl.Gl.depth_func(lumen.gl.LEQUAL)
+    lumen.gl.Gl.color_mask(0, 0, 0, 0)
+    lumen.gl.Gl.depth_mask(1)
+    s.programs.front.begin(v.eye)
+    s.programs.front.put(s.bust, turn)
+    lumen.gl.Gl.depth_mask(0)
+    lumen.gl.Gl.color_mask(1, 1, 1, 1)
+    lumen.gl.Gl.depth_func(lumen.gl.EQUAL)
+    s.programs.over.begin_set(v.eye, light)
+    s.programs.over.set_whole("isEmpty", if v.rig.lamps.is_empty() { 1 } else { 0 })
+    s.programs.over.set("alpha", 0.91)
+    s.programs.over.put(s.bust, turn)
+    lumen.gl.Gl.depth_func(lumen.gl.LEQUAL)
+}
+
+priv fn Studio.draw_marks(
+    mut s: Studio, v: Scenery, standing: Vec<Standing>, set: math.Mat4,
+) needs { lumen.gl.Gl } {
+    let camera = lumen.camera_position_at(v.rig.camera_turn)
+    let turn = lumen.radians(v.rig.camera_turn)
+    let (out, first) = lumen.gear.CAMERA_FEET
+    let contacts: Vec<Contact> = [
+        Contact { x: 0.0, z: 0.0, strength: 0.86, feet: .None }
+        Contact { x: camera.x, z: camera.z, strength: 0.21, feet: .Some((out, first - turn)) }
+    ]
+    for one in standing {
+        let foot = one.pose.foot
+        contacts.push(Contact { x: foot.x, z: foot.z, strength: 0.31, feet: .Some(lumen.gear.LAMP_FEET) })
+    }
+    let is_strong = v.from_top || v.is_dragged
+    // The chalk lies over the shadows behind the middle and under those before it
+    s.draw_contacts(v.eye, contacts, true)
+    s.programs.flat.begin(v.eye)
+    s.programs.flat.set("dashed", 0.0)
+    s.programs.flat.paint(CHALK, if is_strong { 0.38 } else { 0.16 }, true)
+    s.programs.flat.put(s.marks.circle, set)
+    s.draw_contacts(v.eye, contacts, false)
+    if v.camera != .Away { s.draw_handle(camera, turn) }
+    if v.camera == .Moves { return }
+    if v.selected is .Some(i) && i < standing.len() && standing[i].lamp.on { s.draw_aim(v, standing[i], is_strong) }
+}
+
+/// Where the camera can go.
+priv fn Studio.draw_handle(mut s: Studio, camera: math.Vec3, turn: f32) needs { lumen.gl.Gl } {
+    lumen.gl.Gl.use_program(s.programs.flat.id)
+    s.programs.flat.paint(BLUE, 0.3, false)
+    s.programs.flat.put(s.marks.track, math.Mat4.IDENTITY)
+    lumen.gl.Gl.disable(lumen.gl.CULL_FACE)
+    s.programs.flat.paint(BLUE, 0.78, false)
+    let at = math.Mat4.from_translation(math.Vec3.new(camera.x, 0.012, camera.z))
+    s.programs.flat.put(s.marks.handle, at.mul(math.Mat4.from_rotation_y(turn)))
+    lumen.gl.Gl.enable(lumen.gl.CULL_FACE)
+}
+
+/// What shows where the selected lamp points.
+priv fn Studio.draw_aim(mut s: Studio, v: Scenery, one: Standing, is_strong: bool) needs { lumen.gl.Gl } {
+    if one.lamp.power > 0.0 && !one.lamp.fixture.is_board() {
+        lumen.gl.Gl.blend_func_separate(lumen.gl.SRC_ALPHA, lumen.gl.ONE, lumen.gl.ONE, lumen.gl.ONE)
+        lumen.gl.Gl.cull_face(lumen.gl.FRONT)
+        s.programs.beam.begin(v.eye)
+        let energy: f32 = if v.is_dragged { 0.092 } else if v.from_top { 0.057 } else { 0.03 }
+        s.marks.draw_beam(mut s.programs.beam, one, energy)
+        lumen.gl.Gl.cull_face(lumen.gl.BACK)
+        mix_colours()
+    }
+    lumen.gl.Gl.use_program(s.programs.flat.id)
+    s.marks.draw_aim(mut s.programs.flat, one.pose, is_strong)
+}
+
+/// The shadows farther from the eye than the middle of the set, or the others.
+priv fn Studio.draw_contacts(mut s: Studio, eye: Eye, contacts: Vec<Contact>, behind: bool) needs { lumen.gl.Gl } {
+    s.programs.contact.begin(eye)
+    let middle = eye.view.transform_point3(math.Vec3.ZERO).z
+    for c in contacts {
+        let depth = eye.view.transform_point3(math.Vec3.new(c.x, 0.001, c.z)).z
+        if (depth < middle) == behind { s.marks.draw_contact(mut s.programs.contact, c) }
+    }
+}

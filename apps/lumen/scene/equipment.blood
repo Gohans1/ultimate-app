@@ -1,0 +1,179 @@
+/// Lamps, stands and the camera on the graphics card. A kind of lamp comes there when a rig first has one.
+namespace lumen.scene
+
+pub struct CardKit {
+    fixture: lumen.Fixture,
+    modifier: Option<Mesh>,
+    front: Mesh,
+    body: Mesh,
+    display: Option<Mesh>,
+    bracket: Mesh,
+    outline: lumen.gear.Outline,
+}
+
+/// The rail of one lamp, folded as `bend` says.
+pub struct CardRail { mesh: Mesh, bend: Option<lumen.gear.Bend> }
+
+/// A lamp of the rig where it stands.
+pub struct Standing { lamp: lumen.Lamp, kit: u64, pose: lumen.gear.Pose }
+
+pub struct Equipment {
+    priv kits: Vec<CardKit>,
+    priv rail: lumen.gear.Rail,
+    /// For each lamp of the rig its own.
+    priv rails: Vec<CardRail>,
+    priv legs: Mesh,
+    priv mast: Mesh,
+    priv lock: Mesh,
+    priv tripod: Mesh,
+    priv camera: Mesh,
+    priv prints: Mesh,
+    priv glass: Mesh,
+}
+
+pub fn Equipment.new() -> Equipment needs { lumen.gl.Gl } {
+    let (prints, on_prints) = lumen.gear.prints()
+    let (glass, on_glass) = lumen.gear.monitor_glass()
+    Equipment {
+        kits: []
+        rail: lumen.gear.Rail.new()
+        rails: []
+        legs: gear_mesh(lumen.gear.legs(), [])
+        mast: gear_mesh(lumen.gear.mast(), [])
+        lock: gear_mesh(lumen.gear.mast_lock(), [])
+        tripod: gear_mesh(lumen.gear.tripod(), [])
+        camera: gear_mesh(lumen.gear.camera(), [])
+        prints: gear_mesh(prints, on_prints)
+        glass: gear_mesh(glass, on_glass)
+    }
+}
+
+/// `places` says where each point lies in a picture, two numbers each; empty for things without one.
+priv fn gear_mesh(g: lumen.gear.Gear, places: Vec<f32>) -> Mesh needs { lumen.gl.Gl } {
+    let count = g.len()
+    let (colours, finishes, pictures) = (count * 24, count * 36, count * 40)
+    let parts: Vec<Part> = [
+        floats(POSITION, 3, 24, 0), floats(NORMAL, 3, 24, 12), floats(COLOUR, 3, 12, colours)
+        bytes_of(FINISH, 4, 4, finishes)
+    ]
+    if !places.is_empty() { parts.push(floats(UV, 2, 8, pictures)) }
+    let m = mesh(pictures + places.len() * 4, g.corners.len(), parts)
+    fill(0, g.points)
+    fill(colours, g.colours)
+    let words: Vec<u32> = [std.bytes.load_u32_le(g.finishes, i * 4) for i in 0..count]
+    lumen.gl.Gl.buffer_sub_data_words(lumen.gl.ARRAY_BUFFER, finishes.to_u32(), words)
+    if !places.is_empty() { fill(pictures, places) }
+    lumen.gl.Gl.buffer_sub_data_words(lumen.gl.ELEMENT_ARRAY_BUFFER, 0, g.corners)
+    m
+}
+
+priv fn screen_mesh(s: lumen.gear.Screen) -> Mesh needs { lumen.gl.Gl } {
+    let m = mesh(
+        s.points.len() * 4, s.corners.len()
+        [floats(POSITION, 3, 36, 0), floats(NORMAL, 3, 36, 12), floats(UV, 2, 36, 24), floats(COLOUR, 1, 36, 32)]
+    )
+    fill(0, s.points)
+    lumen.gl.Gl.buffer_sub_data_words(lumen.gl.ELEMENT_ARRAY_BUFFER, 0, s.corners)
+    m
+}
+
+/// The number of the kit in [[Equipment]].
+priv fn Equipment.kit(mut e: Equipment, f: lumen.Fixture) -> u64 needs { lumen.gl.Gl } {
+    for i in 0..e.kits.len() { if e.kits[i].fixture == f { return i } }
+    let lumen.gear.Kit { modifier, front, body, display, bracket, outline } = lumen.gear.Kit.of(f)
+    e.kits.push(CardKit {
+        fixture: f
+        modifier: if modifier is .Some(m) { .Some(gear_mesh(m, [])) } else { .None }
+        front: screen_mesh(front)
+        body: gear_mesh(body, [])
+        display: if display is .Some(d) { .Some(screen_mesh(d)) } else { .None }
+        bracket: gear_mesh(bracket, [])
+        outline: move outline
+    })
+    e.kits.len() - 1
+}
+
+/// Puts every lamp of the rig into its place.
+pub fn Equipment.stand(mut e: Equipment, rig: lumen.Rig) -> Vec<Standing> needs { lumen.gl.Gl } {
+    let all: Vec<Standing> = []
+    for i in 0..rig.lamps.len() {
+        let lamp = rig.lamps[i]
+        let kit = e.kit(lamp.fixture)
+        let pose = lumen.gear.Pose.of(lamp, e.kits[kit].outline)
+        if i == e.rails.len() { e.rails.push(CardRail { mesh: gear_mesh(e.rail.whole(), []), bend: .None }) }
+        if e.rails[i].bend != .Some(pose.bend) {
+            let bent = e.rail.bent(pose.bend)
+            e.rails[i].mesh.change(bent.points, bent.corners.len())
+            e.rails[i].bend = .Some(pose.bend)
+        }
+        all.push(Standing { lamp, kit, pose: move pose })
+    }
+    all
+}
+
+/// All that is painted, woven or metal of a lamp. `rail` is its number in the rig.
+pub fn Equipment.draw_lamp(e: Equipment, mut p: Program, s: Standing, rail: u64) needs { lumen.gl.Gl } {
+    if e.kits[s.kit].modifier is .Some(m) { p.put(m, s.pose.modifier) }
+    p.put(e.kits[s.kit].body, s.pose.body)
+    p.put(e.kits[s.kit].bracket, s.pose.bracket)
+    p.put(e.rails[rail].mesh, s.pose.rail)
+    p.put(e.legs, s.pose.legs)
+    p.put(e.mast, s.pose.mast)
+    for lock in s.pose.locks { p.put(e.lock, lock) }
+}
+
+/// The colour of what shines, as light. A lamp that is off is grey, a weak one nearly.
+priv fn gel(l: lumen.Lamp, monochrome: f32) -> math.Vec3 {
+    let unlit = lumen.Colour.from_hex(0x40434a).linear()
+    let is_board = l.fixture.is_board()
+    if !l.on || (!is_board && l.power <= 0.0) { return unlit }
+    if l.fixture == .BlackFlag { return lumen.Colour.from_hex(0x17181a).linear() }
+    let colour = l.colour.greyer(monochrome).linear()
+    if is_board { return colour }
+    let bright = colour.scale(0.47 + (l.power / 55.0).sqrt())
+    if l.power < 10.0 { bright.lerp(unlit, 1.0 - (l.power / 10.0).sqrt()) } else { bright }
+}
+
+/// Which of the lenses and cloths in [[OPTICS]] a lamp has.
+priv fn optic(f: lumen.Fixture) -> i32 {
+    match f {
+        .Fresnel => 1
+        .LedPanel => 2
+        .Tube => 3
+        .Octabox => 4
+        .Stripbox => 5
+        .BareBulb => 6
+        .Softbox | .Reflector | .BlackFlag => 0
+    }
+}
+
+/// The segments of a digit, one bit each.
+priv const DIGITS: [u32; 10] = [0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f]
+
+/// Three digits of the power and how far its scale is filled. Leading zeros stay dark.
+priv fn meter(power: f32) -> (math.Vec3, f32) {
+    let n = power.round().max(0.0).min(200.0).to_u64()
+    let hundreds: u32 = if n < 100 { 0 } else { DIGITS[n / 100] }
+    let tens: u32 = if n < 10 { 0 } else { DIGITS[n / 10 % 10] }
+    (math.Vec3.new(hundreds.to_f32(), tens.to_f32(), DIGITS[n % 10].to_f32()), n.to_f32() / 200.0)
+}
+
+/// What shines of a lamp: its front and the display behind it. Cards and flags have only cloth.
+pub fn Equipment.draw_light(
+    e: Equipment, mut shining: Program, mut cloth: Program, s: Standing, monochrome: f32,
+) needs { lumen.gl.Gl } {
+    let light = gel(s.lamp, monochrome)
+    if s.lamp.fixture.is_board() {
+        lumen.gl.Gl.use_program(cloth.id)
+        cloth.set_three("gel", light)
+        cloth.put(e.kits[s.kit].front, s.pose.front)
+        return
+    }
+    lumen.gl.Gl.use_program(shining.id)
+    shining.set_three("gel", light)
+    shining.set_whole("optic", optic(s.lamp.fixture))
+    let (digits, part) = meter(s.lamp.power)
+    shining.set_four("powerMeter", digits, part)
+    shining.put(e.kits[s.kit].front, s.pose.front)
+    if s.lamp.on && s.lamp.power > 0.0 && e.kits[s.kit].display is .Some(d) { shining.put(d, s.pose.display) }
+}

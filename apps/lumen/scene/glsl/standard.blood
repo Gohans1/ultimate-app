@@ -1,0 +1,97 @@
+/// The rough and metal surfaces of Three.js as the original's studio uses them, with its fixed work lights.
+/// Follows the shader chunks of Three.js r188 (MIT, see `../LICENSE-three`), in the room instead of before the camera.
+namespace lumen.scene
+
+priv const STANDARD: str = r#"#define PI 3.141592653589793
+precision highp sampler2D;
+precision highp samplerCube;
+precision highp sampler2DShadow;
+uniform samplerCube reflections;
+uniform sampler2D splitSum;
+uniform sampler2DShadow shadeMap;
+// What the lamps of the set spill onto the equipment.
+uniform vec3 spotPlace[6];
+uniform vec3 spotToward[6];
+uniform vec3 spotLight[6];
+uniform vec2 spotCone[6];
+varying vec3 shadePoint;
+const vec3 SKY=vec3(.38350143,.38706438,.42);
+const vec3 GROUND=vec3(.20622876,.20622876,.23450296);
+struct Stuff{vec3 matt;vec3 mirror;float roughness;vec3 again;};
+struct Lit{vec3 soft;vec3 pin;};
+float unit(float x){return clamp(x,0.,1.);}
+vec3 facing(vec3 f0,float vh){float f=exp2((-5.55473*vh-6.98316)*vh);return f0*(1.-f)+f;}
+void shine(vec3 L,vec3 light,vec3 n,vec3 v,Stuff s,inout Lit lit){
+  vec3 h=normalize(L+v);
+  float nl=unit(dot(n,L)),nv=unit(dot(n,v)),nh=unit(dot(n,h)),vh=unit(dot(v,h));
+  float a=max(s.roughness,.045);
+  a*=a;
+  float a2=a*a;
+  float shadowing=.5/max(nl*sqrt(a2+(1.-a2)*nv*nv)+nv*sqrt(a2+(1.-a2)*nl*nl),1e-6);
+  float d=nh*nh*(a2-1.)+1.;
+  lit.pin+=nl*light*facing(s.mirror,vh)*(shadowing*a2/(PI*d*d))*s.again;
+  lit.soft+=nl*light*s.matt/PI*(1.-facing(vec3(.04),vh));
+}
+void spot(vec3 place,vec3 toward,vec3 light,float reach,vec2 cone,vec3 p,vec3 n,vec3 v,Stuff s,inout Lit lit){
+  vec3 ray=place-p,L=normalize(ray);
+  float edge=smoothstep(cone.x,cone.y,dot(L,toward));
+  if(edge<=0.||light==vec3(0.))return;
+  float dd=dot(ray,ray),far=dd/(reach*reach),window=unit(1.-far*far);
+  shine(L,light*edge*window*window/max(dd,.01),n,v,s,lit);
+}
+// Light that comes from everywhere, and what bounces between the grains of the surface.
+void around(vec2 split,vec3 f0,out vec3 single,out vec3 again){
+  single=f0*split.x+split.y;
+  float lost=1.-split.x-split.y;
+  vec3 mean=f0+(1.-f0)*.047619;
+  again=single*mean/(1.-lost*mean)*lost;
+}
+vec3 skyMirrored(vec3 r,float roughness){
+  float a=roughness*roughness,t=2.*a/(1.+a);
+  float halfDot=.5*length(vec2(dFdx(r.y),dFdy(r.y)));
+  float lobe=t*t*(1.-r.y*r.y);
+  float upper=sqrt((r.y+halfDot)*(r.y+halfDot)+lobe),lower=sqrt((r.y-halfDot)*(r.y-halfDot)+lobe);
+  return mix(GROUND,SKY,unit(r.y/max(upper+lower,2e-4)+.5))/PI;
+}
+// 1 where the overhead light arrives.
+float shade(){
+  vec3 at=shadePoint;
+  at.z-=.00025;
+  if(at.x<0.||at.x>1.||at.y<0.||at.y>1.||at.z>1.)return 1.;
+  float phi=fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(.06711056,.00583715))))*6.283185307179586;
+  float sum=0.;
+  for(int i=0;i<5;i++){
+    float r=sqrt((float(i)+.5)/5.),theta=float(i)*2.399963229728653+phi;
+    sum+=texture(shadeMap,vec3(at.xy+vec2(cos(theta),sin(theta))*r*4.25/1536.,at.z));
+  }
+  return sum*.2;
+}
+Lit standard(vec3 p,vec3 n,vec3 base,float roughness,float metal,float shaded){
+  vec3 v=normalize(cameraPosition-p);
+  // Edges narrower than a dot count as rougher, measured along the axes of the screen.
+  vec3 seen=mat3(viewMatrix)*n,change=max(abs(dFdx(seen)),abs(dFdy(seen)));
+  Stuff s;
+  s.roughness=min(max(roughness,.045)+max(max(change.x,change.y),change.z),1.);
+  s.matt=base*(1.-metal);
+  s.mirror=mix(vec3(.04),base,metal);
+  vec2 split=textureLod(splitSum,vec2(s.roughness,unit(dot(n,v))),0.).rg;
+  s.again=1.+s.mirror*(1./(split.x+split.y)-1.);
+  Lit lit=Lit(vec3(0.),vec3(0.));
+  for(int i=0;i<6;i++)spot(spotPlace[i],spotToward[i],spotLight[i],6.,spotCone[i],p,n,v,s,lit);
+  // A pool over the middle, a large light overhead and a cool edge from behind.
+  spot(vec3(-.2,3.9,.65),vec3(-.0505197,.9851344,.1641891),vec3(26.,24.405829,22.018704),7.,vec2(.78382165,.99991022),p,n,v,s,lit);
+  shine(vec3(-.3747658,.8994380,.2248595),vec3(1.06,.95004551,.81424022)*shaded,n,v,s,lit);
+  shine(vec3(.5399001,.2294575,-.8098501),vec3(1.09210740,1.21772292,1.48),n,v,s,lit);
+
+  vec3 single,again,coat,coatAgain;
+  around(split,vec3(.04),single,again);
+  around(split,base,coat,coatAgain);
+  vec3 light=mix(GROUND,SKY,.5*n.y+.5)+PI*.95*textureLod(reflections,n,5.).rgb;
+  lit.soft+=light*s.matt/PI*(1.-single-again);
+  float rough=s.roughness*s.roughness;
+  vec3 r=normalize(mix(reflect(-v,n),n,rough*rough));
+  vec3 mirrored=skyMirrored(r,s.roughness)+.95*textureLod(reflections,r,5.*s.roughness*(2.-s.roughness)).rgb;
+  lit.soft+=mirrored*mix(single+again,coat+coatAgain,metal);
+  return lit;
+}
+"#
