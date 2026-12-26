@@ -15,13 +15,19 @@ pub struct Note {
     pub synced: Option<Synced>
     /// Something here is not on the PC yet, apart from the text.
     pub unsent: bool
-    /// The PC's text of a conflict that `undo` brought back. The file may already hold the answer that was undone.
-    pub returned_pc_text: Option<Vec<u16>>
     /// The steps of this device as the PC last had them; other devices may have put theirs in the place since.
     priv on_pc: Option<SavedSteps>
     /// While in conflict, the last text that both had, if it is known.
     priv common: Option<Vec<u16>>
     priv answered: Option<Answered>
+    /// While in a conflict that `undo` brought back.
+    priv returned: Option<Returned>
+}
+
+priv struct Returned {
+    pc_text: Vec<u16>
+    /// The answers that were undone. The file may hold one of them, and then it says nothing about the PC's text.
+    answers: Vec<Vec<u16>>
 }
 
 /// How the note was before the last answer to a conflict.
@@ -31,6 +37,7 @@ priv struct Answered {
     review_confirmed: bool
     pc_text: Vec<u16>
     common: Option<Vec<u16>>
+    earlier_answers: Vec<Vec<u16>>
     /// The text and the number of steps right after the answer.
     text: Vec<u16>
     steps: u64
@@ -63,10 +70,10 @@ pub fn Note.open(
         in_conflict
         synced: .None
         unsent: remote.is_none() || merged != remote
-        returned_pc_text: .None
         on_pc: if remote is .Some(there) { there.steps.clone() } else { .None }
         common: .None
         answered: .None
+        returned: .None
     }
     let reviewed: Option<Vec<u16>> = .None
     let has_steps = false
@@ -192,7 +199,7 @@ pub fn Note.take_from_device(mut note: Note, next: [u16], move remote: NoteState
 }
 
 /// `.None` when there is nothing to undo. Right after an answer to a conflict it brings the conflict back: `in_conflict`
-/// is true again, with the own text here and the PC's in `returned_pc_text`.
+/// is true again, with the own text here.
 pub fn Note.undo(mut note: Note) -> Option<edits.Change> {
     if note.return_to_conflict() is .Some(change) { return .Some(change) }
     let before = note.history.text.clone()
@@ -249,8 +256,18 @@ pub fn Note.remove_mark(mut note: Note, offset: u64) -> bool {
     true
 }
 
-/// What to show for a conflict with the PC's `file_text`; after an undone answer that is `returned_pc_text`.
-pub fn Note.join(note: Note, file_text: [u16]) -> Joining { Joining.new(note.common, note.history.text, file_text) }
+/// What to show for a conflict with the PC, whose file has `file_text` now.
+pub fn Note.join(note: Note, file_text: [u16]) -> Joining {
+    Joining.new(note.common, note.history.text, note.pc_text(file_text))
+}
+
+/// The other side of the conflict: the file, unless it only holds an answer that was undone.
+priv fn Note.pc_text(note: Note, file_text: [u16]) -> Vec<u16> {
+    if note.returned is .Some(back) {
+        if back.answers.any({ answer => answer.view_of() == file_text }) { return back.pc_text.clone() }
+    }
+    file_text.to_vec()
+}
 
 /// For a note that opens in conflict: the text for which the PC last had the state of this device, if it is still among
 /// the undo steps.
@@ -290,7 +307,7 @@ pub enum Joined {
 /// Ends a conflict with the text of `joining`, unless it no longer belongs to the text here and `file_text`, the PC's.
 /// What came from the PC is a change not yet read.
 pub fn Note.save_joined(mut note: Note, joining: Joining, file_text: [u16], now: i64) -> Joined {
-    if !note.in_conflict || !joining.is_of(note.history.text, file_text) { return .IsOutdated }
+    if !note.in_conflict || !joining.is_of(note.history.text, note.pc_text(file_text)) { return .IsOutdated }
     let .Some(text) = joining.text() else { return .HasOpenPlaces }
     note.answer_with(text, file_text, now)
     .Done
@@ -298,10 +315,11 @@ pub fn Note.save_joined(mut note: Note, joining: Joining, file_text: [u16], now:
 
 /// The PC's `file_text` goes into Undo first: one step to it, then one to the `answer`.
 priv fn Note.answer_with(mut note: Note, answer: [u16], file_text: [u16], now: i64) {
-    let before = note.before_answer(file_text)
+    let pc_text = note.pc_text(file_text)
+    let before = note.before_answer(pc_text)
     note.in_conflict = false
     note.move_marks(edits.Edit.between(note.history.text, answer), answer)
-    note.history.record(file_text, now, .Outside)
+    note.history.record(pc_text, now, .Outside)
     note.history.record(answer, now, .PutBack)
     let has_steps = !note.history.done.is_empty() || !note.history.undone.is_empty()
     let steps = note.state().steps
@@ -320,9 +338,10 @@ priv fn Note.answer_with(mut note: Note, answer: [u16], file_text: [u16], now: i
 /// The user takes the PC's `file_text` instead of the own text, which Undo still brings back. `remote` is the state from
 /// the PC, when it could be read.
 pub fn Note.use_pc(mut note: Note, file_text: [u16], remote: Option<NoteState>, now: i64) {
-    let before = note.before_answer(file_text)
+    let pc_text = note.pc_text(file_text)
+    let before = note.before_answer(pc_text)
     note.in_conflict = false
-    note.move_to_pc(file_text, remote, now)
+    note.move_to_pc(pc_text, remote, now)
     note.keep_answer(before)
 }
 
@@ -352,14 +371,15 @@ priv fn Note.move_to_pc(mut note: Note, file_text: [u16], remote: Option<NoteSta
 }
 
 priv fn Note.before_answer(note: Note, pc_text: [u16]) -> Answered {
+    let earlier_answers: Vec<Vec<u16>> = if note.returned is .Some(back) { back.answers.clone() } else { [] }
     Answered {
         mine: note.history.text.clone(), reviewed: note.reviewed.clone(), review_confirmed: note.review_confirmed,
-        pc_text: pc_text.to_vec(), common: note.common.clone(), text: [], steps: 0,
+        pc_text: pc_text.to_vec(), common: note.common.clone(), earlier_answers, text: [], steps: 0,
     }
 }
 
 priv fn Note.keep_answer(mut note: Note, move before: Answered) {
-    note.returned_pc_text = .None
+    note.returned = .None
     note.common = .None
     note.answered = .Some(Answered { text: note.history.text.clone(), steps: note.history.done.len(), ..before })
 }
@@ -378,7 +398,9 @@ priv fn Note.return_to_conflict(mut note: Note) -> Option<edits.Change> {
     note.reviewed = before.reviewed
     note.review_confirmed = before.review_confirmed
     note.in_conflict = true
-    note.returned_pc_text = .Some(before.pc_text)
+    let answers = before.earlier_answers
+    answers.push(before.text)
+    note.returned = .Some(Returned { pc_text: before.pc_text, answers })
     note.common = before.common
     note.unsent = true
     let end = edit.start + edit.removed.len()

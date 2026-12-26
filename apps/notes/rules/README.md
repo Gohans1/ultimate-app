@@ -27,7 +27,8 @@ The PC refused a save, as it has a new text, `pc`:
     }
 
 `keep_mine` and `use_pc` end it without a joining. Look at `in_conflict` after each `undo`: right after an answer it brings
-the conflict back, with the PC's text in `returned_pc_text`, and then nothing may be saved without the person.
+the conflict back, and then nothing may be saved without the person. Always give what the file has now: when that is only
+the answer that was undone, the note takes the PC's text from before it.
 
 ## The parts
 
