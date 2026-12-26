@@ -10,6 +10,10 @@ pub struct Desk {
     /// The lamp whose buttons are open in the studio, 0 for none.
     pub open: u32 = 0,
     pub mono: Mono = Mono {},
+    /// For people who asked their system for less movement: nothing fades.
+    pub is_still: bool = false,
+    /// A step of the lesson that is still fading, and when it began.
+    priv fade: Option<(lumen.Fade, i64)> = .None,
 }
 
 pub fn Desk.new(look: lumen.Look) -> Desk { Desk { session: Session.new(look) } }
@@ -19,6 +23,42 @@ pub fn Desk.lit(d: Desk) -> Vec<lumen.Lamp> {
     if d.lesson is .Some(lesson) { return lesson.lit() }
     let lamps = d.session.set.rig.lamps
     if d.solo == 0 { lamps.clone() } else { lumen.only(lamps, d.solo) }
+}
+
+/// The lamps as they are drawn, also while a step of the lesson fades.
+pub fn Desk.shown(d: Desk, now_ms: i64) -> Vec<lumen.Lamp> {
+    if d.fade is .Some((fade, start_ms)) { return fade.at((now_ms - start_ms).to_f32()) }
+    d.lit()
+}
+
+/// Whether the picture changes by itself.
+pub fn Desk.is_moving(d: Desk, now_ms: i64) -> bool {
+    if d.fade is .Some((fade, start_ms)) && !fade.is_over((now_ms - start_ms).to_f32()) { return true }
+    d.mono.is_moving(now_ms)
+}
+
+/// Where the lesson is, to see whether something moved it on.
+priv fn Desk.step(d: Desk) -> Option<(u64, lumen.Shown)> {
+    if d.lesson is .Some(lesson) { .Some((lesson.index, lesson.shown)) } else { .None }
+}
+
+/// Fades from what was shown before the lesson went to another step. A changed value is there at once.
+priv fn Desk.fade_from(mut d: Desk, before: Vec<lumen.Lamp>, step: Option<(u64, lumen.Shown)>, now_ms: i64) {
+    d.fade = .None
+    if d.is_still || step == d.step() { return }
+    if lumen.Fade.new(before, d.lit(), step is .None) is .Some(fade) { d.fade = .Some((fade, now_ms)) }
+}
+
+pub fn Desk.set_mono(mut d: Desk, is_on: bool, now_ms: i64) {
+    if d.is_still { d.mono.jump(is_on) } else { d.mono.switch(is_on, now_ms) }
+}
+
+/// The set as its look had it, seen as now, to compare with. None when nothing was changed.
+pub fn Desk.original(d: Desk) -> Option<lumen.Rig> {
+    let set = d.session.set
+    if d.lesson is .None && d.solo == 0 && set.rig.lamps == set.look.lamps && set.rig.sweep == set.look.sweep
+        && set.rig.exposure == set.look.exposure { return .None }
+    .Some(Set.open(set.look, .Some(set.clone())).rig)
 }
 
 /// The lamp that the controls belong to.
@@ -37,6 +77,7 @@ pub fn Desk.leave(mut d: Desk) {
     d.lesson = .None
     d.solo = 0
     d.open = 0
+    d.fade = .None
 }
 
 pub fn Desk.start(mut d: Desk, look: lumen.Look, now_ms: i64) {
@@ -45,10 +86,18 @@ pub fn Desk.start(mut d: Desk, look: lumen.Look, now_ms: i64) {
     d.session.change(move next, .Once, now_ms)
 }
 
+/// Puts in a set that an agent made. The look stays what it was, to compare with and to go back to.
+pub fn Desk.show(mut d: Desk, rig: lumen.Rig, now_ms: i64) {
+    d.leave()
+    let selected: u32 = if rig.lamps.is_empty() { 0 } else { rig.lamps[0].id }
+    let next = Set { look: d.session.set.look.clone(), rig: rig.clone(), selected, tripod: 0.0 }
+    d.session.change(move next, .Once, now_ms)
+}
+
 /// The look as it was, with bust and camera as at the beginning.
 pub fn Desk.reset(mut d: Desk, now_ms: i64) {
     d.leave()
-    d.mono.switch(false, now_ms)
+    d.set_mono(false, now_ms)
     let next = Set.open(d.session.set.look, .None)
     d.session.change(move next, .Once, now_ms)
 }
@@ -76,7 +125,8 @@ pub fn Desk.redo(mut d: Desk) {
 }
 
 /// Chooses a lamp. That is no step for undo.
-pub fn Desk.choose(mut d: Desk, id: u32) {
+pub fn Desk.choose(mut d: Desk, id: u32, now_ms: i64) {
+    let (before, step) = (d.shown(now_ms), d.step())
     if std.mem.replace(mut d.lesson, .None) is .Some(lesson) {
         for i in 0..lesson.lamps.len() {
             if lesson.lamps[i].id == id && i != lesson.index {
@@ -86,6 +136,7 @@ pub fn Desk.choose(mut d: Desk, id: u32) {
             }
         }
         d.lesson = .Some(move lesson)
+        d.fade_from(before, step, now_ms)
         return
     }
     let .Some(lamp) = d.lamp(id) else { return }
@@ -97,15 +148,17 @@ pub fn Desk.choose(mut d: Desk, id: u32) {
 
 /// Puts a changed lamp in the place of the one with its number.
 pub fn Desk.change(mut d: Desk, to: lumen.Lamp, edit: Edit, now_ms: i64) {
+    let (shown, step) = (d.shown(now_ms), d.step())
     if std.mem.replace(mut d.lesson, .None) is .Some(lesson) {
         for i in 0..lesson.lamps.len() { if lesson.lamps[i].id == to.id { lesson.index = i } }
         if lesson.lamps[lesson.index].id == to.id { lesson.change(to) }
         d.lesson = .Some(move lesson)
+        d.fade_from(shown, step, now_ms)
         return
     }
     let .Some(before) = d.lamp(to.id) else { return }
     if d.solo != 0 && d.solo != to.id && !to.fixture.is_board() { d.solo = 0 }
-    if to.colour != before.colour && d.mono.is_on { d.mono.switch(false, now_ms) }
+    if to.colour != before.colour && d.mono.is_on { d.set_mono(false, now_ms) }
     let next = d.session.set.with_lamps([if l.id == to.id { to } else { l } for l in d.session.set.rig.lamps])
     next.selected = to.id
     d.session.change(move next, edit, now_ms)
@@ -192,27 +245,44 @@ pub fn Desk.remove(mut d: Desk, id: u32, now_ms: i64) -> bool {
 }
 
 /// Begins a lesson, or leaves it without a trace.
-pub fn Desk.learn(mut d: Desk) {
+pub fn Desk.learn(mut d: Desk, now_ms: i64) {
+    let (before, step) = (d.shown(now_ms), d.step())
     let was_learning = d.lesson is .Some(_)
     d.leave()
     if !was_learning && !d.session.set.rig.lamps.is_empty() {
         d.lesson = .Some(lumen.Lesson.begin(d.session.set.rig.lamps))
     }
+    d.fade_from(before, step, now_ms)
+}
+
+/// Goes to a step of the lesson.
+pub fn Desk.go_to(mut d: Desk, index: u64, shown: lumen.Shown, now_ms: i64) {
+    let (before, step) = (d.shown(now_ms), d.step())
+    let .Some(lesson) = std.mem.replace(mut d.lesson, .None) else { return }
+    if index < lesson.lamps.len() {
+        lesson.index = index
+        lesson.shown = shown
+    }
+    d.lesson = .Some(move lesson)
+    d.fade_from(before, step, now_ms)
 }
 
 /// Leaves the lesson and takes what was changed in it.
 pub fn Desk.keep_lesson(mut d: Desk, now_ms: i64) {
+    let (before, step) = (d.shown(now_ms), d.step())
     let .Some(lesson) = std.mem.replace(mut d.lesson, .None) else { return }
     d.leave()
     let lamps = lesson.kept(d.session.set.rig.lamps)
-    if lamps == d.session.set.rig.lamps { return }
-    let next = d.session.set.with_lamps(lamps)
-    d.session.change(move next, .Once, now_ms)
+    if lamps != d.session.set.rig.lamps {
+        let next = d.session.set.with_lamps(lamps)
+        d.session.change(move next, .Once, now_ms)
+    }
+    d.fade_from(before, step, now_ms)
 }
 
 /// The mouse wheel over the portrait.
 pub fn Desk.zoom_by(mut d: Desk, dots: f32, now_ms: i64) {
-    let zoom = (d.session.set.rig.zoom * (-dots * 0.0019).exp()).clamp(ZOOM_LEAST, ZOOM_MOST)
+    let zoom = (d.session.set.rig.zoom * (-dots * 0.0019).exp()).clamp(lumen.ZOOM_LEAST, lumen.ZOOM_MOST)
     if zoom == d.session.set.rig.zoom { return }
     let next = d.session.set.clone()
     next.rig.zoom = zoom
