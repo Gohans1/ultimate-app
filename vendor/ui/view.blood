@@ -65,6 +65,7 @@ pub struct View<Msg> {
     reads_viewport: bool
     /// Set when `draw` queried hover state, so hover changes rebuild instead of painting in place.
     reads_hover: bool = false
+    priv held: ui.engine.Held = ui.engine.Held {}
     /// Set when `draw` called `View.measure_bytes` or `View.measure_text` on non-empty text.
     reads_measure: bool = false
     /// Set when a `View.measure_*` call during this draw missed the live host cache and fell back.
@@ -186,6 +187,7 @@ pub fn View.begin<Msg>(mut v: ui.View<Msg>) {
     v.hovered = ui.Id.none()
     v.reads_viewport = false
     v.reads_hover = false
+    v.held = ui.engine.Held {}
     v.reads_measure = false
     v.measure_miss = false
     v.measure.clear_pending()
@@ -243,6 +245,22 @@ pub fn View.is_hovered<Msg>(mut v: ui.View<Msg>, id: ui.Id) -> bool {
     !id.is_none() && v.hovered == id
 }
 
+/// Whether the pointer holds the control `id` down, also after it slid off, as the pressed colours
+/// do. Enter and Space do not count. Marks the frame, so that a change rebuilds `draw`.
+@budget(max_heap_allocs: 0)
+pub fn View.is_pressed<Msg>(mut v: ui.View<Msg>, id: ui.Id) -> bool {
+    v.held.reads_press = true
+    !id.is_none() && v.held.pressed == id
+}
+
+/// Whether the control `id` has the focus and shows it (see `Scene.focus_visible`): not after a
+/// click, except in a text field. Marks the frame, so that a change rebuilds `draw`.
+@budget(max_heap_allocs: 0)
+pub fn View.is_focused<Msg>(mut v: ui.View<Msg>, id: ui.Id) -> bool {
+    v.held.reads_focus = true
+    !id.is_none() && v.held.focused == id
+}
+
 /// Whether `id` is the hovered control or an ancestor container of it in the previously committed
 /// declaration (`false` for `ui.Id.none()`); marks the frame hover-dependent so hover changes
 /// rebuild `draw`. Plain containers without an underlying control leave `hovered()` at
@@ -282,10 +300,11 @@ priv fn fill_hover_trail(d: ui.engine.Decl, hover: ui.Id, mut trail: Vec<ui.Id>)
     let _ = fill_ancestor_trail(d, node.to_u64(), mut trail, false)
 }
 
-/// Internal to `pkg/ui`: seeds hover state and strict ancestor trail from `prior` after `v.begin()`.
-fn View.seed_hover<Msg>(mut v: ui.View<Msg>, prior: ui.engine.Decl, hover: ui.Id) {
-    v.hovered = hover
-    fill_hover_trail(prior, hover, mut v.hover_trail)
+/// Internal to `pkg/ui`: seeds hover state, strict ancestor trail, press and focus from `prior` after `v.begin()`.
+fn View.seed_pointer<Msg>(mut v: ui.View<Msg>, prior: ui.engine.Decl, eph: ui.engine.Ephemera) {
+    v.hovered = eph.hover
+    v.held = ui.engine.Held.now(prior, eph)
+    fill_hover_trail(prior, eph.hover, mut v.hover_trail)
 }
 
 /// Internal to `pkg/ui`: seeds the pruned probe ancestor trail from `prior` for `target`.
@@ -334,14 +353,34 @@ fn View.probe_done<Msg>(v: ui.View<Msg>) -> bool {
     }
 }
 
-/// Internal to `pkg/ui`: captures `hover`'s strict ancestor trail from `v.decl`, calls `v.begin()`,
-/// and retains the seeded hover state without reallocating the trail buffer on warm frames.
-fn View.begin_with_hover<Msg>(mut v: ui.View<Msg>, hover: ui.Id) {
+/// Internal to `pkg/ui`: captures the hovered control's strict ancestor trail from `v.decl`, calls `v.begin()`,
+/// and retains the seeded hover, press and focus state without reallocating the trail buffer on warm frames.
+fn View.begin_with_pointer<Msg>(mut v: ui.View<Msg>, eph: ui.engine.Ephemera) {
+    let held = ui.engine.Held.now(v.decl, eph)
     let trail = std.mem.replace(mut v.hover_trail, [])
-    fill_hover_trail(v.decl, hover, mut trail)
+    fill_hover_trail(v.decl, eph.hover, mut trail)
     v.begin()
-    v.hovered = hover
+    v.hovered = eph.hover
+    v.held = held
     v.hover_trail = move trail
+}
+
+/// Internal to `pkg/ui`: whether the control under the pointer is another one than `draw` was told.
+@budget(max_heap_allocs: 0)
+fn View.is_hover_stale<Msg>(v: ui.View<Msg>, eph: ui.engine.Ephemera) -> bool {
+    v.reads_hover && v.hovered != eph.hover
+}
+
+/// Internal to `pkg/ui`: the same for the control held down and the one that shows the focus.
+@budget(max_heap_allocs: 0)
+fn View.is_held_stale<Msg>(v: ui.View<Msg>, eph: ui.engine.Ephemera) -> bool {
+    v.held.is_stale(ui.engine.Held.now(v.decl, eph))
+}
+
+/// Internal to `pkg/ui`: whether `draw` would now be told something else than it was.
+@budget(max_heap_allocs: 0)
+fn View.is_pointer_stale<Msg>(v: ui.View<Msg>, eph: ui.engine.Ephemera) -> bool {
+    v.is_hover_stale(eph) || v.is_held_stale(eph)
 }
 
 /// Returns the cached single-line advance width in logical points for UTF-8 `text` in `font`
@@ -1189,6 +1228,7 @@ priv fn scope_enter<Msg, Child>(mut v: ui.View<Msg>, key: str, start_open: u64, 
         hovered: v.hovered
         reads_viewport: false
         reads_hover: false
+        held: v.held.unread()
         reads_measure: false
         measure_miss: false
         measure_font_epoch: v.measure_font_epoch
@@ -1237,6 +1277,7 @@ priv fn scope_restore_buffers<Msg, Child>(
     v.measure = std.mem.replace(mut child.measure, ui.engine.TextMeasureCache.empty())
     v.reads_viewport = v.reads_viewport || child.reads_viewport
     v.reads_hover = v.reads_hover || child.reads_hover
+    v.held.also_read(child.held)
     v.reads_measure = v.reads_measure || child.reads_measure
     v.measure_miss = v.measure_miss || child.measure_miss
     v.edit_gen = child.edit_gen
