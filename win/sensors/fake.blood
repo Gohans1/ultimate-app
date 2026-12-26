@@ -1,0 +1,299 @@
+/// A computer made of recorded answers, for tests here and in the engines that use the sensors.
+namespace win.sensors
+
+/// What the made-up computer answers. A question nobody recorded an answer for gets none, as from a
+/// Windows that does not know it.
+pub shareable service Recorded {
+    /// The answer to one question, by these names:
+    ///
+    ///     system 5            NtQuerySystemInformation with class 5, at address BASE
+    ///     threads, performance, installed, up, order, counters
+    ///     open PATH           the device PATH is there; the bytes do not matter
+    ///     ask PATH CODE       what the device answers to CODE
+    ///     drives, kind C:\, space C:\, name C:\, format C:\
+    ///     device C:           where the drive lies
+    ///     files FOLDER        names with | between them
+    ///     file PATH           the bytes in it
+    ///     expand TEXT         the text with everything put in
+    ///     interfaces, addresses, connections Tcp4
+    ///     cards, card KIND, statistics KIND INDEX
+    ///     firmware, layout, power, battery
+    ///     services, service NAME, service NAME LEVEL
+    ///     path 12, image 12, saves 12, account 12, priority 12, elevated 12, critical 12, protected 12, command 12
+    ///     name of 1,2         the account whose number has these bytes
+    ///     hung                a process that does not react
+    ///     resource NAME       the text behind it
+    ///     own                 our own process
+    ///     description PATH, company PATH
+    ///     screens, modes, screen KIND
+    fn put(question: str, answer: [u8])
+    fn put_number(question: str, answer: u64)
+    fn put_text(question: str, answer: str)
+    fn put_value(place: Place, path: str, name: str, kind: u32, data: [u8])
+    fn put_device(device: Device)
+    /// The whole list of processes, as [[processes]] reads it.
+    fn put_processes(list: [Process])
+    /// The whole list of services, as [[services]] reads it.
+    fn put_services(list: [Service])
+    fn forget(question: str)
+    /// From now on whoever asks this waits for the answer until [[let_go]].
+    fn hold(question: str)
+    fn let_go()
+    /// Queries, devices and cards that were opened and not closed.
+    fn open_handles() -> i64
+    /// How often anything was asked.
+    fn asked() -> u64
+}
+
+/// Where answers with addresses in them lie.
+pub const BASE: u64 = 0x10000
+
+priv struct Computer {
+    pub answers: std.Map<str, Vec<u8>>
+    pub values: Vec<(Place, str, Value)>
+    pub devices: Vec<Device>
+    /// Paths of the devices that were opened. The handle is the place in here, plus one.
+    pub opened: Vec<str>
+    pub open: i64
+    pub asked: u64
+    pub held: Vec<str>
+}
+
+priv fn drop_computer(move m: std.sync.Mutex<Computer>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+priv fn answer(m: std.sync.Mutex<Computer>, question: str) -> Option<Vec<u8>> {
+    while (m.with { mut c => c.held.contains(question) }) { rest_a_little() }
+    m.with { mut c =>
+        c.asked += 1
+        c.answers.lookup_str(question)
+    }
+}
+
+/// A real millisecond, whatever clock a test has.
+priv fn rest_a_little() {
+    let never = std.sync.Channel.new<u8>(1)
+    let _ = never.recv_timeout(1_000_000)
+    std.sync.Channel.release(move never)
+}
+
+priv fn number(m: std.sync.Mutex<Computer>, question: str) -> Option<u64> {
+    match answer(m, question) { .Some(d) => .Some(u64_at(d, 0)), .None => .None }
+}
+
+priv fn words(m: std.sync.Mutex<Computer>, question: str) -> Option<str> {
+    match answer(m, question) { .Some(d) => .Some(std.text.from_utf8_lossy(d)), .None => .None }
+}
+
+priv fn placed(m: std.sync.Mutex<Computer>, question: str) -> Option<Answer> {
+    match answer(m, question) { .Some(d) => .Some(Answer { base: BASE, data: d.clone() }), .None => .None }
+}
+
+priv fn count_open(m: std.sync.Mutex<Computer>, by: i64) { m.with { mut c => c.open += by } }
+
+priv fn put_count(m: std.sync.Mutex<Computer>, question: str, count: u64) {
+    let d: Vec<u8> = []
+    d.push_u64_le(count)
+    m.with { mut c => c.answers.insert(question.clone(), d) }
+}
+
+/// Text as Windows has it, with the zero behind it.
+pub fn utf16_bytes(text: str) -> Vec<u8> {
+    let d: Vec<u8> = []
+    for unit in std.utf16.utf8_to_utf16(text) { d.push_u16_le(unit) }
+    d.push_u16_le(0)
+    d
+}
+
+/// The other way round than [[parse_processes]], as far as the tests need it.
+priv fn process_rows(list: [Process]) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for i in 0..list.len {
+        let name = utf16_bytes(list[i].name)
+        let bytes = 256 + (name.len() + 7) / 8 * 8
+        let row = Vec.filled<u8>(bytes, 0)
+        let at = BASE + all.len() + 256
+        put_number_at(mut row, 0, if i + 1 == list.len { 0 } else { bytes })
+        put_number_at(mut row, 8, list[i].memory)
+        put_number_at(mut row, 32, list[i].started)
+        put_number_at(mut row, 40, list[i].time)
+        put_number_at(mut row, 56, name.len() - 2)
+        put_number_at(mut row, 64, at)
+        put_number_at(mut row, 80, list[i].id.to_u64())
+        put_number_at(mut row, 88, list[i].parent.to_u64())
+        for k in 0..name.len() { row[256 + k] = name[k] }
+        all.push_bytes(row)
+    }
+    all
+}
+
+priv fn put_number_at(mut row: [u8], at: u64, n: u64) { for k in 0..8u64 { row[at + k] = (n >> (k * 8) & 0xFF).to_u8() } }
+
+/// The other way round than [[parse_services]].
+priv fn service_rows(list: [Service]) -> Vec<u8> {
+    let rows: Vec<u8> = []
+    let texts: Vec<u8> = []
+    for s in list {
+        for text in [s.name, s.title] {
+            rows.push_u64_le(BASE + list.len * 56 + texts.len())
+            texts.push_bytes(utf16_bytes(text))
+        }
+        let state: u32 = match s.state { .Stopped => 1, .Starting => 2, .Stopping => 3, .Running => 4, .Paused => 7 }
+        for word in [0x20u32, state, if s.can_stop { 1 } else { 0 }, 0, 0, 0, 0, s.process ?? 0, 0, 0] { rows.push_u32_le(word) }
+    }
+    rows.push_bytes(texts)
+    rows
+}
+
+pub layer Raw.Test: Raw, Recorded {
+    let m: std.sync.Mutex<Computer> = std.sync.Mutex.new<Computer>(Computer { answers: std.Map.new<str, Vec<u8>>(), values: [], devices: [], opened: [], open: 0, asked: 0, held: [] })
+    defer drop_computer(move m)
+
+    fn put(question: str, answer: [u8]) { m.with { mut c => c.answers.insert(question.clone(), answer.to_vec()) } }
+    fn put_number(question: str, answer: u64) { put_count(m, question, answer) }
+    fn put_text(question: str, answer: str) { m.with { mut c => c.answers.insert(question.clone(), std.bytes.of_str(answer)) } }
+    fn put_value(place: Place, path: str, name: str, kind: u32, data: [u8]) {
+        let value = Value { name: name.clone(), kind, data: data.to_vec() }
+        m.with { mut c =>
+            for i in 0..c.values.len() {
+                if c.values[i].0 == place && c.values[i].1 == path && c.values[i].2.name == name {
+                    c.values[i].2 = value
+                    return
+                }
+            }
+            c.values.push((place, path.clone(), value))
+        }
+    }
+    fn put_device(device: Device) { m.with { mut c => c.devices.push(device.clone()) } }
+    fn put_processes(list: [Process]) {
+        let a = process_rows(list)
+        m.with { mut c => c.answers.insert("system 5", a) }
+    }
+    fn put_services(list: [Service]) {
+        let a = service_rows(list)
+        m.with { mut c => c.answers.insert("services", a) }
+        put_count(m, "services count", list.len)
+    }
+    fn forget(question: str) { m.with { mut c => let _ = c.answers.remove(question) } }
+    fn hold(question: str) { m.with { mut c => c.held.push(question.clone()) } }
+    fn let_go() { m.with { mut c => c.held = [] } }
+    fn open_handles() -> i64 { m.with { mut c => c.open } }
+    fn asked() -> u64 { m.with { mut c => c.asked } }
+
+    fn system(class: u32, mut into: Answer) -> bool {
+        into = placed(m, "system $class") ?? return false
+        true
+    }
+    fn thread_times() -> Option<Vec<u8>> { answer(m, "threads") }
+    fn performance() -> Option<Vec<u8>> { answer(m, "performance") }
+    fn installed_memory_kb() -> Option<u64> { number(m, "installed") }
+    fn up_ms() -> u64 { number(m, "up") ?? 0 }
+
+    fn counters_open(_request: [u8]) -> Option<u64> {
+        if answer(m, "order") is .None { return .None }
+        count_open(m, 1)
+        .Some(1)
+    }
+    fn counters_order(_query: u64) -> Option<Vec<u8>> { answer(m, "order") }
+    fn counters_read(_query: u64, mut into: Vec<u8>) -> bool {
+        into = answer(m, "counters") ?? return false
+        true
+    }
+    fn counters_close(_query: u64) { count_open(m, -1) }
+
+    fn device_open(path: str, _access: u32) -> Option<u64> {
+        if answer(m, "open $path") is .None { return .None }
+        count_open(m, 1)
+        m.with { mut c =>
+            c.opened.push(path.clone())
+            .Some(c.opened.len())
+        }
+    }
+    fn device_ask(device: u64, code: u32, _input: [u8], bytes: u32) -> Option<Vec<u8>> {
+        let path = m.with { mut c => c.opened[device - 1].clone() }
+        let d = answer(m, "ask $path $code") ?? return .None
+        d.truncate(bytes.to_u64())
+        .Some(d)
+    }
+    fn device_close(_device: u64) { count_open(m, -1) }
+    fn device_paths(_class: [u8]) -> Vec<str> { match words(m, "paths") { .Some(p) => [p.clone()], .None => [] } }
+    fn drives() -> u32 { (number(m, "drives") ?? 0).to_u32() }
+    fn drive_kind(root: str) -> u32 { (number(m, "kind $root") ?? 0).to_u32() }
+    fn drive_space(root: str) -> Option<(u64, u64)> {
+        let d = answer(m, "space $root") ?? return .None
+        .Some((u64_at(d, 0), u64_at(d, 8)))
+    }
+    fn drive_words(root: str) -> Option<(str, str)> { .Some((words(m, "name $root") ?? return .None, words(m, "format $root") ?? "")) }
+    fn files(folder: str) -> Vec<str> { match words(m, "files $folder") { .Some(f) => f.split("|"), .None => [] } }
+
+    fn drive_device(drive: str) -> Option<str> { words(m, "device $drive") }
+    fn file_start(path: str, bytes: u32) -> Option<Vec<u8>> {
+        let d = answer(m, "file $path") ?? return .None
+        d.truncate(bytes.to_u64())
+        .Some(d)
+    }
+    fn expand(text: str) -> str { words(m, "expand $text") ?? text.clone() }
+
+    fn interfaces() -> Option<Vec<u8>> { answer(m, "interfaces") }
+    fn addresses() -> Option<Answer> { placed(m, "addresses") }
+    fn connections(protocol: Protocol) -> Option<Vec<u8>> {
+        answer(m, match protocol { .Tcp4 => "connections Tcp4", .Tcp6 => "connections Tcp6", .Udp4 => "connections Udp4", .Udp6 => "connections Udp6" })
+    }
+
+    fn cards() -> Option<Vec<u8>> {
+        let d = answer(m, "cards") ?? return .None
+        count_open(m, (d.len() / 20).to_i64())
+        .Some(d)
+    }
+    fn card_info(_card: u32, kind: u32, _bytes: u32) -> Option<Vec<u8>> { answer(m, "card $kind") }
+    fn card_statistics(request: [u8]) -> Option<Vec<u8>> { answer(m, "statistics ${u32_at(request, 0)} ${u32_at(request, 800)}") }
+    fn card_close(_card: u32) { count_open(m, -1) }
+
+    fn values(place: Place, path: str) -> Vec<Value> {
+        m.with { mut c => [v.clone() for (at, key, v) in c.values if at == place && key == path] }
+    }
+    fn children(place: Place, path: str) -> Vec<str> {
+        let head = "$path\\"
+        let keys = m.with { mut c => [key.clone() for (at, key, _) in c.values if at == place && key.starts_with(head)] }
+        let list: Vec<str> = []
+        for key in keys {
+            let name = key.strip_prefix(head) ?? continue
+            let child = name.split("\\")[0].clone()
+            if !list.contains(child) { list.push(child) }
+        }
+        list
+    }
+
+    fn firmware() -> Option<Vec<u8>> { answer(m, "firmware") }
+    fn processor_layout() -> Option<Vec<u8>> { answer(m, "layout") }
+    fn has_virtualisation() -> bool { false }
+    fn power_status() -> Option<Vec<u8>> { answer(m, "power") }
+    fn battery_state() -> Option<Vec<u8>> { answer(m, "battery") }
+
+    fn services() -> Option<(u32, Answer)> {
+        let a = placed(m, "services") ?? return .None
+        .Some(((number(m, "services count") ?? 0).to_u32(), a))
+    }
+    fn service_config(name: str) -> Option<Answer> { placed(m, "service $name") }
+    fn service_more(name: str, level: u32) -> Option<Answer> { placed(m, "service $name $level") }
+
+    fn process_image(id: u32) -> Option<str> { words(m, "image $id") }
+    fn process_path(id: u32) -> Option<str> { words(m, "path $id") }
+    fn process_priority(id: u32) -> Option<u32> { match number(m, "priority $id") { .Some(p) => .Some(p.to_u32()), .None => .None } }
+    fn process_elevated(id: u32) -> Option<bool> { match number(m, "elevated $id") { .Some(e) => .Some(e != 0), .None => .None } }
+    fn process_critical(id: u32) -> Option<bool> { match number(m, "critical $id") { .Some(c) => .Some(c != 0), .None => .None } }
+    fn own_process() -> u32 { (number(m, "own") ?? 0).to_u32() }
+    fn process_protected(id: u32) -> Option<bool> { match number(m, "protected $id") { .Some(p) => .Some(p != 0), .None => .None } }
+    fn process_saves_power(id: u32) -> Option<bool> { match number(m, "saves $id") { .Some(s) => .Some(s != 0), .None => .None } }
+    fn process_account(id: u32) -> Option<Vec<u8>> { answer(m, "account $id") }
+    fn account_name(account: [u8]) -> Option<str> { words(m, "name of ${std.text.join(["$b" for b in account], ",")}") }
+    fn hung_processes() -> Vec<u32> { match number(m, "hung") { .Some(id) => [id.to_u32()], .None => [] } }
+    fn resource_text(name: str) -> Option<str> { words(m, "resource $name") }
+    fn process_command_line(id: u32) -> Option<Answer> { placed(m, "command $id") }
+    fn file_words(path: str) -> Option<FileWords> {
+        .Some(FileWords { description: words(m, "description $path") ?? return .None, company: words(m, "company $path") ?? "" })
+    }
+
+    fn displays() -> Option<(Vec<u8>, Vec<u8>)> { .Some((answer(m, "screens") ?? return .None, answer(m, "modes") ?? [])) }
+    fn display_info(request: [u8]) -> Option<Vec<u8>> { answer(m, "screen ${u32_at(request, 0)}") }
+    fn devices() -> Vec<Device> { m.with { mut c => c.devices.clone() } }
+}

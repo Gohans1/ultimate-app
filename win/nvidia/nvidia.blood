@@ -1,0 +1,76 @@
+namespace win.nvidia
+
+pub shareable service Nvidia {
+    /// None without a card or driver of NVIDIA.
+    fn open() -> Option<Library>
+    fn card(library: Library, index: u32) -> Option<Card>
+    /// None when this card does not measure it. The same goes for the next one.
+    fn milliwatts(library: Library, card: Card) -> Option<u32>
+    fn core_mhz(library: Library, card: Card) -> Option<u32>
+}
+
+/// Where the functions of `nvml.dll` lie in this process.
+@derive(Copy, Eq, Show)
+pub struct Library { pub count: u32, pub by_index: u64, pub place: u64, pub power: u64, pub clock: u64 }
+
+/// A card and its place in the computer, which Windows knows too.
+@derive(Copy, Eq, Show)
+pub struct Card { pub handle: u64, pub bus: u32, pub slot: u32 }
+
+priv shareable extern service Calls {
+    fn load(@ptr path: [u16], reserved: u64, flags: u32) -> u64 = "LoadLibraryExW";
+    fn find(library: u64, @ptr name: [u8]) -> u64 = "GetProcAddress";
+}
+
+/// Functions of the library, by the address that [[Calls]] found.
+priv shareable extern service Found {
+    @indirect fn start(at: u64) -> i32;
+    @indirect fn count(at: u64, mut count: u32) -> i32;
+    @indirect fn by_index(at: u64, index: u32, mut card: u64) -> i32;
+    @indirect fn place(at: u64, card: u64, @ptr mut out: [u8]) -> i32;
+    @indirect fn power(at: u64, card: u64, mut milliwatts: u32) -> i32;
+    @indirect fn clock(at: u64, card: u64, kind: u32, mut mhz: u32) -> i32;
+}
+
+/// 0 when it is not there.
+priv fn find(library: u64, name: str) -> u64 needs { Calls } {
+    let text = std.bytes.of_str(name)
+    text.push(0)
+    Calls.find(library, text)
+}
+
+pub layer Nvidia.Live: Nvidia needs { Calls, Found } {
+    fn open() -> Option<Library> {
+        let path = std.utf16.utf8_to_utf16("nvml.dll")
+        path.push(0)
+        let library = Calls.load(path, 0, 0x800) // from the folder of Windows only
+        if library == 0 { return .None }
+        let start = find(library, "nvmlInit_v2")
+        let count_at = find(library, "nvmlDeviceGetCount_v2")
+        let l = Library {
+            count: 0, by_index: find(library, "nvmlDeviceGetHandleByIndex_v2"), place: find(library, "nvmlDeviceGetPciInfo_v3")
+            power: find(library, "nvmlDeviceGetPowerUsage"), clock: find(library, "nvmlDeviceGetClockInfo")
+        }
+        if start == 0 || count_at == 0 || l.by_index == 0 || l.place == 0 || l.power == 0 || l.clock == 0 { return .None }
+        if Found.start(start) != 0 || Found.count(count_at, mut l.count) != 0 { return .None }
+        .Some(l)
+    }
+    fn card(library: Library, index: u32) -> Option<Card> {
+        let handle: u64 = 0
+        if Found.by_index(library.by_index, index, mut handle) != 0 { return .None }
+        let place = Vec.filled<u8>(256, 0) // `nvmlPciInfo_t` has 68
+        if Found.place(library.place, handle, mut place) != 0 { return .None }
+        .Some(Card { handle, bus: std.bytes.load_u32_le(place, 20), slot: std.bytes.load_u32_le(place, 24) })
+    }
+    fn milliwatts(library: Library, card: Card) -> Option<u32> {
+        let power: u32 = 0
+        if Found.power(library.power, card.handle, mut power) == 0 { .Some(power) } else { .None }
+    }
+    fn core_mhz(library: Library, card: Card) -> Option<u32> {
+        let mhz: u32 = 0
+        if Found.clock(library.clock, card.handle, 0, mut mhz) == 0 { .Some(mhz) } else { .None }
+    }
+}
+
+/// Needs `std.Unsafe` around it, because the library is found only while the program runs.
+pub bundle Live = { Calls, Found, Nvidia.Live }

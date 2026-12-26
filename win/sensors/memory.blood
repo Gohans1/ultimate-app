@@ -1,0 +1,83 @@
+namespace win.sensors
+
+/// Bytes, as Task Manager's memory page counts them, and what runs.
+@derive(Copy, Eq, Show)
+pub struct Memory {
+    pub total: u64
+    pub available: u64
+    pub committed: u64
+    pub commit_limit: u64
+    pub cached: u64
+    pub paged_pool: u64
+    pub nonpaged_pool: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Counts { pub processes: u32, pub threads: u32, pub handles: u32 }
+
+/// `PERFORMANCE_INFORMATION`. None when it is cut short or says there is no memory.
+pub fn parse_performance(d: [u8]) -> Option<(Memory, Counts)> {
+    let page = u64_at(d, 80)
+    if !holds(d, 0, 100) || page == 0 { return .None }
+    let memory = Memory {
+        committed: times(u64_at(d, 8), page), commit_limit: times(u64_at(d, 16), page), total: times(u64_at(d, 32), page), available: times(u64_at(d, 40), page)
+        cached: times(u64_at(d, 48), page), paged_pool: times(u64_at(d, 64), page), nonpaged_pool: times(u64_at(d, 72), page)
+    }
+    if memory.total == 0 || memory.available > memory.total { return .None }
+    .Some((memory, Counts { handles: u32_at(d, 88), processes: u32_at(d, 92), threads: u32_at(d, 96) }))
+}
+
+/// What the memory that is not in use holds.
+@derive(Copy, Eq, Show)
+pub struct PageLists {
+    /// Changed, and to be written to disk before it is free.
+    pub modified: u64
+    /// Kept in case it is needed again.
+    pub standby: u64
+    pub free: u64
+}
+
+priv const PAGE: u64 = 4096
+
+/// `SYSTEM_MEMORY_LIST_INFORMATION`: zeroed, free, modified, modified without writing, bad, then the eight
+/// standby lists, in pages.
+pub fn parse_page_lists(d: [u8]) -> Option<PageLists> {
+    if !holds(d, 0, 104) { return .None }
+    let standby: u64 = 0
+    for i in 5..13u64 { standby = plus(standby, u64_at(d, i * 8)) }
+    .Some(PageLists {
+        free: times(plus(u64_at(d, 0), u64_at(d, 8)), PAGE)
+        modified: times(plus(u64_at(d, 16), u64_at(d, 24)), PAGE)
+        standby: times(standby, PAGE)
+    })
+}
+
+/// Reads from the disk since the start because something was not in memory, from `SYSTEM_PERFORMANCE_INFORMATION`.
+pub fn parse_hard_faults(d: [u8]) -> Option<u32> { if holds(d, 84, 4) { .Some(u32_at(d, 84)) } else { .None } }
+
+@derive(Copy, Eq, Show)
+pub struct PageFile { pub used: u64, pub total: u64 }
+
+/// All page files together: a chain of `SYSTEM_PAGEFILE_INFORMATION`. None without a page file.
+pub fn parse_page_files(d: [u8]) -> Option<PageFile> {
+    let sum = PageFile { used: 0, total: 0 }
+    let at: u64 = 0
+    while holds(d, at, 16) {
+        sum.total = plus(sum.total, times(u32_at(d, at + 4).to_u64(), PAGE))
+        sum.used = plus(sum.used, times(u32_at(d, at + 8).to_u64(), PAGE))
+        let next = u32_at(d, at).to_u64()
+        if next == 0 { break }
+        at += next
+    }
+    if sum.total == 0 { .None } else { .Some(sum) }
+}
+
+pub fn performance() -> Option<(Memory, Counts)> needs { Raw } { parse_performance(Raw.performance() ?? return .None) }
+priv fn system_once(class: u32) -> Option<Vec<u8>> needs { Raw } {
+    let a = Answer {}
+    if Raw.system(class, mut a) { .Some(a.data) } else { .None }
+}
+
+pub fn page_lists() -> Option<PageLists> needs { Raw } { parse_page_lists(system_once(80) ?? return .None) }
+pub fn hard_faults() -> Option<u32> needs { Raw } { parse_hard_faults(system_once(2) ?? return .None) }
+pub fn page_files() -> Option<PageFile> needs { Raw } { parse_page_files(system_once(18) ?? return .None) }
