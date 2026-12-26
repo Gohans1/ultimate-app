@@ -73,9 +73,11 @@ priv fn overview_of(look: Look) -> local.Overview {
         servers
         tailscale: tailscale_of(look)
         hidden_tunnels: hidden_tunnels(look)
+        unclear_forwards: unclear_forwards(look)
         loose: [a.clone() for (a, leads) in addresses if leads.is_empty()]
         unread: look.listeners is .None
-        records: if look.made is .None { look.records } else { .Read }
+        // Held for a moment, they are as they were. Damaged, nothing can be stopped by them any more.
+        records: if look.made is .Some(_) && look.records is .Held { .Read } else { look.records }
     }
 }
 
@@ -131,11 +133,16 @@ priv fn answering(rows: Vec<Row>, own: str, port: u32) -> Option<u64> {
     .None
 }
 
-/// The rows that a target leads to, also through a port that Windows forwards.
-priv fn Look.targeted(look: Look, target: Target, rows: Vec<Row>) -> Vec<u64> {
-    let found = look.direct(target, rows)
-    for i in found.clone() {
-        for t in look.forwards_of(rows[i]) { for next in look.direct(t, rows) { if !found.contains(next) { found.push(next) } } }
+/// The rows that a target leads to, also through ports that Windows forwards.
+priv fn Look.targeted(look: Look, target: Target, rows: Vec<Row>) -> Vec<u64> { look.passed_on(look.direct(target, rows), rows) }
+
+/// These rows, and every one that Windows forwards to from there. Rules can lead in a circle.
+priv fn Look.passed_on(look: Look, from: Vec<u64>, rows: Vec<Row>) -> Vec<u64> {
+    let found = from.clone()
+    let i: u64 = 0
+    while i < found.len() {
+        for t in look.forwards_of(rows[found[i]]) { for next in look.direct(t, rows) { if !found.contains(next) { found.push(next) } } }
+        i += 1
     }
     found
 }
@@ -183,7 +190,7 @@ priv fn Look.address(look: Look, m: win.tailscale.Mapping, rows: Vec<Row>) -> (l
 /// Tailscale keeps its web addresses by the name that this computer had when they were made.
 priv fn Look.has_old_name(look: Look, m: win.tailscale.Mapping) -> bool {
     let .Some(me) = look.tail.status.me else { return false }
-    look.tail.is_on() && m.port != 0 && m.url != "" && me.name != "" && !m.url.contains("://${me.name}:") && !m.url.contains("://${me.name}/")
+    look.tail.status.state is .On | .Off && m.port != 0 && m.url != "" && me.name != "" && !m.url.contains("://${me.name}:") && !m.url.contains("://${me.name}/")
 }
 
 /// Our records, while Tailscale does not show what it keeps. Those of another network stay out.
@@ -202,11 +209,12 @@ priv fn Look.unconfirmed(look: Look, rows: Vec<Row>) -> Vec<(local.Address, Vec<
 
 priv fn Look.server(look: Look, row: Row, rows: Vec<Row>, addresses: Vec<(local.Address, Vec<local.Which>)>, alone: local.Reach) -> local.Server {
     let checked: Option<local.Answer> = match look.checks.find_index({ c => c.which == row.which }) { .Some(i) => .Some(look.checks[i].answer.clone()), .None => .None }
-    let kind: local.Kind = match checked {
+    // The page of a tunnel is about the tunnel, so a check makes no web server of it.
+    let kind: local.Kind = if row.facts.tunnel is .Some(_) { row.facts.kind } else { match checked {
         .Some(.WebPage { .. } | .NeedsHttps) => .Web
         .Some(.NoWebServer) => if row.facts.kind is .Web { .Other } else { row.facts.kind }
         _ => row.facts.kind
-    }
+    } }
     let shares = [a.clone() for (a, leads) in addresses if leads.contains(row.which)]
     let obstacle = look.obstacle(row, rows, kind, checked)
     let is_shared = shares.any { a => a.ours && !(a.state is .OldName) }
@@ -277,8 +285,9 @@ priv fn Look.tailnet_url(look: Look, row: Row, checked: Option<local.Answer>) ->
 /// Where a row can be asked: at its own addresses, and at those from which Windows forwards to it.
 priv fn Look.doors(look: Look, row: Row, rows: Vec<Row>) -> Vec<str> {
     let doors = row.own.clone()
-    for from in rows {
-        if look.forwards_of(from).any({ t => look.direct(t, rows).any({ i => rows[i].which == row.which }) }) { for own in from.own { doors.push(own.clone()) } }
+    if look.forwards.is_empty() { return doors }
+    for i in 0..rows.len() {
+        if rows[i].which != row.which && look.passed_on([i], rows).any({ k => rows[k].which == row.which }) { for own in rows[i].own { doors.push(own.clone()) } }
     }
     doors
 }
