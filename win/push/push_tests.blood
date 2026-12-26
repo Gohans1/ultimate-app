@@ -127,9 +127,11 @@ priv fn assert_silent(answer: Sending, keys: Keys) {
                 ("429", "", .Later { seconds: 60 }),
                 ("429", "Retry-After: 99999999999999999999\r\n", .Later { seconds: 60 }),
                 ("429", "Retry-After: 9999999999\r\n", .Later { seconds: 86400 }),
-                ("500", "", .Failed { error: "the push service answered with status 500" }),
+                ("429", "Retry-After: 0\r\n", .Later { seconds: 1 }),
+                ("500", "", .Later { seconds: 60 }),
+                ("502", "", .Later { seconds: 60 }),
                 ("503", "Retry-After: 5\r\n", .Later { seconds: 5 }),
-                ("503", "Retry-After: Fri, 01 Jan 2027 00:00:00 GMT\r\n", .Later { seconds: 60 }),
+                ("503", "Retry-After: Fri, 01 Jan 2027 00:00:00 +07\r\n", .Later { seconds: 60 }),
                 ("301", "Location: https://example.com/\r\n", .Failed { error: "the push service answered with status 301" }),
             ] {
                 let (answer, _) = exchange(listener, keys, "HTTP/1.1 $status X\r\n${extra}Content-Length: 0\r\n\r\n", 0)?
@@ -172,8 +174,8 @@ test "what cannot be sent goes nowhere" {
                 (Device { key: base64(bytes(PHONE_KEY)?.view_of()[..64]), ..phone() }, damaged.clone()),
                 (Device { key: base64(compressed), ..phone() }, damaged.clone()),
                 (Device { key: "not base64!", ..phone() }, damaged.clone()),
-                (Device { key: base64(off_curve), ..phone() }, .Failed { error: "BCryptImportKeyPair failed (Windows error 3221225485)" }),
-                (Device { key: base64(zero), ..phone() }, .Failed { error: "BCryptImportKeyPair failed (Windows error 3221225485)" }),
+                (Device { key: base64(off_curve), ..phone() }, damaged.clone()),
+                (Device { key: base64(zero), ..phone() }, damaged.clone()),
                 (Device { auth: "BTBZMqHH6r4Tts7J_aSI", ..phone() }, damaged.clone()),
                 (Device { address: "https://example.com/x", ..phone() }, .Failed { error: "this is no address of a push service we know" }),
             ] {
@@ -194,6 +196,7 @@ test "only addresses of the four push services are taken" {
         "https://updates.push.services.mozilla.com/wpush/v2/a",
         "https://wns2-par02p.notify.windows.com/w/?token=a%2b",
         "https://web.push.apple.com/a",
+        "https://web.push.apple.com/${"a".repeat(2000)}",
     ] { std.test.assert_eq(address, is_push_address(address), true) }
     for address in [
         "",
@@ -211,9 +214,158 @@ test "only addresses of the four push services are taken" {
         "https://notify.windows.com/a",
         "https://evilnotify.windows.com/a",
         "https://evil-push.apple.com/a",
+        "https://.push.apple.com/a",
+        "https://a..push.apple.com/a",
+        "https://a\",\"x.push.apple.com/a",
+        "https://web.push.apple.com/${"a".repeat(2048)}",
         "https://127.0.0.1/a",
         "https://localhost/a",
     ] { std.test.assert_eq(address, is_push_address(address), false) }
     let .Some(place) = place_of("https://web.push.apple.com/a b\r\nX?c=d#e") else { fail std.NotFound {} }
     std.test.assert_eq("path", place.path, "/a%20bX?c=d")
+}
+
+/// Nothing but a clock on the wall, which stands.
+priv layer ClockAt(seconds: i64): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: seconds * 1_000_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv const START: i64 = 1_798_761_600 // Fri, 01 Jan 2027 00:00:00 GMT
+
+test "a token is for one host and one key, and lasts until an hour before its end, whatever the clock does" {
+    provide { win.sys.Kernel, CryptoApi } {
+        let tokens: std.sync.Mutex<Vec<Token>> = std.sync.Mutex.new<Vec<Token>>([])
+        defer std.sync.Mutex.into_inner(move tokens)
+        let (pair, other_pair) = (new_pair(SIGNING)?, new_pair(SIGNING)?)
+        let last = ""
+        for (at, host, is_other, is_new) in [
+            (0i64, "a.push.apple.com", false, true),
+            (11 * HOUR - 1, "a.push.apple.com", false, false),
+            (11 * HOUR - 1, "b.push.apple.com", false, true),
+            (11 * HOUR - 1, "b.push.apple.com", true, true),
+            (11 * HOUR - 1, "b.push.apple.com", true, false),
+            (22 * HOUR - 1, "b.push.apple.com", true, true),
+            // Set back: the token of a moment ago would be good for longer than any service takes.
+            (22 * HOUR - 2, "b.push.apple.com", true, true),
+            (-1000 * HOUR, "b.push.apple.com", true, true),
+            (1000 * HOUR, "b.push.apple.com", true, true),
+        ] {
+            let signer = if is_other { other_pair } else { pair }
+            let keys = Keys { public: base64(signer.public), secret: base64(signer.secret) }
+            let token = provide { ClockAt(START + at) } { token_for(tokens, keys, signer, host)? }
+            std.test.assert_eq("new at $at for $host", token != last, is_new)
+            let claims = std.text.from_utf8_lossy(bytes(token.split(".")[1])?)
+            assert claims.starts_with("{\"aud\":\"https://$host\",")
+            let left = std.num.parse_i64(claims.split("\"exp\":")[1].replace("}", ""))? - START - at
+            assert left > HOUR && left <= TOKEN_LIFE
+            last = token
+        }
+    }
+}
+
+test "a date to wait for counts from now, for a day at most" {
+    provide { ClockAt(START) } {
+        for (text, expected) in [
+            ("Fri, 01 Jan 2027 00:02:00 GMT", 120u32),
+            ("Fri, 01 Jan 2027 00:00:01 GMT", 1),
+            ("Thu, 31 Dec 2026 23:59:59 GMT", 60),
+            ("Fri, 01 Jan 2027 00:00:00 GMT", 60),
+            ("Mon, 01 Mar 2027 00:00:00 GMT", 86400),
+            ("Fri, 31 Dec 9999 23:59:59 GMT", 60),
+            ("Fri, 41 Jan 2027 00:02:00 GMT", 60),
+            ("Fri, 01 Foo 2027 00:02:00 GMT", 60),
+            ("Fri,  01 Jan 2027 00:02:00 GMT", 60),
+            ("", 60),
+            ("-5", 60),
+        ] { std.test.assert_eq(text, wait_of(.Some(text.clone())), expected) }
+    }
+}
+
+test "a message that is not urgent and not to be kept says so" {
+    provide { Outside } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        provide { win.http.Web.Loopback(port), Live } {
+            let keys = Push.new_keys()?
+            scope {
+                let served = fork { serve(listener, "HTTP/1.1 201 X\r\nContent-Length: 0\r\n\r\n", 0)? }
+                std.test.assert_eq("answer", Push.send(keys, phone(), "a", false, 0), .Sent)
+                let request = std.tasks.Task.join(move served)?
+                let head = std.text.from_utf8_lossy(request.view_of()[..request.len() - body_size()])
+                std.test.assert_eq("time", header(head, "TTL"), "1")
+                std.test.assert_eq("urgency", header(head, "Urgency"), "normal")
+            }
+        }
+    }
+}
+
+/// Answers one `CONNECT` and gives the request.
+priv fn refuse(listener: std.os.Fd, reply: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let connection = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move connection)
+    let data = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(data.view_of()).contains("\r\n\r\n") && std.sys.Net.recv(connection, mut data)? > 0 {}
+    std.sys.Net.send(connection, std.bytes.of_str(reply))?
+    std.text.from_utf8_lossy(data.view_of())
+}
+
+@timeout(ms: 60000) test "a proxy that refuses never makes us forget a device" {
+    provide { Outside } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        provide { win.http.Web.LoopbackProxy(port), Live } {
+            let keys = Push.new_keys()?
+            for (status, expected) in [
+                ("404", Sending.Failed { error: "a proxy refused the connection with status 404" }),
+                ("410", .Failed { error: "a proxy refused the connection with status 410" }),
+                ("407", .Failed { error: "a proxy refused the connection with status 407" }),
+                ("429", .Later { seconds: 60 }),
+                ("503", .Later { seconds: 60 }),
+            ] {
+                scope {
+                    let served = fork { refuse(listener, "HTTP/1.1 $status X\r\nContent-Length: 0\r\n\r\n")? }
+                    let answer = Push.send(keys, phone(), "a", false, 60)
+                    std.test.assert_eq(status, answer, expected)
+                    assert_silent(answer, keys)
+                    let got = std.tasks.Task.join(move served)?
+                    assert got.starts_with("CONNECT fcm.googleapis.com:443 HTTP/1.1\r\n") && !got.contains("dZ3") && !got.contains("vapid")
+                }
+            }
+        }
+    }
+}
+
+priv shareable extern service MemoryApi {
+    fn this() -> u64 = "GetCurrentProcess";
+    fn memory(process: u64, @ptr mut info: [u64], size: u32) -> i32 = "K32GetProcessMemoryInfo";
+}
+
+/// `PagefileUsage` of `PROCESS_MEMORY_COUNTERS`: what this process has for itself.
+priv fn own_bytes() -> u64 needs { MemoryApi } {
+    let info: Vec<u64> = Vec.filled(9, 0u64)
+    assert MemoryApi.memory(MemoryApi.this(), mut info, 72) != 0
+    info[7]
+}
+
+@timeout(ms: 60000) test "no key stays in memory, also when a call fails" {
+    provide { win.sys.Kernel, CryptoApi, MemoryApi } {
+        let (pair, phone_key, auth, data) = (new_pair(SIGNING)?, bytes(PHONE_KEY)?, bytes(PHONE_AUTH)?, padded("a"))
+        let before: u64 = 0
+        for round in 0..2 {
+            for _ in 0..1000 {
+                assert is_on_curve(phone_key)
+                let _ = seal(data, phone_key, auth, new_pair(AGREEING)?, random_bytes(16)?)?
+                let _ = new_token(pair, "https://a", 1)?
+                assert (try agree(Pair { public: pair.public.clone(), secret: Vec.filled(32, 0u8) }, phone_key)) is .Err(_)
+            }
+            if round == 0 { before = own_bytes() }
+        }
+        let grown = std.u64.saturating_sub(own_bytes(), before)
+        std.test.assert_eq("grown by $grown bytes", grown < 200_000, true)
+    }
 }

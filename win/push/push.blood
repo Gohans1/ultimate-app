@@ -24,9 +24,11 @@ pub enum Sending {
     Sent,
     /// The device ended its subscription. Forget it.
     Gone,
-    /// Too much at once, or the service rests. Not sent; try again after so many seconds.
+    /// Too much at once, or the service or the proxy rests. Try again after so many seconds.
     Later { seconds: u32 },
-    /// Not sent. `error` never holds anything of the device or the keys.
+    /// Not known to be sent: after a time limit or a broken connection the message may have arrived all the same, and
+    /// whoever sends it again gives it a tag, so that the device shows it once. `error` never holds anything of the
+    /// device or the keys.
     Failed { error: str },
 }
 
@@ -40,11 +42,24 @@ pub shareable service Push {
 /// The push services of Google, Mozilla, Microsoft and Apple. A dot in front stands for every name that ends so.
 priv const SERVICES: [str; 4] = ["fcm.googleapis.com", "updates.push.services.mozilla.com", ".notify.windows.com", ".push.apple.com"]
 
+/// Several times the length of a real address.
+priv const MOST_ADDRESS_BYTES: u64 = 2048
+
 priv struct Place { host: str, path: str }
 
+/// Whether `host` consists of names of letters, digits and `-` with single dots between. The parser lets more through.
+priv fn is_host(host: str) -> bool {
+    for name in host.split(".") {
+        if name == "" { return false }
+        for c in std.bytes.of_str(name) { if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-' { return false } }
+    }
+    true
+}
+
 priv fn place_of(address: str) -> Option<Place> {
+    if address.len() > MOST_ADDRESS_BYTES { return .None }
     let .Some(url) = (try std.url.parse(address)).ok() else { return .None }
-    if url.scheme != "https" || url.port.is_some() || url.userinfo != "" { return .None }
+    if url.scheme != "https" || url.port.is_some() || url.userinfo != "" || !is_host(url.host) { return .None }
     for service in SERVICES {
         if url.host != service && !(service.starts_with(".") && url.host.ends_with(service)) { continue }
         return .Some(Place { host: url.host.clone(), path: match url.query { .Some(query) => "${url.path}?$query", .None => url.path.clone() } })
@@ -78,19 +93,38 @@ priv fn token_for(tokens: std.sync.Mutex<Vec<Token>>, keys: Keys, pair: Pair, ho
 priv const NO_ADVICE_SECONDS: u32 = 60
 priv const DAY_SECONDS: u64 = 86400
 
-/// Seconds, or a date, which counts as no advice.
-priv fn wait_of(retry_after: Option<str>) -> u32 {
-    let .Some(text) = retry_after else { return NO_ADVICE_SECONDS }
-    let .Some(seconds) = (try std.num.parse_u64(text)).ok() else { return NO_ADVICE_SECONDS }
-    std.num.clamp(seconds, 1, DAY_SECONDS).to_u32()
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// Seconds since 1970 of a date as HTTP writes it: `Fri, 01 Jan 2027 00:00:00 GMT`.
+priv fn seconds_of(date: str) -> Option<i64> {
+    let parts = date.split(" ")
+    if parts.len() != 6 || parts[5] != "GMT" { return .None }
+    for i in 0..12 {
+        if MONTHS[i] != parts[2] { continue }
+        let month = if i < 9 { "0${i + 1}" } else { "${i + 1}" }
+        let .Some(time) = (try std.time.parse_rfc3339("${parts[3]}-$month-${parts[1]}T${parts[4]}Z")).ok() else { return .None }
+        return .Some(time.ns / 1_000_000_000)
+    }
+    .None
 }
 
-priv fn meaning_of(reply: win.http.WebReply) -> Sending {
+/// `retry_after` is a number of seconds or a date.
+priv fn wait_of(retry_after: Option<str>) -> u32 needs { std.sys.Clock } {
+    let .Some(text) = retry_after else { return NO_ADVICE_SECONDS }
+    if (try std.num.parse_u64(text)).ok() is .Some(seconds) { return std.num.clamp(seconds, 1, DAY_SECONDS).to_u32() }
+    let .Some(date) = seconds_of(text) else { return NO_ADVICE_SECONDS }
+    let left = date - std.sys.Clock.wall().ns / 1_000_000_000
+    if left <= 0 { NO_ADVICE_SECONDS } else { std.num.min(left.to_u64(), DAY_SECONDS).to_u32() }
+}
+
+/// Whether to try again after this status, of the push service or of a proxy.
+priv fn is_passing(status: u16) -> bool { status == 429 || status >= 500 }
+
+priv fn meaning_of(reply: win.http.WebReply) -> Sending needs { std.sys.Clock } {
     match reply.status {
         x if x >= 200 && x <= 299 => .Sent,
         404 | 410 => .Gone,
-        429 => .Later { seconds: wait_of(reply.retry_after) },
-        x if x >= 500 && reply.retry_after.is_some() => .Later { seconds: wait_of(reply.retry_after) },
+        x if is_passing(x) => .Later { seconds: wait_of(reply.retry_after) },
         x => .Failed { error: "the push service answered with status $x" },
     }
 }
@@ -103,7 +137,7 @@ priv fn deliver(tokens: std.sync.Mutex<Vec<Token>>, keys: Keys, device: Device, 
     if message.len() > MOST_BYTES { return .Failed { error: "the message is longer than $MOST_BYTES bytes" } }
     let (.Some(public), .Some(secret)) = (unbase64(keys.public, 65), unbase64(keys.secret, 32)) else { return .Failed { error: "our own keys are damaged" } }
     let (.Some(device_key), .Some(auth)) = (unbase64(device.key, 65), unbase64(device.auth, 16)) else { return .Failed { error: "the keys of the device are damaged" } }
-    if device_key[0] != 4 { return .Failed { error: "the keys of the device are damaged" } }
+    if device_key[0] != 4 || !is_on_curve(device_key) { return .Failed { error: "the keys of the device are damaged" } }
 
     let body = seal(padded(message), device_key, auth, new_pair(AGREEING)?, random_bytes(16)?)?
     let token = token_for(tokens, keys, Pair { public, secret }, place.host)?
@@ -129,7 +163,8 @@ pub layer Push.Live: Push needs { Crypto, win.http.Web, std.sys.Clock } {
         deliver(tokens, keys, device, message, is_urgent, seconds) catch {
             win.sys.OsError { code, message: reason } => .Failed { error: "$reason (Windows error $code)" },
             win.http.HttpError.Failed { text } => .Failed { error: text.clone() },
-            win.http.HttpError.Status { code } => .Failed { error: "the push service answered with status $code" },
+            win.http.HttpError.Status { code } if is_passing(code) => .Later { seconds: NO_ADVICE_SECONDS },
+            win.http.HttpError.Status { code } => .Failed { error: "a proxy refused the connection with status $code" },
         }
     }
 }

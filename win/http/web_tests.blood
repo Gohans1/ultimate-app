@@ -20,12 +20,15 @@ priv fn tell(reply: Reply) -> (str, str) needs { std.sys.Net, std.sys.Clock, std
     defer std.sync.Mutex.into_inner(move session)
     scope {
         let server = fork { serve(listener, reply)? }
-        let answer = said(try post(session, NO_PROXY, here(port, false), message()))
+        let answer = said(try post(session, here(port), message()))
         (answer, std.tasks.Task.join(move server)?)
     }
 }
 
-priv fn here(port: u16, is_secure: bool) -> Route { Route { host: "127.0.0.1", port, is_secure, step_seconds: 2, whole_seconds: 4 } }
+priv fn here(port: u16) -> Route { Route { host: "127.0.0.1", port, proxy: .None, is_secure: false, step_seconds: 2, whole_seconds: 4 } }
+
+/// The way of the real program, but for the proxy, which is at `port` of this computer.
+priv fn by_proxy(port: u16) -> Route { Route { proxy: .Local { port }, ..web_route("push.test") } }
 
 @timeout(ms: 60000) test "a post carries its headers and bytes, and every status is an answer" {
     provide { Real } {
@@ -46,36 +49,85 @@ priv fn here(port: u16, is_secure: bool) -> Route { Route { host: "127.0.0.1", p
     }
 }
 
-/// Offers one HTTPS connection and returns what came over it in two seconds.
-priv fn offer_tls(listener: std.os.Fd, certificate: Vec<u8>) -> str needs { std.sys.Net, std.sys.Clock } fails { tls.Error } {
-    let server = tls_server(certificate) catch { e => return "$e" }
-    defer tls.TlsServer.close(move server)
-    let connection = std.sys.Net.accept(listener) catch { e => return "$e" }
+/// A proxy that makes the tunnel, and in one the HTTPS server behind it, which answers with `reply`. Gives what the proxy
+/// was asked, and what came over HTTPS in two seconds.
+priv fn tunnel(listener: std.os.Fd, certificate: Vec<u8>, reply: str) -> (str, str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let connection = std.sys.Net.accept(listener)?
+    let question = std.bytes.Bytes.new()
+    while !is_whole(question) && (std.sys.Net.recv(connection, mut question) ?? 0) > 0 {}
+    std.sys.Net.send(connection, std.bytes.of_str("HTTP/1.1 200 X\r\n\r\n")) ?? ()
     std.sys.Net.set_nonblocking(connection, true) ?? ()
+    let got = try answer_tls(move connection, certificate, reply)
+    (std.text.from_utf8_lossy(question.view_of()), got.ok() ?? "")
+}
+
+priv fn answer_tls(move connection: std.os.Fd, certificate: Vec<u8>, reply: str) -> str needs { std.sys.Net, std.sys.Clock } fails { tls.Error } {
+    let server = tls_server(certificate) catch {
+        e => {
+            std.sys.Net.close_quiet(move connection)
+            return "$e"
+        },
+    }
+    defer tls.TlsServer.close(move server)
     let stream = open_stream(tls.io.Handshake.server_manual(server, move connection, [7u8; 32]))?
     let data = std.bytes.Bytes.new()
     for _ in 0..200 {
         let (next, _) = stream.read(mut data)
         stream = next
+        if is_whole(data) { break }
         std.sys.Clock.sleep(std.time.millis(10))
     }
-    let _ = stream.close()
+    let (answered, _) = stream.write(std.bytes.of_str(reply))
+    let _ = answered.shutdown_write().close()
     std.text.from_utf8_lossy(data.view_of())
 }
 
-@timeout(ms: 60000) test "a server on the internet needs a certificate that Windows trusts, and gets nothing without it" {
+/// Sends the message through a proxy that makes a tunnel. Gives the answer as text, what the proxy was asked, and what
+/// the server got.
+priv fn tell_by_tunnel(is_trusting: bool, reply: str) -> (str, str, str) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, HttpApi, win.sys.Kernel } fails { std.sys.IoError, tls.CertWriteError } {
+    let certificate = strange_certificate()?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let session: std.sync.Mutex<Option<u64>> = std.sync.Mutex.new<Option<u64>>(.None)
+    defer std.sync.Mutex.into_inner(move session)
+    scope {
+        let served = fork { tunnel(listener, certificate, reply)? }
+        let answer = said(try post(session, Route { is_trusting, ..by_proxy(port) }, message()))
+        let (question, got) = std.tasks.Task.join(move served)?
+        (answer, question, got)
+    }
+}
+
+@timeout(ms: 60000) test "the real way is HTTPS on port 443, and without a certificate that Windows trusts the server gets nothing" {
     provide { Real } {
-        let certificate = strange_certificate()?
-        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
-        defer std.sys.Net.close_quiet(move listener)
-        let port = std.sys.Net.local_port(listener)?
-        let session: std.sync.Mutex<Option<u64>> = std.sync.Mutex.new<Option<u64>>(.None)
-        defer std.sync.Mutex.into_inner(move session)
-        scope {
-            let served = fork { offer_tls(listener, certificate) ?? "" }
-            std.test.assert_eq("answer", said(try post(session, NO_PROXY, here(port, true), message())), "failed: the certificate of the server is not trusted")
-            std.test.assert_eq("what it got", std.tasks.Task.join(move served)?, "")
+        let (answer, question, got) = tell_by_tunnel(false, "HTTP/1.1 201 X\r\nContent-Length: 0\r\n\r\n")?
+        std.test.assert_eq("answer", answer, "failed: the certificate of the server is not trusted")
+        assert question.starts_with("CONNECT push.test:443 HTTP/1.1\r\n")
+        std.test.assert_eq("what the server got", got, "")
+        assert web_route("push.test").proxy is .OfWindows
+    }
+}
+
+@timeout(ms: 60000) test "a proxy that refuses the way does not answer for the server" {
+    provide { Real } {
+        for status in [404u16, 410, 407, 429, 503] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let session: std.sync.Mutex<Option<u64>> = std.sync.Mutex.new<Option<u64>>(.None)
+            defer std.sync.Mutex.into_inner(move session)
+            scope {
+                let served = fork { serve(listener, Reply { text: "HTTP/1.1 $status X\r\nContent-Length: 0\r\n\r\n" })? }
+                std.test.assert_eq("answer", said(try post(session, by_proxy(port), message())), "status $status")
+                let got = std.tasks.Task.join(move served)?
+                assert got.starts_with("CONNECT push.test:443 HTTP/1.1\r\n") && !got.contains("/p/a") && !got.contains("TTL")
+            }
         }
+        // The same status from the server behind the proxy is an answer.
+        let (answer, _, got) = tell_by_tunnel(true, "HTTP/1.1 410 X\r\nContent-Length: 0\r\n\r\n")?
+        std.test.assert_eq("server", answer, "410 -")
+        assert got.starts_with("POST /p/a?b=c HTTP/1.1\r\n")
     }
 }
 
