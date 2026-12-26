@@ -41,10 +41,14 @@ priv struct Desk {
     is_old: bool = false,
     /// How often the store could not be read so far.
     failed_looks: u32 = 0,
+    /// Since when it could not, in milliseconds since 1970.
+    unread_from: Option<i64> = .None,
     /// What was stored could not be understood.
     has_lost: bool = false,
     /// Whether the store holds the same.
     is_saved: bool = true,
+    /// The plan that the store holds.
+    stored: Option<power.Plan> = .None,
     /// Since when the store refuses to, in milliseconds since 1970.
     unsaved_since: Option<i64> = .None,
     /// The last one that Windows told.
@@ -65,7 +69,8 @@ priv struct Desk {
     /// When the countdown wanted to look again, on the steady clock.
     look_by: Option<u64> = .None,
     going: Option<Going> = .None,
-    /// Windows still waits to do this, or somebody stopped it at the screen: nothing tells which.
+    /// Windows got this and the computer is still on: it waits for a program, or somebody stopped it at the screen.
+    /// Nothing tells which.
     held: Option<Given> = .None,
     ended: Option<power.Ended> = .None,
     /// The person has read how the last plan ended.
@@ -85,7 +90,7 @@ priv struct Going {
 priv fn state_of(d: Desk, here: Here) -> power.State {
     let held: Option<power.Plan> = if d.held is .Some(h) { .Some(h.plan) } else { .None }
     power.State {
-        plan: d.plan, ended: d.ended, is_going: d.going is .Some(_), held, is_unsaved: d.unsaved_since is .Some(_),
+        plan: d.plan, ended: d.ended, is_going: d.going is .Some(_), held, is_unsaved: d.unsaved_since is .Some(_), stored: d.stored,
         has_lost: d.has_lost, can_sleep: d.can_sleep ?? false, zone: here.zone, now: here.now,
     }
 }
@@ -183,11 +188,12 @@ priv fn load(desk: std.sync.Mutex<Desk>) needs { Around } fails { action.Error }
         d.ended = saved.ended
         d.held = saved.order
         d.plan = saved.plan
+        d.stored = saved.plan
         d.offset = saved.offset
         if saved.offset is .Some(offset) { d.zone = .Some(power.Zone { offset }) }
         d.has_lost = saved.has_lost
         d.is_dismissed = saved.is_dismissed
-        d.is_old = d.plan is .Some(_) || d.held is .Some(_) || missed(d) is .Some(_) || d.has_lost
+        d.is_old = d.plan is .Some(_) || d.held is .Some(_) || missed(d) is .Some(_) || d.has_lost || is_open(d)
     }
 }
 
@@ -226,6 +232,10 @@ priv fn lose(mut d: Desk) needs { action.Host } {
 /// Decides, when the first look at the clocks is taken, what still holds of the last run.
 priv fn settle_old(mut d: Desk, here: Here) needs { action.Host, win.power.Power } {
     if !d.is_old { return }
+    if is_open(d) && d.ended is .Some(ended) && not_noted(ended.plan, here) == .Unknown {
+        d.ended = .Some(power.Ended { plan: ended.plan, how: .Unknown })
+        d.is_saved = false
+    }
     if std.mem.take(mut d.held) is .Some(given) {
         if has_started_since(given, here) || (given.plan.what == .Sleep && here.slept_ms - given.slept_ms > SLEPT_MS) {
             set_ended(mut d, given.plan, .Done, here)
@@ -237,15 +247,34 @@ priv fn settle_old(mut d: Desk, here: Here) needs { action.Host, win.power.Power
     if d.plan is .Some(plan) {
         d.slept_ms = here.slept_ms
         if !follow_zone(mut d, here) { set_plan(mut d, plan, here) }
-        let at = (d.plan ?? plan).at
-        if at - here.now < power.ALARM_MS {
+        let moved = d.plan ?? plan
+        if moved.at - here.now < power.ALARM_MS {
             // The person would hardly see what is left of the last minute, as after waking.
-            end_plan(mut d, if d.failed_looks > 0 { .Unread } else { .NotRunning }, here)
+            let how = why_missed(d, moved, here)
+            end_plan(mut d, how, here)
         }
     }
     d.is_old = false
     tell(d, here)
 }
+
+/// Why the plan of the last run is not carried out, as far as anybody can know.
+priv fn why_missed(d: Desk, plan: power.Plan, here: Here) -> power.How needs { win.power.Power } {
+    // Since then this program has been running.
+    let from = d.unread_from ?? here.now
+    if from <= plan.at - power.ALARM_MS { return .Unread }
+    if from < plan.at { return .StartedLate }
+    not_noted(plan, here)
+}
+
+/// The moment has passed and the store still holds the plan. That is so when the program did not run, and also when
+/// it gave the order and the disk was full.
+priv fn not_noted(plan: power.Plan, here: Here) -> power.How needs { win.power.Power } {
+    if plan.what == .Sleep || here.now - win.power.Power.up_ms() > plan.at { .Unknown } else { .MaybeHeld }
+}
+
+/// It was said that Windows may still go down, and only a new start of Windows settles that.
+priv fn is_open(d: Desk) -> bool { if d.ended is .Some(ended) { ended.how == .MaybeHeld } else { false } }
 
 /// Whether Windows started after it got this order. The wall may have been set meanwhile, so either sign counts.
 priv fn has_started_since(given: Given, here: Here) -> bool needs { win.power.Power } {
@@ -352,6 +381,7 @@ priv fn save(desk: std.sync.Mutex<Desk>) -> bool needs { Around } {
         }
         // Somebody may have changed it meanwhile, and saved before this did.
         let is_same = desk.with { mut d =>
+            d.stored = now.plan
             let is_same = d.saved() == now
             if is_same {
                 d.is_saved = true
