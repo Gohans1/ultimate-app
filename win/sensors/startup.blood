@@ -3,24 +3,32 @@ namespace win.sensors
 
 /// Where such an entry stands.
 @derive(Copy, Eq, Show)
-pub enum StartupPlace { PersonRun, ComputerRun, ComputerRun32, PersonFolder, ComputerFolder }
+pub enum StartupPlace { PersonRun, ComputerRun, ComputerRun32, PersonFolder, ComputerFolder, Store }
 
 @derive(Eq, Show)
 pub struct StartupEntry {
     pub place: StartupPlace
-    /// Name of the value, or of the file in the folder.
+    /// Name of the value, or of the file in the folder, or `app\task` for an app of the Store.
     pub name: str
-    /// What is started. For a file in the folder its path.
-    pub command: str
+    /// What an app of the Store calls itself. The others are asked by their file.
+    pub title: str = ""
+    /// The path of the file that is started, as far as it can be told.
+    pub program: str
     /// None when Windows keeps the answer in a form that nobody has explained.
     pub is_on: Option<bool>
+    /// Not by a person: who manages the computer, such as a company, decided it.
+    pub is_fixed: bool = false
 }
 
 priv const RUN: str = r"Software\Microsoft\Windows\CurrentVersion\Run"
 priv const APPROVED: str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved"
 priv const FOLDERS: str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders"
 
-/// Where Task Manager keeps whether an entry is on.
+/// Under here each app of the Store has a key, and in it one for each thing that it starts.
+priv const STORE: str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData"
+priv const PACKAGES: str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"
+
+/// Where Task Manager keeps whether an entry is on. An app of the Store has a key of its own below that.
 pub fn StartupPlace.approval(p: StartupPlace) -> (Place, str) {
     match p {
         .PersonRun => (.Person, "$APPROVED\\Run")
@@ -28,6 +36,7 @@ pub fn StartupPlace.approval(p: StartupPlace) -> (Place, str) {
         .ComputerRun32 => (.Computer, "$APPROVED\\Run32")
         .PersonFolder => (.Person, "$APPROVED\\StartupFolder")
         .ComputerFolder => (.Computer, "$APPROVED\\StartupFolder")
+        .Store => (.Person, STORE)
     }
 }
 
@@ -43,7 +52,8 @@ pub fn startup_entries() -> Vec<StartupEntry> needs { Raw } {
     for (place, root) in [(StartupPlace.PersonRun, Place.Person), (.ComputerRun, .Computer), (.ComputerRun32, .Computer32)] {
         let approvals = approvals_of(place)
         for v in Raw.values(root, RUN) {
-            if v.name != "" && v.to_text() != "" { list.push(StartupEntry { place, name: v.name.clone(), command: v.to_text(), is_on: approval_of(approvals, v.name) }) }
+            let command = if v.kind == 2 { Raw.expand(v.to_text()) } else { v.to_text() }
+            if v.name != "" && command != "" { list.push(StartupEntry { place, name: v.name.clone(), program: program_of(command), is_on: approval_of(approvals, v.name) }) }
         }
     }
     for (place, root, folder) in [(StartupPlace.PersonFolder, Place.Person, "Startup"), (.ComputerFolder, .Computer, "Common Startup")] {
@@ -52,10 +62,41 @@ pub fn startup_entries() -> Vec<StartupEntry> needs { Raw } {
         let approvals = approvals_of(place)
         for file in Raw.files(path) {
             if std.text.lower(file) == "desktop.ini" { continue }
-            list.push(StartupEntry { place, name: file.clone(), command: "$path\\$file", is_on: approval_of(approvals, file) })
+            list.push(StartupEntry { place, name: file.clone(), program: target_of("$path\\$file"), is_on: approval_of(approvals, file) })
+        }
+    }
+    for e in store_entries() { list.push(e.clone()) }
+    list
+}
+
+/// `StartupTaskState`: 0 off, 1 turned off by a person, 2 on, 3 and 4 off and on by who manages the computer.
+priv fn store_entries() -> Vec<StartupEntry> needs { Raw } {
+    let list: Vec<StartupEntry> = []
+    let packages: Vec<str> = []
+    for app in Raw.children(.Person, STORE) {
+        for task in Raw.children(.Person, "$STORE\\$app") {
+            let state = number_value(Raw.values(.Person, "$STORE\\$app\\$task"), "State") ?? continue
+            if packages.is_empty() { packages = Raw.children(.Person, PACKAGES) }
+            let is_on: Option<bool> = match state { 0 | 1 | 3 => .Some(false), 2 | 4 => .Some(true), _ => .None }
+            list.push(StartupEntry { place: .Store, name: "$app\\$task", title: store_title(app, packages), program: "", is_on, is_fixed: state is 3 | 4 })
         }
     }
     list
+}
+
+/// `Maker.App_8wekyb3d8bbwe` is installed as `Maker.App_1.2.3.0_x64__8wekyb3d8bbwe`, which knows its title.
+priv fn store_title(app: str, packages: [str]) -> str needs { Raw } {
+    let end = app.find("_") ?? return app.clone()
+    for full in packages {
+        if !full.starts_with(app[..end + 1]) || !full.ends_with(app[end..]) { continue }
+        let name = text_value(Raw.values(.Person, "$PACKAGES\\$full"), "DisplayName")
+        let title = if name.starts_with("@") { Raw.resource_text(name) ?? "" } else { name }
+        if title != "" && !title.starts_with("ms-resource:") { return title }
+    }
+    let title: str = ""
+    let whole = app[..end].clone()
+    for part in whole.split(".") { title = part.clone() }
+    title
 }
 
 priv fn approvals_of(place: StartupPlace) -> Vec<Value> needs { Raw } {
@@ -66,22 +107,4 @@ priv fn approvals_of(place: StartupPlace) -> Vec<Value> needs { Raw } {
 /// Without a word about it an entry is on.
 priv fn approval_of(approvals: [Value], name: str) -> Option<bool> {
     match value_at(approvals, name) { .Some(i) => parse_approval(approvals[i].data), .None => .Some(true) }
-}
-
-/// The program in a command such as `"C:\Apps\a.exe" /min`, without what it is told. Unquoted paths with
-/// spaces are cut behind the first `.exe`.
-pub fn program_of(command: str) -> str {
-    let c = command.trim()
-    if c.starts_with("\"") {
-        let rest = c[1..]
-        return rest[..rest.find("\"") ?? rest.len()].clone()
-    }
-    let end = std.text.ascii_lower_str(c).find(".exe") ?? return c[..c.find(" ") ?? c.len()].clone()
-    c[..end + 4].clone()
-}
-
-/// The last part of a path.
-pub fn file_of(path: str) -> str {
-    let parts = path.split("\\")
-    parts[parts.len() - 1].clone()
 }

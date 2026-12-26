@@ -3,7 +3,7 @@ namespace system.engine
 priv fn process(id: u32, name: str, time: u64, memory: u64) -> win.sensors.Process {
     win.sensors.Process {
         id, started: 133_000_000_000_000_000 + id.to_u64() * 10_000_000, parent: 4, name: name.clone(), session: 1, threads: 1, handles: 5, time, memory
-        working_set: memory, committed: memory, read: time, written: 0
+        working_set: memory, committed: memory, read: time, written: 0, is_suspended: false
     }
 }
 
@@ -88,6 +88,70 @@ test "each caller gets the part that was asked for" {
     assert listed([], .None, system.Listing {}) == system.Programs {}
 }
 
+test "a program is found by its maker and by the number of a process" {
+    let list = [ranked("fox", 1.0, 1), ranked("calm", 1.0, 2)]
+    list[0].program.company = "ACME Corporation"
+    list[1].program.processes = [row_of(4711)]
+    for (find, name) in [("acme", "fox"), ("4711", "calm")] { std.test.assert_eq(find, names(listed(list, .None, system.Listing { find: find.clone() })), [name.clone()]) }
+    assert listed(list, .None, system.Listing { find: "471" }).found == 0
+    // Only the first 200 that a caller names count.
+    let many = [i + 10 for i in 0..200u32]
+    many.push(2)
+    assert listed(list, .None, system.Listing { open: many, by: .Name }).programs[0].processes.is_empty()
+    assert listed(list, .None, system.Listing { open: [2], by: .Name }).programs[0].processes.len() == 1
+}
+
+test "asleep when all are, not responding when one is, and slow to save power" {
+    provide { win.sensors.Raw.Test } {
+        win.sensors.Recorded.put_number("saves 11", 1)
+        let book = Book.new()
+        let first = win.sensors.Process { is_suspended: true, ..process(10, "a.exe", 0, 1) }
+        let second = win.sensors.Process { is_suspended: true, ..process(11, "a.exe", 0, 1) }
+        let one = book.update([first.clone(), second], .None, 1, QUIET)[0].program.clone()
+        assert one.status == .Some(.Suspended) && [p.saves_power for p in one.processes] == [false, true]
+        let awake = [first, process(11, "a.exe", 0, 1)]
+        assert book.update(awake, .None, 1, QUIET)[0].program.status is .None
+        book.hung = [11]
+        let hung = book.update(awake, .None, 1, QUIET)[0].program.clone()
+        assert hung.status == .Some(.NotResponding) && [p.status for p in hung.processes] == [.Some(system.Status.Suspended), .Some(.NotResponding)]
+        // Asked again within five looks.
+        win.sensors.Recorded.put_number("saves 11", 0)
+        for _ in 0..4 { let _ = book.update(awake, .None, 1, QUIET) }
+        assert !book.update(awake, .None, 1, QUIET)[0].program.processes[1].saves_power
+    }
+}
+
+test "programs that ended long ago are forgotten, and those that run keep their numbers" {
+    provide { win.sensors.Raw.Test } {
+        let book = Book.new()
+        let stays = process(1, "stays.exe", 0, 1)
+        let number = book.update([stays.clone()], .None, 1, QUIET)[0].program.program
+        for i in 0..700u32 { let _ = book.update([stays.clone(), process(i + 10, "new$i.exe", 0, 1)], .None, 1, QUIET) }
+        assert book.known.len() <= 510 && book.numbers.len() == book.known.len()
+        let last = book.update([stays, process(5, "last.exe", 0, 1)], .None, 1, QUIET)
+        assert last[0].program.program == number && last[1].program.program > 700
+    }
+}
+
+test "the person reads what it is about" {
+    provide { win.sensors.Raw.Test, win.control.Power.Test } {
+        win.sensors.Recorded.put_number("kind C:\\", 3)
+        for (id, path) in [(1u32, r"C:\Fox\fox.exe"), (2, r"C:\Fox\fox.exe"), (3, r"C:\Calm\c.exe")] { win.sensors.Recorded.put_text("path $id", path) }
+        win.sensors.Recorded.put_text(r"description C:\Fox\fox.exe", "Fox Browser")
+        let list = [process(1, "fox.exe", 0, 1), process(2, "fox.exe", 0, 1), process(3, "c.exe", 0, 1)]
+        win.sensors.Recorded.put_processes(list)
+        let targets = [system.Target { id: p.id, started: win.control.unix_ms(p.started) } for p in list]
+        std.test.assert_eq("one", name_of_target(targets[0]), .Some("Fox Browser"))
+        std.test.assert_eq("group", name_of_targets(system.Targets { processes: [targets[0], targets[1]] }), .Some("Fox Browser, 2 processes"))
+        std.test.assert_eq("tree", name_of_targets(system.Targets { processes: targets.clone() }), .Some("Fox Browser + c.exe, 3 processes"))
+        assert name_of_target(system.Target { id: 1, started: 5 }) is .None
+
+        put_printer(.Running)
+        std.test.assert_eq("service", name_of_service(system.ServiceName { name: "spooler" }), .Some("Spooler + 1"))
+        assert name_of_service(system.ServiceName { name: "Fax" }) == .Some("Fax") && name_of_service(system.ServiceName { name: "Driver" }) is .None
+    }
+}
+
 test "one busy moment does not turn the list upside down" {
     provide { win.sensors.Raw.Test } {
         let book = Book.new()
@@ -152,4 +216,27 @@ test "services and connections are cut to what was asked for" {
     let open = [system.Connection { process: p, file: "a", is_tcp: true, address: "::1", port: 1, state: .Open } for p in [7u32, 8, 7]]
     let own = listed_connections(open, system.ConnectionListing { processes: [7], count: 1 })
     assert own.found == 2 && own.connections.len() == 1
+}
+
+priv fn row_of(id: u32) -> system.Process {
+    system.Process { target: system.Target { id, started: 0 }, load: system.Share {}, promised: 0, threads: 1, handles: 1, session: 0, processor_time: 0, ending: .Never }
+}
+
+test "one that holds too much is named with its services and its number" {
+    let p = system.Process { handles: 200_000, services: ["Phone", "Fax"], ..row_of(7) }
+    let row = ranked("Host", 1.0, 1)
+    row.program.processes = [p]
+    std.test.assert_eq("warnings", warnings(Now {}, [row]), [system.Warning { kind: .HandlesLeak, what: "Phone, Fax", process: .Some(7), value: 200_000 }])
+}
+
+test "the busiest stand in the order of the numbers beside them" {
+    let list = [ranked("a", 9.0, 1), ranked("b", 8.0, 2), ranked("c", 1.0, 3)]
+    list[1].program.load.processor = .Some(12.0)
+    std.test.assert_eq("busiest", [h.name.clone() for h in heaviest(list, .Processor)], ["b", "a", "c"])
+}
+
+test "a drive on no disk stands on its own" {
+    let one = win.sensors.Drive { letter: "C", name: "", format: "", free: 1, total: 2, disk: .Some(0) }
+    let cloud = win.sensors.Drive { letter: "G", name: "", format: "", free: 0, total: 2, disk: .None }
+    assert [d.letter.clone() for d in drives_on([one.clone(), cloud.clone()], .Some(0))] == ["C"] && [d.letter.clone() for d in drives_on([one, cloud], .None)] == ["G"]
 }

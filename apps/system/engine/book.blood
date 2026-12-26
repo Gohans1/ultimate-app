@@ -6,27 +6,32 @@ pub struct Book {
     priv seen: Map<u32, Seen>
     /// Numbers of the programs by the path of their file, or by its name when Windows hides the path.
     priv numbers: Map<str, u32>
-    priv known: Vec<Known>
+    priv known: Map<u32, Known>
+    /// The number for the next new program, and how many looks there were.
+    priv next: u32
+    priv looks: u32
     priv steady: Map<u32, Steady>
     /// Which services the processes hold: whoever calls [[Book.update]] keeps it fresh.
     pub hosts: win.control.Hosts
     /// The file of this program, and the process that draws the taskbar.
     pub own_path: str = ""
     pub shell: Option<u32> = .None
+    /// Processes that do not react.
+    pub hung: Vec<u32> = []
 }
 
 /// A process at the last look.
 @derive(Copy)
-priv struct Seen { pub started: u64, pub time: u64, pub moved: u64, pub program: u32, pub ending: system.Right }
+priv struct Seen { pub started: u64, pub time: u64, pub moved: u64, pub program: u32, pub ending: system.Right, pub saves_power: bool }
 
 priv struct Known {
     pub file: str
     pub path: str
-    /// What the file says about itself, once it was asked.
-    pub name: Option<str>
+    /// What the file says about itself, once it was asked: name and maker.
+    pub words: Option<(str, str)>
 }
 
-pub fn Book.new() -> Book { Book { seen: Map.new(), numbers: Map.new(), known: [], steady: Map.new(), hosts: win.control.Hosts.new() } }
+pub fn Book.new() -> Book { Book { seen: Map.new(), numbers: Map.new(), known: Map.new(), next: 0, looks: 0, steady: Map.new(), hosts: win.control.Hosts.new() } }
 
 /// Every program that runs, with its processes, in no order. `seconds` since the last call, when there was one.
 pub fn Book.update(mut b: Book, list: [win.sensors.Process], seconds: Option<f64>, processors: u64, cards: CardWork) -> Vec<Ranked> needs { win.sensors.Raw } {
@@ -35,12 +40,16 @@ pub fn Book.update(mut b: Book, list: [win.sensors.Process], seconds: Option<f64
     let places: Map<u32, u64> = Map.new()
     let held: Map<u32, u64> = Map.new()
     for h in cards.memory { held.insert(h.process, h.own) }
+    b.looks = b.looks.wrapping_add(1)
     for p in list {
         let before = b.seen_before(p)
         let program = match before { .Some(s) => s.program, .None => b.number_of(p) }
         // Dear to ask, and it never changes, but for the services.
         let lasting = match before { .Some(s) => s.ending, .None => ending_of(win.control.ending(p.id, p.name, b.own_path)) }
         let ending: system.Right = if b.shell == .Some(p.id) || !b.hosts.may_end(p.id, p.name) { .Never } else { lasting }
+        // Changes now and then, and each question opens the process: a fifth of them at each look.
+        let saves_power = match before { .Some(s) if (p.id / 4).wrapping_add(b.looks) % 5 != 0 => s.saves_power, _ => win.sensors.Raw.process_saves_power(p.id) ?? false }
+        let status: Option<system.Status> = if b.hung.contains(p.id) { .Some(.NotResponding) } else if p.is_suspended { .Some(.Suspended) } else { .None }
         let moved = win.sensors.plus(p.read, p.written)
         let load = system.Share { memory: p.memory, graphics_memory: held.lookup(p.id) }
         if seconds is .Some(s) && before is .Some(old) {
@@ -48,22 +57,25 @@ pub fn Book.update(mut b: Book, list: [win.sensors.Process], seconds: Option<f64
             load.moving = rate(moved, old.moved, s)
         }
         if cards.is_known { load.graphics = .Some(busiest(cards.work) { id => id == p.id }) }
-        now.insert(p.id, Seen { started: p.started, time: p.time, moved, program, ending: lasting })
+        now.insert(p.id, Seen { started: p.started, time: p.time, moved, program, ending: lasting, saves_power })
         let i = places.lookup(program) ?? {
-            let file = b.known[program.to_u64()].file.clone()
-            programs.push(system.Program { program, name: b.known[program.to_u64()].name.clone() ?? file.clone(), file, count: 0, load: system.Share {}, ending: .Allowed })
+            let known = b.known.lookup(program) ?? Known { file: p.name.clone(), path: "", words: .None }
+            let (name, company) = known.words ?? ("", "")
+            programs.push(system.Program { program, name: if name == "" { known.file.clone() } else { name }, file: known.file.clone(), company, count: 0, load: system.Share {}, status, ending: .Allowed })
             places.insert(program, programs.len() - 1)
             programs.len() - 1
         }
         add(mut programs[i].load, load)
         programs[i].count += 1
+        if status == .Some(.NotResponding) || programs[i].status == .Some(.Suspended) && status is .None { programs[i].status = status }
         programs[i].ending = std.num.max(programs[i].ending, ending)
         programs[i].processes.push(system.Process {
             target: system.Target { id: p.id, started: win.control.unix_ms(p.started) }, load: shortened(load), promised: p.committed, threads: p.threads, handles: p.handles
-            session: p.session, processor_time: p.time / 10_000_000, ending
+            session: p.session, processor_time: p.time / 10_000_000, ending, status, saves_power, services: b.hosts.titles(p.id)
         })
     }
     b.seen = now
+    if b.known.len() > programs.len() * 2 + MOST_ENDED { b.forget_ended(places) }
     for i in 0..programs.len() {
         // Two processes on one engine share it, so the work of a program is added up engine by engine.
         if cards.is_known { programs[i].load.graphics = .Some(busiest(cards.work) { id => programs[i].processes.find_index({ p => p.target.id == id }) is .Some(_) }) }
@@ -132,11 +144,12 @@ priv fn ending_of(e: win.control.Ending) -> system.Right { match e { .Allowed =>
 
 /// The program that a new process belongs to.
 priv fn Book.number_of(mut b: Book, p: win.sensors.Process) -> u32 needs { win.sensors.Raw } {
-    let path = win.sensors.Raw.process_path(p.id) ?? ""
+    let path = win.sensors.process_file(p.id) ?? ""
     let key = std.text.lower(if path == "" { p.name } else { path })
     if b.numbers.lookup_str(key) is .Some(n) { return n }
-    let number = b.known.len().to_u32()
-    b.known.push(Known { file: p.name.clone(), path, name: .None })
+    let number = b.next
+    b.next += 1
+    b.known.insert(number, Known { file: p.name.clone(), path, words: .None })
     b.numbers.insert(key, number)
     number
 }
@@ -148,17 +161,19 @@ priv const NAMING_MS: u64 = 30
 /// Asks files for the names of their programs, but none on another computer: that could keep us waiting.
 pub fn Book.learn_names(mut b: Book) needs { win.sensors.Raw, std.sys.Clock } {
     let timer = std.time.Timer.start()
-    for i in 0..b.known.len() {
+    for number in b.known.keys() {
+        let k = b.known.lookup(number) ?? continue
+        if k.words is .Some(_) { continue }
         if timer.elapsed_ms() >= NAMING_MS { return }
-        if b.known[i].name is .Some(_) { continue }
-        let path = b.known[i].path.clone()
-        let (name, _) = words_of(path)
-        b.known[i].name = .Some(if name == "" { b.known[i].file.clone() } else { name })
+        b.known.insert(number, Known { file: k.file.clone(), path: k.path.clone(), words: .Some(win.sensors.words_of(k.path)) })
     }
 }
 
-/// The name of a program and its maker, as its file says, or nothing.
-priv fn words_of(path: str) -> (str, str) needs { win.sensors.Raw } {
-    if !win.sensors.is_near(path) { return ("", "") }
-    match win.sensors.Raw.file_words(path) { .Some(w) => (w.description.clone(), w.company.clone()), .None => ("", "") }
+/// So many programs that have ended are remembered, for when they come back.
+priv const MOST_ENDED: u64 = 500
+
+/// Keeps only the programs that run: building software starts thousands of new files in a week.
+priv fn Book.forget_ended(mut b: Book, runs: Map<u32, u64>) {
+    b.numbers = std.Map.filter(std.mem.take(mut b.numbers)) { _, number => runs.contains(number) }
+    b.known = std.Map.filter(std.mem.take(mut b.known)) { number, _ => runs.contains(number) }
 }
