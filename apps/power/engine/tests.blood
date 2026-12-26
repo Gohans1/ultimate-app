@@ -485,6 +485,8 @@ test "soon means the next two minutes and not a moment more" {
     provide { Fakes } { provide { Live } {
         Hands.pass(3 * MINUTE)
         std.test.assert_eq("late yes", code_of(try power.Actions.shut_down_soon(power.Soon { time: "22:32" })), "power.not_soon")
+        let meant = power.Soon { time: "22:32", at: .Some(START + 2 * MINUTE) }
+        std.test.assert_eq("late yes to a moment", code_of(try power.Actions.shut_down_soon(meant)), "power.passed")
         assert kept() is .None && runs().is_empty()
     } }
 }
@@ -524,21 +526,29 @@ priv layer MovedClock: std.sys.Clock, Hands needs { std.sys.Clock } {
     fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
 }
 
-/// Lets the real countdown wait, and ends it 400 ms after it began, or sooner once something ran.
+priv fn count_down(stops: std.sync.Channel<std.tasks.CancelSource>) needs { power.Actions } {
+    let source = stops.recv() ?? return
+    defer std.tasks.CancelSource.close(move source)
+    power.Actions.countdown(action.Stop.of(source))
+}
+
+/// Ends it 400 ms after it began, or as soon as something ran.
+priv fn end_soon(source: std.tasks.CancelSource) needs { win.power.Power.TestControl, std.tasks.Tasks } {
+    defer source.cancel()
+    for _ in 0..80 {
+        if !runs().is_empty() { return }
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+    }
+}
+
+/// Lets the real countdown wait on the real clock.
 priv fn wait_for_real() needs { power.Actions, win.power.Power.TestControl, std.tasks.Tasks } {
+    let stops = std.sync.Channel.new<std.tasks.CancelSource>(1)
+    defer std.sync.Channel.close_drain(move stops) { move s => s.close() }
     let source = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move source)
-    let stop = source.share()
-    defer std.tasks.CancelSource.close(move stop)
-    fork {
-        let work = fork { power.Actions.countdown(action.Stop.of(stop)) }
-        for _ in 0..80 {
-            if !runs().is_empty() { break }
-            let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
-        }
-        source.cancel()
-        work
-    }
+    match move stops.try_send(source.share()) { .Ok(_) => {}, .Err(.Full { item } | .Closed { item }) => item.close() }
+    let _ = all { count_down(stops), end_soon(source) }
 }
 
 test "the countdown itself waits, fires on time, and ends when it is told to" {
