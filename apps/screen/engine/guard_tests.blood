@@ -15,20 +15,33 @@ priv fn be_guard() needs { std.sys.Host } {
     }
 }
 
-/// Closes the pipe to the guard, as Windows does when the program is gone, and returns what the guard did then.
-priv fn end_program(mut child: Option<std.sys.IoChild>, folder: str) -> str needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+priv fn tell(child: std.sync.Mutex<Option<std.sys.IoChild>>, command: std.sys.Command, originals: Vec<win.screen.Original>) needs { std.sys.Process } fails { std.sys.IoError } {
+    let result = child.with { mut c => try tell_guard(mut c, command, originals) }
+    result?
+}
+
+/// Closes the pipe to the guard, as Windows does when the program is gone, and answers whether the guard ended by itself.
+/// It stays the guard of `child`.
+priv fn end_guard(mut child: Option<std.sys.IoChild>) -> bool needs { std.sys.Process } {
     match move std.mem.take(mut child) {
         .Some(guard) => {
             guard.close_stdin()
-            let end = guard.wait_within(20_000_000_000) ?? .None
-            guard.abort()
-            if end is .None { return "the guard still runs" }
+            let end = (try guard.wait_within(20_000_000_000)).ok() ?? .None
+            keep_child(mut child, move guard)
+            end is .Some(_)
         },
-        .None => return "there is no guard",
+        .None => false,
     }
+}
+
+/// What the guard did when the program was gone.
+priv fn done_after_end(child: std.sync.Mutex<Option<std.sys.IoChild>>, folder: str) -> str needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    let has_ended = child.with { mut c => end_guard(mut c) }
+    if !has_ended { return "no guard ended" }
     std.sys.Fs.read_text(std.path.join(folder, REPORT))?
 }
 
+@tag("guard-process")
 @timeout(ms: 60000) test "a real guard process gives the screen back when its program is gone" {
     provide { std.sys.Host } {
         if std.sys.Fs.exists(AS_GUARD) ?? false {
@@ -41,26 +54,17 @@ priv fn end_program(mut child: Option<std.sys.IoChild>, folder: str) -> str need
         let command = std.sys.argv_command([std.sys.Process.self_path()?, std.sys.Env.arg(0) ?? ""])
         command.cwd = folder.path()
 
-        let child: Option<std.sys.IoChild> = .None
-        tell_guard(mut child, command, [light(33)])?
-        tell_guard(mut child, command, [dark_at(60)])?
-        std.test.assert_eq("the last word", end_program(mut child, folder.path())?, "0: backlight 7 = 80, release 7")
+        let child: std.sync.Mutex<Option<std.sys.IoChild>> = std.sync.Mutex.new<Option<std.sys.IoChild>>(.None)
+        defer drop_child(move child)
+        tell(child, command, [light(33)])?
+        tell(child, command, [dark_at(60)])?
+        std.test.assert_eq("the last word", done_after_end(child, folder.path())?, "0: backlight 7 = 80, release 7")
 
-        tell_guard(mut child, command, [win.screen.Original.Backlight { monitor: win.screen.MonitorName { name: "Another", place: 0 }, value: 80, set_to: .None }])?
-        std.test.assert_eq("a monitor that is away", end_program(mut child, folder.path())?, "1: release 7")
+        // The guard is gone now, so each of the next words starts another.
+        tell(child, command, [win.screen.Original.Backlight { monitor: win.screen.MonitorName { name: "Another", place: 0 }, value: 80, set_to: .None }])?
+        std.test.assert_eq("a monitor that is away", done_after_end(child, folder.path())?, "1: release 7")
 
-        // A guard that is gone: the next word starts another.
-        tell_guard(mut child, command, [light(33)])?
-        match move std.mem.take(mut child) {
-            .Some(guard) => {
-                guard.close_stdin()
-                let end = guard.wait_within(20_000_000_000)?
-                keep_child(mut child, move guard)
-                assert end is .Some(_)
-            },
-            .None => assert false,
-        }
-        tell_guard(mut child, command, [dark_at(60)])?
-        std.test.assert_eq("another guard", end_program(mut child, folder.path())?, "0: backlight 7 = 80, release 7")
+        tell(child, command, [dark_at(60)])?
+        std.test.assert_eq("another guard", done_after_end(child, folder.path())?, "0: backlight 7 = 80, release 7")
     }
 }
