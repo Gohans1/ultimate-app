@@ -4,15 +4,60 @@ test "devices share pins, and each call changes one" {
     provide { std.sys.Host, Windows, Icu } {
         let desk = new_desk()?
         assert desk.files.pins()? == []
-        desk.files.set_pin("/docs/a.md", true)?
-        desk.files.set_pin("/docs/b.md", true)?
-        desk.files.set_pin("/docs/my%20notes", true)?
-        // Pinned again, a note moves to the end and is still there once.
-        desk.files.set_pin("/docs/a.md", true)?
-        assert desk.files.pins()? == ["/docs/b.md", "/docs/my%20notes", "/docs/a.md"]
-        assert text_of(desk, "pins.json")? == r#"["/docs/b.md","/docs/my%20notes","/docs/a.md"]"#
-        desk.files.set_pin("/docs/b.md", false)?
-        assert desk.files.pins()? == ["/docs/my%20notes", "/docs/a.md"]
+        desk.files.change_pins(.Pin("/docs/a.md"))?
+        desk.files.change_pins(.Pin("/docs/b.md"))?
+        desk.files.change_pins(.Pin("/docs/my%20notes"))?
+        // Pinned again, a note keeps its place.
+        desk.files.change_pins(.Pin("/docs/a.md"))?
+        assert desk.files.pins()? == ["/docs/a.md", "/docs/b.md", "/docs/my%20notes"]
+        assert text_of(desk, "pins.json")? == r#"["/docs/a.md","/docs/b.md","/docs/my%20notes"]"#
+        desk.files.change_pins(.Unpin("/docs/b.md"))?
+        assert desk.files.pins()? == ["/docs/a.md", "/docs/my%20notes"]
+    }
+}
+
+test "keeps the pins in the owner's order, whatever other devices do" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        put(desk, "docs/b.md", "b")?
+        for pin in ["/docs/a.md", "/docs/b.md", "/docs/c.md"] { desk.files.change_pins(.Pin(pin.clone()))? }
+        desk.files.change_pins(.MoveFirst("/docs/c.md"))?
+        assert desk.files.pins()? == ["/docs/c.md", "/docs/a.md", "/docs/b.md"]
+        desk.files.change_pins(.MoveBehind("/docs/c.md", "/docs/a.md"))?
+        assert desk.files.pins()? == ["/docs/a.md", "/docs/c.md", "/docs/b.md"]
+        // Taken away by another device meanwhile, on either side of the move.
+        desk.files.change_pins(.MoveFirst("/docs/gone.md"))?
+        desk.files.change_pins(.MoveBehind("/docs/a.md", "/docs/gone.md"))?
+        assert desk.files.pins()? == ["/docs/a.md", "/docs/c.md", "/docs/b.md"]
+        desk.files.change_pins(.MoveFirst("/docs/b.md"))?
+        let _ = desk.files.rename_note("docs", "b.md", "new")?
+        assert desk.files.pins()? == ["/docs/new.md", "/docs/a.md", "/docs/c.md"]
+    }
+}
+
+test "the pin of a folder that is no longer allowed can be moved and taken away" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        put(desk, "pins.json", r#"["/old/x.md","/docs/a.md"]"#)?
+        desk.files.change_pins(.MoveBehind("/old/x.md", "/docs/a.md"))?
+        assert desk.files.pins()? == ["/docs/a.md", "/old/x.md"]
+        desk.files.change_pins(.Unpin("/old/x.md"))?
+        assert desk.files.pins()? == ["/docs/a.md"]
+    }
+}
+
+test "what is no address in pins.json is left out and kept beside it, and a pin that is there twice counts once" {
+    provide { std.sys.Host, Windows, Icu } {
+        let desk = new_desk()?
+        let text = r#"["/docs/a.md",5,"/docs/b.md","/docs/a.md"]"#
+        put(desk, "pins.json", text)?
+        assert desk.files.pins()? == ["/docs/a.md", "/docs/b.md"]
+        // Nothing changes, so nothing is written.
+        desk.files.change_pins(.Pin("/docs/a.md"))?
+        assert text_of(desk, "pins.json")? == text
+        desk.files.change_pins(.MoveFirst("/docs/b.md"))?
+        assert text_of(desk, "pins.json")? == r#"["/docs/b.md","/docs/a.md"]"#
+        assert text_of(desk, "pins.damaged-1.json")? == text
     }
 }
 
@@ -20,7 +65,7 @@ test "keeps every pin when several arrive at once" {
     provide { std.sys.Host, Windows, Icu, std.tasks.PoolTasks } {
         let desk = new_desk()?
         let names = ["/docs/a.md", "/docs/b.md", "/docs/c.md", "/docs/d.md", "/docs/e.md"]
-        std.tasks.par_for(names) { name => desk.files.set_pin(name, true) ?? () }
+        std.tasks.par_for(names) { name => desk.files.change_pins(.Pin(name.clone())) ?? () }
         let pins = desk.files.pins()?
         pins.sort()
         assert pins == names[..]
@@ -31,7 +76,7 @@ test "refuses pins outside the allowed folders" {
     provide { std.sys.Host, Windows, Icu } {
         let desk = new_desk()?
         for pin in ["//evil.example/a.md", "/other/a.md", "/other", "/docs/%E0%A4%A.md", "a.md", ""] {
-            assert (try desk.files.set_pin(pin, true)) == .Err(.BadPin)
+            assert (try desk.files.change_pins(.Pin(pin.clone()))) == .Err(.BadPin)
         }
         assert desk.files.pins()? == []
     }
@@ -47,7 +92,7 @@ test "a damaged pins.json blocks nothing and is kept" {
             put(desk, "pins.json", text)?
             assert desk.files.pins()? == []
             assert text_of(desk, "pins.json")? == text
-            desk.files.set_pin("/docs/a.md", true)?
+            desk.files.change_pins(.Pin("/docs/a.md"))?
             assert desk.files.pins()? == ["/docs/a.md"]
             assert text_of(desk, "pins.damaged-$number.json")? == text
         }
@@ -57,11 +102,11 @@ test "a damaged pins.json blocks nothing and is kept" {
 test "a pins.json that can't be read is an error, not an empty list" {
     provide { std.sys.Host, Windows, Icu } {
         let desk = new_desk()?
-        desk.files.set_pin("/docs/a.md", true)?
+        desk.files.change_pins(.Pin("/docs/a.md"))?
         // For itself alone, as a program does that is writing.
         let handle = Windows.create_file(wide(in_folder(desk.folder, "pins.json"))?, 0x8000_0000, 0, 0, 3, 0, 0)
         assert (try desk.files.pins()) is .Err(.StateFailed { .. })
-        assert (try desk.files.set_pin("/docs/b.md", true)) is .Err(.StateFailed { .. })
+        assert (try desk.files.change_pins(.Pin("/docs/b.md"))) is .Err(.StateFailed { .. })
         close(handle)
         assert desk.files.pins()? == ["/docs/a.md"]
     }

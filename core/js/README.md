@@ -12,7 +12,7 @@ A text is `[u16]` to read and `Vec<u16>` to own: UTF-16 units, so every offset i
 - `case.blood`: `to_lower_case`, `push_lower_case`, `ends_with_any_case`.
 - `marks.blood`: `without_marks`, `push_without_marks`: NFD with every `\p{M}` taken out.
 - `uri.blood`: `encode_uri_component`, `decode_uri_component`.
-- `number.blood`: `number_to_str` (`String(x)`), `to_base36`.
+- `number.blood`: `number_to_str` (`String(x)`).
 - `json.blood`: the value `Json`; `Json.parse`, `Json.stringify`, `Json.object`, `get`.
 
 No argument makes any of these trap: an offset past the end counts as the end, and what can fail says so in its type.

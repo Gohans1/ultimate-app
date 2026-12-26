@@ -54,19 +54,30 @@ Most of that memory is there with an empty note too (97 MB): Direct3D, the drive
 
 ## Notes on disk, beside the old app
 
-The old app is a server in TypeScript by the same owner that runs on Bun. Same requests, same notes, same PC; median / 99 %. Taken before the review; the list with state has been rewritten since and is not measured again yet.
+The old app is a server in TypeScript by the same owner that runs on Bun. Same requests, same notes, same PC; median / 99 %. One run at the lowest priority on 26 December, after the reviews.
 
 | What | Old app (Bun) | Blood |
 |---|---|---|
-| First answer after the start | 615 ms | 56 ms |
-| Working set | 53 MB | 9.6 MB |
-| Committed | 191 MB | 28 MB |
-| Open a small note | 0.97 / 4.8 ms | 0.54 / 2.2 ms |
-| Open 5 MB, packed | 60 / 130 ms | 36 / 48 ms |
-| Open 5 MB, not packed | 17 / 40 ms | 17 / 44 ms |
-| List of 500 notes, no state | 7.2 / 17 ms | 9.0 / 25 ms |
-| List of 500 notes with state | **14 / 46 ms** | 40 / 4,136 ms, slower |
-| Save 5 MB | **23 / 53 ms** | 38 / 94 ms, slower |
+| First answer after the start | 485 ms | 154 ms |
+| Working set | 65 MB | 17 MB |
+| Private memory | 204 MB | 74 MB |
+| List of pins | **0.08 / 0.32 ms** | 0.13 / 0.63 ms, slower |
+| Open a small note | 0.54 / 1.7 ms | 0.35 / 0.93 ms |
+| Open 5 MB, packed | 55 / 87 ms | 33 / 64 ms |
+| Open 5 MB, not packed | **11 / 27 ms** | 14 / 38 ms, slower |
+| List of 500 notes, no state | 5.3 / 9.2 ms | 1.2 / 17 ms |
+| List of 500 notes with state | 10 / 41 ms | 4.3 / 734 ms, the first one much slower |
+| Save 3 KB, median of four runs each | **1.3 to 5.2 ms** | 4.0 to 14 ms, slower |
+| Save 5 MB | **16 / 34 ms** | 48 / 62 ms, slower |
+
+**Saving is slower than in the old app.** A note of 5 MB takes about three times as long, 48 ms instead of 16; in a second measurement 43 to 59 instead of 21 to 30. An ordinary note of a few KB is slower too, but both stay below 15 ms in the median, which nobody feels. Two reasons were found:
+
+- Each save waits until the disk itself has the new text, so that a power cut can't leave an empty note. The old app does not wait. This takes about 2.3 ms for a small note and 7 to 15 ms for 5 MB. It stays.
+- The old text is opened and compared right before it is replaced, so that nothing another program wrote is lost. The old app does the same, but Windows lets this program wait 8 to 32 ms when it first opens a 5 MB note that was just replaced, and Bun 0.2 to 11.5 ms for the same steps. Why is not proven; a virus scanner that trusts a known program more would explain it. Leaving out the wait for the disk, other sharing and the older way of renaming changed nothing about it.
+
+**The 734 ms** are the very first list after the program itself has written the state of all 500 notes, which a test does and a person does not. After one written state the first list takes 4 to 13 ms, after a restart about 20 (old app: 30), and every later one 2 to 4.
+
+These numbers differ by a factor of two and more from run to run, for both programs.
 
 ## Lumen, a studio light simulator in 3D
 
