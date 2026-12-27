@@ -1,0 +1,129 @@
+/// The portrait on a pretended card, with a scan of sixteen points.
+namespace lumen.scene
+
+priv const FILES: Downloads = Downloads { scan: 0, field: 1 }
+/// Pictures that a loader makes, and those that the portrait adds.
+priv const LOADER_PICTURES: u64 = 5
+priv const PORTRAIT_PICTURES: u64 = 11
+
+priv fn portrait_files() -> Vec<Vec<u8>> {
+    [lumen.model.example.scan(), lumen.model.example.field()]
+}
+
+priv fn load() -> Portrait needs { lumen.gl.Gl, lumen.model.Files } fails { Refused } {
+    let loader = Loader.open(FILES)?
+    while loader.step()? {}
+    loader.finish()?
+}
+
+priv fn one_lamp() -> lumen.Rig {
+    let lamps: Vec<lumen.Lamp> = [lumen.Lamp { power: 50.0, ..lumen.Lamp.new(.Softbox, 1) }]
+    lumen.Rig { lamps: move lamps, sweep: lumen.Colour.from_hex(0xb7bdc8) }
+}
+
+/// The programs of everything that was drawn; the light of a lamp with its tile.
+priv fn names(p: Portrait, all: Vec<lumen.gl.recorded.Drawn>) -> str {
+    let out: Vec<str> = []
+    for d in all {
+        for (id, name) in [
+            (p.programs.mask.id, "mask"), (p.programs.sweep.id, "sweep"), (p.programs.bust.id, "bust")
+            (p.programs.paper.id, "paper"), (p.programs.plinth.id, "plinth"), (p.programs.develop.id, "develop")
+        ] {
+            if d.program == id { out.push(name.clone()) }
+        }
+        if d.program == p.programs.transport.id { out.push("light ${d.numbers.get_cloned("sourceIndex") ?? []}") }
+    }
+    std.text.join(out, " ")
+}
+
+test "only what changed of the portrait is computed again" {
+    let tape = lumen.gl.recorded.tape(lumen.gl.recorded.Limits {})
+    defer std.sync.Shared.release_mutex(move tape)
+    provide { lumen.gl.Gl.Recorded(tape), lumen.model.Files.Few(portrait_files()) } {
+        let p = load()?
+        std.test.assert_eq_str("vague", vague(tape), "")
+        let _ = p.resize(400.0, 500.0, 1.0)?
+        let film = "sweep bust plinth paper develop"
+        let rig = one_lamp()
+        rig.lamps.push(lumen.Lamp { azimuth: 90.0, ..lumen.Lamp.new(.Fresnel, 2) })
+        p.draw(rig, 0.0)
+        std.test.assert_eq_str("first", names(p, drawn(tape)), "mask light [0.0] light [1.0] $film")
+        p.draw(rig, 0.0)
+        std.test.assert_eq_str("the same", names(p, drawn(tape)), "develop")
+        rig.exposure = 1.0
+        p.draw(rig, 0.0)
+        std.test.assert_eq_str("exposure", names(p, drawn(tape)), "develop")
+        rig.lamps[1].power = 70.0
+        p.draw(rig, 0.0)
+        std.test.assert_eq_str("power", names(p, drawn(tape)), film)
+        rig.lamps[1].height += 0.1
+        p.draw(rig, 0.0)
+        std.test.assert_eq_str("one lamp", names(p, drawn(tape)), "light [1.0] $film")
+        rig.turn = 12.0
+        p.draw(rig, 0.0)
+        std.test.assert_eq_str("the bust", names(p, drawn(tape)), "mask light [0.0] light [1.0] $film")
+        let _ = p.resize(400.0, 500.0, 1.0)?
+        p.draw(rig, 0.0)
+        std.test.assert_eq_str("the old size", names(p, drawn(tape)), "develop")
+        let _ = p.resize(401.0, 500.0, 1.0)?
+        p.draw(rig, 0.0)
+        std.test.assert_eq_str("a new size", names(p, drawn(tape)), film)
+        p.close()
+    }
+    std.test.assert_eq_str("faults", faults(tape), "")
+    assert alive(tape) == 0
+}
+
+/// Why there is no portrait, or "" when there is one. In both cases nothing may be left afterwards.
+priv fn portrait_refusal(move limits: lumen.gl.recorded.Limits, files: Vec<Vec<u8>>) -> str {
+    let tape = lumen.gl.recorded.tape(move limits)
+    defer std.sync.Shared.release_mutex(move tape)
+    let what = provide { lumen.gl.Gl.Recorded(tape), lumen.model.Files.Few(files) } {
+        try {
+            load()?.close()
+            ""
+        } catch { Refused { what } => what }
+    }
+    if alive(tape) == 0 { what } else { "${alive(tape)} things are left after: $what" }
+}
+
+test "a card that cannot do it gets a sentence instead of a black picture" {
+    let files = portrait_files()
+    let small = "the graphics card takes only smaller pictures than Lumen needs"
+    for (limits, want) in [
+        (lumen.gl.recorded.Limits { has_light: false }, "the graphics card cannot draw into pictures of light")
+        (lumen.gl.recorded.Limits { cube: 455 }, small.clone())
+        (lumen.gl.recorded.Limits { flat: 3_071 }, small.clone())
+        (lumen.gl.recorded.Limits { pictures: 0 }, LITTLE_MEMORY)
+        (lumen.gl.recorded.Limits { pictures: LOADER_PICTURES }, LITTLE_MEMORY)
+        (lumen.gl.recorded.Limits { pictures: PORTRAIT_PICTURES - 1 }, LITTLE_MEMORY)
+        (
+            lumen.gl.recorded.Limits { refused: .Some("uniform sampler2D image") },
+            "the graphics driver refuses the shader paper\nshader logshader logprogram log",
+        )
+        // What the original demands, and no more
+        (lumen.gl.recorded.Limits { cube: 456, flat: 3_072, samples: 0, pictures: PORTRAIT_PICTURES }, "")
+    ] {
+        std.test.assert_eq_str("refusal", portrait_refusal(limits.clone(), files), want)
+    }
+}
+
+test "a damaged file leaves nothing on the card" {
+    for i in 0u64..2 {
+        let files = portrait_files()
+        files[i].truncate(files[i].len() / 2)
+        let what = portrait_refusal(lumen.gl.recorded.Limits {}, files)
+        assert what != "" && !std.text.contains(what, "left after")
+    }
+}
+
+test "whoever leaves early takes everything along" {
+    let tape = lumen.gl.recorded.tape(lumen.gl.recorded.Limits {})
+    defer std.sync.Shared.release_mutex(move tape)
+    provide { lumen.gl.Gl.Recorded(tape), lumen.model.Files.Few(portrait_files()) } {
+        let loader = Loader.open(FILES)?
+        assert loader.step()? && alive(tape) > 0
+        loader.close()
+    }
+    assert alive(tape) == 0
+}

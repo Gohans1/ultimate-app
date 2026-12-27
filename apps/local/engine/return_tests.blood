@@ -1,0 +1,87 @@
+/// A page that is left and opened again while one of the two works has ended and the other has not.
+namespace local.engine
+
+/// As the program does it: each work alone, and once more for a start that came while it ran.
+priv fn crew(stops: std.sync.Channel<std.tasks.CancelSource>) needs { local.Actions, action.Orders, std.tasks.Tasks } {
+    let source = stops.recv() ?? return
+    defer std.tasks.CancelSource.close(move source)
+    let looks = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move looks)
+    let questions = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move questions)
+    let _ = all { pass_on(source, looks, questions), run_each(local.Actions.Api.port_reader(), looks, source), run_each(local.Actions.Api.tailscale_reader(), questions, source) }
+}
+
+priv fn pass_on(source: std.tasks.CancelSource, looks: std.sync.Channel<bool>, questions: std.sync.Channel<bool>) needs { action.Orders } {
+    while !source.is_cancelled() {
+        if action.Orders.next(std.time.millis(20)) is .Some(.Start { work }) {
+            // Full means that it is to run once more already.
+            if work == local.Actions.Api.port_reader() { let _ = looks.try_send(true) } else { let _ = questions.try_send(true) }
+        }
+    }
+    looks.close()
+    questions.close()
+}
+
+priv fn run_each(work: str, starts: std.sync.Channel<bool>, source: std.tasks.CancelSource) needs { local.Actions } {
+    while (try starts.recv()) is .Ok(_) { local.Actions.ByName.work(work, action.Stop.of(source)) }
+}
+
+/// Watches for `settle` and then `during` ms, and tells how often ports and Tailscale were asked in `during`.
+priv fn watch_for(settle: i64, during: i64) -> (u64, u64) needs { local.Actions, Machine.Control, win.tailscale.Program.Control, std.tasks.Tasks, std.sys.Clock } {
+    let items = std.sync.Channel.new<action.Message>(64)
+    defer std.sync.Channel.release(move items)
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let lines = std.sync.Channel.new<action.Line>(1)
+    defer std.sync.Channel.close_drain(move lines) { move l => l.close() }
+    match move lines.try_send(action.Line.new(1, items.sink(), stop.share())) { .Ok(_) => {}, .Err(.Full { item } | .Closed { item }) => item.close() }
+    let (_, asked) = all { watch(lines), count(settle, during, stop) }
+    asked
+}
+
+priv fn count(settle: i64, during: i64, stop: std.tasks.CancelSource) -> (u64, u64) needs { Machine.Control, win.tailscale.Program.Control, std.sys.Clock } {
+    defer stop.cancel()
+    std.time.sleep(std.time.millis(settle))
+    let (looks, runs) = (Machine.Control.looks(), win.tailscale.Program.Control.runs().len())
+    std.time.sleep(std.time.millis(during))
+    (Machine.Control.looks() - looks, win.tailscale.Program.Control.runs().len() - runs)
+}
+
+/// Opens the page for `first` ms, leaves it for `away` ms, and counts after it is back.
+priv fn come_back(first: i64, away: i64, settle: i64, stop: std.tasks.CancelSource) -> (u64, u64) needs { local.Actions, Machine.Control, win.tailscale.Program.Control, std.tasks.Tasks, std.sys.Clock } {
+    defer stop.cancel()
+    let _ = watch_for(first, 0)
+    std.time.sleep(std.time.millis(away))
+    watch_for(settle, 9000)
+}
+
+/// Every question to Tailscale is two programs, each of which takes `answer` ms.
+priv fn story(first: i64, away: i64, settle: i64, answer: i64) -> (u64, u64) needs { local.Actions, Machine.Control, win.tailscale.Program.Control, action.Orders, std.tasks.Tasks, std.sys.Clock } {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let stops = std.sync.Channel.new<std.tasks.CancelSource>(1)
+    defer std.sync.Channel.close_drain(move stops) { move s => s.close() }
+    match move stops.try_send(stop.share()) { .Ok(_) => {}, .Err(.Full { item } | .Closed { item }) => item.close() }
+    shop(2, 3000)
+    win.tailscale.Program.Control.take(std.time.millis(answer))
+    let (_, asked) = all { crew(stops), come_back(first, away, settle, stop) }
+    asked
+}
+
+/// The ports are read at 2 s and given up at 4 s. The page is back at 5 s, before Tailscale's turn at 6 s.
+@timeout(ms: 90000) test "back after the ports were given up, they are read every two seconds again" {
+    provide { Around } { provide { Live } {
+        let (looks, _) = story(2500, 2500, 3000, 1)
+        // Tailscale alone brings two at most.
+        std.test.assert_eq("often", looks >= 3, true)
+    } }
+}
+
+/// Tailscale is given up at 7.4 s. The page is back at 7.7 s, before the turn of the ports at 8 s.
+@timeout(ms: 90000) test "back after Tailscale was given up, it is asked again" {
+    provide { Around } { provide { Live } {
+        let (_, programs) = story(6800, 900, 1000, 700)
+        std.test.assert_eq("asked", programs >= 1, true)
+    } }
+}

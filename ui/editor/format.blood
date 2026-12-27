@@ -1,0 +1,307 @@
+/// Marks that a person puts on words and takes away again, by a key or the bar above a selection.
+namespace editor
+
+/// One of the bits of [[Style]] that can be put on words: BOLD, ITALIC, STRIKE, HIGHLIGHT or CODE.
+priv fn signs_of(bit: u16) -> (str, str) {
+    match bit { BOLD => ("**", "strong"), ITALIC => ("*", "em"), STRIKE => ("~~", "del"), HIGHLIGHT => ("==", "mark"), _ => ("`", "code") }
+}
+
+/// A letter as it is seen, or something else that is one place wide.
+@derive(Copy)
+priv struct Atom { from: u64, to: u64, bits: u16, is_blank: bool }
+
+/// A mark around the atoms `first..=last`, with its signs.
+@derive(Copy)
+priv struct Pair { first: u64, last: u64, open: (u64, u64), close: (u64, u64), bit: u16 }
+
+/// The marks that all of the selected words have. A caret counts as the letter before it.
+pub fn Editor.marks_here(e: Editor, text: [u16]) -> u16 {
+    let v = e.as_page(text)
+    let e = if v is .Some(page) { page } else { e }
+    let (from, to) = e.selection()
+    let bits: u16 = 0xFFFF
+    let count: u64 = 0
+    e.each_field(from, to) { line, field =>
+        for atom in atoms_of(line, line.fields[field], text) {
+            let is_in = if from == to { atom.to == from } else { atom.from >= from && atom.to <= to }
+            if is_in && (!atom.is_blank || from == to) {
+                bits &= atom.bits
+                count += 1
+            }
+        }
+    }
+    if count == 0 { 0 } else { bits }
+}
+
+/// The page of the same note, for the view that shows the source: there no line knows its marks. Reads the whole note.
+pub fn Editor.as_page(e: Editor, text: [u16]) -> Option<Editor> {
+    if e.view == .Visual { return .None }
+    let page = Editor.new(text, .Visual)
+    page.anchor = e.anchor
+    page.caret = e.caret
+    .Some(page)
+}
+
+@inline
+priv fn Editor.each_field(e: Editor, from: u64, to: u64, body: (Line, u64) -> ()) {
+    for i in e.line_at(from)..e.line_at(to) + 1 {
+        let line = e.lines[i]
+        if !(line.kind is .Paragraph | .Heading(_) | .Summary | .Row { .. }) { continue }
+        for k in 0..line.fields.len() {
+            if line.from + line.fields[k].to.to_u64() < from || line.from + line.fields[k].from.to_u64() > to { continue }
+            body(line, k)
+        }
+    }
+}
+
+/// `Escaped`: the letter behind the signs would be a sign too, next to them. `Tags`: where signs do not count, as in "a**-**b".
+/// `All`: the same with every letter that could be a sign kept a letter.
+@derive(Copy, Eq)
+priv enum How { Signs, Escaped, Tags, All }
+
+/// What a mark is, and whether it comes or goes.
+priv struct Marking { bit: u16, is_new: bool, address: str = "" }
+
+/// Puts a mark on the selected words, or takes it away if all of them have it. Without a selection it is the word around
+/// the caret.
+pub fn Editor.mark(e: Editor, text: [u16], bit: u16) -> Put { e.mark_as(text, Marking { bit, is_new: e.marks_here(text) & bit == 0 }) }
+
+/// Makes the selected words a link to `address`, or no link for an empty one. A link that they are part of changes as a whole.
+pub fn Editor.link(e: Editor, text: [u16], address: str) -> Put {
+    let plain = js.to_utf8(js.trim(js.units(address))).replace("\n", "").replace("<", "%3C").replace(">", "%3E")
+    e.mark_as(text, Marking { bit: LINK, is_new: plain != "", address: if plain.contains(" ") || plain.contains("(") || plain.contains(")") || plain.contains("\\") { "<$plain>" } else { plain } })
+}
+
+priv fn Editor.mark_as(e: Editor, text: [u16], m: Marking) -> Put {
+    if e.as_page(text) is .Some(page) { return page.mark_as(text, m) }
+    let (from, to) = e.selection()
+    if from == to {
+        let (start, end) = e.word_at(text, from)
+        // Behind a word it is that word.
+        if start < end && js.trim(text[start..end]).is_empty() {
+            let word = e.word_at(text, e.before(text, from, .Letter))
+            start = word.0
+            end = word.1
+        }
+        from = start
+        to = end
+        if from == to || js.trim(text[from..to]).is_empty() { return e.stay() }
+        let word = Editor.new(text, .Visual)
+        word.select(text, from, to)
+        let put = word.mark_as(text, m)
+        // The caret keeps its letter.
+        if put.is_refused || put.anchor is .None { return put }
+        let start = put.anchor ?? put.from
+        put.caret = std.num.min(start + e.caret.saturating_sub(from), put.caret)
+        put.anchor = .None
+        return put
+    }
+    for how in [How.Signs, .Escaped, .Tags, .All] {
+        let swaps: Vec<Swap> = []
+        let wanted: Vec<Vec<bool>> = []
+        e.each_field(from, to) { line, field => wanted.push(marked(mut swaps, text, line, line.fields[field], (from, to), m, how)) }
+        if swaps.is_empty() { return e.stay() }
+        let put = e.change_inside(text, swaps)
+        if e.has_marked(text, put, m.bit, wanted) { return put }
+    }
+    e.refuse()
+}
+
+/// The selection ends inside of the new signs, so what is typed next has the mark too.
+priv fn Editor.change_inside(e: Editor, text: [u16], swaps: [Swap]) -> Put {
+    let put = e.change(text, swaps)
+    let (_, to) = e.selection()
+    let end = to
+    for swap in swaps { if swap.to <= to && swap.from < to { end = end + swap.text.len() - (swap.to - swap.from) } }
+    if e.caret == to { put.caret = end } else { put.anchor = .Some(end) }
+    put
+}
+
+priv fn atoms_of(line: Line, field: Field, text: [u16]) -> Vec<Atom> {
+    let out: Vec<Atom> = []
+    for i in 0..field.runs.len() {
+        let run = field.runs[i]
+        let (from, to) = (line.from + run.from.to_u64(), line.from + run.to.to_u64())
+        match run.kind {
+            .Text => {
+                // The sign that makes `*` a mere letter goes with it.
+                let is_escaped = i > 0 && field.runs[i - 1].kind is .Sign && field.runs[i - 1].from + 1 == run.from && text[from - 1] == '\\'
+                for at in from..to { out.push(Atom { from: if at == from && is_escaped { at - 1 } else { at }, to: at + 1, bits: run.style.bits, is_blank: js.is_space(text[at]) }) }
+            }
+            .SoftBreak | .HardBreak => out.push(Atom { from, to, bits: run.style.bits, is_blank: true })
+            .Swapped(_) | .Thing => out.push(Atom { from, to, bits: run.style.bits, is_blank: false })
+            .Sign | .Open(_) | .Close(_) => {}
+        }
+    }
+    out
+}
+
+priv fn pairs_of(line: Line, field: Field, atoms: [Atom]) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    let mates = mates_of(field.runs)
+    for i in 0..field.runs.len() {
+        let .Close(kind) = field.runs[i].kind else { continue }
+        let .Some(k) = mates[i] else { continue }
+        let open = (line.from + field.runs[k].from.to_u64(), line.from + field.runs[k].to.to_u64())
+        let close = (line.from + field.runs[i].from.to_u64(), line.from + field.runs[i].to.to_u64())
+        let first = std.slice.partition_point(atoms, { atom => atom.from < open.1 })
+        let behind = std.slice.partition_point(atoms, { atom => atom.from < close.0 })
+        if first < behind { out.push(Pair { first, last: behind - 1, open, close, bit: bit_of(kind) }) }
+    }
+    out
+}
+
+/// Adds what has to change in one field, and says for each atom whether it has the mark then.
+priv fn marked(mut swaps: Vec<Swap>, text: [u16], line: Line, field: Field, part: (u64, u64), m: Marking, how: How) -> Vec<bool> {
+    let (bit, is_new) = (m.bit, m.is_new)
+    let atoms = atoms_of(line, field, text)
+    let wanted: Vec<bool> = [atom.bits & bit != 0 for atom in atoms]
+    let pairs = pairs_of(line, field, atoms)
+    // Those that the selection has, and with them all of a formula or code of which it has a part.
+    let first = std.slice.partition_point(atoms, { atom => atom.from < part.0 })
+    let behind = std.slice.partition_point(atoms, { atom => atom.to <= part.1 })
+    while first < behind && atoms[first].is_blank { first += 1 }
+    while behind > first && atoms[behind - 1].is_blank { behind -= 1 }
+    if first >= behind { return wanted }
+    for pair in pairs {
+        let is_whole = if bit == LINK { pair.bit & (LINK | CODE | MATH) != 0 } else { pair.bit != bit && pair.bit & (CODE | KEY | MATH) != 0 }
+        if !is_whole || pair.last < first || pair.first >= behind { continue }
+        first = std.num.min(first, pair.first)
+        behind = std.num.max(behind, pair.last + 1)
+    }
+    // Marks of the same kind that it touches are written anew together with it.
+    let (from, to) = (first, behind)
+    let is_wide = bit != LINK
+    while is_wide {
+        is_wide = false
+        for pair in pairs {
+            if pair.bit != bit || pair.last + 1 < from || pair.first > to || (pair.first >= from && pair.last < to) { continue }
+            from = std.num.min(from, pair.first)
+            to = std.num.max(to, pair.last + 1)
+            is_wide = true
+        }
+    }
+    for pair in pairs {
+        if pair.bit != bit || pair.last < from || pair.first >= to { continue }
+        swaps.push(Swap { from: pair.open.0, to: pair.open.1, text: [] })
+        swaps.push(Swap { from: pair.close.0, to: pair.close.1, text: [] })
+    }
+    for i in first..behind { wanted[i] = is_new }
+    let i = from
+    while i < to {
+        if !wanted[i] || atoms[i].is_blank {
+            wanted[i] = false
+            i += 1
+            continue
+        }
+        let end = i
+        while end < to && wanted[end] { end += 1 }
+        let last = end - 1
+        while atoms[last].is_blank {
+            wanted[last] = false
+            last -= 1
+        }
+        put_signs(mut swaps, text, atoms, pairs, i, last, m, how)
+        i = end
+    }
+    if how == .All {
+        for atom in atoms[first..behind] {
+            if atom.to != atom.from + 1 || (atom.bits & (CODE | KEY | MATH) != 0 && (bit != CODE || is_new)) { continue }
+            if is_mark_sign(text[atom.from]) || js.index_of_unit(js.units("\\[]<&!$$"), text[atom.from]).is_some() { swaps.push(escape(atom.from)) }
+        }
+    }
+    swaps.sort_by({ a, b => std.Ord.cmp((a.from, a.to), (b.from, b.to)) })
+    wanted
+}
+
+/// Signs around the atoms `first..=last`, in parts where another mark starts or ends among them.
+priv fn put_signs(mut swaps: Vec<Swap>, text: [u16], atoms: [Atom], pairs: [Pair], first: u64, last: u64, m: Marking, how: How) {
+    let bit = m.bit
+    for pair in pairs {
+        if pair.bit == bit { continue }
+        let starts_inside = pair.first > first && pair.first <= last
+        let ends_inside = pair.last >= first && pair.last < last
+        // In code no other sign counts, so it goes inside of all of them.
+        let is_apart = bit == CODE && (starts_inside || ends_inside)
+        if starts_inside && (pair.last > last || is_apart) {
+            put_signs(mut swaps, text, atoms, pairs, first, pair.first - 1, m, how)
+            return put_signs(mut swaps, text, atoms, pairs, pair.first, last, m, how)
+        }
+        if ends_inside && (pair.first < first || is_apart) {
+            put_signs(mut swaps, text, atoms, pairs, first, pair.last, m, how)
+            return put_signs(mut swaps, text, atoms, pairs, pair.last + 1, last, m, how)
+        }
+    }
+    let (a, b) = (first, last)
+    while a <= b && atoms[a].is_blank { a += 1 }
+    if a > b { return }
+    while atoms[b].is_blank { b -= 1 }
+    let (from, to) = (atoms[a].from, atoms[b].to)
+    if bit != CODE {
+        for pair in pairs {
+            if pair.bit == bit || pair.first < a || pair.last > b { continue }
+            if pair.first == a { from = std.num.min(from, pair.open.0) }
+            if pair.last == b { to = std.num.max(to, pair.close.1) }
+        }
+    }
+    let (sign, tag) = signs_of(bit)
+    let (open, close) = (sign.clone(), sign.clone())
+    if bit == LINK {
+        open = "["
+        close = "](${m.address})"
+    } else if how == .Tags || how == .All {
+        open = "<$tag>"
+        close = "</$tag>"
+    } else if bit == CODE {
+        let longest: u64 = 0
+        let row: u64 = 0
+        for i in from..to {
+            row = if text[i] == '`' { row + 1 } else { 0 }
+            longest = std.num.max(longest, row)
+        }
+        if longest > 0 {
+            let fence = "`".repeat(longest + 1)
+            open = "$fence "
+            close = " $fence"
+        }
+    }
+    swaps.push(Swap { from, to: from, text: js.units(open) })
+    if (how == .Escaped || how == .All) && b + 1 < atoms.len() && atoms[b + 1].from == to && is_mark_sign(text[to]) { close.push("\\") }
+    swaps.push(Swap { from: to, to, text: js.units(close) })
+}
+
+/// Whether the note reads as before after `put`, with the mark on just what is `wanted`.
+priv fn Editor.has_marked(e: Editor, text: [u16], put: Put, bit: u16, wanted: [Vec<bool>]) -> bool {
+    let next = put.on(text)
+    let new = Editor.new(next, .Visual)
+    if new.lines.len() != e.lines.len() { return false }
+    for i in 0..e.lines.len() { if !same_line(e.lines[i], text, new.lines[i], next, false) { return false } }
+    let (from, to) = e.selection()
+    let k: u64 = 0
+    let is_right = true
+    for i in e.line_at(from)..e.line_at(to) + 1 {
+        let line = e.lines[i]
+        if !(line.kind is .Paragraph | .Heading(_) | .Summary | .Row { .. }) { continue }
+        for f in 0..line.fields.len() {
+            if line.from + line.fields[f].to.to_u64() < from || line.from + line.fields[f].from.to_u64() > to { continue }
+            let old = atoms_of(line, line.fields[f], text)
+            let now = atoms_of(new.lines[i], new.lines[i].fields[f], next)
+            is_right = is_right && old.len() == now.len()
+            for j in 0..std.num.min(old.len(), now.len()) {
+                if old[j].is_blank { continue }
+                is_right = is_right && (now[j].bits & bit != 0) == wanted[k][j] && now[j].bits & ~bit == old[j].bits & ~bit
+            }
+            k += 1
+        }
+    }
+    is_right
+}
+
+/// Whether what is selected, or the line of the caret, has words that marks can be put on.
+pub fn Editor.takes_marks(e: Editor, text: [u16]) -> bool {
+    if e.as_page(text) is .Some(page) { return page.takes_marks(text) }
+    let (from, to) = e.selection()
+    let has_words = false
+    e.each_field(from, to) { _line, _field => has_words = true }
+    has_words
+}

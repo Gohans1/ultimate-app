@@ -1,0 +1,165 @@
+/// Finds a free place for a lamp that is added. Lamps that stand already are never moved.
+namespace lumen
+
+/// Where the studio is looked at from when nobody has turned it.
+pub const STUDIO_EYE: [f64; 3] = [-2.919, 3.948, 9.699]
+pub const STUDIO_TARGET: [f64; 3] = [0.0, 1.46, 0.0]
+
+/// The studio's limits for a lamp's distance from the bust.
+pub const NEAREST: f32 = 0.45
+pub const FARTHEST: f32 = 1.84
+/// And for its height.
+pub const LOWEST: f32 = 0.58
+pub const HIGHEST: f32 = 2.85
+
+/// A point as the studio shows it, in metres at the bust.
+@derive(Copy)
+priv struct Seen { x: f64, y: f64 }
+
+priv fn seen_from_home(x: f64, y: f64, z: f64) -> Seen {
+    let dx = STUDIO_EYE[0] - STUDIO_TARGET[0]
+    let dy = STUDIO_EYE[1] - STUDIO_TARGET[1]
+    let dz = STUDIO_EYE[2] - STUDIO_TARGET[2]
+    let (px, py, pz) = (x - STUDIO_TARGET[0], y - STUDIO_TARGET[1], z - STUDIO_TARGET[2])
+    let flat = dx.hypot(dz)
+    let range = flat.hypot(dy)
+    let across = (px * dz - pz * dx) / flat
+    let towards = (pz * dz + px * dx) / flat
+    let up = (py * flat - towards * dy) / range
+    let depth = (py * dy + towards * flat) / range
+    let scale = range / (range - depth)
+    Seen { x: across * scale, y: up * scale }
+}
+
+/// The room a lamp takes, on the floor and to the eye.
+@derive(Copy)
+priv struct Footprint { x: f64, z: f64, stand_x: f64, stand_z: f64, head: Seen, foot: Seen, radius: f64 }
+
+/// Where the stand meets the floor: behind the lamp, by the depth of its mount.
+pub fn Lamp.stand_position(l: Lamp) -> math.Vec3 {
+    let (at, target) = (l.position(), l.target())
+    let back = at.sub(target).scale(l.mount_depth().to_f32() / at.distance(target).max(0.00000001))
+    math.Vec3.new(at.x + back.x, 0.0, at.z + back.z)
+}
+
+priv fn Lamp.footprint(l: Lamp) -> Footprint {
+    let (at, target, size, stand) = (l.position(), l.target(), l.dimensions(), l.stand_position())
+    let (x, y, z) = (at.x.to_f64(), at.y.to_f64(), at.z.to_f64())
+    let (stand_x, stand_z) = (stand.x.to_f64(), stand.z.to_f64())
+    let rise = y - target.y.to_f64()
+    let scale = l.mount_depth() / at.distance(target).to_f64()
+    Footprint {
+        x, z, stand_x, stand_z
+        head: seen_from_home((x + stand_x) / 2.0, y + rise * scale / 2.0, (z + stand_z) / 2.0)
+        foot: seen_from_home(stand_x, 0.0, stand_z)
+        radius: (size.x.max(size.y).to_f64() * 0.45).clamp(0.21, 0.6)
+    }
+}
+
+/// 0 when two things are far enough apart, up to 1 when they are in the same place.
+priv fn crowding(distance: f64, wanted: f64) -> f64 {
+    let gap = (1.0 - distance / wanted).max(0.0)
+    gap * gap
+}
+
+priv const DEGREES: i32 = 3 // between two places that are tried
+
+/// `wanted`, moved around the bust and to or from it until it stands clear of the bust, the camera and `lamps`.
+pub fn Lamp.placed_among(wanted: Lamp, lamps: Vec<Lamp>, scene_turn: f32, camera_turn: f32) -> Lamp {
+    let others = [l.in_room(scene_turn).footprint() for l in lamps]
+    let modifies = wanted.fixture.is_board()
+    let limit: i32 = match (wanted.fixture, wanted.aim) {
+        (.BlackFlag, _) => 12
+        (.Reflector, _) => 36
+        (_, .Backdrop) => 45
+        _ => 180
+    }
+    let tripod = camera_position_at(camera_turn)
+    let (tripod_x, tripod_z) = (tripod.x.to_f64(), tripod.z.to_f64())
+    let camera = seen_from_home(tripod_x, tripod.y.to_f64(), tripod_z)
+    let subject = seen_from_home(0.0, 1.46, 0.085)
+    let size = wanted.dimensions()
+    let best = wanted
+    let best_score = std.f64.INFINITY
+    for offset in [0.0f64, 0.16, -0.16, 0.32, -0.32, 0.48] {
+        let distance = if offset == 0.0 { wanted.distance } else {
+            (((wanted.distance.to_f64() + offset) * 100.0).round() / 100.0).to_f32()
+        }
+        if distance < NEAREST || distance > FARTHEST || (modifies && offset.abs() > 0.16) { continue }
+        let angle = -limit
+        while angle <= limit {
+            let l = Lamp { azimuth: wrapped(wanted.azimuth + angle.to_f32()), distance, ..wanted }
+            let f = l.in_room(scene_turn).footprint()
+            let turned = angle.to_f64() / limit.to_f64()
+            let score = turned * turned + offset * offset * 3.0
+            score += 40.0 * crowding((f.stand_x - tripod_x).hypot(f.stand_z - tripod_z), 0.74)
+            if !modifies {
+                let front = seen_from_home(f.x, l.height.to_f64(), f.z)
+                let edge_x = ((front.x - subject.x).abs() - size.x.to_f64() * 0.58).max(0.0)
+                let edge_y = ((front.y - subject.y).abs() - size.y.to_f64() * 0.58).max(0.0)
+                score += 45.0 * crowding(edge_x.hypot(edge_y), 0.39)
+                score += 40.0 * crowding((f.head.x - subject.x).hypot(f.head.y - subject.y), f.radius + 0.4)
+                score += 25.0 * crowding((f.head.x - camera.x).hypot(f.head.y - camera.y), f.radius + 0.32)
+                if f.head.y > subject.y - 0.18 && f.foot.y < subject.y + 0.16 {
+                    score += 25.0 * crowding((f.foot.x - subject.x).abs(), 0.27)
+                }
+                let outside = (f.head.x.abs() + f.radius - 2.12).max(f.head.y + f.radius - 1.95).max(0.0)
+                score += 12.0 * outside * outside
+            }
+            for o in others {
+                score += 40.0 * crowding((f.stand_x - o.stand_x).hypot(f.stand_z - o.stand_z), 0.69)
+                score += 25.0 * crowding((f.x - o.x).hypot(f.z - o.z), f.radius + o.radius + 0.08)
+                if modifies { continue }
+                let heads = (f.head.x - o.head.x).hypot(f.head.y - o.head.y)
+                score += 20.0 * crowding(heads, (f.radius + o.radius + 0.18).max(0.72))
+                // Seen from low the floor is flat, so stands behind each other need room to be grabbed
+                score += 18.0 * crowding((f.foot.x - o.foot.x).hypot(f.foot.y - o.foot.y), 0.56)
+                score += 6.0 * crowding((f.foot.x - o.foot.x).abs(), 0.28)
+            }
+            if score < best_score {
+                best = l
+                best_score = score
+            }
+            angle += DEGREES
+        }
+    }
+    best
+}
+
+/// A new lamp before a place is found for it.
+pub fn Lamp.new(fixture: Fixture, number: u32) -> Lamp {
+    Lamp {
+        name: .Light(number), fixture, colour: Colour.from_hex(0xfff1df), power: 48.0, size: fixture.usual_size()
+        azimuth: 58.0, height: 1.92, distance: 1.23
+    }
+}
+
+/// A card or a flag for the light of `source`.
+pub fn Lamp.board_for(source: Lamp, fixture: Fixture, number: u32) -> Lamp {
+    let new = Lamp.new(fixture, number)
+    if fixture == .BlackFlag {
+        return Lamp {
+            name: .Flag(number), azimuth: wrapped(source.azimuth + 19.0), colour: Colour.from_hex(0x111111)
+            height: ((1.46 + source.height) * 50.0).round() / 100.0
+            distance: ((source.distance * 56.0).round() / 100.0).max(NEAREST), power: 90.0, ..new
+        }
+    }
+    Lamp {
+        name: .Card(number), azimuth: if source.azimuth < 0.0 { 68.0 } else { -68.0 }, height: 1.45, distance: 0.56
+        colour: Colour.from_hex(0xffffff), power: 90.0, ..new
+    }
+}
+
+/// In centimetres.
+pub fn Fixture.usual_size(f: Fixture) -> f32 {
+    match f {
+        .Softbox => 68.0
+        .Octabox => 90.0
+        .Stripbox | .Tube => 80.0
+        .Fresnel => 13.0
+        .LedPanel => 50.0
+        .BareBulb => 9.0
+        .Reflector => 84.0
+        .BlackFlag => 46.0
+    }
+}

@@ -9,15 +9,20 @@ priv fn json_of(bytes: [u8]) -> js.Json fails { DiskError } {
     js.Json.parse(js.from_utf8(bytes[start..])) catch { _ => fail .Other { code: BROKEN } }
 }
 
-/// What `pins.json` holds, and whether that makes sense. A damaged file counts as no pins, so it blocks nothing.
-priv struct Pins { all: Vec<js.Json>, is_damaged: bool }
+/// What `pins.json` holds: addresses in the owner's order, each once. `is_damaged` when there is anything else in it. What can
+/// be understood counts nevertheless, so a damaged file blocks nothing.
+priv struct Pins { all: Vec<str>, is_damaged: bool }
 
 priv fn read_pins(files: NoteFiles) -> Pins needs { Windows } fails { DiskError } {
-    let .Some(bytes) = read_if_there(files.pins_path)? else { return Pins { all: [], is_damaged: false } }
-    match json_of(bytes) ?? js.Json.Null {
-        .Array(all) => Pins { all, is_damaged: false }
-        _ => Pins { all: [], is_damaged: true }
+    let pins = Pins { all: [], is_damaged: false }
+    let .Some(bytes) = read_if_there(files.pins_path)? else { return pins }
+    let .Array(saved) = json_of(bytes) ?? js.Json.Null else { return Pins { is_damaged: true, ..pins } }
+    for each in saved {
+        let .String(units) = each else { pins.is_damaged = true; continue }
+        let address = js.to_utf8(units)
+        if !pins.all.contains(address) { pins.all.push(address) }
     }
+    pins
 }
 
 /// The damaged `pins.json` stays beside the new one, for whoever wants to repair it.
@@ -30,80 +35,54 @@ priv fn set_aside(files: NoteFiles) needs { Windows } fails { DiskError } {
     fail .Exists
 }
 
-priv fn write_pins(files: NoteFiles, before: Pins, move pins: Vec<js.Json>) needs { Windows, std.sys.Random, std.sys.Clock } fails { DiskError } {
+priv fn write_pins(files: NoteFiles, before: Pins, pins: [str]) needs { Windows, std.sys.Random, std.sys.Clock } fails { DiskError } {
     if before.is_damaged { set_aside(files)? }
+    make_folders(path_folder(files.pins_path))?
     let _ = replace_file(files.pins_path, pins_text(pins), .Always)?
 }
 
-priv fn pins_text(pins: Vec<js.Json>) -> str { js.to_utf8(js.Json.stringify(.Array(pins.clone()))) }
+priv fn pins_text(pins: [str]) -> str { js.to_utf8(js.Json.stringify(.Array([js.Json.String(js.units(pin)) for pin in pins]))) }
 
-priv fn is_text(value: js.Json, text: [u16]) -> bool {
-    match value {
-        .String(units) => units == text
-        _ => false
-    }
-}
-
-/// The addresses of the pinned notes and folders, the oldest pin first.
+/// The addresses of the pinned notes and folders, in the owner's order.
 pub fn NoteFiles.pins(files: NoteFiles) -> Vec<str> needs { Disk } fails { NoteError } {
     let pins = read_pins(files) catch { error => fail state_error(error) }
-    let found: Vec<str> = []
-    for pin in pins.all { if pin is .String(address) { found.push(js.to_utf8(address)) } }
-    found
+    pins.all
 }
 
-/// Pins a note or folder, or takes its pin away.
-/// Each call changes one pin instead of sending the whole list, so a tab left open can't undo another device's pins.
-pub fn NoteFiles.set_pin(files: NoteFiles, address: str, pinned: bool) needs { Disk } fails { NoteError } {
-    if !is_pin_address(files, address) { fail .BadPin }
-    change_pin(files, js.units(address), pinned) catch { error => fail state_error(error) }
-}
-
-priv fn change_pin(files: NoteFiles, pin: [u16], pinned: bool)
-    needs { Windows, std.sys.Random, std.sys.Clock } fails { DiskError }
-{
+/// Makes one change in the pins. Only a new pin has to be in an allowed root: the other changes bring no address in, and the
+/// pin of a folder that is no longer allowed must still be possible to move and to take away.
+pub fn NoteFiles.change_pins(files: NoteFiles, change: notes.rules.PinChange) needs { Disk } fails { NoteError } {
+    if change is .Pin(address) && !is_pin_address(files, address) { fail .BadPin }
     let held = take(files.locks, [files.pins_path.view_of()])
     defer give(files.locks, held)
-    let pins = read_pins(files)?
-    let kept: Vec<js.Json> = [saved.clone() for saved in pins.all if !is_text(saved, pin)]
-    if pinned { kept.push(.String(pin.to_vec())) }
-    write_pins(files, pins, kept)?
+    let before = read_pins(files) catch { error => fail state_error(error) }
+    let pins = before.all.clone()
+    change.apply(mut pins)
+    if pins == before.all { return }
+    write_pins(files, before, pins) catch { error => fail state_error(error) }
 }
 
-priv fn is_pinned(pins: Pins, address: [u16]) -> bool { pins.all.any { saved => is_text(saved, address) } }
-
 /// The pins with `new` in the place of `old`, or behind it when `keeps_old`.
-priv fn renamed_pins(pins: [js.Json], old: [u16], new: [u16], keeps_old: bool) -> Vec<js.Json> {
-    let kept: Vec<js.Json> = []
+priv fn renamed_pins(pins: [str], old: str, new: str, keeps_old: bool) -> Vec<str> {
+    let kept: Vec<str> = []
     for saved in pins {
-        if keeps_old && is_text(saved, old) { kept.push(saved.clone()) }
-        let next = if is_text(saved, old) { js.Json.String(new.to_vec()) } else { saved.clone() }
-        if !(kept.any { known => is_same_value(known, next) }) { kept.push(next) }
+        if keeps_old && saved == old { kept.push(saved.clone()) }
+        let next = if saved == old { new.clone() } else { saved.clone() }
+        if !kept.contains(next) { kept.push(next) }
     }
     kept
 }
 
-/// Whether a `Set` keeps only one of two values: lists and objects from a file are all different.
-priv fn is_same_value(a: js.Json, b: js.Json) -> bool {
-    match (a, b) {
-        (.Null, .Null) => true
-        (.Bool(x), .Bool(y)) => x == y
-        (.Number(x), .Number(y)) => x == y
-        (.String(x), .String(y)) => x == y
-        _ => false
-    }
-}
-
 /// A pin is a note or a folder, and only the page knows which; either way it must sit in an allowed root.
-priv fn is_pin_address(files: NoteFiles, pin: str) -> bool {
+priv fn is_pin_address(files: NoteFiles, pin: str) -> bool needs { Windows } {
     let parts = std.text.split(pin, "/")
     if parts.len() < 2 || !parts[0].is_empty() || parts[1].is_empty() { return false }
     if (try js.decode_uri_component(pin)) is .Err(_) { return false }
     let .Ok(root) = try js.decode_uri_component(parts[1]) else { return false }
-    root_path(files.roots, js.units(root)).is_some()
+    root_path(roots_now(files), js.units(root)).is_some()
 }
 
-priv fn is_note_address(files: NoteFiles, pin: str) -> bool {
+priv fn is_note_address(files: NoteFiles, pin: str) -> bool needs { Windows } {
     if !is_pin_address(files, pin) { return false }
     let .Ok(decoded) = try js.decode_uri_component(pin) else { return false }
     is_note_name(js.units(decoded))

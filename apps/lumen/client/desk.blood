@@ -1,0 +1,311 @@
+/// Everything somebody does with the lamps, whatever it is done with.
+namespace lumen.client
+
+pub struct Desk {
+    pub session: Session,
+    /// A lesson works on a copy, so that leaving it changes nothing.
+    pub lesson: Option<lumen.Lesson> = .None,
+    /// The lamp that is shown alone, 0 for none.
+    pub solo: u32 = 0,
+    /// The lamp whose buttons are open in the studio, 0 for none.
+    pub open: u32 = 0,
+    pub mono: Mono = Mono {},
+    /// For people who asked their system for less movement: nothing fades.
+    pub is_still: bool = false,
+    /// A step of the lesson that is still fading, and when it began.
+    priv fade: Option<(lumen.Fade, i64)> = .None,
+}
+
+pub fn Desk.new(look: lumen.Look) -> Desk { Desk { session: Session.new(look) } }
+
+/// The lamps as they shine now.
+pub fn Desk.lit(d: Desk) -> Vec<lumen.Lamp> {
+    if d.lesson is .Some(lesson) { return lesson.lit() }
+    let lamps = d.session.set.rig.lamps
+    if d.solo == 0 { lamps.clone() } else { lumen.only(lamps, d.solo) }
+}
+
+/// The lamps as they are drawn, also while a step of the lesson fades.
+pub fn Desk.shown(d: Desk, now_ms: i64) -> Vec<lumen.Lamp> {
+    if d.fade is .Some((fade, start_ms)) { return fade.at((now_ms - start_ms).to_f32()) }
+    d.lit()
+}
+
+/// Whether the picture changes by itself.
+pub fn Desk.is_moving(d: Desk, now_ms: i64) -> bool {
+    if d.fade is .Some((fade, start_ms)) && !fade.is_over((now_ms - start_ms).to_f32()) { return true }
+    d.mono.is_moving(now_ms)
+}
+
+/// Where the lesson is, to see whether something moved it on.
+priv fn Desk.step(d: Desk) -> Option<(u64, lumen.Shown)> {
+    if d.lesson is .Some(lesson) { .Some((lesson.index, lesson.shown)) } else { .None }
+}
+
+/// Fades from what was shown before the lesson went to another step. A changed value is there at once.
+priv fn Desk.fade_from(mut d: Desk, before: Vec<lumen.Lamp>, step: Option<(u64, lumen.Shown)>, now_ms: i64) {
+    d.fade = .None
+    if d.is_still || step == d.step() { return }
+    if lumen.Fade.new(before, d.lit(), step is .None) is .Some(fade) { d.fade = .Some((fade, now_ms)) }
+}
+
+pub fn Desk.set_mono(mut d: Desk, is_on: bool, now_ms: i64) {
+    if d.is_still { d.mono.jump(is_on) } else { d.mono.switch(is_on, now_ms) }
+}
+
+/// The set as its look had it, seen as now, to compare with. None when nothing was changed.
+pub fn Desk.original(d: Desk) -> Option<lumen.Rig> {
+    let set = d.session.set
+    if d.lesson is .None && d.solo == 0 && set.rig.lamps == set.look.lamps && set.rig.sweep == set.look.sweep
+        && set.rig.exposure == set.look.exposure { return .None }
+    .Some(Set.open(set.look, .Some(set.clone())).rig)
+}
+
+/// The lamp that the controls belong to.
+pub fn Desk.chosen(d: Desk) -> Option<lumen.Lamp> {
+    if d.lesson is .Some(lesson) { return .Some(lesson.lamps[lesson.index]) }
+    d.lamp(d.session.set.selected)
+}
+
+pub fn Desk.lamp(d: Desk, id: u32) -> Option<lumen.Lamp> {
+    for l in d.session.set.rig.lamps { if l.id == id { return .Some(l) } }
+    .None
+}
+
+/// Ends what only looks at the set: lesson, single lamp, open buttons.
+pub fn Desk.leave(mut d: Desk) {
+    d.lesson = .None
+    d.solo = 0
+    d.open = 0
+    d.fade = .None
+}
+
+pub fn Desk.start(mut d: Desk, look: lumen.Look, now_ms: i64) {
+    d.leave()
+    let next = Set.open(look, .Some(d.session.set.clone()))
+    d.session.change(move next, .Once, now_ms)
+}
+
+/// Puts in a set that an agent made. The look stays what it was, to compare with and to go back to.
+pub fn Desk.show(mut d: Desk, rig: lumen.Rig, now_ms: i64) {
+    d.leave()
+    let selected: u32 = if rig.lamps.is_empty() { 0 } else { rig.lamps[0].id }
+    let next = Set { look: d.session.set.look.clone(), rig: rig.clone(), selected, tripod: 0.0 }
+    d.session.change(move next, .Once, now_ms)
+}
+
+/// The look as it was, with bust and camera as at the beginning.
+pub fn Desk.reset(mut d: Desk, now_ms: i64) {
+    let (before, step) = (d.shown(now_ms), d.step())
+    d.leave()
+    d.set_mono(false, now_ms)
+    let next = Set.open(d.session.set.look, .None)
+    d.session.change(move next, .Once, now_ms)
+    d.fade_from(before, step, now_ms)
+}
+
+pub fn Desk.undo(mut d: Desk) {
+    if d.lesson is .Some(_) { return }
+    d.leave()
+    d.session.undo()
+}
+
+pub fn Desk.redo(mut d: Desk) {
+    if d.lesson is .Some(_) { return }
+    d.leave()
+    d.session.redo()
+}
+
+/// Chooses a lamp. That is no step for undo.
+pub fn Desk.choose(mut d: Desk, id: u32, now_ms: i64) {
+    let (before, step) = (d.shown(now_ms), d.step())
+    if std.mem.replace(mut d.lesson, .None) is .Some(lesson) {
+        for i in 0..lesson.lamps.len() {
+            if lesson.lamps[i].id == id && i != lesson.index {
+                lesson.index = i
+                lesson.shown = .Build
+                break
+            }
+        }
+        d.lesson = .Some(move lesson)
+        d.fade_from(before, step, now_ms)
+        return
+    }
+    let .Some(lamp) = d.lamp(id) else { return }
+    d.open = id
+    d.session.set.selected = id
+    // One lamp after the other can be tried alone; cards stay with the lamp they shape
+    if d.solo != 0 && !lamp.fixture.is_board() { d.solo = id }
+}
+
+/// Puts a changed lamp in the place of the one with its number. For a lamp as it stands in the room there is
+/// [[Desk.move_lamp]].
+pub fn Desk.change(mut d: Desk, to: lumen.Lamp, edit: Edit, now_ms: i64) {
+    let (shown, step) = (d.shown(now_ms), d.step())
+    if std.mem.replace(mut d.lesson, .None) is .Some(lesson) {
+        for i in 0..lesson.lamps.len() { if lesson.lamps[i].id == to.id { lesson.index = i } }
+        if lesson.lamps[lesson.index].id == to.id { lesson.change(to) }
+        d.lesson = .Some(move lesson)
+        d.fade_from(shown, step, now_ms)
+        return
+    }
+    if d.lamp(to.id) is .None { return }
+    if d.solo != 0 && d.solo != to.id && !to.fixture.is_board() { d.solo = 0 }
+    let next = d.session.set.with_lamps([if l.id == to.id { to } else { l } for l in d.session.set.rig.lamps])
+    next.selected = to.id
+    d.session.change(move next, edit, now_ms)
+}
+
+/// Puts a lamp where a drag or an arrow key brought it. `moved` stands in the room, where the set may be turned and
+/// lamps may be dark because another one is shown alone, so only its place is taken.
+pub fn Desk.move_lamp(mut d: Desk, moved: lumen.Lamp, edit: Edit, now_ms: i64) {
+    let lamps = if d.lesson is .Some(lesson) { lesson.lamps.clone() } else { d.session.set.rig.lamps.clone() }
+    let place = moved.in_set()
+    for l in lamps {
+        if l.id != place.id { continue }
+        let to = lumen.Lamp { azimuth: place.azimuth, height: place.height, distance: place.distance, ..l }
+        d.change(to, edit, now_ms)
+    }
+}
+
+/// Chooses a colour, also the one that is there already. Colours can be seen from then on.
+pub fn Desk.set_colour(mut d: Desk, id: u32, colour: lumen.Colour, kelvin: Option<f32>, edit: Edit, now_ms: i64) {
+    let .Some(lamp) = d.lamp(id) else { return }
+    d.set_mono(false, now_ms)
+    d.change(lumen.Lamp { colour, kelvin, ..lamp }, edit, now_ms)
+}
+
+/// Makes another kind of lamp of it, in the size that is usual for that. Boards stay what they are.
+pub fn Desk.set_fixture(mut d: Desk, id: u32, fixture: lumen.Fixture, now_ms: i64) {
+    let .Some(lamp) = d.lamp(id) else { return }
+    if lamp.fixture.is_board() || fixture.is_board() { return }
+    d.change(lumen.Lamp { fixture, size: fixture.usual_size(), ..lamp }, .Once, now_ms)
+}
+
+pub fn Desk.toggle(mut d: Desk, id: u32, now_ms: i64) {
+    if d.lesson is .Some(_) { return }
+    let .Some(lamp) = d.lamp(id) else { return }
+    d.solo = 0
+    d.change(lumen.Lamp { on: !lamp.on, ..lamp }, .Once, now_ms)
+}
+
+pub fn Desk.can_add(d: Desk) -> bool { d.session.set.rig.lamps.len() < lumen.MAX_LAMPS }
+
+/// The number for the name of the next lamp.
+priv fn next_number(lamps: Vec<lumen.Lamp>) -> u32 {
+    let number = lamps.len().to_u32() + 1
+    while lamps.any(|l| match l.name { .Light(n) | .Card(n) | .Flag(n) => n == number, _ => false }) { number += 1 }
+    number
+}
+
+/// The lamp a new card or flag is for.
+priv fn Desk.source(d: Desk) -> Option<lumen.Lamp> {
+    let lamps = d.session.set.rig.lamps
+    for l in lamps {
+        if l.id == d.session.set.selected && !l.fixture.is_board() && l.aim != .Backdrop { return .Some(l) }
+    }
+    for l in lamps { if !l.fixture.is_board() && l.aim == .Face { return .Some(l) } }
+    for l in lamps { if !l.fixture.is_board() { return .Some(l) } }
+    .None
+}
+
+/// Adds a lamp where there is room. Cards and flags need a lamp to work with.
+pub fn Desk.add(mut d: Desk, fixture: lumen.Fixture, now_ms: i64) -> bool {
+    let lamps = d.session.set.rig.lamps
+    let number = next_number(lamps)
+    let new = if fixture.is_board() {
+        let .Some(source) = d.source() else { return false }
+        source.board_for(fixture, number)
+    } else if lamps.is_empty() {
+        lumen.Lamp { name: .Key, azimuth: -45.0, power: 92.0, ..lumen.Lamp.new(fixture, number) }
+    } else { lumen.Lamp.new(fixture, number) }
+    d.put(new, now_ms)
+}
+
+pub fn Desk.duplicate(mut d: Desk, id: u32, now_ms: i64) -> bool {
+    let .Some(old) = d.lamp(id) else { return false }
+    let number = next_number(d.session.set.rig.lamps)
+    let name: lumen.LampName = match old.fixture {
+        .BlackFlag => .Flag(number)
+        .Reflector => .Card(number)
+        _ => .Light(number)
+    }
+    d.put(lumen.Lamp { name, azimuth: lumen.wrapped(old.azimuth + 32.0), ..old }, now_ms)
+}
+
+priv fn Desk.put(mut d: Desk, new: lumen.Lamp, now_ms: i64) -> bool {
+    if !d.can_add() { return false }
+    let set = d.session.set.clone()
+    let id: u32 = 1
+    while set.rig.lamps.any(|l| l.id == id) { id += 1 }
+    let placed = lumen.Lamp { id, ..new }.placed_among(set.rig.lamps, set.studio_turn(), set.tripod)
+    d.leave()
+    set.rig.lamps.push(placed.above_floor())
+    set.selected = id
+    d.session.change(move set, .Once, now_ms)
+    true
+}
+
+/// The last lamp that shines stays as long as there are cards.
+pub fn Desk.can_remove(d: Desk, id: u32) -> bool {
+    let lamps = d.session.set.rig.lamps
+    lamps.len() == 1 || lamps.any(|l| l.id != id && !l.fixture.is_board())
+}
+
+pub fn Desk.remove(mut d: Desk, id: u32, now_ms: i64) -> bool {
+    if d.lamp(id) is .None || !d.can_remove(id) { return false }
+    let set = d.session.set.clone()
+    set.rig.lamps = [l for l in d.session.set.rig.lamps if l.id != id]
+    set.selected = if set.rig.lamps.is_empty() { 0 } else { set.rig.lamps[0].id }
+    d.leave()
+    d.session.change(move set, .Once, now_ms)
+    true
+}
+
+/// Begins a lesson, or leaves it without a trace.
+pub fn Desk.learn(mut d: Desk, now_ms: i64) {
+    let (before, step) = (d.shown(now_ms), d.step())
+    let was_learning = d.lesson is .Some(_)
+    d.leave()
+    if !was_learning && !d.session.set.rig.lamps.is_empty() {
+        d.lesson = .Some(lumen.Lesson.begin(d.session.set.rig.lamps))
+    }
+    d.fade_from(before, step, now_ms)
+}
+
+/// Goes to a step of the lesson.
+pub fn Desk.go_to(mut d: Desk, index: u64, shown: lumen.Shown, now_ms: i64) {
+    let (before, step) = (d.shown(now_ms), d.step())
+    let .Some(lesson) = std.mem.replace(mut d.lesson, .None) else { return }
+    if index < lesson.lamps.len() {
+        lesson.index = index
+        lesson.shown = shown
+    }
+    d.lesson = .Some(move lesson)
+    d.fade_from(before, step, now_ms)
+}
+
+/// Leaves the lesson and takes what was changed in it.
+pub fn Desk.keep_lesson(mut d: Desk, now_ms: i64) {
+    let (before, step) = (d.shown(now_ms), d.step())
+    let .Some(lesson) = std.mem.replace(mut d.lesson, .None) else { return }
+    d.leave()
+    let lamps = lesson.kept(d.session.set.rig.lamps)
+    if lamps != d.session.set.rig.lamps {
+        let next = d.session.set.with_lamps(lamps)
+        d.session.change(move next, .Once, now_ms)
+    }
+    d.fade_from(before, step, now_ms)
+}
+
+/// Takes back what was changed in the lesson at the lamp it is at.
+pub fn Desk.reset_lesson_lamp(mut d: Desk, now_ms: i64) {
+    let (before, step) = (d.shown(now_ms), d.step())
+    let .Some(lesson) = std.mem.replace(mut d.lesson, .None) else { return }
+    if d.lamp(lesson.lamps[lesson.index].id) is .Some(own) {
+        lesson.lamps[lesson.index] = own
+        lesson.shown = .Build
+    }
+    d.lesson = .Some(move lesson)
+    d.fade_from(before, step, now_ms)
+}

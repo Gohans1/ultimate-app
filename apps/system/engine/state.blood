@@ -1,0 +1,165 @@
+/// What the calls and the work in the background share, and who starts and ends that work.
+namespace system.engine
+
+priv struct State {
+    /// By [[Worker]]: it runs, or was told to and has not begun.
+    pub runs: Vec<bool> = [false, false, false, false, false, false, false, false, false, false, false, false, false, false]
+    /// By [[Watched]]: calls that want it now, and how often it was read since the first of them came. A list
+    /// at 0 is from an earlier time or empty: nobody may see it.
+    pub readers: Vec<u32> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    pub looks: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    /// By [[Watched]]: Windows refused it since the last look. It is asked again at the usual pace.
+    pub refusals: Vec<bool> = [false, false, false, false, false, false, false, false, false, false, false]
+    pub programs: Vec<Ranked> = []
+    /// Whether these were read since somebody watches. The overview waits for it.
+    pub has_programs: bool = false
+    pub desktop: Option<u32> = .None
+    pub services: Vec<system.Service> = []
+    /// Who holds which services, on its way from the one who asks Windows to the list of programs, which says
+    /// when it has none.
+    pub hosts: Option<win.control.Hosts> = .None
+    pub wants_hosts: bool = false
+    pub connections: Vec<system.Connection> = []
+    pub health: Vec<Health> = []
+    pub found: Found = Found {}
+    /// What the startup entries call themselves, by [[startup_place]].
+    pub startup_words: Vec<(str, (str, str))> = []
+    pub cards: CardAnswers = CardAnswers {}
+    pub overview: system.Overview = system.Overview {}
+    /// Kept while nobody watches: names are dear to read, and the numbers of the programs stay the same.
+    pub book: Option<Book> = .None
+    pub service_book: Option<ServiceBook> = .None
+}
+
+/// What callers watch. Of the first four every caller gets its own part, the others go to all alike through
+/// a topic. Parts are the disks and drives there are, which somebody asked for once.
+@derive(Copy, Eq)
+priv enum Watched { Programs, Services, Connections, Health, Overview, Processor, Memory, Graphics, Disks, Network, Parts }
+
+priv fn place_of(what: Watched) -> u64 {
+    match what { .Programs => 0, .Services => 1, .Connections => 2, .Health => 3, .Overview => 4, .Processor => 5, .Memory => 6, .Graphics => 7, .Disks => 8, .Network => 9, .Parts => 10 }
+}
+
+priv fn is_watched(s: State, what: Watched) -> bool { s.readers[place_of(what)] > 0 }
+
+/// Whether somebody waits for a first reading.
+priv fn is_awaited(s: State, what: Watched) -> bool { is_watched(s, what) && s.looks[place_of(what)] == 0 }
+
+/// The whole body of an action that sends readings to all alike. The first piece is the next reading: soon
+/// when nobody watched before, else within a second.
+priv fn follow_readings<T>(state: std.sync.Mutex<State>, what: Watched, topic: action.Topic<T>, out: action.Stream<T>) needs { action.Host, std.tasks.Tasks } {
+    let i = place_of(what)
+    state.with { mut s => s.readers[i] += 1 }
+    defer leave(state, i)
+    wake_for(state, what)
+    out.pass_on(topic)
+}
+
+/// Work in the background, each on a task of its own.
+@derive(Copy, Eq, Show)
+priv enum Worker { Overview, Processor, Memory, Graphics, Cards, Disks, Parts, Health, Network, Programs, Services, Connections, Battery, Heat }
+
+priv const WORKERS: [Worker; 14] = [.Overview, .Processor, .Memory, .Graphics, .Cards, .Disks, .Parts, .Health, .Network, .Programs, .Services, .Connections, .Battery, .Heat]
+
+priv fn place_of_worker(worker: Worker) -> u64 { for i in 0..WORKERS.len { if WORKERS[i] == worker { break i } } else { 0 } }
+
+priv const WATCHED: [Watched; 11] = [.Programs, .Services, .Connections, .Health, .Overview, .Processor, .Memory, .Graphics, .Disks, .Network, .Parts]
+
+/// Whose work is needed to show something. The battery and the heat are followed by their topics alone.
+priv fn workers_for(what: Watched) -> Vec<Worker> {
+    match what {
+        .Overview => [.Overview, .Programs, .Services, .Parts]
+        .Programs => [.Programs, .Services]
+        .Graphics => [.Graphics, .Cards]
+        .Disks => [.Disks, .Parts]
+        .Processor => [.Processor], .Memory => [.Memory], .Network => [.Network], .Services => [.Services], .Connections => [.Connections], .Health => [.Health], .Parts => [.Parts]
+    }
+}
+
+priv fn is_needed(s: State, worker: Worker) -> bool { for what in WATCHED { if is_watched(s, what) && workers_for(what).contains(worker) { break true } } else { false } }
+
+/// Whether anybody needs what a worker finds out. When nobody does, notes that it ends and drops what it found:
+/// in one step, so that nobody can come in between.
+priv fn is_wanted(state: std.sync.Mutex<State>, worker: Worker) -> bool needs { action.Host } {
+    state.with { mut s =>
+        if is_needed(s, worker) { return true }
+        if worker == .Battery && action.Host.is_followed(system.BATTERY.name) || worker == .Heat && action.Host.is_followed(system.HEAT.name) { return true }
+        s.runs[place_of_worker(worker)] = false
+        if worker == .Programs {
+            s.programs = []
+            s.has_programs = false
+        }
+        if worker == .Services {
+            s.services = []
+            s.hosts = .None
+        }
+        if worker == .Connections { s.connections = [] }
+        if worker == .Health { s.health = [] }
+        false
+    }
+}
+
+priv fn wake_for(state: std.sync.Mutex<State>, what: Watched) needs { action.Host } { for worker in workers_for(what) { wake(state, worker) } }
+
+/// Makes sure that a worker runs. Whoever calls this counts as watching already, so a worker that runs
+/// will see it. One that has just decided to end runs once more, because the program loses no start.
+priv fn wake(state: std.sync.Mutex<State>, worker: Worker) needs { action.Host } {
+    let i = place_of_worker(worker)
+    let has_ended = state.with { mut s =>
+        let ended = !s.runs[i]
+        s.runs[i] = true
+        ended
+    }
+    if has_ended {
+        action.Host.start(match worker {
+            .Overview => system.Actions.Api.overview_watch(), .Processor => system.Actions.Api.processor_watch(), .Memory => system.Actions.Api.memory_watch()
+            .Graphics => system.Actions.Api.graphics_watch(), .Cards => system.Actions.Api.card_watch(), .Disks => system.Actions.Api.disk_watch()
+            .Parts => system.Actions.Api.part_watch(), .Health => system.Actions.Api.health_watch(), .Network => system.Actions.Api.network_watch()
+            .Programs => system.Actions.Api.program_watch(), .Services => system.Actions.Api.service_watch(), .Connections => system.Actions.Api.connection_watch()
+            .Battery => system.Actions.Api.battery_watch(), .Heat => system.Actions.Api.heat_watch()
+        })
+    }
+}
+
+/// The program told the worker to end.
+priv fn stopped(state: std.sync.Mutex<State>, worker: Worker) { state.with { mut s => s.runs[place_of_worker(worker)] = false } }
+
+/// Sends a list whenever it was read again and what the caller sees of it changed. `news` gives the part
+/// for this caller and the count of looks it is from, or none when that is still the given one.
+priv fn follow_list<A: std.Json + Eq>(state: std.sync.Mutex<State>, list: Watched, out: action.Stream<A>, news: |u64| -> Option<(u64, A)>) needs { action.Host, std.tasks.Tasks } {
+    let i = place_of(list)
+    state.with { mut s => s.readers[i] += 1 }
+    let seen: u64 = 0
+    defer leave(state, i)
+    wake_for(state, list)
+    let last: Option<A> = .None
+    while out.wait(std.time.millis(100)) {
+        let .Some((looks, part)) = news(seen) else { continue }
+        seen = looks
+        if last is .Some(old) && old == part { continue }
+        if !out.send(part) { return }
+        last = .Some(part)
+    }
+}
+
+priv fn leave(state: std.sync.Mutex<State>, i: u64) {
+    state.with { mut s =>
+        s.readers[i] -= 1
+        if s.readers[i] == 0 {
+            s.looks[i] = 0
+            s.refusals[i] = false
+        }
+        // Not left to the worker: a drive can hold it up until somebody else has come.
+        if !is_needed(s, .Parts) { s.found = Found { count: s.found.count } }
+    }
+}
+
+/// Notes that something was read again, for those who watch it. A reading can end after the last of them left.
+priv fn note_look(mut s: State, what: Watched) {
+    s.refusals[place_of(what)] = false
+    if is_watched(s, what) { s.looks[place_of(what)] += 1 }
+}
+
+priv fn note_refusal(state: std.sync.Mutex<State>, what: Watched) { state.with { mut s => s.refusals[place_of(what)] = true } }
+
+priv fn drop_state(move state: std.sync.Mutex<State>) { let _ = std.sync.Mutex.into_inner(move state) }

@@ -1,0 +1,190 @@
+/// The words of a drawing. Blood's `svg` paints none, so the window writes them over it with its own letters.
+namespace photo
+
+@derive(Copy, Eq)
+pub enum Anchor { Start, Middle, End }
+
+pub struct Label {
+    pub words: str
+    /// In points of the drawing's own size. `y` is where the letters stand, or their middle when `is_central`.
+    pub x: f32
+    pub y: f32
+    pub is_central: bool
+    pub anchor: Anchor
+    pub size: f32
+    pub is_strong: bool
+    pub is_mono: bool
+    pub colour: svg.Rgba8
+}
+
+/// What an element hands down to those inside it.
+priv struct Frame {
+    x: f32 = 0.0
+    y: f32 = 0.0
+    scale: f32 = 1.0
+    size: f32 = 16.0
+    anchor: Anchor = .Start
+    is_central: bool = false
+    is_strong: bool = false
+    is_mono: bool = false
+    colour: svg.Rgba8 = svg.Rgba8 { r: 0, g: 0, b: 0, a: 255 }
+    /// Turned or bent: words in it cannot be written straight.
+    is_turned: bool = false
+    /// Of `text`, and of parts of it.
+    is_text: bool = false
+    /// Nothing in it is drawn where it stands: patterns, and what is only used elsewhere.
+    is_hidden: bool = false
+}
+
+/// None when some of them cannot be placed. `view` is the drawing at its own size.
+fn labels_of(file: [u8], view: svg.Viewport) -> Option<Vec<Label>> {
+    let out: Vec<Label> = []
+    let root = view.root_tf
+    if root.b != 0.0 || root.c != 0.0 { return .None }
+    let stack: Vec<Frame> = [Frame { x: root.e.to_f32(), y: root.f.to_f32(), scale: root.a.to_f32() }]
+    let (pen_x, pen_y) = (0.0f32, 0.0f32)
+    // Whether words go on right behind those before them.
+    let goes_on = false
+    let has_gap = false
+    let scanner = xml.Scanner.new()
+    scanner.push(file)
+    scanner.finish()
+    loop {
+        let step = (try scanner.next()).ok() ?? return .None
+        let token = match step { .Token { token } => token, _ => break }
+        let bytes = scanner.buffer()
+        let above = stack[stack.len() - 1].clone()
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                let name = std.text.from_utf8_lossy(token.local(bytes))
+                if name == "foreignObject" { return .None }
+                let frame = frame_in(above, token, bytes, name) ?? return .None
+                if name == "text" {
+                    pen_x = 0.0
+                    pen_y = 0.0
+                }
+                if frame.is_text {
+                    if name == "text" || own(token, bytes, "x") != "" || own(token, bytes, "y") != "" || own(token, bytes, "dy") != "" { goes_on = false }
+                    let x = own(token, bytes, "x")
+                    if x != "" { pen_x = number_in(x) ?? return .None }
+                    let y = own(token, bytes, "y")
+                    if y != "" { pen_y = number_in(y) ?? return .None }
+                    pen_x += length(own(token, bytes, "dx"), frame.size)
+                    pen_y += length(own(token, bytes, "dy"), frame.size)
+                }
+                if token.kind is .StartTag { stack.push(frame) }
+            }
+            .EndTag => if stack.len() > 1 { let _ = try stack.pop() }
+            .Text => {
+                if !above.is_text || above.is_hidden { continue }
+                let raw = xml.decode(token.content(bytes))
+                let words = std.text.join([part.clone() for part in raw.split_whitespace()], " ")
+                if words == "" { continue }
+                if above.is_turned { return .None }
+                if goes_on && out.len() > 0 {
+                    out[out.len() - 1].words.push(if has_gap || raw.trim_start() != raw { " $words" } else { words })
+                    has_gap = raw.trim_end() != raw
+                    continue
+                }
+                goes_on = true
+                has_gap = raw.trim_end() != raw
+                out.push(Label {
+                    words, x: above.x + pen_x * above.scale, y: above.y + pen_y * above.scale, is_central: above.is_central, anchor: above.anchor
+                    size: above.size * above.scale, is_strong: above.is_strong, is_mono: above.is_mono, colour: above.colour
+                })
+            }
+            _ => {}
+        }
+    }
+    .Some(out)
+}
+
+/// An attribute, also when it is written in `style`; empty without one.
+priv fn own(token: xml.Token, bytes: [u8], name: str) -> str {
+    if token.attr(bytes, "style") is .Some(style) {
+        for part in style.value(bytes).split(";") {
+            let colon = part.find(":") ?? continue
+            if part[..colon].trim() == name { return part[colon + 1..].trim().clone() }
+        }
+    }
+    if token.attr(bytes, name) is .Some(value) { value.value(bytes).trim().clone() } else { "" }
+}
+
+/// The number that `text` begins with, in whatever unit.
+priv fn number_in(text: str) -> Option<f32> {
+    let bytes: [u8] = text
+    let end: u64 = 0
+    while end < bytes.len() && (bytes[end] >= '0' && bytes[end] <= '9' || bytes[end] == '.' || bytes[end] == '-' || bytes[end] == '+') { end += 1 }
+    if end == 0 { return .None }
+    let number = std.num.parse_f64(text[..end]) ?? return .None
+    .Some(number.to_f32())
+}
+
+/// `em` counts in the size of the letters.
+priv fn length(text: str, size: f32) -> f32 { (number_in(text) ?? 0.0) * if text.ends_with("em") { size } else { 1.0 } }
+
+priv fn frame_in(above: Frame, token: xml.Token, bytes: [u8], name: str) -> Option<Frame> {
+    let frame = above.clone()
+    frame.is_text = name == "text" || (above.is_text && (name == "tspan" || name == "a"))
+    if name == "defs" || name == "symbol" || name == "clipPath" || name == "mask" || name == "pattern" || name == "marker" || name == "title" || name == "desc" || own(token, bytes, "display") == "none" { frame.is_hidden = true }
+    if name == "svg" && token.attr(bytes, "x") is .Some(_) { frame.is_turned = true }
+    let size = own(token, bytes, "font-size")
+    if size != "" { frame.size = if size.ends_with("%") { above.size * (number_in(size) ?? 100.0) / 100.0 } else if size.ends_with("em") { length(size, above.size) } else { number_in(size) ?? above.size } }
+    match own(token, bytes, "text-anchor") {
+        "start" => { frame.anchor = .Start }
+        "middle" => { frame.anchor = .Middle }
+        "end" => { frame.anchor = .End }
+        _ => {}
+    }
+    let baseline = own(token, bytes, "dominant-baseline")
+    if baseline != "" { frame.is_central = baseline == "central" || baseline == "middle" }
+    let weight = own(token, bytes, "font-weight")
+    if weight != "" { frame.is_strong = weight == "bold" || weight == "bolder" || (number_in(weight) ?? 400.0) >= 550.0 }
+    let family = own(token, bytes, "font-family").lower()
+    if family != "" { frame.is_mono = family.contains("mono") || family.contains("courier") || family.contains("consolas") }
+    let fill = own(token, bytes, "fill")
+    if fill != "" {
+        let bytes = std.bytes.of_str(fill)
+        if fill == "none" { frame.colour.a = 0 } else if svg.parse_color(bytes, svg.Span { start: 0, end: bytes.len() }) is .Some(colour) { frame.colour = colour }
+    }
+    for part in [own(token, bytes, "opacity"), own(token, bytes, "fill-opacity")] {
+        if number_in(part) is .Some(much) { frame.colour.a = (frame.colour.a.to_f32() * std.num.max(0.0f32, std.num.min(much, 1.0f32))).to_u8() }
+    }
+    let rest = own(token, bytes, "transform").replace(",", " ")
+    while rest != "" {
+        let from = rest.find("(") ?? return .None
+        let to = rest.find(")") ?? return .None
+        if to < from { return .None }
+        let numbers: Vec<f32> = [number_in(one) ?? 0.0 for one in rest[from + 1..to].split_whitespace()]
+        let first = if numbers.is_empty() { 0.0 } else { numbers[0] }
+        match rest[..from].trim() {
+            "translate" => {
+                frame.x += first * frame.scale
+                if numbers.len() > 1 { frame.y += numbers[1] * frame.scale }
+            }
+            "scale" => {
+                frame.scale *= first
+                if first <= 0.0 || (numbers.len() > 1 && numbers[1] != first) { frame.is_turned = true }
+            }
+            _ => { frame.is_turned = true }
+        }
+        rest = rest[to + 1..].trim().clone()
+    }
+    .Some(frame)
+}
+
+priv fn read(inside: str) -> str {
+    let file = std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 50\" width=\"200\" height=\"100\">$inside</svg>")
+    let view = (try svg.probe_svg_viewport(file, 0, 0)).ok() ?? return "no view"
+    let labels = labels_of(file, view) ?? return "none"
+    std.text.join(["${one.words}@${one.x.to_i32()},${one.y.to_i32()} ${one.size.to_i32()} ${one.anchor == .Middle} ${one.colour.r}" for one in labels], "; ")
+}
+
+test "the words of a drawing are found where they stand" {
+    std.test.assert_eq("plain", read("<text x=\"10\" y=\"20\" fill=\"#ff0000\" font-size=\"8px\">Two  words &amp; more</text>"), "Two words & more@20,40 16 false 255")
+    std.test.assert_eq("handed down", read("<g transform=\"translate(5, 5) scale(2)\" style=\"text-anchor: middle; fill: rgb(9,0,0)\"><text x=\"1\" y=\"2\">a</text></g><text y=\"3\">b</text>"), "a@14,18 64 true 9; b@0,6 32 false 0")
+    std.test.assert_eq("parts", read("<text x=\"1\" y=\"1\">one <tspan font-weight=\"bold\">two</tspan><tspan x=\"1\" dy=\"1em\">three</tspan></text>"), "one two@2,2 32 false 0; three@2,34 32 false 0")
+    std.test.assert_eq("not drawn", read("<title>name</title><defs><text>x</text></defs>"), "")
+    std.test.assert_eq("turned", read("<text transform=\"rotate(90)\">a</text>"), "none")
+    std.test.assert_eq("a page in it", read("<foreignObject><p>a</p></foreignObject>"), "none")
+}

@@ -1,0 +1,140 @@
+/// What the window asks of Windows beside what `ui` does.
+namespace ultimate
+
+/// `shareable` holds because Windows lets any thread make these calls.
+pub shareable extern service DeskApi {
+    priv fn post(window: u64, message: u32, w: u64, l: u64) -> i32 = "PostMessageW";
+    priv fn send(window: u64, message: u32, w: u64, l: u64) -> i64 = "SendMessageW";
+    priv fn own_program(name: u64) -> u64 = "GetModuleHandleW";
+    priv fn load_image(program: u64, name: u64, kind: u32, width: i32, height: i32, how: u32) -> u64 = "LoadImageW";
+    priv fn measure(what: i32) -> i32 = "GetSystemMetrics";
+    priv fn find(within: u64, after: u64, class: u64, @ptr title: [u16]) -> u64 = "FindWindowExW";
+    priv fn owner(window: u64, @ptr mut process: [u32]) -> u32 = "GetWindowThreadProcessId";
+    priv fn own_id() -> u32 = "GetCurrentProcessId";
+    fn is_small(window: u64) -> i32 = "IsIconic";
+    priv fn set_shown(window: u64, how: i32) -> i32 = "ShowWindow";
+    fn placement(window: u64, @ptr mut data: [u8]) -> i32 = "GetWindowPlacement";
+    fn set_placement(window: u64, @ptr data: [u8]) -> i32 = "SetWindowPlacement";
+    priv fn ui_language() -> u16 = "GetUserDefaultUILanguage";
+    priv fn to_front(window: u64) -> i32 = "SetForegroundWindow";
+    fn front() -> u64 = "GetForegroundWindow";
+    priv fn title(window: u64, @ptr mut text: [u16], room: i32) -> i32 = "GetWindowTextW";
+    priv fn class(window: u64, @ptr mut text: [u16], room: i32) -> i32 = "GetClassNameW";
+    priv fn ask_system(what: u32, number: u32, @ptr mut area: [i32], how: u32) -> i32 = "SystemParametersInfoW";
+    priv fn dpi(window: u64) -> u32 = "GetDpiForWindow";
+    priv fn flash(@ptr how: [u8]) -> i32 = "FlashWindowEx";
+}
+
+priv const SW_RESTORE: i32 = 9
+/// Minutes to add to UTC to get the time on the clock here.
+fn utc_offset() -> i32 needs { std.sys.Clock } { ((std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0) / 60).to_i32() }
+
+/// The one that Windows shows its own menus in. The lower ten bits are the language, without its country.
+fn system_language() -> app.Language needs { DeskApi } { if DeskApi.ui_language() & 0x3FF == 0x2A { .Vi } else { .En } }
+
+priv const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042
+
+/// Whoever uses this computer has turned off what moves in Windows.
+fn wants_still() -> bool needs { DeskApi } {
+    let moves: [i32; 1] = [1]
+    DeskApi.ask_system(SPI_GETCLIENTAREAANIMATION, 0, mut moves, 0) != 0 && moves[0] == 0
+}
+
+/// The window of this process with this title. `ui` does not tell which one it is, and others may have the same title.
+fn window_titled(title: str) -> u64 needs { DeskApi } {
+    let words = std.sys.utf8_to_utf16_nul(title)
+    let own = DeskApi.own_id()
+    let window = DeskApi.find(0, 0, 0, words)
+    while window != 0 {
+        let process: [u32; 1] = [0]
+        let _ = DeskApi.owner(window, mut process)
+        if process[0] == own { break }
+        window = DeskApi.find(0, window, 0, words)
+    }
+    window
+}
+
+/// The class of every window that `ui` makes.
+priv const UI_CLASS: str = "BloodUiWindowClass"
+
+/// Whether `window` is the large window of the program, of whichever process.
+fn is_large_window(window: u64) -> bool needs { DeskApi } {
+    let (title, class) = ([0u16; 64], [0u16; 64])
+    let (long, wide) = (DeskApi.title(window, mut title, 64), DeskApi.class(window, mut class, 64))
+    std.utf16.utf16_to_utf8_lossy(title[..long.to_u64()]) == TITLE && std.utf16.utf16_to_utf8_lossy(class[..wide.to_u64()]) == UI_CLASS
+}
+
+/// The large window that stands somewhere behind, or 0.
+fn large_window() -> u64 needs { DeskApi } {
+    let words = std.sys.utf8_to_utf16_nul(TITLE)
+    let window = DeskApi.find(0, 0, 0, words)
+    while window != 0 && !is_large_window(window) { window = DeskApi.find(0, window, 0, words) }
+    window
+}
+
+/// Its button in the taskbar flashes until it comes to the front.
+fn flash(window: u64) needs { DeskApi } {
+    let how: Vec<u8> = Vec.filled(32, 0u8) // FLASHWINFO
+    std.bytes.store_u32_le_slice(mut how, 0, 32)
+    std.bytes.store_u64_le_slice(mut how, 8, window)
+    std.bytes.store_u32_le_slice(mut how, 16, 0xE) // FLASHW_TRAY, FLASHW_TIMERNOFG
+    let _ = DeskApi.flash(how)
+}
+
+/// The lower right corner of the main screen above its taskbar, in the points of `window`.
+fn corner_for(window: u64) -> (f32, f32) needs { DeskApi } {
+    let area = [0i32, 0, 0, 0]
+    let _ = DeskApi.ask_system(0x30, 0, mut area, 0) // SPI_GETWORKAREA
+    let scale = scale_of(window)
+    (area[2].to_f32() / scale, area[3].to_f32() / scale)
+}
+
+/// `ui` gives its windows the icon of any program. Ours is in the program's file, see [[win.dress]].
+fn give_icon(window: u64) needs { DeskApi } {
+    // SM_CXSMICON for the title bar and SM_CXICON for the taskbar, with WM_SETICON.
+    for (which, measure) in [(0u64, 49i32), (1u64, 11i32)] {
+        let side = DeskApi.measure(measure)
+        let icon = DeskApi.load_image(DeskApi.own_program(0), 1, 1, side, side, 0)
+        if icon != 0 { let _ = DeskApi.send(window, 0x80, which, icon) }
+    }
+}
+
+/// How many pixels stand in a point of `window`.
+fn scale_of(window: u64) -> f32 needs { DeskApi } { DeskApi.dpi(window).to_f32() / 96.0 }
+
+fn bring_to_front(window: u64) needs { DeskApi } {
+    if DeskApi.is_small(window) != 0 { let _ = DeskApi.set_shown(window, SW_RESTORE) }
+    let _ = DeskApi.to_front(window)
+}
+
+enum News {
+    Heard(str)
+    Closed
+    /// None when it cannot be shown. `why` is only told for a diagram.
+    Picture { key: str, is_large: bool, made: Option<photo.Photo>, why: str }
+}
+
+/// What the task at the connection has for the window.
+pub shareable service Inbox {
+    fn put(move news: News);
+    fn take() -> Option<News>;
+    /// The window to wake when something arrives, 0 for none.
+    fn wake(window: u64);
+}
+
+pub layer InboxLive: Inbox needs { DeskApi } {
+    let waiting: std.sync.Channel<News> = std.sync.Channel.unbounded<News>()
+    defer drop_news(move waiting)
+    let window: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn put(move news: News) {
+        let _ = waiting.try_send(move news)
+        let sleeper = window.load(.Acquire)
+        // `Window.post_event` is for this, but no other task may call it. An empty message ends the sleep too.
+        if sleeper != 0 { let _ = DeskApi.post(sleeper, 0, 0, 0) }
+    }
+    fn take() -> Option<News> { waiting.try_recv().ok() }
+    fn wake(sleeper: u64) { window.store(sleeper, .Release) }
+}
+
+priv fn drop_news(move waiting: std.sync.Channel<News>) { waiting.release() }

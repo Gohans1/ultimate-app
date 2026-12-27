@@ -1,0 +1,188 @@
+/// The work behind each page. Every page has its own, with its own meters: nothing is read for a page that nobody
+/// has open, and a question that Windows does not answer holds up one page alone.
+namespace system.engine
+
+/// How often the work looks whether somebody watches and what is due.
+priv const TURN: i64 = 250
+
+/// Reads for one page until nobody watches it.
+priv fn sample(state: std.sync.Mutex<State>, stop: action.Stop, page: Worker) needs { action.Host, win.sensors.Raw, win.control.Power, std.sys.Clock, std.tasks.Tasks } {
+    // Work in the background also begins with the program, when nobody watches.
+    if !is_wanted(state, page) { return }
+    let m = Meters.new()
+    let books = Books.take(state, page)
+    let now = Now {}
+    m.mark(.Waiting)
+    while is_wanted(state, page) {
+        let timer = std.time.Timer.start()
+        tick(mut m, mut books, mut now, state, page)
+        if !stop.wait(std.time.millis(std.num.max(TURN - timer.elapsed_ms().to_i64(), 50))) {
+            stopped(state, page)
+            break
+        }
+    }
+    m.close()
+    give_back(move books, state, page)
+}
+
+/// What a page remembers of the time before it was closed. Each belongs to one page.
+priv struct Books { pub programs: Book, pub services: ServiceBook }
+
+pub fn Books.take(state: std.sync.Mutex<State>, page: Worker) -> Books {
+    let programs: Option<Book> = if page == .Programs { state.with { mut s => std.mem.take(mut s.book) } } else { .None }
+    let services: Option<ServiceBook> = if page == .Services { state.with { mut s => std.mem.take(mut s.service_book) } } else { .None }
+    let books = Books { programs: programs ?? Book.new(), services: services ?? ServiceBook.new() }
+    books.programs.begin_anew()
+    books
+}
+
+priv fn give_back(move books: Books, state: std.sync.Mutex<State>, page: Worker) {
+    let Books { programs, services } = move books
+    if page == .Programs { state.with { mut s => s.book = .Some(programs) } }
+    if page == .Services { state.with { mut s => s.service_book = .Some(services) } }
+}
+
+/// Reads what is due for a page, and tells whoever watches it.
+priv fn tick(mut m: Meters, mut books: Books, mut now: Now, state: std.sync.Mutex<State>, page: Worker) needs { action.Host, win.sensors.Raw, win.control.Power, std.sys.Clock } {
+    match page {
+        .Overview => look_at_all(mut m, mut now, state)
+        .Processor => if m.is_due(.Processor, 1.0) {
+            let load = m.processor()
+            if m.is_whole(.Processor) { system.PROCESSOR.publish(load) }
+        }
+        .Memory => if m.is_due(.Memory, 1.0) {
+            let load = m.memory(true)
+            if m.is_whole(.Memory) { system.MEMORY.publish(load) }
+        }
+        .Graphics => if m.is_due(.Cards, 1.0) {
+            let work = m.card_work()
+            let cards = m.cards(work, state.with { mut s => s.cards.clone() })
+            if m.is_whole(.Cards) { system.GRAPHICS.publish(cards) }
+        }
+        .Disks => if m.is_due(.Disks, 1.0) {
+            let found = state.with { mut s => s.found.clone() }
+            let disks = read_disks(mut m, found)
+            if m.is_whole(.Disks) && (found.ended is .Some(_) || m.has_waited()) { system.DISKS.publish(disks) }
+        }
+        .Network => if m.is_due(.Network, 1.0) {
+            let wires = m.network(true)
+            if m.is_whole(.Network) { system.NETWORK.publish(wires) }
+        }
+        .Programs => if m.is_due(.Programs, 2.0) || has_opened(m, state, .Programs, .Programs) { look_at_programs(mut m, mut books.programs, state) }
+        .Services => look_at_services(mut m, mut books.services, state)
+        .Connections => if m.is_older(.Connections, 2.9) || has_opened(m, state, .Connections, .Connections) {
+            m.mark(.Connections)
+            let list = read_connections(mut m.process_rows) ?? return note_refusal(state, .Connections)
+            state.with { mut s =>
+                s.connections = list
+                note_look(mut s, .Connections)
+            }
+        }
+        .Battery => if m.is_older(.Battery, 9.9) {
+            m.mark(.Battery)
+            if read_battery() is .Some(b) { system.BATTERY.publish(b) }
+        }
+        // These four have loops of their own.
+        .Cards | .Parts | .Health | .Heat => {}
+    }
+}
+
+/// Whether somebody waits for a list that nobody watched before: then it is due at once, unless Windows has just
+/// refused it. A moment has to pass between two readings all the same: rates need it.
+priv fn has_opened(m: Meters, state: std.sync.Mutex<State>, list: Watched, group: Group) -> bool needs { std.sys.Clock } {
+    let waits = state.with { mut s => is_awaited(s, list) && !s.refusals[place_of(list)] }
+    waits && m.is_older(group, 0.2)
+}
+
+/// The disks and programs in it come from the work of others. It waits two seconds for them and then goes on
+/// with what is there.
+priv fn look_at_all(mut m: Meters, mut now: Now, state: std.sync.Mutex<State>) needs { action.Host, win.sensors.Raw, std.sys.Clock } {
+    if m.is_due(.Processor, 1.0) { now.processor = m.processor() }
+    if m.is_due(.Memory, 1.0) { now.memory = m.memory(false) }
+    if m.is_due(.Disks, 1.0) { now.disks = read_disks(mut m, state.with { mut s => s.found.clone() }) }
+    if m.is_due(.Network, 1.0) { now.wires = m.network(false) }
+    if m.is_due(.Cards, 1.0) {
+        let work = m.card_work()
+        now.cards = m.cards(work, CardAnswers {})
+    }
+    let moment = win.control.unix_ms(since_1601())
+    note_minute(mut now.full, moment)
+    if !m.is_older(.Overview, 0.95) { return }
+    for g in [Group.Processor, .Memory, .Network, .Cards] { if !m.is_whole(g) { return } }
+    if !m.has_waited() && (!m.is_whole(.Disks) || !state.with({ mut s => s.found.ended is .Some(_) && s.has_programs })) { return }
+    m.mark(.Overview)
+    system.OVERVIEW.publish(state.with { mut s =>
+        s.overview = overview(now, s.programs, moment)
+        note_look(mut s, .Overview)
+        s.overview.clone()
+    })
+}
+
+priv fn look_at_programs(mut m: Meters, mut b: Book, state: std.sync.Mutex<State>) needs { win.sensors.Raw, win.control.Power, std.sys.Clock } {
+    if m.threads.is_empty() { m.threads = win.sensors.thread_times() ?? [] }
+    if b.own_path == "" {
+        b.own_path = own_path()
+        b.windows_folder = win.sensors.Raw.expand("%windir%")
+    }
+    b.shell = win.control.Power.shell()
+    b.windows = win.sensors.Raw.open_windows()
+    match move state.with({ mut s =>
+        let brought = std.mem.take(mut s.hosts)
+        s.wants_hosts = !b.has_hosts && brought is .None
+        brought
+    }) {
+        .Some(hosts) => {
+            b.hosts = hosts
+            b.has_hosts = true
+        }
+        .None => {}
+    }
+    let is_shown = state.with { mut s => is_watched(s, .Programs) }
+    let work = if is_shown { m.card_work() } else { CardWork {} }
+    let list = win.sensors.processes_into(mut m.process_rows) ?? {
+        // The overview goes on without programs, and nobody reads an empty list as "nothing runs".
+        let _ = m.seconds(.Programs)
+        let _ = b.update([], .None, 1, work)
+        return state.with { mut s =>
+            s.programs = []
+            s.has_programs = false
+            s.looks[place_of(.Programs)] = 0
+            s.refusals[place_of(.Programs)] = true
+        }
+    }
+    let seconds = m.seconds(.Programs)
+    let programs = b.update(list, seconds, std.num.max(m.threads.len(), 1), work)
+    b.learn_names(mut programs)
+    if seconds is .None { return }
+    // Without the services no process may be ended, so the list waits a moment for them.
+    let is_whole = m.is_whole(.Cards) && (b.has_hosts || m.has_waited())
+    state.with { mut s =>
+        s.programs = programs
+        s.has_programs = true
+        s.desktop = b.desktop()
+        if is_whole { note_look(mut s, .Programs) }
+    }
+}
+
+/// The list for its page, and for the programs who holds what.
+priv fn look_at_services(mut m: Meters, mut b: ServiceBook, state: std.sync.Mutex<State>) needs { win.sensors.Raw, win.control.Power, std.sys.Clock } {
+    let (is_shown, are_hosts_missing) = state.with { mut s => (is_watched(s, .Services), s.wants_hosts) }
+    let is_due = m.is_older(.Services, if is_shown { 4.9 } else { 9.9 }) || are_hosts_missing && m.is_older(.Services, 0.2)
+    if !is_due && !has_opened(m, state, .Services, .Services) { return }
+    m.mark(.Services)
+    if is_shown {
+        let list = read_services(mut b.hosts, mut b.groups) ?? return note_refusal(state, .Services)
+        state.with { mut s =>
+            s.services = list
+            note_look(mut s, .Services)
+        }
+    } else if b.hosts.look() is .None { return }
+    let hosts = b.hosts.hand_over()
+    state.with { mut s =>
+        s.hosts = .Some(hosts)
+        s.wants_hosts = false
+    }
+}
+
+/// The file of this program.
+priv fn own_path() -> str needs { win.sensors.Raw } { win.sensors.Raw.process_path(win.sensors.Raw.own_process()) ?? "" }

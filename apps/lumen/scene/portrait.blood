@@ -1,0 +1,267 @@
+/// The finished portrait: what is drawn, in which order, and what need not be drawn again.
+namespace lumen.scene
+
+/// The programs before the driver has finished them, and with them everything else that is made meanwhile.
+pub struct Shaders {
+    kept: Kept,
+    mask: Compiled, transport: Compiled, sweep: Compiled, bust: Compiled, paper: Compiled, plinth: Compiled,
+    develop: Compiled,
+}
+
+priv struct PortraitPrograms {
+    mask: Program, transport: Program, sweep: Program, bust: Program, paper: Program, plinth: Program, develop: Program,
+}
+
+/// Lays the smaller picture of the paper under the bust.
+priv const COPY: str = r#"uniform sampler2D image;uniform vec2 size;
+void main(){gl_FragColor=texture(image,gl_FragCoord.xy/size);}"#
+
+/// Light for a lamp lies in one of six tiles, three beside each other.
+priv const TILES_ACROSS: u64 = 3
+
+pub struct Portrait {
+    priv kept: Kept,
+    priv programs: PortraitPrograms,
+    priv grids: Grids,
+    priv screen_mesh: Mesh,
+    priv bust_mesh: Mesh,
+    priv paper_mesh: Mesh,
+    priv plinth_mesh: Mesh,
+    /// Which vertices the camera can see.
+    priv seen: Target,
+    /// The light that reaches every vertex, a tile for each lamp.
+    priv light: Target,
+    priv room: lumen.Room,
+    priv frame: Frame,
+    priv drawn: Drawn,
+}
+
+/// What depends on the size of the page.
+priv struct Frame {
+    kept: Kept, width: f32, height: f32, pixel_ratio: f32, canvas: lumen.Size, film: Film, lit_paper: Target,
+}
+
+/// What the light in the tiles was computed for, and what the finished film shows.
+priv struct Drawn {
+    turn: Option<f32>, lamps: Vec<lumen.Emitter>, boards: Vec<lumen.Emitter>, film: Option<lumen.Rig>,
+}
+
+pub fn Shaders.compile() -> Shaders needs { lumen.gl.Gl } {
+    let kept = Kept {}
+    Shaders {
+        mask: compile(mut kept, SCREEN, "$LIGHT$FIELD$MASK")
+        transport: compile(mut kept, SCREEN, "$LIGHT$FIELD$TRANSPORT")
+        sweep: compile(mut kept, SURFACE_VERTEX, "$LIGHT$FIELD$PLATE")
+        bust: compile(mut kept, "#define SCULPTURE_VERTEX\n$LIGHT$BUST_VERTEX", "$LIGHT$GRAIN$BUST")
+        paper: compile(mut kept, SURFACE_VERTEX, COPY)
+        plinth: compile(mut kept, SURFACE_VERTEX, "$LIGHT$FIELD$PLATE")
+        develop: compile(mut kept, SCREEN, "$DISPLAY$DEVELOP")
+        kept: move kept
+    }
+}
+
+/// Waits for the driver.
+priv fn Shaders.finish(mut s: Shaders) -> PortraitPrograms needs { lumen.gl.Gl } fails { Refused } {
+    let programs = PortraitPrograms {
+        mask: s.mask.finish("mask")?
+        transport: s.transport.finish("transport")?
+        sweep: s.sweep.finish("sweep")?
+        bust: s.bust.finish("bust")?
+        paper: s.paper.finish("paper")?
+        plinth: s.plinth.finish("plinth")?
+        develop: s.develop.finish("develop")?
+    }
+    s.kept.release_shaders()
+    programs
+}
+
+/// Call it when [[Loader.step]] has nothing left to do. After a failure nothing is left on the card.
+pub fn Loader.finish(move l: Loader) -> Portrait needs { lumen.gl.Gl } fails { Refused } {
+    let Loader { scan, shaders, grids, bust, .. } = move l
+    let programs = try { shaders.finish()? } catch {
+        Refused { what } => {
+            shaders.kept.release()
+            fail Refused { what }
+        }
+    }
+    let kept = std.mem.replace(mut shaders.kept, Kept {})
+    let grid = lumen.Size {
+        width: lumen.model.GRID_WIDTH.to_u32(), height: lumen.model.grid_rows(scan.model.vertices).to_u32()
+    }
+    let tiles = lumen.Size { width: grid.width * TILES_ACROSS.to_u32(), height: grid.height * 2 }
+    let p = Portrait {
+        programs: move programs
+        grids
+        screen_mesh: screen(mut kept)
+        bust_mesh: bust
+        paper_mesh: mesh_of(mut kept, lumen.model.paper())
+        plinth_mesh: mesh_of(mut kept, lumen.model.plinth())
+        seen: Target.new(mut kept, lumen.gl.R8, grid, .Nothing)
+        light: Target.new(mut kept, lumen.gl.RG16F, tiles, .Nothing)
+        room: lumen.Room.new()
+        // The size of a canvas that nobody has sized yet.
+        frame: Frame.new(300.0, 150.0, 1.0)
+        drawn: Drawn { turn: .None, lamps: [], boards: [], film: .None }
+        kept: move kept
+    }
+    try { p.check()? } catch {
+        Refused { what } => {
+            p.close()
+            fail Refused { what }
+        }
+    }
+    p
+}
+
+priv fn Portrait.check(p: Portrait) needs { lumen.gl.Gl } fails { Refused } {
+    p.kept.check()?
+    p.frame.kept.check()?
+}
+
+/// Gives everything back.
+pub fn Portrait.close(move p: Portrait) needs { lumen.gl.Gl } {
+    p.kept.release()
+    p.frame.kept.release()
+}
+
+priv fn Frame.new(width: f32, height: f32, pixel_ratio: f32) -> Frame needs { lumen.gl.Gl } {
+    let sizes = lumen.Sizes.of(width, height, pixel_ratio)
+    let kept = Kept {}
+    Frame {
+        width
+        height
+        pixel_ratio
+        canvas: sizes.canvas
+        film: Film.new(mut kept, sizes.film)
+        lit_paper: Target.new(mut kept, lumen.gl.RGBA16F, sizes.film.for_paper(), .Smooth)
+        kept: move kept
+    }
+}
+
+/// Room for a portrait this large on the page. Returns how many dots the canvas needs. After a failure the portrait can
+/// only be closed.
+pub fn Portrait.resize(
+    mut p: Portrait, width: f32, height: f32, pixel_ratio: f32,
+) -> lumen.Size needs { lumen.gl.Gl } fails { Refused } {
+    let (width, height) = (width.max(1.0), height.max(1.0))
+    if p.frame.width == width && p.frame.height == height && p.frame.pixel_ratio == pixel_ratio { return p.frame.canvas }
+    p.frame.kept.release()
+    p.frame = Frame.new(width, height, pixel_ratio)
+    p.drawn.film = .None
+    p.frame.kept.check()?
+    p.frame.canvas
+}
+
+pub fn Portrait.draw(mut p: Portrait, rig: lumen.Rig, monochrome: f32) needs { lumen.gl.Gl } {
+    let placed = rig.in_shot()
+    let film = lumen.Rig { exposure: 0.0, ..placed.clone() }
+    lumen.gl.Gl.cull_face(lumen.gl.BACK)
+    lumen.gl.Gl.enable(lumen.gl.CULL_FACE)
+    lumen.gl.Gl.disable(lumen.gl.DEPTH_TEST)
+    if !(p.drawn.film is .Some(shown) && shown == film) {
+        let lighting = lumen.Lighting.of(placed, p.room)
+        p.light_vertices(placed.turn, lighting)
+        p.draw_film(placed, lighting)
+        p.drawn.film = .Some(move film)
+    }
+    p.develop_film(rig.exposure, monochrome)
+}
+
+/// Computes light only where a lamp, a board or the bust moved. Colour and power come later.
+priv fn Portrait.light_vertices(mut p: Portrait, turn: f32, l: lumen.Lighting) needs { lumen.gl.Gl } {
+    let turned = if p.drawn.turn is .Some(before) { before != turn } else { true }
+    let all = turned || !same(p.drawn.boards, l.boards)
+    if turned {
+        p.seen.begin()
+        lumen.gl.Gl.use_program(p.programs.mask.id)
+        p.programs.mask.set_lighting(l, lumen.camera_position())
+        p.programs.mask.set_grids(p.grids)
+        p.screen_mesh.draw()
+    }
+    let begun = false
+    for i in 0..l.lamps.len() {
+        let kept = !all && i < p.drawn.lamps.len() && p.drawn.lamps[i].casts_like(l.lamps[i])
+        if kept { continue }
+        let (width, height) = (p.seen.size.width, p.seen.size.height)
+        let x = (i % TILES_ACROSS).to_u32() * width
+        let y = (i / TILES_ACROSS).to_u32() * height
+        if !begun {
+            begun = true
+            p.light.begin()
+            lumen.gl.Gl.enable(lumen.gl.SCISSOR_TEST)
+            lumen.gl.Gl.use_program(p.programs.transport.id)
+            p.programs.transport.set_lighting(l, lumen.camera_position())
+            p.programs.transport.set_grids(p.grids)
+            p.programs.transport.set_texture("visibleGrid", 4, p.seen.texture)
+            p.programs.transport.set_pair("tileSize", width.to_f32(), height.to_f32())
+        }
+        p.programs.transport.set_whole("sourceIndex", i.to_i32())
+        p.programs.transport.set_pair("tileOffset", x.to_f32(), y.to_f32())
+        lumen.gl.Gl.scissor(x.to_i32(), y.to_i32(), width.to_i32(), height.to_i32())
+        p.screen_mesh.draw()
+    }
+    if begun { lumen.gl.Gl.disable(lumen.gl.SCISSOR_TEST) }
+    p.drawn = Drawn { turn: .Some(turn), lamps: l.lamps.clone(), boards: l.boards.clone(), film: .None }
+}
+
+priv fn same(a: Vec<lumen.Emitter>, b: Vec<lumen.Emitter>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !a[i].casts_like(b[i]) { return false }
+    }
+    true
+}
+
+priv fn Portrait.draw_film(mut p: Portrait, rig: lumen.Rig, l: lumen.Lighting) needs { lumen.gl.Gl } {
+    let size = p.frame.film.smooth.size
+    let projection = lumen.projection(p.frame.width, p.frame.height, rig.zoom)
+    let view = lumen.view(rig.turn, rig.zoom)
+    let set = math.Mat4.from_rotation_y(lumen.radians(rig.scene_turn))
+
+    p.frame.lit_paper.begin()
+    lumen.gl.Gl.use_program(p.programs.sweep.id)
+    p.programs.sweep.set_lighting(l, lumen.camera_position())
+    p.programs.sweep.set_grids(p.grids)
+    p.programs.sweep.set_camera(projection, view, set)
+    p.programs.sweep.set_whole("surface", 1)
+    p.paper_mesh.draw()
+
+    p.frame.film.layers.begin()
+
+    lumen.gl.Gl.use_program(p.programs.bust.id)
+    p.programs.bust.set_lighting(l, lumen.camera_position())
+    p.programs.bust.set_camera(projection, view, math.Mat4.from_rotation_y(lumen.radians(rig.turn)))
+    p.programs.bust.set_texture("grainField", 3, p.grids.grain)
+    p.programs.bust.set_texture("visibleGrid", 4, p.seen.texture)
+    p.programs.bust.set_texture("transport", 5, p.light.texture)
+    p.programs.bust.set_pair("tileSize", p.seen.size.width.to_f32(), p.seen.size.height.to_f32())
+    p.programs.bust.set("pixelCone", 2.0 / (size.height.to_f32() * projection.y_axis.y))
+    p.bust_mesh.draw()
+
+    lumen.gl.Gl.use_program(p.programs.plinth.id)
+    p.programs.plinth.set_lighting(l, lumen.camera_position())
+    p.programs.plinth.set_grids(p.grids)
+    p.programs.plinth.set_camera(projection, view, set)
+    p.programs.plinth.set_whole("surface", 2)
+    p.plinth_mesh.draw()
+
+    lumen.gl.Gl.use_program(p.programs.paper.id)
+    p.programs.paper.set_camera(projection, view, set)
+    p.programs.paper.set_texture("image", 6, p.frame.lit_paper.texture)
+    p.programs.paper.set_pair("size", size.width.to_f32(), size.height.to_f32())
+    p.paper_mesh.draw()
+    p.frame.film.finish()
+    lumen.gl.Gl.disable(lumen.gl.DEPTH_TEST)
+}
+
+/// From light to the colours of the screen, straight onto the canvas.
+priv fn Portrait.develop_film(mut p: Portrait, exposure: f32, monochrome: f32) needs { lumen.gl.Gl } {
+    lumen.gl.Gl.bind_framebuffer(lumen.gl.FRAMEBUFFER, 0)
+    lumen.gl.Gl.viewport(0, 0, p.frame.canvas.width.to_i32(), p.frame.canvas.height.to_i32())
+    lumen.gl.Gl.use_program(p.programs.develop.id)
+    p.programs.develop.set_texture("film", 6, p.frame.film.smooth.texture)
+    p.programs.develop.set("exposure", exposure)
+    p.programs.develop.set("monochrome", monochrome)
+    p.programs.develop.set_whole("relit", 1)
+    p.screen_mesh.draw()
+}

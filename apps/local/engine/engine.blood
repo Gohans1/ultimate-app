@@ -1,0 +1,72 @@
+namespace local.engine
+
+pub bundle Whole = { Live, Machine.Live }
+
+pub layer Live: local.Actions needs { Machine, win.tailscale.Tailscale, win.desktop.Desktop, store.Store, action.Host, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let state: std.sync.Mutex<State> = std.sync.Mutex.new<State>(State {})
+    defer drop_state(move state)
+    /// Held by whoever makes or stops an address. Each of them reads, writes and keeps its record as one step.
+    let turn: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+    defer drop_turn(move turn)
+
+    fn servers() -> local.Overview { renew(state, .Now) }
+    fn watch(out: action.Stream<local.Overview>) {
+        out.follow(local.CHANGES) {
+            // Followed already, so both find somebody, also when they were about to end.
+            action.Host.start(local.Actions.Api.port_reader())
+            action.Host.start(local.Actions.Api.tailscale_reader())
+            renew(state, .Never)
+        }
+    }
+    fn server(input: local.Which) -> local.Overview fails { action.Error } {
+        let all = renew(state, .Now)
+        all.servers = [find(all, input)?]
+        all
+    }
+    fn tailscale() -> local.Tailscale { renew(state, .Now).tailscale }
+    fn check(input: local.Which) -> local.Answer fails { action.Error } { check_server(state, input)? }
+    fn open_server(input: local.Which) fails { action.Error } { open_page(find(renew(state, .Never), input)?.url)? }
+    fn open_address(input: local.OpenAddress) fails { action.Error } {
+        for a in all_addresses(renew(state, .Now)) { if a.port == input.port && a.url != "" { return open_address(a)? } }
+        fail action.Error { reason: .NotFound, message: "Tailscale has no address at port ${local.number(input.port)}", next: "look at `local.servers` again", code: "local.no_address" }
+    }
+    fn share(input: local.Share) -> local.Shared fails { action.Error } { turn.with { mut _ => share_server(state, input)? } }
+    fn stop_sharing(input: local.Stop) fails { action.Error } { turn.with { mut _ => stop_sharing(state, input)? } }
+    fn share_subject(input: local.Share) -> Option<str> fails { action.Error } { share_subject(state, input)? }
+    fn stop_subject(input: local.Stop) -> Option<str> fails { action.Error } { stop_subject(input)? }
+    fn turn_on() fails { action.Error } { turn_on(state)? }
+    fn port_reader(stop: action.Stop) { look_often(state, stop) }
+    fn tailscale_reader(stop: action.Stop) { ask_often(state, stop) }
+}
+
+priv fn check_server(state: std.sync.Mutex<State>, which: local.Which) -> local.Answer needs { Machine, win.tailscale.Tailscale, store.Store, action.Host, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { action.Error } {
+    // The question goes to this computer alone: it must not reach this program, nor another one on the same port.
+    let server = find(renew(state, .IfOld), which)?
+    match server.obstacle {
+        .Some(why) if why is .ThisProgram | .OneAddressOnly => fail action.Error { reason: .Invalid, message: "this server cannot be asked: ${why.words().en}", next: "open it to see what it is", code: "local.obstacle" }
+        _ => {}
+    }
+    let address: Option<str> = for a in server.shares { if a.url != "" { break .Some(a.url.clone()) } } else { .None }
+    let answer = ask_shared(which.port, server.own, address)
+    state.with { mut s =>
+        s.checks.retain { c => c.which != which }
+        s.checks.push(Check { which, answer: answer.clone(), at: std.sys.Clock.now() })
+    }
+    // Another program may have taken the port meanwhile, and then the answer is that of the other.
+    let _ = find(renew(state, .Never), which)?
+    answer
+}
+
+/// Opens only what leads somewhere now.
+priv fn open_address(a: local.Address) needs { win.desktop.Desktop } fails { action.Error } {
+    if !(a.state is .Works | .OtherProgram | .Unconfirmed | .NoAnswer) || a.url == "" { fail action.Error { reason: .Unavailable, message: a.words().en, next: "look at `local.servers` again", code: "local.dead" } }
+    open_page(a.url)?
+}
+
+priv fn drop_turn(move turn: std.sync.Mutex<()>) { let _ = std.sync.Mutex.into_inner(move turn) }
+
+priv fn open_page(url: str) needs { win.desktop.Desktop } fails { action.Error } {
+    try { win.desktop.Desktop.open_page(url)? } catch {
+        e => fail action.Error { reason: .Unavailable, message: "the browser did not open: ${e.message}", next: "copy the address and open it yourself", code: "local.browser" },
+    }
+}

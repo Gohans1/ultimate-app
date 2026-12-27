@@ -1,0 +1,147 @@
+/// `fixtures/setups.txt` holds what the program before this one said about 512 setups.
+namespace league
+
+priv fn number(text: str) -> ChampionId { ChampionId.new(std.text.parse_u64(text) ?? 0) }
+
+priv fn shown(issues: Vec<Issue>) -> str {
+    let shown = std.text.join(["${issue.kind} ${std.text.join(["$field" for field in issue.fields], " ")}" for issue in issues], "; ")
+    shown.replace("IssueKind.", "").replace("Field.", "")
+}
+
+test "every recorded setup gets the same issues in the same order" {
+    let text = provide { std.sys.SystemFs } { std.sys.Fs.read_text("apps/league/api/fixtures/setups.txt")? }
+    let count: u64 = 0
+    for line in text.lines() {
+        if line.starts_with("#") { continue }
+        let halves = line.split(" = ")
+        let words = halves[0].split(" ")
+        let settings = Settings {
+            auto_ban: words[0] == "true",
+            auto_pick: words[1] == "true",
+            ban: number(words[2]),
+            main: number(words[3]),
+            backup1: number(words[4]),
+            backup2: number(words[5]),
+            backup3: number(words[6]),
+        }
+        let owned: Option<Vec<ChampionId>> = match words[7] {
+            "-" => .None,
+            "none" => .Some([]),
+            _ => .Some([number(id) for id in words[7].split(",")]),
+        }
+        let got = shown(setup_issues(settings, owned))
+        std.test.assert_eq("$line, got $got", got, halves[1].trim())
+        count += 1
+    }
+    std.test.assert_eq("setups", count, 512)
+}
+
+priv fn known() -> Champions {
+    Champions {
+        roster: .Known,
+        owned: [champion(103, "Ahri"), champion(1, "Annie"), champion(893, "Aurora"), champion(200, "Bel'Veth"), champion(53, "Blitzcrank"),
+            champion(3, "Galio"), champion(145, "Kai'Sa"), champion(7, "LeBlanc"), champion(99, "Lux"), champion(2, "Olaf"), champion(6, "Urgot")],
+        memory: Memory {
+            recent: [Recent { field: .Ban, champions: [ChampionId.new(53)] }, Recent { field: .Main, champions: [ChampionId.new(103), ChampionId.new(145)] },
+                Recent { field: .Backup1, champions: [ChampionId.new(145), ChampionId.new(77)] }],
+            names: [champion(1, "Annie"), champion(53, "Blitzcrank"), champion(103, "Ahri"), champion(145, "Kai'Sa")],
+        },
+    }
+}
+
+priv fn champion(id: u64, name: str) -> Champion { Champion { id: ChampionId.new(id), name: name.clone() } }
+
+priv fn names(c: Champions, field: Field, ids: Vec<ChampionId>) -> str {
+    std.text.join([c.label(field, id).vi.clone() for id in ids], ", ")
+}
+
+test "suggestions: lately used first, then by name, and `none` first for a backup" {
+    let c = known()
+    for (field, typed, limit, want) in [
+        (Field.Ban, "", SUGGESTIONS_OPEN, "Blitzcrank, Ahri, Annie, Aurora, Bel'Veth, Galio, Kai'Sa, LeBlanc, Lux, Olaf"),
+        (Field.Backup1, "", SUGGESTIONS_OPEN, "Không, Kai'Sa, Ahri, Annie, Aurora, Bel'Veth, Blitzcrank, Galio, LeBlanc, Lux"),
+        (Field.Main, "Ahri", SUGGESTIONS_TYPED, "Ahri"),
+        (Field.Main, "a", SUGGESTIONS_TYPED, "Ahri, Kai'Sa, Annie, Aurora, Blitzcrank"),
+        (Field.Main, " KAI", SUGGESTIONS_TYPED, "Kai'Sa"),
+        (Field.Main, "l", SUGGESTIONS_TYPED, "Bel'Veth, Blitzcrank, Galio, LeBlanc, Lux"),
+        (Field.Backup2, "Lux", SUGGESTIONS_TYPED, "Không, Lux"),
+        (Field.Backup3, "xuq", SUGGESTIONS_TYPED, "Không"),
+    ] {
+        std.test.assert_eq("$field `$typed`", names(c, field, c.suggest(field, typed, limit)), want)
+    }
+}
+
+test "without a list from League only champions used lately are suggested, and names still count" {
+    let c = known()
+    c.roster = .Unknown
+    c.owned = []
+    std.test.assert_eq("open", names(c, .Main, c.suggest(.Main, "", SUGGESTIONS_OPEN)), "Ahri, Kai'Sa")
+    std.test.assert_eq("typed", c.suggest(.Main, "ah", SUGGESTIONS_TYPED).len(), 0)
+    std.test.assert_eq("whole name", c.named(" kai'sa "), .Some(ChampionId.new(145)))
+    std.test.assert_eq("part of a name", c.named("kai"), .None)
+    std.test.assert_eq("saved", c.label(.Main, ChampionId.new(99)).vi, "Tướng đã lưu")
+    std.test.assert_eq("not in the game", known().label(.Main, ChampionId.new(9999)).vi, "Tướng bạn không có")
+}
+
+priv fn summary(s: Settings, c: Champions, is_connected: bool) -> str {
+    let r = readiness(s, c, is_connected, setup_issues(s, c.owned_ids()), FIELDS.to_vec())
+    let reason: str = match r.reason { .Some(words) => " | ${words.vi}", .None => "" }
+    let tasks = std.text.join([" | ${words.vi}" for words in r.tasks], "")
+    "${r.state} ${r.mark.text.vi}$reason$tasks".replace("SetupState.", "")
+}
+
+test "the summary says what is missing" {
+    let c = known()
+    let off = Settings {}
+    std.test.assert_eq("all off", summary(off, Champions {}, false), "Off Chưa bật")
+    let s = Settings { auto_ban: true }
+    std.test.assert_eq("no ban", summary(s, Champions {}, false), "HasIssues Cần chỉnh sửa | Tướng cần ban: Chọn tướng cần cấm.")
+    s = Settings { auto_ban: true, auto_pick: true, ban: ChampionId.new(53), main: ChampionId.new(103) }
+    std.test.assert_eq("ready", summary(s, c, true), "Ready Sẵn sàng")
+    std.test.assert_eq("not running", summary(s, c, false), "LeagueClosed Chưa kiểm tra | League chưa mở nên chưa kiểm tra được tướng của bạn.")
+    // Until the first question for the list nothing is checked either.
+    for roster in [Roster.Unknown, .Loading] {
+        let text = "Loading Đang đọc danh sách tướng… | Tướng của bạn sẽ được kiểm tra khi League gửi danh sách."
+        std.test.assert_eq("$roster", summary(s, Champions { roster }, true), text)
+    }
+    let failed = Champions { roster: .Failed }
+    std.test.assert_eq("failed", summary(s, failed, true), "NotLoaded Chưa đọc được danh sách tướng | Bấm vào kết nối League để đọc lại.")
+    s.backup2 = s.main
+    std.test.assert_eq("twice", summary(s, c, true), "HasIssues Cần chỉnh sửa | Ahri đang được chọn ở Tướng chính, Dự bị 2. Mỗi ô phải là một tướng khác.")
+    s.backup2 = s.ban
+    std.test.assert_eq("banned and picked", summary(s, c, true), "HasIssues Cần chỉnh sửa | Blitzcrank đang ở cả Tướng cần ban và Dự bị 2. Chọn tướng khác cho một bên.")
+    s.backup2 = ChampionId.new(9999)
+    std.test.assert_eq("gone", summary(s, c, true), "HasIssues Cần chỉnh sửa | Dự bị 2: bạn không có tướng này. Hãy chọn tướng khác.")
+}
+
+test "each field says what is wrong with it" {
+    let c = known()
+    let s = Settings { auto_pick: true, main: ChampionId.new(103), backup2: ChampionId.new(103), ban: ChampionId.new(103) }
+    let issues = setup_issues(s, c.owned_ids())
+    std.test.assert_eq("off", field_mark(.Ban, s, c, issues, []).text.vi, "Tính năng này đang tắt.")
+    std.test.assert_eq("twice", field_mark(.Main, s, c, issues, []).text.vi, "Đang trùng với Dự bị 2.")
+    std.test.assert_eq("empty", field_mark(.Backup1, s, c, issues, []).text.vi, "Tùy chọn")
+    s.auto_ban = true
+    issues = setup_issues(s, c.owned_ids())
+    std.test.assert_eq("banned", field_mark(.Ban, s, c, issues, []).text.vi, "Đang trùng với Tướng chính, Dự bị 2.")
+    s = Settings { auto_ban: true, ban: ChampionId.new(53) }
+    std.test.assert_eq("good", field_mark(.Ban, s, c, [], []).text.vi, "Đã chọn: Blitzcrank")
+    std.test.assert_eq("draft", field_mark(.Ban, s, c, [Issue { kind: .Draft, fields: [.Ban] }], []).text.vi, "Chưa xác nhận. Chọn tướng hoặc nhấn Enter.")
+    let missing = field_mark(.Ban, Settings { auto_ban: true }, c, setup_issues(Settings { auto_ban: true }, .None), [.Ban])
+    std.test.assert_eq("missing", (missing.text.vi, missing.mood), ("Cần chọn tướng này.", action.Mood.Alert))
+}
+
+test "a champion that is not chosen yet is shown as a mistake only after the player was there" {
+    let s = Settings { auto_ban: true, auto_pick: true }
+    let c = Champions {}
+    let issues = setup_issues(s, .None)
+    let before = readiness(s, c, true, issues, [])
+    std.test.assert_eq("state", before.state, SetupState.Unfinished)
+    std.test.assert_eq("mood", before.mark.mood, action.Mood.Quiet)
+    std.test.assert_eq("tasks", before.tasks.len(), 0)
+    std.test.assert_eq("field", field_mark(.Main, s, c, issues, []).mood, action.Mood.Quiet)
+    let after = readiness(s, c, true, issues, [.Main])
+    std.test.assert_eq("state after", after.state, SetupState.HasIssues)
+    std.test.assert_eq("tasks after", after.tasks.len(), 1)
+    std.test.assert_eq("START was refused", readiness(s, c, true, issues, FIELDS.to_vec()).tasks.len(), 2)
+}

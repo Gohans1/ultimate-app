@@ -1,0 +1,275 @@
+/// Mouse, pen and fingers on the two pictures. Lengths are the points of the screen, from the upper left corner of the
+/// picture that is touched.
+namespace lumen.room
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(tag: "do", rename_all: "snake_case")
+pub enum Deed {
+    /// A picture has another size. `ratio`: how many times as wide the studio is as beside the portrait.
+    Sized { on: Stage, width: f64, height: f64, ratio: f64 },
+    /// `pin`: the lamp whose name was taken, or 0; `lifts`: by its handle for the height.
+    Down { on: Stage, id: u32, is_touch: bool, x: f64, y: f64, shift: bool, pin: u32, lifts: bool },
+    Move { on: Stage, id: u32, x: f64, y: f64, shift: bool },
+    Up { id: u32 },
+    /// The hand lost the picture: Escape, another window.
+    Cancel,
+    /// The pointer left the studio.
+    Out,
+    /// In points. Down, which goes away, is positive. `x`: sideways, or with Shift.
+    Wheel { on: Stage, x: f64, y: f64 },
+    Twice,
+    /// An arrow key on the name of a lamp.
+    Arrow { pin: u32, key: Key, lifts: bool },
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Key { Up, Down, Left, Right }
+
+struct Hands {
+    priv frame: lumen.client.Frame
+    priv portrait: lumen.client.Gesture = lumen.client.Gesture.new()
+    priv hold: Hold = .Nothing
+    /// Fingers on the studio's floor.
+    priv fingers: Vec<lumen.client.Finger> = []
+    priv hovered: Hover = .Nothing
+    /// A hand's part of the undo list, a new one each time.
+    priv turn: u32 = 0
+}
+
+/// What a hand has in the studio.
+enum Hold {
+    Nothing,
+    Lamp { id: u32, drag: lumen.client.Drag, start: lumen.client.Pointer, tap: Tap },
+    Tripod { id: u32, drag: lumen.client.TripodDrag },
+    Floor,
+}
+
+/// What it is when the hand lets go without having moved.
+@derive(Copy, Eq)
+priv enum Tap { Nothing, Isolates, ShowsAll, Shuts }
+
+@derive(Copy, Eq)
+priv enum Hover { Nothing, Lamp(u32), Foot(u32), Camera }
+
+/// What is under a pointer.
+priv enum Under { Nothing, Lamp(u32), Foot { id: u32, at: math.Vec3 }, Camera(math.Vec3) }
+
+pub fn Room.touch(mut r: Room, deed: Deed, now: i64) {
+    match deed {
+        .Sized { on, width, height, ratio } => if on == .Studio && width >= 1.0 && height >= 1.0 {
+            r.hands.frame = lumen.client.Frame { width, height }
+            r.studio.resize(r.hands.frame, ratio)
+            r.names.forget()
+        }
+        .Down { on, id, is_touch, x, y, shift, pin, lifts } => {
+            if on == .Portrait { r.take_portrait(lumen.client.Finger { id, is_touch, x: x.to_f32(), y: y.to_f32() }) } else { r.take(id, is_touch, lumen.client.Pointer { x, y, shift }, pin, lifts, now) }
+        }
+        .Move { on, id, x, y, shift } => {
+            if on == .Portrait { r.turn_portrait(lumen.client.Finger { id, is_touch: true, x: x.to_f32(), y: y.to_f32() }, now) } else { r.carry(id, lumen.client.Pointer { x, y, shift }, now) }
+        }
+        .Up { id } => r.drop(id)
+        .Cancel => { let _ = r.let_go() }
+        .Out => { r.hands.hovered = .Nothing }
+        .Wheel { on, x, y } => r.wheel(on, x, y, now)
+        .Twice => if r.hands.portrait.was_tap() || !r.hands.portrait.is_active() { r.desk.zoom_toggle(now) }
+        .Arrow { pin, key, lifts } => {
+            r.desk.choose(pin, now)
+            for l in r.standing(now) { if l.id == pin {
+                let to: lumen.client.Arrow = match key { .Up => .Up, .Down => .Down, .Left => .Left, .Right => .Right }
+                r.desk.move_lamp(lumen.client.nudged(l, to, lifts), .Repeated { control: 20, lamp: pin }, now)
+            } }
+        }
+    }
+}
+
+/// The lamps where they stand in the room of the studio.
+fn Room.standing(r: Room, now: i64) -> Vec<lumen.Lamp> { r.stage(now).lamps.clone() }
+
+/// The set as the studio shows it: turned with the camera, unless somebody carried the tripod.
+fn Room.stage(r: Room, now: i64) -> lumen.Rig {
+    let set = r.desk.session.set
+    lumen.Rig { lamps: r.desk.shown(now), scene_turn: set.studio_turn(), camera_turn: set.tripod, ..set.rig.clone() }.in_room()
+}
+
+// The portrait
+
+priv fn Room.take_portrait(mut r: Room, finger: lumen.client.Finger) {
+    if r.hands.portrait.start(finger, r.desk.session.set.rig.turn, r.desk.session.set.rig.zoom) {
+        r.hands.turn += 1
+        r.desk.open = 0
+    }
+}
+
+priv fn Room.turn_portrait(mut r: Room, finger: lumen.client.Finger, now: i64) {
+    let edit: lumen.client.Edit = .Held(r.hands.turn)
+    match r.hands.portrait.move_to(finger) {
+        .Some(.Turn(to)) => r.desk.set(.Turn, to, edit, now)
+        .Some(.Zoom(to)) => r.desk.set(.Zoom, to, edit, now)
+        .None => {}
+    }
+}
+
+priv fn Room.wheel(mut r: Room, on: Stage, x: f64, y: f64, now: i64) {
+    let is_level = x.abs() > y.abs()
+    if on == .Portrait {
+        if !r.hands.portrait.is_active() { r.desk.zoom_by(y.to_f32(), now) }
+        return
+    }
+    if !(r.hands.hold is .Nothing) { return }
+    if is_level { r.studio.turn_by(-x * 0.55, 0.0, now) } else { r.studio.wheel(y) }
+    r.names.forget_grip()
+}
+
+// The studio
+
+fn Room.take(mut r: Room, id: u32, is_touch: bool, at: lumen.client.Pointer, pin: u32, lifts: bool, now: i64) {
+    let finger = lumen.client.Finger { id, is_touch, x: at.x.to_f32(), y: at.y.to_f32() }
+    if r.hands.hold is .Floor && is_touch && r.hands.fingers.len() == 1 {
+        r.hands.fingers.push(finger)
+        return
+    }
+    if !(r.hands.hold is .Nothing) { return }
+    r.hands.hovered = .Nothing
+    r.hands.turn += 1
+    let under: Under = if pin != 0 { .Lamp(pin) } else { r.under(at, now) }
+    let (lamp, taken): (u32, Option<math.Vec3>) = match under {
+        .Lamp(which) => (which, .None)
+        .Foot { id: which, at: point } => (which, .Some(point))
+        .Camera(point) => {
+            r.desk.open = 0
+            r.hands.hold = .Tripod { id, drag: lumen.client.TripodDrag.begin(r.desk.session.set.tripod, point) }
+            return
+        }
+        .Nothing => {
+            r.desk.open = 0
+            r.hands.hold = .Floor
+            r.hands.fingers = [finger]
+            return
+        }
+    }
+    for l in r.standing(now) {
+        if l.id != lamp { continue }
+        let grab: lumen.client.Grab = if lifts { .Height } else if pin != 0 { .Name } else if taken is .Some(_) { .Stand } else { .Body }
+        let is_lesson = r.desk.lesson is .Some(_)
+        let tap: Tap = if is_lesson { .Nothing } else if grab == .Name && r.desk.open == lamp { .Shuts } else if grab == .Body && !l.fixture.is_board() && !at.shift { if r.desk.solo == lamp { .ShowsAll } else { .Isolates } } else { .Nothing }
+        r.desk.choose(lamp, now)
+        if !r.is_phone { r.tab = .Lights }
+        let grip = r.names.middle_of(lamp) ?? lumen.client.Spot { x: at.x, y: at.y }
+        r.hands.hold = .Lamp { id, drag: lumen.client.Drag.begin(l, at, grip, grab, r.studio.view(), taken), start: at, tap }
+        return
+    }
+}
+
+priv fn Room.carry(mut r: Room, id: u32, to: lumen.client.Pointer, now: i64) {
+    let edit: lumen.client.Edit = .Held(r.hands.turn)
+    let view = r.studio.view()
+    match std.mem.replace(mut r.hands.hold, .Nothing) {
+        .Nothing => {
+            let hovered: Hover = match r.under(to, now) { .Nothing => .Nothing, .Lamp(which) => .Lamp(which), .Foot { id: which, .. } => .Foot(which), .Camera(_) => .Camera }
+            r.hands.hovered = hovered
+        }
+        .Lamp { id: hand, drag, start, tap } => {
+            let (held, left) = (drag, tap)
+            if hand == id && (tap == .Nothing || tap == .Shuts || (to.x - start.x).hypot(to.y - start.y) >= 3.0) && held.move_to(to, view) {
+                r.desk.move_lamp(held.lamp, edit, now)
+                r.names.grip_at(held.lamp, held.grip)
+                left = .Nothing
+            }
+            r.hands.hold = .Lamp { id: hand, drag: held, start, tap: left }
+        }
+        .Tripod { id: hand, drag } => {
+            let held = drag
+            if hand == id && held.move_to(to, view) {
+                let next = r.desk.session.set.with_tripod(held.angle)
+                r.desk.session.change(move next, edit, now)
+            }
+            r.hands.hold = .Tripod { id: hand, drag: held }
+        }
+        .Floor => {
+            r.hands.hold = .Floor
+            r.move_floor(id, to, now)
+        }
+    }
+}
+
+priv fn Room.move_floor(mut r: Room, id: u32, to: lumen.client.Pointer, now: i64) {
+    let before = r.hands.fingers.clone()
+    for i in 0..before.len() {
+        if before[i].id != id { continue }
+        r.hands.fingers[i] = lumen.client.Finger { x: to.x.to_f32(), y: to.y.to_f32(), ..before[i] }
+        r.names.forget_grip()
+        if before.len() == 2 {
+            r.studio.pinch((span(r.hands.fingers) / span(before)).to_f64())
+        } else {
+            let (dx, dy) = (to.x - before[i].x.to_f64(), to.y - before[i].y.to_f64())
+            r.studio.turn_by(dx, dy, now)
+        }
+    }
+}
+
+priv fn span(fingers: Vec<lumen.client.Finger>) -> f32 { (fingers[0].x - fingers[1].x).hypot(fingers[0].y - fingers[1].y).max(16.0) }
+
+fn Room.drop(mut r: Room, id: u32) {
+    if r.hands.portrait.is_active() {
+        if r.hands.portrait.end(id) { r.desk.session.let_go() }
+        return
+    }
+    match std.mem.replace(mut r.hands.hold, .Nothing) {
+        .Nothing => {}
+        .Lamp { id: hand, drag, start, tap } => {
+            if hand != id {
+                r.hands.hold = .Lamp { id: hand, drag, start, tap }
+                return
+            }
+            if tap == .Shuts { r.desk.open = 0 }
+            if tap == .Isolates { r.desk.solo = drag.lamp.id }
+            if tap == .ShowsAll { r.desk.solo = 0 }
+            r.desk.session.let_go()
+        }
+        .Tripod { id: hand, drag } => {
+            if hand != id { r.hands.hold = .Tripod { id: hand, drag } } else { r.desk.session.let_go() }
+        }
+        .Floor => {
+            r.hands.fingers = [one for one in r.hands.fingers if one.id != id]
+            if !r.hands.fingers.is_empty() { r.hands.hold = .Floor }
+        }
+    }
+}
+
+/// Whatever a hand has, it has no longer. True when it had something.
+fn Room.let_go(mut r: Room) -> bool {
+    let had = r.hands.portrait.cancel() || !(r.hands.hold is .Nothing)
+    r.hands.hold = .Nothing
+    r.hands.fingers = []
+    r.hands.hovered = .Nothing
+    r.desk.session.let_go()
+    had
+}
+
+/// What stands nearest under a pointer: a lamp or the camera by its body, or else by the ring around its feet.
+fn Room.under(r: Room, at: lumen.client.Pointer, now: i64) -> Under {
+    let view = r.studio.view()
+    let lamps = r.standing(now)
+    let tripod = r.desk.session.set.tripod
+    let best: Under = .Nothing
+    let nearest = std.f32.INFINITY
+    if Ray.through(view, at) is .Some(ray) {
+        for l in lamps {
+            if ray.meets_lamp(l) is .Some(far) && far < nearest {
+                nearest = far
+                best = .Lamp(l.id)
+            }
+        }
+        if ray.meets_ball(lumen.camera_position_at(tripod), CAMERA) is .Some(far) && far < nearest { best = .Camera(ray.at(far)) }
+    }
+    if !(best is .Nothing) { return best }
+    match view.foot_at(at, lamps, tripod) {
+        .Some(.Lamp { id, at: point }) => .Foot { id, at: point }
+        .Some(.Camera(point)) => .Camera(point)
+        .None => .Nothing
+    }
+}
+
+/// The body of the camera with its lens, in metres around its middle.
+priv const CAMERA: f32 = 0.24

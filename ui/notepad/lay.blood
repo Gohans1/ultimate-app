@@ -1,0 +1,328 @@
+/// Where the letters of one line stand. Painting, a click and the caret all ask here, so they always agree.
+namespace notepad
+
+/// Old text that is shown struck out in front of the place `at`.
+@derive(Eq)
+struct Ghost {
+    at: u64
+    text: Vec<u16>
+    /// It was read, so it is pale.
+    is_read: bool = false
+}
+
+@derive(Copy, Eq)
+enum UnitKind {
+    Letter
+    Space
+    /// The row ends here.
+    Break
+    /// A picture, or the number of a footnote.
+    Thing
+    /// Another text stands for the source: the run knows it.
+    Swapped
+    /// Of the ghost with this number; its places count in that text.
+    Ghost(u32)
+    GhostBreak
+}
+
+/// The smallest part that the caret goes around.
+@derive(Copy)
+struct Unit { from: u32, to: u32, wide: f32, run: u32, kind: UnitKind }
+
+fn Unit.is_ghost(unit: Unit) -> bool { unit.kind is .Ghost(_) | .GhostBreak }
+
+/// Units side by side: a row of a paragraph, or a row in a cell of a table.
+@derive(Copy)
+struct Piece {
+    field: u32
+    first: u32
+    end: u32
+    /// The places of the caret in it, counted from the start of the line.
+    from: u32
+    to: u32
+    x: f32
+    row: u32
+    /// It holds only old text, so there is no place for the caret.
+    is_ghost: bool
+    /// The words go on in the next piece, and the place at the end belongs to that one.
+    goes_on: bool
+}
+
+struct Laid {
+    look: looks.Look
+    /// In the order of their places, never empty.
+    pieces: Vec<Piece> = []
+    rows: u32 = 1
+    /// The heights of rows that have a picture, and of those before them.
+    tall: Vec<f32> = []
+    things: Vec<Thing> = []
+    /// What stands below the last row.
+    under: Option<Under> = .None
+    /// The widths of a table, on each of its lines.
+    columns: Vec<f32> = []
+    /// How far a table that is wider than the note is scrolled, on each of its lines.
+    shift: f32 = 0.0
+}
+
+fn Laid.high(l: Laid) -> f32 { l.row_top(l.rows) + (if l.under is .Some(under) { under.high() } else { 0.0 }) + l.look.below }
+
+fn Laid.row_high(l: Laid, row: u32) -> f32 { if row.to_u64() < l.tall.len() { l.tall[row.to_u64()] } else { l.look.row } }
+
+/// The upper edge of a row, from that of the line.
+fn Laid.row_top(l: Laid, row: u32) -> f32 {
+    let tall = std.num.min(row.to_u64(), l.tall.len())
+    let sum = l.look.top() + l.look.row * (row - tall.to_u32()).to_f32()
+    for i in 0..tall { sum += l.tall[i] }
+    sum
+}
+
+/// Where the letters of a row begin: a picture stands on the same ground as they do.
+fn Laid.strip(l: Laid, row: u32) -> f32 { l.row_top(row) + l.row_high(row) - l.look.row }
+
+/// The row at `y`. Below the last one it goes on counting.
+fn Laid.row_at(l: Laid, y: f32) -> u32 {
+    for i in 0..l.tall.len() { if y < l.row_top(i.to_u32() + 1) { return i.to_u32() } }
+    let from = l.tall.len().to_u32()
+    from + std.num.max(0.0f32, (y - l.row_top(from)) / l.look.row).to_u32()
+}
+
+/// Makes room for the pictures of a piece.
+priv fn Laid.grow(mut l: Laid, units: Vec<Unit>, piece: Piece) {
+    for k in piece.first.to_u64()..piece.end.to_u64() {
+        if units[k].kind != .Thing { continue }
+        let high: f32 = if thing_at(l.things, units[k].from) is .Some(thing) && thing.is_picture { thing.high + 2.0 * PICTURE_ROOM } else { 0.0 }
+        if high <= l.look.row { continue }
+        while l.tall.len() <= piece.row.to_u64() { l.tall.push(l.look.row) }
+        l.tall[piece.row.to_u64()] = std.num.max(l.tall[piece.row.to_u64()], high)
+    }
+}
+
+fn wide_of(text: [u16], face: u64, size: f32, w: Widths) -> f32 {
+    let sum: f32 = 0.0
+    let at: u64 = 0
+    while at < text.len() {
+        let (c, len) = letter_at(text, at)
+        sum += w.of(c, face) * size
+        at += len
+    }
+    sum
+}
+
+/// The units of a field, with the ghosts that stand in front of its places.
+fn units_of(line: editor.Line, field: u64, text: [u16], look: looks.Look, ghosts: Vec<Ghost>, things: Vec<Thing>, w: Widths) -> Vec<Unit> {
+    let out: Vec<Unit> = []
+    let next: u64 = 0
+    let is_last = field + 1 == line.fields.len()
+    let runs = line.fields[field].runs
+    for r in 0..runs.len() {
+        let run = runs[r]
+        let face = looks.face_of(look, run.style)
+        let size = looks.size_of(look, run.style)
+        let from = line.from + run.from.to_u64()
+        let to = line.from + run.to.to_u64()
+        match run.kind {
+            .Sign | .Open(_) | .Close(_) => {}
+            .SoftBreak => {
+                next = push_ghosts(mut out, ghosts, next, from, look, w)
+                out.push(Unit { from: run.from, to: run.to, wide: w.of(' ', face) * size, run: r.to_u32(), kind: .Space })
+            }
+            .HardBreak => {
+                next = push_ghosts(mut out, ghosts, next, from, look, w)
+                out.push(Unit { from: run.from, to: run.to, wide: 0.0, run: r.to_u32(), kind: .Break })
+            }
+            .Thing => {
+                next = push_ghosts(mut out, ghosts, next, from, look, w)
+                out.push(Unit { from: run.from, to: run.to, wide: if thing_at(things, run.from) is .Some(thing) { thing.wide } else { look.size * 1.1 }, run: r.to_u32(), kind: .Thing })
+            }
+            .Swapped(shown) => {
+                next = push_ghosts(mut out, ghosts, next, from, look, w)
+                out.push(Unit { from: run.from, to: run.to, wide: wide_of(shown.view().view_of(), face, size, w), run: r.to_u32(), kind: .Swapped })
+            }
+            .Text => {
+                let at = from
+                while at < to {
+                    if next < ghosts.len() && ghosts[next].at <= at { next = push_ghosts(mut out, ghosts, next, at, look, w) }
+                    let (c, len) = letter_at(text, at)
+                    let kind: UnitKind = if c == ' ' || c == '\t' { .Space } else { .Letter }
+                    let wide = if c == '\t' { w.of(' ', face) * size * 4.0 } else { w.of(c, face) * size }
+                    let start = (at - line.from).to_u32()
+                    out.push(Unit { from: start, to: start + len.to_u32(), wide, run: r.to_u32(), kind })
+                    at += len
+                }
+            }
+        }
+    }
+    if is_last { let _ = push_ghosts(mut out, ghosts, next, std.u64.MAX, look, w) }
+    out
+}
+
+/// Puts the ghosts from `next` on that stand at or before `at`, and gives the number of the first that does not.
+priv fn push_ghosts(mut out: Vec<Unit>, ghosts: Vec<Ghost>, next: u64, at: u64, look: looks.Look, w: Widths) -> u64 {
+    let i = next
+    let face = looks.face_of(look, editor.Style {})
+    while i < ghosts.len() && ghosts[i].at <= at {
+        let text = ghosts[i].text.view_of()
+        let k: u64 = 0
+        while k < text.len() {
+            let (c, len) = letter_at(text, k)
+            let is_break = c == '\n'
+            out.push(Unit { from: k.to_u32(), to: (k + len).to_u32(), wide: if is_break { 0.0 } else { w.of(c, face) * look.size }, run: 0, kind: if is_break { .GhostBreak } else { .Ghost(i.to_u32()) } })
+            k += len
+        }
+        i += 1
+    }
+    i
+}
+
+/// Breaks behind the last space that fits, or inside a word that is wider than a row.
+fn wrap(units: Vec<Unit>, room: f32) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let word: u64 = 0
+    let used: f32 = 0.0
+    let since_word: f32 = 0.0
+    for i in 0..units.len() {
+        let unit = units[i]
+        if unit.kind is .Break | .GhostBreak {
+            out.push((start, i + 1))
+            start = i + 1
+            word = start
+            used = 0.0
+            since_word = 0.0
+            continue
+        }
+        let is_space = unit.kind == .Space
+        if used + unit.wide > room && !is_space && i > start {
+            if word > start {
+                out.push((start, word))
+                start = word
+                used = since_word
+            } else {
+                out.push((start, i))
+                start = i
+                word = i
+                used = 0.0
+                since_word = 0.0
+            }
+        }
+        used += unit.wide
+        since_word += unit.wide
+        if is_space {
+            word = i + 1
+            since_word = 0.0
+        }
+    }
+    out.push((start, units.len()))
+    out
+}
+
+/// The pieces of a field that begin at `x`, one below the other.
+fn pieces_of(line: editor.Line, field: u64, units: Vec<Unit>, x: f32, room: f32) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let at = line.fields[field].from
+    let rows = wrap(units, room)
+    for i in 0..rows.len() {
+        let (first, end) = rows[i]
+        let from: Option<u32> = .None
+        let to = at
+        let has_break = false
+        for k in first..end {
+            if units[k].is_ghost() { continue }
+            if from is .None { from = .Some(units[k].from) }
+            has_break = units[k].kind == .Break
+            to = if has_break { units[k].from } else { units[k].to }
+        }
+        let is_last = i + 1 == rows.len()
+        // Behind a break there is a place, also when nothing stands there.
+        let is_ghost = from is .None && end > first && !is_last
+        if is_last && !(from is .None) { to = line.fields[field].to }
+        out.push(Piece { field: field.to_u32(), first: first.to_u32(), end: end.to_u32(), from: from ?? if is_last { line.fields[field].to } else { at }, to: if from is .None && is_last { line.fields[field].to } else { to }, x, row: i.to_u32(), is_ghost, goes_on: !is_last && !has_break && !is_ghost })
+        if to > at { at = to }
+    }
+    out
+}
+
+fn room_of(look: looks.Look, wide: f32) -> f32 { std.num.max(48.0f32, wide - look.left - look.right) }
+
+/// One line that is no row of a table. No thing is wider than its room.
+fn lay_line(line: editor.Line, text: [u16], look: looks.Look, wide: f32, ghosts: Vec<Ghost>, things: Vec<Thing>, w: Widths) -> Laid {
+    let units = units_of(line, 0, text, look, ghosts, things, w)
+    let pieces = pieces_of(line, 0, units, look.left, room_of(look, wide))
+    let rows = pieces.len().to_u32()
+    let laid = Laid { look, rows, things: things.clone() }
+    for piece in pieces { laid.grow(units, piece) }
+    laid.pieces = pieces
+    laid
+}
+
+pub const CELL_SIDE: f32 = 12.0
+/// A column without words is still seen.
+priv const COLUMN_EMPTY: f32 = 72.0
+/// How narrow and how wide a column may be when they do not all fit.
+priv const COLUMN_LEAST: f32 = 96.0
+priv const COLUMN_MOST: f32 = 340.0
+
+/// Rows of one table, which share their columns. `ghosts` and `things` have those of each line.
+fn lay_table(lines: [editor.Line], text: [u16], looks: Vec<looks.Look>, wide: f32, ghosts: Vec<Vec<Ghost>>, things: Vec<Vec<Thing>>, shift: f32, w: Widths) -> Vec<Laid> {
+    let columns: Vec<f32> = []
+    for i in 0..lines.len() {
+        for f in 0..lines[i].fields.len() {
+            let sum = CELL_SIDE * 2.0
+            for unit in units_of(lines[i], f, text, looks[i], ghosts[i], things[i], w) { sum += unit.wide }
+            sum = std.num.max(std.f32.ceil(sum) + 1.0, COLUMN_EMPTY)
+            if f < columns.len() { columns[f] = std.num.max(columns[f], sum) } else { columns.push(sum) }
+        }
+    }
+    let whole: f32 = 0.0
+    for column in columns { whole += column }
+    let room = wide - looks[0].left
+    if whole > room {
+        whole = 0.0
+        for c in 0..columns.len() {
+            columns[c] = std.num.max(std.num.min(columns[c], COLUMN_LEAST), std.num.min(columns[c], std.num.min(COLUMN_MOST, room / columns.len().to_f32())))
+            whole += columns[c]
+        }
+    }
+    let out: Vec<Laid> = []
+    let most_shift = std.num.max(0.0f32, whole - room)
+    for i in 0..lines.len() {
+        let laid = Laid { look: looks[i], columns: columns.clone(), shift: std.num.min(shift, most_shift), things: things[i].clone() }
+        let x = looks[i].left
+        for f in 0..lines[i].fields.len() {
+            let inside = columns[f] - CELL_SIDE * 2.0
+            for k in 0..laid.things.len() {
+                let from = laid.things[k].from
+                if from >= lines[i].fields[f].from && from < lines[i].fields[f].to { laid.things[k].shrink(inside) }
+            }
+            let units = units_of(lines[i], f, text, looks[i], ghosts[i], laid.things, w)
+            for piece in pieces_of(lines[i], f, units, x + CELL_SIDE, inside + 0.5) {
+                let sum: f32 = 0.0
+                for k in piece.first..piece.end { sum += units[k.to_u64()].wide }
+                let free = std.num.max(0.0f32, inside - sum)
+                let more = match lines[i].fields[f].align { .Right => free, .Center => free / 2.0, _ => 0.0 }
+                laid.rows = std.num.max(laid.rows, piece.row + 1)
+                laid.grow(units, piece)
+                laid.pieces.push(Piece { x: piece.x + more, ..piece })
+            }
+            x += columns[f]
+        }
+        out.push(laid)
+    }
+    out
+}
+
+/// Where piece `i` begins on the screen.
+fn Laid.left_of(l: Laid, i: u64) -> f32 { l.pieces[i].x - l.shift }
+
+/// The piece that the caret is in at `at`, a place of the note.
+fn Laid.piece_at(l: Laid, line: editor.Line, at: u64) -> u64 {
+    let field = line.field_at(at).to_u32()
+    let place = if at > line.from { (at - line.from).to_u32() } else { 0 }
+    let best: Option<u64> = .None
+    for i in 0..l.pieces.len() {
+        let piece = l.pieces[i]
+        if piece.field != field || piece.is_ghost { continue }
+        if best is .None || piece.from <= place { best = .Some(i) }
+    }
+    best ?? l.pieces.len() - 1
+}

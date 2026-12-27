@@ -1,0 +1,169 @@
+/// A computer on which nothing real happens, for tests here and in the engines that change things.
+namespace win.control
+
+@derive(Eq, Show)
+pub struct FakeProcess {
+    pub id: u32
+    /// 100 ns since 1601.
+    pub started: u64
+    pub path: str = r"C:\Apps\a.exe"
+    pub is_critical: Option<bool> = .Some(false)
+    pub is_protected: Option<bool> = .Some(false)
+    /// Windows says "not allowed" to whoever wants more than to look.
+    pub is_foreign: bool = false
+    /// Stays when it is told to end.
+    pub is_stubborn: bool = false
+    pub priority: u32 = 0x20
+    pub processors: u64 = 0b1111
+    /// Windows says yes to another priority or to other processors, and changes nothing.
+    pub is_held: bool = false
+    pub windows: u32 = 0
+    pub has_ended: bool = false
+    /// It is ending: Windows says "not allowed" to whoever ends it once more, and soon it is gone.
+    pub is_ending: bool = false
+}
+
+/// The other side of [[Power.Test]].
+pub shareable service Desk {
+    fn add(process: FakeProcess)
+    fn process(id: u32) -> Option<FakeProcess>
+    fn set_shell(id: Option<u32>)
+    /// A service and whether it runs.
+    fn add_service(name: str, runs: bool)
+    /// What [[win.sensors.Raw]] would find as dependents: names in the order to stop them.
+    fn set_dependents(name: str, others: [str])
+    /// Fails every change with this number from now on.
+    fn refuse(code: Option<u32>)
+    /// Fails one kind of change, in words as in [[done]], or the question `dependents Name`.
+    fn refuse_one(what: str, code: u32)
+    /// What a raised program answers when it ends.
+    fn answer_raised(code: u32)
+    /// Everything that was changed, in words such as `end 12`.
+    fn done() -> Vec<str>
+    /// Processes that were opened and not closed.
+    fn open_handles() -> i64
+}
+
+priv struct DeskState {
+    pub processes: Vec<FakeProcess> = []
+    pub services: Vec<(str, bool)> = []
+    pub dependents: Vec<(str, Vec<str>)> = []
+    pub shell: Option<u32> = .None
+    pub refusal: Option<u32> = .None
+    pub refused: Vec<(str, u32)> = []
+    pub raised: u32 = 0
+    pub done: Vec<str> = []
+    pub open: i64 = 0
+}
+
+/// The handle of a raised program.
+priv const RAISED: u64 = std.u32.MAX.to_u64() + 1
+
+priv fn drop_desk(move m: std.sync.Mutex<DeskState>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+priv fn find(m: std.sync.Mutex<DeskState>, id: u64) -> Option<FakeProcess> {
+    m.with { mut d => for p in d.processes { if p.id.to_u64() == id { break .Some(p.clone()) } } else { .None } }
+}
+
+priv fn change(m: std.sync.Mutex<DeskState>, what: str) fails { Refused } {
+    let refusal: Option<u32> = m.with { mut d =>
+        let one: Option<u32> = for (w, code) in d.refused { if w == what { break .Some(code) } } else { d.refusal }
+        if one is .None { d.done.push(what.clone()) }
+        one
+    }
+    if refusal is .Some(code) { fail Refused { code } }
+}
+
+pub layer Power.Test: Power, Desk {
+    let m: std.sync.Mutex<DeskState> = std.sync.Mutex.new<DeskState>(DeskState {})
+    defer drop_desk(move m)
+
+    fn add(process: FakeProcess) { m.with { mut d => d.processes.push(process.clone()) } }
+    fn process(id: u32) -> Option<FakeProcess> { find(m, id.to_u64()) }
+    fn set_shell(id: Option<u32>) { m.with { mut d => d.shell = id } }
+    fn add_service(name: str, runs: bool) { m.with { mut d => d.services.push((name.clone(), runs)) } }
+    fn set_dependents(name: str, others: [str]) { m.with { mut d => d.dependents.push((name.clone(), others.to_vec())) } }
+    fn refuse(code: Option<u32>) { m.with { mut d => d.refusal = code } }
+    fn refuse_one(what: str, code: u32) { m.with { mut d => d.refused.push((what.clone(), code)) } }
+    fn answer_raised(code: u32) { m.with { mut d => d.raised = code } }
+    fn done() -> Vec<str> { m.with { mut d => d.done.clone() } }
+    fn open_handles() -> i64 { m.with { mut d => d.open } }
+
+    fn open(id: u32, access: u32) -> u64 fails { Refused } {
+        let p = find(m, id.to_u64()) ?? fail Refused { code: NO_SUCH_PROCESS }
+        if p.is_foreign && access != LOOK { fail Refused { code: NOT_ALLOWED } }
+        m.with { mut d => d.open += 1 }
+        id.to_u64()
+    }
+    fn close(_process: u64) { m.with { mut d => d.open -= 1 } }
+    fn started(process: u64) -> Option<u64> { .Some((find(m, process) ?? return .None).started) }
+    fn is_critical(process: u64) -> Option<bool> { (find(m, process) ?? return .None).is_critical }
+    fn is_protected(process: u64) -> Option<bool> { (find(m, process) ?? return .None).is_protected }
+    fn path(process: u64) -> Option<str> { .Some((find(m, process) ?? return .None).path.clone()) }
+    fn end(process: u64) fails { Refused } {
+        if find(m, process) is .Some(p) && p.is_ending { fail Refused { code: NOT_ALLOWED } }
+        change(m, "end $process")?
+        m.with { mut d => for i in 0..d.processes.len() { if d.processes[i].id.to_u64() == process && !d.processes[i].is_stubborn { d.processes[i].has_ended = true } } }
+    }
+    fn has_ended(process: u64, milliseconds: u32) -> bool {
+        let p = find(m, process) ?? return true
+        p.has_ended || p.is_ending && milliseconds > 0
+    }
+    fn result(_process: u64) -> u32 { m.with { mut d => d.raised } }
+    fn priority(process: u64) -> u32 { (find(m, process) ?? return 0).priority }
+    fn set_priority(process: u64, class: u32) fails { Refused } {
+        change(m, "priority $process $class")?
+        m.with { mut d => for i in 0..d.processes.len() { if d.processes[i].id.to_u64() == process && !d.processes[i].is_held { d.processes[i].priority = class } } }
+    }
+    fn processors(process: u64) -> u64 { (find(m, process) ?? return 0).processors }
+    fn set_processors(process: u64, allowed: u64) fails { Refused } {
+        change(m, "processors $process $allowed")?
+        m.with { mut d => for i in 0..d.processes.len() { if d.processes[i].id.to_u64() == process && !d.processes[i].is_held { d.processes[i].processors = allowed } } }
+    }
+    fn close_windows(id: u32) -> u32 {
+        m.with { mut d => d.done.push("close $id") }
+        (find(m, id.to_u64()) ?? return 0).windows
+    }
+    fn shell() -> Option<u32> { m.with { mut d => d.shell } }
+
+    fn write_value(place: win.sensors.Place, path: str, name: str, kind: u32, data: [u8]) fails { Refused } {
+        change(m, "write $place ${win.sensors.file_of(path)} $name $kind ${data.to_vec()}")?
+    }
+
+    fn start_service(name: str) fails { Refused } {
+        change(m, "start $name")?
+        set_running(m, name, true)
+    }
+    fn stop_service(name: str) fails { Refused } {
+        change(m, "stop $name")?
+        set_running(m, name, false)
+    }
+    fn service_state(name: str) -> win.sensors.ServiceState fails { Refused } {
+        let runs: Option<bool> = m.with { mut d => for (n, r) in d.services { if n == name { break .Some(r) } } else { .None } }
+        match runs { .Some(true) => .Running, .Some(false) => .Stopped, .None => fail Refused { code: 1060 } }
+    }
+    fn dependents(name: str) -> (u32, win.sensors.Answer) fails { Refused } {
+        let refusal: Option<u32> = m.with { mut d => for (w, code) in d.refused { if w == "dependents $name" { break .Some(code) } } else { .None } }
+        if refusal is .Some(code) { fail Refused { code } }
+        let others: Vec<str> = m.with { mut d => for (n, list) in d.dependents { if n == name { break list.clone() } } else { [] } }
+        let data = Vec.filled<u8>(others.len() * 48, 0)
+        for i in 0..others.len() {
+            let at: Vec<u8> = []
+            at.push_u64_le(win.sensors.BASE + data.len())
+            for k in 0..8u64 { data[i * 48 + k] = at[k] }
+            for unit in wide(others[i]) { data.push_u16_le(unit) }
+        }
+        (others.len().to_u32(), win.sensors.Answer { base: win.sensors.BASE, data })
+    }
+
+    fn run_raised(_path: str, arguments: str) -> u64 fails { Refused } {
+        change(m, "raise $arguments")?
+        m.with { mut d => d.open += 1 }
+        RAISED
+    }
+    fn run(path: str, arguments: str) fails { Refused } { change(m, "run $path $arguments".trim())? }
+}
+
+priv fn set_running(m: std.sync.Mutex<DeskState>, name: str, runs: bool) {
+    m.with { mut d => for i in 0..d.services.len() { if d.services[i].0 == name { d.services[i].1 = runs } } }
+}

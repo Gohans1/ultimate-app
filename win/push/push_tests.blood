@@ -1,0 +1,371 @@
+namespace win.push
+
+priv bundle Outside = { std.sys.Host, std.tasks.PoolTasks, win.sys.Kernel, win.http.Live }
+
+/// Nothing of it may show up in an error.
+priv const ADDRESS: str = "https://fcm.googleapis.com/fcm/send/dZ3private:APA91b?x=1"
+
+priv fn phone() -> Device { Device { address: ADDRESS, key: PHONE_KEY, auth: PHONE_AUTH } }
+
+priv fn is_whole(data: std.bytes.Bytes) -> bool {
+    let text = std.text.from_utf8_lossy(data.view_of())
+    let .Some(end) = (try text.find("\r\n\r\n")).ok() else { return false }
+    // The body is no text, so its size is taken from the bytes. The head is plain ASCII.
+    data.len() >= end + 4 + body_size()
+}
+
+priv fn body_size() -> u64 { 86 + MOST_BYTES + 1 + 16 }
+
+/// The push service: answers one connection with `reply`, keeps it open for `hold` milliseconds, and gives the request.
+priv fn serve(listener: std.os.Fd, reply: str, hold: i64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let connection = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move connection)
+    let data = std.bytes.Bytes.new()
+    while !is_whole(data) && std.sys.Net.recv(connection, mut data)? > 0 {}
+    std.sys.Net.send(connection, std.bytes.of_str(reply))?
+    std.sys.Clock.sleep(std.time.millis(hold))
+    data.view_of().to_vec()
+}
+
+priv struct Got { head: str, body: Vec<u8> }
+
+priv fn listen() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+}
+
+/// Sends one message to a service that gives this reply.
+priv fn exchange(listener: std.os.Fd, keys: Keys, reply: str, hold: i64) -> (Sending, Got) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, Push } fails { std.sys.IoError } {
+    scope {
+        let served = fork { serve(listener, reply, hold)? }
+        let answer = Push.send(keys, phone(), "Ban confirmed: Teemo", true, 60)
+        let request = std.tasks.Task.join(move served)?
+        let end = request.len() - body_size()
+        (answer, Got { head: std.text.from_utf8_lossy(request.view_of()[..end]), body: request.slice(end, request.len()) })
+    }
+}
+
+/// Opens a message as the phone does, with Blood's own ECDH, HKDF and AES instead of ours.
+priv fn open(body: Vec<u8>) -> Vec<u8> fails { std.Malformed, tls.BadKeyShare, std.crypto.HkdfError, std.crypto.AeadError } {
+    let own = [0u8; 32]
+    let secret = bytes(PHONE_SECRET)?
+    for i in 0..32 { own[i] = secret[i] }
+    let agreed = tls.p256_shared(own, body.view_of()[21..86])?
+    let plain = tls.Secret32.expose(agreed)
+    agreed.wipe()
+    let info = std.bytes.of_str("WebPush: info\0")
+    info.append_move(bytes(PHONE_KEY)?)
+    info.push_bytes(body.view_of()[21..86])
+    let shared = std.crypto.hkdf_sha256_expand(std.crypto.hkdf_sha256_extract(bytes(PHONE_AUTH)?, plain), info, 32)?
+    let base = std.crypto.hkdf_sha256_extract(body.view_of()[..16], shared)
+    let key = std.crypto.hkdf_sha256_expand(base, std.bytes.of_str("Content-Encoding: aes128gcm\0"), 16)?
+    let nonce = std.crypto.hkdf_sha256_expand(base, std.bytes.of_str("Content-Encoding: nonce\0"), 12)?
+    let out = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_open(key, nonce, [], body.view_of()[86..], mut out)?
+    out.view_of().to_vec()
+}
+
+priv fn header(head: str, name: str) -> str {
+    for line in head.split("\r\n") { if line.starts_with("$name: ") { return line[name.len() + 2..].clone() } }
+    ""
+}
+
+@timeout(ms: 60000) test "the push service gets what the phone can open, and a token for itself" {
+    provide { Outside, VerifyApi } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        provide { win.http.Web.Loopback(port), Live } {
+            let keys = Push.new_keys()?
+            let (answer, got) = exchange(listener, keys, "HTTP/1.1 201 X\r\nContent-Length: 0\r\n\r\n", 0)?
+            std.test.assert_eq("answer", answer, .Sent)
+            assert got.head.starts_with("POST /fcm/send/dZ3private:APA91b?x=1 HTTP/1.1\r\n")
+            std.test.assert_eq("time", header(got.head, "TTL"), "60")
+            std.test.assert_eq("urgency", header(got.head, "Urgency"), "high")
+            std.test.assert_eq("coding", header(got.head, "Content-Encoding"), "aes128gcm")
+            assert open(got.body)? == padded("Ban confirmed: Teemo")
+
+            let authorization = header(got.head, "Authorization")
+            assert authorization.starts_with("vapid t=") && authorization.ends_with(", k=${keys.public}")
+            let token = authorization.replace("vapid t=", "").split(",")[0].clone()
+            assert is_signed(token, keys.public)?
+            let claims = std.text.from_utf8_lossy(bytes(token.split(".")[1])?)
+            let now = std.sys.Clock.wall().ns / 1_000_000_000
+            assert claims.starts_with(r#"{"aud":"https://fcm.googleapis.com","exp":"#) && !claims.contains("sub")
+            let until = std.num.parse_i64(claims.split("\"exp\":")[1].replace("}", ""))?
+            assert until > now + 11 * HOUR && until <= now + 12 * HOUR
+
+            let (_, again) = exchange(listener, keys, "HTTP/1.1 201 X\r\nContent-Length: 0\r\n\r\n", 0)?
+            assert header(again.head, "Authorization") == authorization
+            assert again.body.slice(0, 16) != got.body.slice(0, 16) && again.body.slice(21, 86) != got.body.slice(21, 86)
+            assert again.body.len() == got.body.len()
+            // The key that signs must not be the one that encrypts.
+            assert base64(got.body.view_of()[21..86]) != keys.public
+        }
+    }
+}
+
+priv fn assert_silent(answer: Sending, keys: Keys) {
+    let text = "$answer"
+    for secret in ["dZ3", "APA91b", PHONE_AUTH, PHONE_KEY, "vapid", "eyJ"] { assert !text.contains(secret) }
+    assert !text.contains(keys.public) && !text.contains(keys.secret)
+}
+
+@timeout(ms: 60000) test "each answer of the push service has its meaning, and none tells the address" {
+    provide { Outside } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        provide { win.http.Web.Loopback(port), Live } {
+            let keys = Push.new_keys()?
+            for (status, extra, expected) in [
+                ("202", "", Sending.Sent),
+                ("404", "", .Gone),
+                ("410", "", .Gone),
+                ("413", "", .Failed { error: "the push service answered with status 413" }),
+                ("403", "", .Failed { error: "the push service answered with status 403" }),
+                ("429", "Retry-After: 120\r\n", .Later { seconds: 120 }),
+                ("429", "", .Later { seconds: 60 }),
+                ("429", "Retry-After: 99999999999999999999\r\n", .Later { seconds: 60 }),
+                ("429", "Retry-After: 9999999999\r\n", .Later { seconds: 86400 }),
+                ("429", "Retry-After: 0\r\n", .Later { seconds: 1 }),
+                ("500", "", .Later { seconds: 60 }),
+                ("502", "", .Later { seconds: 60 }),
+                ("503", "Retry-After: 5\r\n", .Later { seconds: 5 }),
+                ("503", "Retry-After: Fri, 01 Jan 2027 00:00:00 +07\r\n", .Later { seconds: 60 }),
+                ("301", "Location: https://example.com/\r\n", .Failed { error: "the push service answered with status 301" }),
+            ] {
+                let (answer, _) = exchange(listener, keys, "HTTP/1.1 $status X\r\n${extra}Content-Length: 0\r\n\r\n", 0)?
+                std.test.assert_eq("$status $extra", answer, expected)
+                assert_silent(answer, keys)
+            }
+            let (answer, _) = exchange(listener, keys, "", 11000)?
+            std.test.assert_eq("silence", answer, .Failed { error: "no answer within 10 seconds" })
+        }
+    }
+}
+
+@timeout(ms: 60000) test "without a connection the message is not sent" {
+    provide { Outside } {
+        let listener = listen()?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        std.sys.Net.close_quiet(move listener)
+        provide { win.http.Web.Loopback(port), Live } {
+            let keys = Push.new_keys()?
+            let answer = Push.send(keys, phone(), "a", false, 60)
+            std.test.assert_eq("nobody there", answer, .Failed { error: "no server listens" })
+        }
+    }
+}
+
+test "what cannot be sent goes nowhere" {
+    provide { std.sys.Clock.Live, win.sys.Kernel, win.http.Live } {
+        // Port 9 of this computer: whatever slips through still reaches nobody.
+        provide { win.http.Web.Loopback(9), Live } {
+            let keys = Push.new_keys()?
+            let damaged = Sending.Failed { error: "the keys of the device are damaged" }
+            let off_curve = bytes(PHONE_KEY)?
+            off_curve[64] = off_curve[64] ^ 1
+            let compressed = bytes(PHONE_KEY)?
+            compressed[0] = 2
+            let zero: Vec<u8> = [4]
+            zero.append_move(Vec.filled(64, 0u8))
+            for (device, expected) in [
+                (Device { key: "", ..phone() }, damaged.clone()),
+                (Device { key: base64(bytes(PHONE_KEY)?.view_of()[..64]), ..phone() }, damaged.clone()),
+                (Device { key: base64(compressed), ..phone() }, damaged.clone()),
+                (Device { key: "not base64!", ..phone() }, damaged.clone()),
+                (Device { key: base64(off_curve), ..phone() }, damaged.clone()),
+                (Device { key: base64(zero), ..phone() }, damaged.clone()),
+                (Device { auth: "BTBZMqHH6r4Tts7J_aSI", ..phone() }, damaged.clone()),
+                (Device { address: "https://example.com/x", ..phone() }, .Failed { error: "this is no address of a push service we know" }),
+            ] {
+                let answer = Push.send(keys, device, "a", false, 60)
+                std.test.assert_eq("answer", answer, expected)
+                assert_silent(answer, keys)
+            }
+            std.test.assert_eq("too long", Push.send(keys, phone(), "x".repeat(MOST_BYTES + 1), false, 60), .Failed { error: "the message is longer than 2048 bytes" })
+            std.test.assert_eq("our keys", Push.send(Keys { public: keys.public.clone(), secret: "" }, phone(), "a", false, 60), .Failed { error: "our own keys are damaged" })
+        }
+    }
+}
+
+test "only addresses of the four push services are taken" {
+    for address in [
+        "https://fcm.googleapis.com/fcm/send/a:b",
+        "https://FCM.googleapis.com:443/wp/a",
+        "https://updates.push.services.mozilla.com/wpush/v2/a",
+        "https://wns2-par02p.notify.windows.com/w/?token=a%2b",
+        "https://web.push.apple.com/a",
+        "https://web.push.apple.com/${"a".repeat(2000)}",
+    ] { std.test.assert_eq(address, is_push_address(address), true) }
+    for address in [
+        "",
+        "fcm.googleapis.com/a",
+        "http://fcm.googleapis.com/a",
+        "https://fcm.googleapis.com:8443/a",
+        "https://user@fcm.googleapis.com/a",
+        "https://fcm.googleapis.com@example.com/a",
+        "https://example.com/fcm.googleapis.com",
+        "https://example.com#.push.apple.com",
+        "https://example.com\\.push.apple.com/a",
+        "https://a.fcm.googleapis.com/a",
+        "https://fcm.googleapis.com.example.com/a",
+        "https://fcm.googleapis.com./a",
+        "https://notify.windows.com/a",
+        "https://evilnotify.windows.com/a",
+        "https://evil-push.apple.com/a",
+        "https://.push.apple.com/a",
+        "https://a..push.apple.com/a",
+        "https://a\",\"x.push.apple.com/a",
+        "https://web.push.apple.com/${"a".repeat(2048)}",
+        "https://127.0.0.1/a",
+        "https://localhost/a",
+    ] { std.test.assert_eq(address, is_push_address(address), false) }
+    let .Some(place) = place_of("https://web.push.apple.com/a b\r\nX?c=d#e") else { fail std.NotFound {} }
+    std.test.assert_eq("path", place.path, "/a%20bX?c=d")
+}
+
+/// Nothing but a clock on the wall, which stands.
+priv layer ClockAt(seconds: i64): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: seconds * 1_000_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv const START: i64 = 1_798_761_600 // Fri, 01 Jan 2027 00:00:00 GMT
+
+test "a token is for one host and one key, and lasts until an hour before its end, whatever the clock does" {
+    provide { win.sys.Kernel, CryptoApi } {
+        let tokens: std.sync.Mutex<Vec<Token>> = std.sync.Mutex.new<Vec<Token>>([])
+        defer std.sync.Mutex.into_inner(move tokens)
+        let (pair, other_pair) = (new_pair(SIGNING)?, new_pair(SIGNING)?)
+        let last = ""
+        for (at, host, is_other, is_new) in [
+            (0i64, "a.push.apple.com", false, true),
+            (11 * HOUR - 1, "a.push.apple.com", false, false),
+            (11 * HOUR - 1, "b.push.apple.com", false, true),
+            (11 * HOUR - 1, "b.push.apple.com", true, true),
+            (11 * HOUR - 1, "b.push.apple.com", true, false),
+            (22 * HOUR - 1, "b.push.apple.com", true, true),
+            // Set back: the token of a moment ago would be good for longer than any service takes.
+            (22 * HOUR - 2, "b.push.apple.com", true, true),
+            (-1000 * HOUR, "b.push.apple.com", true, true),
+            (1000 * HOUR, "b.push.apple.com", true, true),
+        ] {
+            let signer = if is_other { other_pair } else { pair }
+            let keys = Keys { public: base64(signer.public), secret: base64(signer.secret) }
+            let token = provide { ClockAt(START + at) } { token_for(tokens, keys, signer, host)? }
+            std.test.assert_eq("new at $at for $host", token != last, is_new)
+            let claims = std.text.from_utf8_lossy(bytes(token.split(".")[1])?)
+            assert claims.starts_with("{\"aud\":\"https://$host\",")
+            let left = std.num.parse_i64(claims.split("\"exp\":")[1].replace("}", ""))? - START - at
+            assert left > HOUR && left <= TOKEN_LIFE
+            last = token
+        }
+    }
+}
+
+test "a date to wait for counts from now, for a day at most" {
+    provide { ClockAt(START) } {
+        for (text, expected) in [
+            ("Fri, 01 Jan 2027 00:02:00 GMT", 120u32),
+            ("Fri, 01 Jan 2027 00:00:01 GMT", 1),
+            ("Thu, 31 Dec 2026 23:59:59 GMT", 60),
+            ("Fri, 01 Jan 2027 00:00:00 GMT", 60),
+            ("Mon, 01 Mar 2027 00:00:00 GMT", 86400),
+            ("Fri, 31 Dec 9999 23:59:59 GMT", 60),
+            ("Fri, 41 Jan 2027 00:02:00 GMT", 60),
+            ("Fri, 01 Foo 2027 00:02:00 GMT", 60),
+            ("Fri,  01 Jan 2027 00:02:00 GMT", 60),
+            ("", 60),
+            ("-5", 60),
+        ] { std.test.assert_eq(text, wait_of(.Some(text.clone())), expected) }
+    }
+}
+
+test "a message that is not urgent and not to be kept says so" {
+    provide { Outside } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        provide { win.http.Web.Loopback(port), Live } {
+            let keys = Push.new_keys()?
+            scope {
+                let served = fork { serve(listener, "HTTP/1.1 201 X\r\nContent-Length: 0\r\n\r\n", 0)? }
+                std.test.assert_eq("answer", Push.send(keys, phone(), "a", false, 0), .Sent)
+                let request = std.tasks.Task.join(move served)?
+                let head = std.text.from_utf8_lossy(request.view_of()[..request.len() - body_size()])
+                std.test.assert_eq("time", header(head, "TTL"), "1")
+                std.test.assert_eq("urgency", header(head, "Urgency"), "normal")
+            }
+        }
+    }
+}
+
+/// Answers one `CONNECT` and gives the request.
+priv fn refuse(listener: std.os.Fd, reply: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let connection = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move connection)
+    let data = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(data.view_of()).contains("\r\n\r\n") && std.sys.Net.recv(connection, mut data)? > 0 {}
+    std.sys.Net.send(connection, std.bytes.of_str(reply))?
+    std.text.from_utf8_lossy(data.view_of())
+}
+
+@timeout(ms: 60000) test "a proxy that refuses never makes us forget a device" {
+    provide { Outside } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        provide { win.http.Web.LoopbackProxy(port), Live } {
+            let keys = Push.new_keys()?
+            for (status, expected) in [
+                ("404", Sending.Failed { error: "a proxy refused the connection with status 404" }),
+                ("410", .Failed { error: "a proxy refused the connection with status 410" }),
+                ("407", .Failed { error: "a proxy refused the connection with status 407" }),
+                ("429", .Later { seconds: 60 }),
+                ("503", .Later { seconds: 60 }),
+            ] {
+                scope {
+                    let served = fork { refuse(listener, "HTTP/1.1 $status X\r\nContent-Length: 0\r\n\r\n")? }
+                    let answer = Push.send(keys, phone(), "a", false, 60)
+                    std.test.assert_eq(status, answer, expected)
+                    assert_silent(answer, keys)
+                    let got = std.tasks.Task.join(move served)?
+                    assert got.starts_with("CONNECT fcm.googleapis.com:443 HTTP/1.1\r\n") && !got.contains("dZ3") && !got.contains("vapid")
+                }
+            }
+        }
+    }
+}
+
+priv shareable extern service MemoryApi {
+    fn this() -> u64 = "GetCurrentProcess";
+    fn memory(process: u64, @ptr mut info: [u64], size: u32) -> i32 = "K32GetProcessMemoryInfo";
+}
+
+/// `PagefileUsage` of `PROCESS_MEMORY_COUNTERS`: what this process has for itself.
+priv fn own_bytes() -> u64 needs { MemoryApi } {
+    let info: Vec<u64> = Vec.filled(9, 0u64)
+    assert MemoryApi.memory(MemoryApi.this(), mut info, 72) != 0
+    info[7]
+}
+
+@timeout(ms: 60000) test "no key stays in memory, also when a call fails" {
+    provide { win.sys.Kernel, CryptoApi, MemoryApi } {
+        let (pair, phone_key, auth, data) = (new_pair(SIGNING)?, bytes(PHONE_KEY)?, bytes(PHONE_AUTH)?, padded("a"))
+        let before: u64 = 0
+        for round in 0..2 {
+            for _ in 0..1000 {
+                assert is_on_curve(phone_key)
+                let _ = seal(data, phone_key, auth, new_pair(AGREEING)?, random_bytes(16)?)?
+                let _ = new_token(pair, "https://a", 1)?
+                assert (try agree(Pair { public: pair.public.clone(), secret: Vec.filled(32, 0u8) }, phone_key)) is .Err(_)
+            }
+            if round == 0 { before = own_bytes() }
+        }
+        let grown = std.u64.saturating_sub(own_bytes(), before)
+        std.test.assert_eq("grown by $grown bytes", grown < 200_000, true)
+    }
+}

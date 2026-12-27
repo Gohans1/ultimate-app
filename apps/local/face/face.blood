@@ -1,0 +1,194 @@
+/// The page of the servers on this computer.
+namespace local.face
+
+pub fn own(about: face.About) -> face.Face {
+    face.Face {
+        about: about.clone(), app: local.Actions.ByName.app,
+        follows, page, done: .Some(done), wrong: .Some(wrong), finds: .Some(finds),
+    }
+}
+
+priv fn follows(move _facts: face.Facts) -> Vec<face.Follow> { [face.follow(local.Actions.Api.watch())] }
+
+/// What is typed in the search field, and whether the programs of others are shown.
+priv const FIND: str = "local.find"
+priv const ALL: str = "local.all"
+
+priv fn page(move facts: face.Facts) -> face.Page {
+    let find = facts.kept(FIND)
+    let body: Vec<face.Piece> = []
+    let .Some(seen) = facts.heard(local.Actions.Api.watch()) else {
+        body.push(.Text { words: face.words("Looking for servers…", "Đang tìm server…"), tone: .Plain })
+        return face.Page { body, width: .Whole }
+    }
+    body.push(tailscale(seen.tailscale))
+    for doubt in seen.doubts() { body.push(.Note { tone: .Warn, words: doubt.clone(), buttons: [] }) }
+    body.push(.Field {
+        key: "find", name: face.words("Find a server", "Tìm server"), example: face.words("A name, or 3000", "Tên, hoặc 3000"), value: find.clone(), icon: .Some(.Search), typed: .Keep { key: FIND }, wrong: face.same(""), enter: .Nothing, using: .Ready,
+    })
+    let mine: Vec<face.Row> = []
+    let others: Vec<face.Row> = []
+    let (many, more) = (0u64, 0u64)
+    for one in seen.servers {
+        if !fits(one, find) { continue }
+        if one.yours { many += 1 } else { more += 1 }
+        for row in rows_of(one, seen, facts) { if one.yours { mine.push(row.clone()) } else { others.push(row.clone()) } }
+    }
+    body.push(.Heading { words: face.words("Yours", "Của bạn"), note: face.same("$many") })
+    if mine.is_empty() {
+        body.push(.Text { words: if find == "" { face.words("No server of yours runs now. Start one, and it appears here by itself.", "Hiện không có server nào của bạn đang chạy. Chạy một cái, nó sẽ tự hiện ở đây.") } else { face.words("Nothing fits. Try one shorter word.", "Không thấy gì. Hãy thử một từ ngắn hơn.") }, tone: .Plain })
+    } else { body.push(.Rows(mine)) }
+    if seen.loose.len() > 0 {
+        body.push(.Heading { words: face.words("Tailscale addresses without a server", "Địa chỉ Tailscale không có server"), note: face.same("${seen.loose.len()}") })
+        body.push(.Rows([address_row(one, false, facts) for one in seen.loose]))
+    }
+    if more > 0 {
+        let is_open = facts.kept(ALL) != "" || find != ""
+        body.push(.Heading { words: face.words("Windows and other programs", "Windows và chương trình khác"), note: face.same("$more") })
+        if is_open { body.push(.Rows(others)) }
+        if find == "" {
+            let does = face.keep(ALL, if is_open { "" } else { "yes" })
+            body.push(.Buttons([face.Button { words: if is_open { face.words("Hide them", "Ẩn bớt") } else { face.words("Show them", "Hiện ra") }, does }]))
+        }
+    }
+    face.Page { body, width: .Whole }
+}
+
+priv fn tailscale(t: local.Tailscale) -> face.Piece {
+    let name = t.name ?? ""
+    let state = t.state.words()
+    match t.state {
+        .On => {
+            let words = face.words("${state.en}. This PC is $name.", "${state.vi}. Máy này là $name.")
+            if t.https { return .Note { tone: .Live, words, buttons: [copy(name)] } }
+            .Note { tone: .Warn, words: face.words("${words.en} ${local.NO_HTTPS.en}.", "${words.vi} ${local.NO_HTTPS.vi}."), buttons: [] }
+        }
+        .Off => .Note {
+            tone: .Plain, words: face.words("${state.en}. Your phone can't reach this PC, and servers can't be shared.", "${state.vi}. Điện thoại không vào được máy này, và chưa chia sẻ được server."),
+            buttons: [face.Button { words: face.words("Turn on", "Bật"), does: face.call(local.Actions.Api.turn_on()), look: .Main }],
+        }
+        .NotInstalled => .Note { tone: .Plain, words: face.words("${state.en}. Nothing else here needs it.", "${state.vi}. Những phần khác ở đây không cần nó."), buttons: [] }
+        .Silent => .Note { tone: .Warn, words: face.words("${state.en}. Its Windows service may be off. This page keeps asking.", "${state.vi}. Có thể dịch vụ Windows của nó đang tắt. Trang này vẫn tiếp tục hỏi."), buttons: [] }
+        .SignedOut | .Unapproved | .OtherUser | .Starting => .Note { tone: .Warn, words: face.words("${state.en}. This page follows by itself.", "${state.vi}. Trang này tự cập nhật."), buttons: [] }
+        .Asking => .Note { tone: .Plain, words: face.words("${state.en}…", "${state.vi}…"), buttons: [] }
+    }
+}
+
+priv fn copy(text: str) -> face.Button { face.Button { words: face.words("Copy", "Sao chép"), does: .Copy { text: text.clone() } } }
+
+fn fits(one: local.Server, find: str) -> bool {
+    let wanted = fold.plain(find).trim().clone()
+    if wanted == "" { return true }
+    let port = "${local.number(one.which.port)}"
+    port.starts_with(wanted) || fold.plain("${one.name} ${one.program ?? ""} ${one.folder ?? ""}").contains(wanted)
+}
+
+/// The server, and one step in below it its addresses on Tailscale.
+fn rows_of(one: local.Server, seen: local.Overview, facts: face.Facts) -> Vec<face.Row> {
+    let port = local.number(one.which.port)
+    let buttons: Vec<face.Button> = []
+    // An address of this computer leads nowhere on a phone.
+    let can_open = facts.is_here && one.kind is .Web
+    if can_open { buttons.push(face.Button { words: face.words("Open", "Mở"), does: face.call(local.Actions.Api.open_server(one.which)) }) }
+    if one.tailnet_url is .Some(url) { buttons.push(face.Button { words: face.words("Copy Tailscale address", "Chép địa chỉ Tailscale"), does: .Copy { text: url.clone() } }) }
+    if one.obstacle is .Some(.Unchecked) {
+        buttons.push(face.Button { words: face.words("Is it a page? Check", "Có phải trang web? Kiểm tra"), does: face.call(local.Actions.Api.check(one.which)) })
+    } else if one.shares.is_empty() && one.obstacle is .None {
+        buttons.push(share_button(one, seen.tailscale))
+    }
+    let menu: Vec<face.Entry> = [
+        face.Entry { words: face.words("Copy address", "Sao chép địa chỉ"), does: .Copy { text: one.url.clone() }, icon: .Some(.Copy) },
+        face.Entry { words: face.words("Check what it answers", "Kiểm tra nó trả lời gì"), does: face.call(local.Actions.Api.check(one.which)), icon: .Some(.RefreshCw) },
+        face.Entry { words: face.words("Its program in System", "Chương trình của nó trong Hệ thống"), does: face.go("/system/processes/${one.which.process}"), icon: .Some(.Cpu), is_parted: true },
+    ]
+    let out: Vec<face.Row> = [face.Row {
+        key: "$port ${one.which.process}", words: one.title(), lead: "$port", below: below(one), note: one.who() ?? face.same(""), does: if can_open { face.call(local.Actions.Api.open_server(one.which)) } else { .Nothing }, buttons, menu,
+    }]
+    for address in one.shares { out.push(address_row(address, true, facts)) }
+    out
+}
+
+fn share_button(one: local.Server, tailscale: local.Tailscale) -> face.Button {
+    let words = face.words("Share on Tailscale", "Chia sẻ qua Tailscale")
+    if one.offer is .Some(place) { return face.Button { words, does: face.call(local.Actions.Api.share(local.Share { which: one.which, at: place.port })) } }
+    let why = if tailscale.state is .Off { face.words("Turn Tailscale on first, at the top of this page.", "Hãy bật Tailscale trước, ở đầu trang này.") } else { tailscale.state.words() }
+    face.Button { words, does: .Nothing, using: .Off(why) }
+}
+
+/// The program and the folder, and what else has to be said about it.
+priv fn below(one: local.Server) -> action.Words {
+    let program = one.program ?? local.UNKNOWN.en
+    let program_vi = one.program ?? local.UNKNOWN.vi
+    let en: Vec<str> = [program.clone()]
+    let vi: Vec<str> = [program_vi.clone()]
+    if one.folder is .Some(folder) && folder != one.name {
+        en.push(folder.clone())
+        vi.push(folder.clone())
+    }
+    let more: Option<action.Words> = if local.tunnel_words(one.public_by) is .Some(words) { .Some(words) } else if one.checked is .Some(answer) { .Some(answer_words(answer)) } else if one.obstacle is .Some(why) && !(why is .Unchecked) { .Some(why.words()) } else { .None }
+    if more is .Some(words) {
+        en.push(words.en.clone())
+        vi.push(words.vi.clone())
+    }
+    face.words(std.text.join(en, " · "), std.text.join(vi, " · "))
+}
+
+priv fn answer_words(answer: local.Answer) -> action.Words {
+    match answer {
+        .WebPage { refuses_address: true, .. } => local.REFUSES_ADDRESS.clone()
+        .WebPage { title, code, .. } => if title == "" { face.words("A web page, code $code", "Một trang web, mã $code") } else { face.words("A web page: $title", "Một trang web: $title") }
+        .NeedsHttps => local.Obstacle.WantsHttps.words()
+        .NoWebServer => local.Obstacle.NoWebServer.words()
+        .NoAnswer => face.words("It gave no answer", "Nó không trả lời")
+    }
+}
+
+priv fn address_row(one: local.Address, is_below: bool, facts: face.Facts) -> face.Row {
+    let state = one.words()
+    let says = if one.public { local.PUBLIC.clone() } else if one.ours { state } else { face.words("${state.en} · ${local.MADE_OUTSIDE.en}", "${state.vi} · ${local.MADE_OUTSIDE.vi}") }
+    let buttons: Vec<face.Button> = []
+    let works = one.state is .Works | .NoAnswer | .NoPage | .OtherProgram
+    let port = local.Port.check(one.port)
+    let opens: face.Does = if works && facts.is_here && port is .Some(port) { face.call(local.Actions.Api.open_address(local.OpenAddress { port })) } else { .Nothing }
+    if !(opens is .Nothing) { buttons.push(face.Button { words: face.words("Open", "Mở"), does: opens.clone() }) }
+    if one.url != "" { buttons.push(copy(one.url)) }
+    if one.ours && !(one.state is .OldName) && one.since is .Some(since) && port is .Some(port) {
+        let using: face.Use = if one.state is .TailscaleOff { .Off(local.KEPT_WHILE_OFF.clone()) } else { .Ready }
+        buttons.push(face.Button { words: face.words("Stop sharing", "Ngừng chia sẻ"), does: face.call(local.Actions.Api.stop_sharing(local.Stop { port, since })), using })
+    }
+    let shown = if one.url.starts_with("https://") { one.url[8..].clone() } else if one.url == "" { "Tailscale" } else { one.url.clone() }
+    face.Row {
+        key: "address ${one.port} ${one.url}", words: face.same(shown), is_below, below: says, buttons, icon: .Some(if one.public { .Globe } else { .Waypoints }),
+        lamp: .Some(match one.state { .Works => .Live, .OtherProgram | .Unconfirmed | .OldName | .Unclear | .NoAnswer | .NoPage => .Waiting, _ => .Off }),
+        does: opens,
+    }
+}
+
+priv fn done(move _facts: face.Facts, move done: face.Done) -> Option<face.Said> {
+    if done.action == "local.share" {
+        let shared = std.json.decode<local.Shared>(done.output) catch { _ => return .None }
+        return .Some(match shared {
+            .Done { address } => face.Said { words: face.words("Shared at ${address.url}", "Đã chia sẻ tại ${address.url}"), button: .Some((face.words("Copy", "Sao chép"), .Copy { text: address.url.clone() })) }
+            .AllowFirst { url } => face.Said { words: face.words("Nothing is shared yet. Allow HTTPS for your network on Tailscale's page first.", "Chưa chia sẻ. Hãy cho phép HTTPS trên trang của Tailscale trước."), button: .Some((face.words("Copy its address", "Chép địa chỉ trang đó"), .Copy { text: url.clone() })) }
+        })
+    }
+    if done.action == "local.stop_sharing" { return .Some(face.Said { words: face.words("It is no longer shared. The server goes on.", "Đã ngừng chia sẻ. Server vẫn chạy.") }) }
+    .None
+}
+
+priv fn wrong(move error: action.Error) -> Option<action.Words> { local.error_words(error.code) }
+
+/// A port typed in the command field.
+priv fn finds(move facts: face.Facts, move typed: str) -> Vec<face.Row> {
+    let text = fold.plain(typed).trim().clone()
+    let .Some(seen) = facts.heard(local.Actions.Api.watch()) else { return [] }
+    let out: Vec<face.Row> = []
+    if text.len() < 3 { return out }
+    for one in seen.servers {
+        if out.len() == 3 { break }
+        if !one.yours || !fits(one, text) || !(one.kind is .Web) || !facts.is_here { continue }
+        let port = local.number(one.which.port)
+        out.push(face.Row { key: "open $port", words: face.words("Open ${one.name}", "Mở ${one.name}"), below: face.same(one.url), icon: .Some(.Server), does: face.call(local.Actions.Api.open_server(one.which)) })
+    }
+    out
+}

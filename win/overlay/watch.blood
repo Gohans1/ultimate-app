@@ -1,0 +1,61 @@
+/// The thread that ends this process when its window must not stay. It shares nothing with the main thread but
+/// one block of memory, so that it works also while the main thread hangs.
+namespace win.overlay
+
+// The block.
+priv const BEAT: u64 = 0 // when the main thread last asked for an event
+priv const WINDOW: u64 = 8 // 0 until there is one
+priv const DONE: u64 = 16 // an event
+priv const INPUT: u64 = 24
+priv const WATCH_SIZE: u64 = 32
+
+/// A message to the window, from here and from `win_overlay_message`: it has to go.
+priv const STOP: u32 = 0x8001
+
+priv const LOOK_MILLISECONDS: u32 = 250
+priv const HANGS_MILLISECONDS: u64 = 5000
+/// So long the tool has to end after `STOP`.
+priv const GOODBYE_MILLISECONDS: u64 = 2000
+
+@c_fn("win_overlay_watch")
+priv fn watch(state: u64) -> u32 needs { WatchApi, win.sys.Kernel } {
+    let input = win.sys.load_u64(state + INPUT)
+    let done = win.sys.load_u64(state + DONE)
+    let gone_at: u64 = 0
+    while WatchApi.wait(done, LOOK_MILLISECONDS) != 0 {
+        let now = WatchApi.now()
+        if gone_at == 0 && WatchApi.peek(input, 0, 0, 0, 0, 0) == 0 {
+            gone_at = now
+            let _ = WatchApi.tell(win.sys.load_u64(state + WINDOW), STOP, 0, 0)
+        }
+        let hangs = now > win.sys.load_u64(state + BEAT) + HANGS_MILLISECONDS
+        if hangs || gone_at != 0 && now > gone_at + GOODBYE_MILLISECONDS { let _ = WatchApi.terminate(0xFFFFFFFFFFFFFFFF, 3) }
+    }
+    0
+}
+
+@derive(Copy)
+priv struct Watch { state: u64, thread: u64 }
+
+priv fn beat(w: Watch) needs { WatchApi, win.sys.Kernel } { win.sys.store_u64(w.state + BEAT, WatchApi.now()) }
+
+priv fn start_watch() -> Watch needs { WatchApi, win.sys.Kernel } fails { win.sys.OsError } {
+    let done = win.sys.check_handle(WatchApi.create_event(0, 1, 0, 0))?
+    errdefer win.sys.Kernel.close_handle(done)
+    let state = win.sys.check_handle(win.sys.Kernel.alloc(0x40, WATCH_SIZE))?
+    errdefer win.sys.Kernel.free(state)
+    win.sys.store_u64(state + BEAT, WatchApi.now())
+    win.sys.store_u64(state + DONE, done)
+    win.sys.store_u64(state + INPUT, WatchApi.standard(0xFFFFFFF6)) // STD_INPUT_HANDLE
+    let thread = win.sys.check_handle(WatchApi.create_thread(0, 0, WatchApi.watch(), state, 0, 0))?
+    Watch { state, thread }
+}
+
+priv fn end_watch(w: Watch) needs { WatchApi, win.sys.Kernel } {
+    let done = win.sys.load_u64(w.state + DONE)
+    let _ = WatchApi.set_event(done)
+    let _ = WatchApi.wait(w.thread, 0xFFFFFFFF)
+    let _ = win.sys.Kernel.close_handle(w.thread)
+    let _ = win.sys.Kernel.close_handle(done)
+    let _ = win.sys.Kernel.free(w.state)
+}

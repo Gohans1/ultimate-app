@@ -9,19 +9,18 @@ One program, `ultimate.exe`, plays several roles. The **host** stays resident, o
 | `core/action` | actions, their schemas and errors, streams, news, status and alarm |
 | `core/store` | settings and small data of the mini apps |
 | `core/wire` | the messages between the program and its clients |
+| `core/hands` | tasks that come with the work and go when there is none |
 | `core/egg/api`, `core/egg/engine` | an egg timer: the example below, and what the tests of the program run on |
 
-A mini app has up to five packages.
+A mini app has up to three packages, and a line in `apps/catalogue/apps.blood` with its name, icon, group and words. That one list makes the sidebar, the search, the page Apps, the engines and the pages: `blood run catalogue.main` writes it into the programs. By default a mini app is in the window, on the web page and on the phone; `is_public` only says that it may also be on the public page (`docs/games.md`).
 
 | Package | Namespace | Holds | Uses |
 |---|---|---|---|
 | `apps/power/api` | `power` | the service that lists its actions, with their inputs and outputs | nothing of the mini app |
 | `apps/power/engine` | `power.engine` | the work behind them: a layer that implements the service | `api` |
-| `apps/power/client` | `power.client` | what is on the screen, as one state and one `update` | `api` |
-| `apps/power/view` | `power.view` | how the window on the computer draws it | `client`, `api` |
-| `apps/power/page` | `power.page` | how the page on the phone draws it | `client`, `api` |
+| `apps/power/face` | `power.face` | its pages, as data | `api` |
 
-Nobody uses `engine` except the program, and `client` knows neither of the two that draw.
+Nobody uses `engine` except the program.
 
 `api` stands alone because the client is also compiled for the phone's browser: it needs the types of the actions, and must not pull in files, Windows or network.
 
@@ -51,6 +50,7 @@ pub shareable service egg.Actions {
 ```
 
 - The mini app is named by its package and the action by its operation: `egg.boil`. The name never changes.
+- An action that has to know who calls asks for it after its input: `fn cancel(by: Option<action.Caller>)`. The program fills it in from how the caller connected, no client can send it, and it is `.None` when another engine or background work calls.
 - An action takes one struct, an `action.Patch` of one, or nothing. The derive refuses anything else. Inputs, outputs and their parts are written with `@derive(Eq, Show, std.Json, action.Schema)`:
 
   ```blood
@@ -105,9 +105,9 @@ pub shareable service egg.Actions {
 - **Errors** are `action.Error`: `reason` (what kind), `message` (what is wrong), `next` (what to do now), `code`, a stable name by which an interface translates the message, and `confirm`, see "Access".
 - **Streams**: `out.send(item)` answers false once nobody wants more. A sampler is `while out.send(sample()) && out.wait(std.time.seconds(1)) {}`: it shows something at once, and nothing is measured while nobody looks. Whatever can take longer than a second should stream its progress.
 - **The first item.** A stream with `@action.read` begins with what is true now, and every later item is a change. So it is also the way to read once: take one item, as `ultimate egg.settings --first 1`, the MCP tool and a call over plain HTTP do. If the items only tell what happens (messages, the results of a search), say so with `@action.events`. The list tells the two apart (`now`), and so does the description that agents read.
-- **What a stream costs.** A thread for as long as it is open, also when it is quiet: about 2 MB of reserved and 40 KB of real memory, and no processor time. One client has at most 48 calls at a time, over all its connections; the next one fails with the code `app.too_many_calls`. All clients together have 128, of which 16 are kept for the window; background work does not count. So a page closes what it does not show, and asks for one stream of a list, not one for each row.
+- **What a stream costs.** A thread for as long as it is open, also when it is quiet: about 2 MB of reserved and 40 KB of real memory, and no processor time. One client has at most 16 calls of one mini app at a time, over all its connections; the next one fails with the code `app.too_many_calls`. All clients together have 32 of one mini app, of which two are kept for the window, and eight that no other mini app can take; background work does not count. So a page closes what it does not show, and asks for one stream of a list, not one for each row.
 - **Order.** Two calls of one client run side by side. Whoever needs them in order, such as a slider or a note that saves itself, waits for the answer before sending the next.
-- **Background work** starts with the program and returns when there is nothing to do. `Host.start(egg.Actions.Api.timer())` starts it again, `Host.stop(..)` ends it. A start while it runs counts: it runs once more after it has ended. So work that waits for something needs a stop and a start to look at once, and work that only takes what is there needs the start alone. Work never starts itself.
+- **Background work** starts with the program and returns when there is nothing to do. That is the rule for whoever writes one: look at what the person has switched on, return at once when it is nothing, and call `Host.start` when there is something. Never wait in it for a setting to change. At the start the works of all mini apps are tried one after the other on one task, each for up to 50 ms, and only what goes on gets a task of its own. So a mini app with nothing on costs no thread. No call of the person waits for this round. `Host.start(egg.Actions.Api.timer())` starts it again, `Host.stop(..)` ends it. A start while it runs counts: it runs once more after it has ended. So work that waits for something needs a stop and a start to look at once, and work that only takes what is there needs the start alone. Work never starts itself.
 
 - **Switched off and on.** A person can switch every mini app off in Settings. It then has no actions, no background work, no process and no place in the list. Most need to write nothing for this. One that has something running or planned adds two operations, which only the program calls:
 
@@ -159,6 +159,7 @@ What an engine asks of the program (`action.Host`, `store.Store`, `std.Log`):
 - **Two languages.** Every text for people is an `action.Words`, in English and Vietnamese. The person chooses one for the window, phones, the tray and notices in the settings of the program (`language` of `app.Settings`), and it is English until then. One choice for all devices: nothing looks at the language of Windows, of the browser (`Accept-Language`, `navigator.language`) or of the phone. A client takes the right half with `settings.language.pick(words)`. What a window or page shows before the first answer of the program (connecting, pairing, offline) is English too, unless this device still knows the choice from last time. Agents and the command line always get English.
 - **Alarms ring by themselves.** `alarm: .Some(.Once)` is for the last seconds of a countdown, `.Some(.Thrice)` for something elsewhere that needs the person at once. An engine never makes a sound: the program rings on the computer when the alarm begins, not when its text or countdown changes, one alarm after the other, a countdown before the rest and questions of agents last. A question that comes while another one is open makes no sound. It is quiet as soon as somebody presses "Seen" on any device (`app.see`), answers, or the status goes. After "Seen" the status stays as it is, with `is_seen`, until its reason is gone. So that the same name can ring again, clear it or show it without `alarm` in between. The person can switch the sound off in the settings of the program.
 - **Notice.** `action.NOTICES.publish(Notice { app: "egg", text })`: a few words that show for a moment. With `reaches: true` it also comes as a notification to devices that are not looking: only for what the person would want to know away from the computer. A status with an alarm always reaches. Statuses and notices reach phones and agents without asking, so they hold nothing private: no titles, names or contents.
+- **Notifications.** An engine does nothing for them. The program sends a new alarm at once, what the same alarm says later at most every ten seconds, and every notice that `reaches`, to each paired phone or browser that asked for it. It is the only thing that leaves the computer, encrypted for that device, through the push service of its browser's maker. A device switches it on for itself: `app.prepare_notifications` gives the key for `PushManager.subscribe`, `app.notify_me` takes what the browser answers, `app.stop_notifications` ends it. Its service worker gets one `wire.Pushed` and shows it, with its `tag`, unless a page of the program is in sight. The person can leave out single mini apps (`quiet` of `app.Settings`). Where a device takes its messages is a secret: it is in no log, error, status or answer, and kept so that only this user of this computer can read it.
 - **Settings.** A struct whose fields all have defaults and limits, kept by `store.Kept<T>`. Two operations offer them:
 
   ```blood
@@ -233,10 +234,12 @@ program  {"type":"done","id":1,"output":{}}
 It is not JSON-RPC: that has no answer in pieces, so half of the messages would be our own inside a wrapper. MCP clients never see it; the MCP role translates.
 
 - **Lost connection.** `wire.Link` is the client's end, without socket or clock. Calls that only look are asked again by themselves. A change whose answer is lost, also after a cancel, ends with the reason `unknown` and the code `wire.lost`: it may have been done. So there are three ends, done, failed and not known. After the third the client looks again at what is true now and shows that, and nobody repeats the change blindly. Changes made while there is no connection fail at once.
-- **One call without a connection**, over plain HTTP, for a page that is about to close. Nobody tells the program when the page has gone. So a look ends after ten seconds, and a change always runs to its end: the page sent it and left, and counts on it. After a minute the page is told that the change goes on, and from then on it no longer counts among the 48 calls of that client.
+- **One call without a connection**, over plain HTTP, for a page that is about to close. Nobody tells the program when the page has gone. So a look ends after ten seconds, and a change always runs to its end: the page sent it and left, and counts on it. After a minute the page is told that the change goes on, and from then on it no longer counts. All clients together may have six calls of one mini app in this way. The body is at most 64 KiB, because browsers cap a request that outlives its page at that: a larger change goes over the connection, or before the page closes.
 - **A client that takes nothing** holds up only itself. Up to 256 items of each call wait for it, then the action that sends them waits too, until its call is cancelled, the mini app is switched off or the client is sent away. News cannot wait, so a call that follows some ends then with the code `action.behind`. Every call counts for itself, so a busy stream takes nothing from a quiet one beside it. A client that goes on calling and reads nothing is sent away once 1000 answers wait.
 - **Too long, or unreadable.** `Link.call` refuses a message over 32 MiB. When the program cannot read a message, it answers `refused` and closes the connection. All open calls of that client end with the code `wire.refused`, and nobody may send them again without a change: the next connection would go the same way.
-- **Other version.** `contract` is made from the list of all actions. When it differs, the phone page loads itself again, and a newer window or command line asks the older host to end and starts its own.
+- **Other version.** `contract` is made from the list of all actions. When it differs, the phone page loads itself again. A newer window, command line or MCP role does not take over a running host of another version: it says that another version runs and asks the person to quit it in its window or tray, then tries again (`cli.other_version`).
+
+- **Beside a mini app that hangs.** No other mini app and no client waits for it. Its calls fill its own places only, what its questions are about is worked out apart from those of the others, and it is switched off under a lock of its own. Tasks and threads are made when they are needed and end after ten seconds without work (`core/hands`). Whoever adds a queue, a lock or a limit to the host counts it for each mini app; `core/host/alone_tests.blood` holds that with one that hangs and one that is well.
 
 ## Access
 
@@ -260,7 +263,35 @@ The program decides by **who calls**, and knows that from how the caller connect
 - **The limit**: all programs of the same Windows user can read each other's files and memory. So an agent that is out to cheat could take the window's secret, and it could as well turn the computer off without this program. These rules hold back mistakes and hasty agents. They are no wall against malware.
 - **Not dangerous**: turning the computer off in an hour, because everybody sees the countdown and can cancel it. Turning it off now is.
 
+## The faces
+
+What a page shows is data: a pure function from `face.Facts` (what was heard, the clock, the language) to a `face.Page` (a list of `face.Piece`: a setting, a table, rows, a graph). It asks nobody and draws nothing, so its test calls it and looks at the answer. What a press does is data too (`face.Does`).
+
+| Package | What |
+|---|---|
+| `core/face` | facts, pieces, and what a press does |
+| `core/client` | the state of one client: which streams the open page needs, questions, search, the way back. The same for all |
+| `ui/shell`, `ui/kit` | draw it in the window, with Blood's `ui` |
+| `ui/web`, `core/dom` | draw it in a browser, as elements of the page |
+| `ui/theme`, `ui/icons` | colours, sizes, times and signs of both |
+| `programs/page` | the program for the browser, with `page.js` as its hands |
+
+So a mini app is written once and looks the same in the window, in a browser on another computer and on a phone. The style sheet decides the rest by width: a sidebar from 1008 px, only its icons below that, and a bar at the bottom up to 640 px.
+
+**A private answer** (`@action.private`) on another device waits for a yes. The page then says so on top, with a button, and remembers the yes until it is closed.
+
+**A page that nobody sees** closes its connection after a minute, or at once when the browser puts it aside.
+
+### Lumen
+
+Lumen is the one page that is not drawn from faces alone, because its two pictures come from the graphics card. `apps/lumen/room` holds all it knows: it turns hands, words and agents into a set of lamps, and says as data what is to be painted and which names, buttons and panels stand around. The rest only follows:
+
+- **On a page**, `apps/lumen/web` paints with WebGL 2 on two canvases, in a WASM module of its own that is loaded when Lumen opens.
+- **In the window**, a second process of the program (`apps/lumen/process`) paints with OpenGL into two child windows, and `ui` leaves holes over them. A graphics driver keeps memory for as long as a process lives, and one that hangs would take the window along; so this process starts with the page and ends with it, and is started again when it dies. The names of the lamps, menus and hints lie over the holes and are drawn by `ui`.
+
 ## Decisions
 
 - **Typed services, not a list built at run time.** Blood has no values that hold "any action". The derive reads the service at compile time, so a wrong input type is a compile error and calling by name costs one `match`.
-- **Adding a mini app** is its folder and its lines in `programs/ultimate/apps.blood`: the list, the engine, and one arm for calls by name.
+- **Adding a mini app** is its folder and one entry in `apps/catalogue/apps.blood`. The lists of the programs are written from it, so none can be forgotten, and a test compares them.
+- **The web page is made of elements, not drawn on a canvas.** Blood's `ui` also runs in a browser, on a canvas with WebGPU. A phone needs what elements bring by themselves: scrolling that feels right, selecting and copying, links that open in a new tab, finding in the page, the keyboard of the phone and its screen reader. The page is Blood all the same: it makes the tree, `core/dom` finds what changed, and 250 lines of script carry that out.
+- **Two builds from one repository.** The app is for its owner: window, web page and phone, behind pairing. The public page holds public games only. It is separated when it is built, not when it runs: it is made from the folders of those games and from nothing else, and the build looks for private words in the result.

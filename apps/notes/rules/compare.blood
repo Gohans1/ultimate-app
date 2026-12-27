@@ -1,0 +1,144 @@
+namespace notes.rules
+
+@derive(Copy, Eq, Show)
+priv enum PieceKind { Same, Added, Removed }
+
+/// The next `count` items of both texts, of the new one or of the old one.
+@derive(Copy, Eq, Show)
+priv struct Piece { kind: PieceKind, count: u64 }
+
+@derive(Copy)
+priv struct Round { low: i64, first_step: u64 }
+
+priv const ABSENT: i64 = -2
+
+/// What jsdiff 9.0.0 makes of two lists, piece by piece: its shortest edit, and of several the same one, so that a
+/// change shows where the old app showed it. A general diff would pick others.
+///
+/// jsdiff gives up after a time. Here `work` counts steps instead, the same on every machine, and what is left of it
+/// stays for the next comparison. `.None` when it ran out.
+priv fn compare(old: Vec<[u16]>, new: Vec<[u16]>, mut work: u64) -> Option<Vec<Piece>> {
+    let old_hashes = hash_each(old)
+    let new_hashes = hash_each(new)
+    let old_len = old.len().to_i64()
+    let new_len = new.len().to_i64()
+    // How far into the old list the best path on each diagonal has come (its last item). Diagonals count from -new_len.
+    let reach = Vec.filled<i64>(old.len() + new.len() + 3, ABSENT)
+    let zero = new.len() + 1
+    // One bit for each path tried, set where it came by an addition. That is all it takes to walk the best one back.
+    let steps: Vec<u64> = []
+    let step_count: u64 = 0
+    let rounds: Vec<Round> = []
+
+    let start = same_run(old, new, old_hashes, new_hashes, 0, 0)
+    if start == old.len() && start == new.len() { return .Some(pieces_of([], old, new, old_hashes, new_hashes)) }
+    reach[zero] = start.to_i64() - 1
+    let min_diagonal = -new_len
+    let max_diagonal = old_len
+    if start == new.len() { min_diagonal = 1 }
+    if start == old.len() { max_diagonal = -1 }
+
+    for length in 1..=old_len + new_len {
+        let low = std.num.max(min_diagonal, -length)
+        let cost = std.num.max(std.num.min(max_diagonal, length) - low, 0).to_u64() / 2 + 1
+        if cost > work {
+            work = 0
+            return .None
+        }
+        work -= cost
+        rounds.push(Round { low, first_step: step_count })
+        let diagonal = low
+        while diagonal <= std.num.min(max_diagonal, length) {
+            let at = (diagonal + zero.to_i64()).to_u64()
+            let removed = reach[at - 1]
+            let added = reach[at + 1]
+            reach[at - 1] = ABSENT
+            let can_add = added != ABSENT && added - diagonal >= 0 && added - diagonal < new_len
+            let can_remove = removed != ABSENT && removed + 1 < old_len
+            let by_adding = can_add && (!can_remove || removed < added)
+            if step_count % 64 == 0 { steps.push(0) }
+            if by_adding { steps[step_count / 64] |= 1u64 << (step_count % 64).to_u32() }
+            step_count += 1
+            if !can_add && !can_remove {
+                reach[at] = ABSENT
+                diagonal += 2
+                continue
+            }
+            let last = if by_adding { added } else { removed + 1 }
+            let run = same_run(old, new, old_hashes, new_hashes, (last + 1).to_u64(), (last + 1 - diagonal).to_u64())
+            last += run.to_i64()
+            work = work.saturating_sub(run)
+            let old_done = last + 1 >= old_len
+            let new_done = last + 1 - diagonal >= new_len
+            if old_done && new_done {
+                return .Some(pieces_of(walk_back(rounds, steps, diagonal), old, new, old_hashes, new_hashes))
+            }
+            reach[at] = last
+            if old_done { max_diagonal = std.num.min(max_diagonal, diagonal - 1) }
+            if new_done { min_diagonal = std.num.max(min_diagonal, diagonal + 1) }
+            diagonal += 2
+        }
+    }
+    .None
+}
+
+/// For each edit of the best path, from the last to the first, whether it adds.
+priv fn walk_back(rounds: Vec<Round>, steps: Vec<u64>, last_diagonal: i64) -> Vec<bool> {
+    let edits = Vec.with_capacity<bool>(rounds.len())
+    let diagonal = last_diagonal
+    let at = rounds.len()
+    while at > 0 {
+        at -= 1
+        let step = rounds[at].first_step + ((diagonal - rounds[at].low) / 2).to_u64()
+        let adds = steps[step / 64] >> (step % 64).to_u32() & 1 == 1
+        edits.push(adds)
+        diagonal += if adds { 1 } else { -1 }
+    }
+    edits
+}
+
+priv fn pieces_of(edits: Vec<bool>, old: Vec<[u16]>, new: Vec<[u16]>, old_hashes: Vec<u64>, new_hashes: Vec<u64>) -> Vec<Piece> {
+    let pieces: Vec<Piece> = []
+    let old_at: u64 = 0
+    let new_at: u64 = 0
+    let left = edits.len()
+    while true {
+        let same = same_run(old, new, old_hashes, new_hashes, old_at, new_at)
+        if same > 0 { pieces.push(Piece { kind: .Same, count: same }) }
+        old_at += same
+        new_at += same
+        if left == 0 { break }
+        left -= 1
+        let kind = if edits[left] { PieceKind.Added } else { PieceKind.Removed }
+        if edits[left] { new_at += 1 } else { old_at += 1 }
+        if !pieces.is_empty() && pieces[pieces.len() - 1].kind == kind {
+            pieces[pieces.len() - 1].count += 1
+        } else {
+            pieces.push(Piece { kind, count: 1 })
+        }
+    }
+    pieces
+}
+
+/// How many items are the same from these places on.
+priv fn same_run(old: Vec<[u16]>, new: Vec<[u16]>, old_hashes: Vec<u64>, new_hashes: Vec<u64>, old_from: u64, new_from: u64) -> u64 {
+    let count: u64 = 0
+    while old_from + count < old.len() && new_from + count < new.len()
+        && old_hashes[old_from + count] == new_hashes[new_from + count] && old[old_from + count] == new[new_from + count]
+    {
+        count += 1
+    }
+    count
+}
+
+@overflow(wrap)
+priv fn hash_each(items: Vec<[u16]>) -> Vec<u64> {
+    let hashes = Vec.with_capacity<u64>(items.len())
+    for item in items {
+        let hash: u64 = item.len()
+        for unit in item { hash = (hash ^ unit.to_u64()) * 0x9E37_79B9_7F4A_7C15 }
+        // A product mixes upwards only, so the top half goes back into the bottom.
+        hashes.push(hash ^ hash >> 32)
+    }
+    hashes
+}

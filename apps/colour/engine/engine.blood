@@ -1,0 +1,74 @@
+namespace colour.engine
+
+/// The name of the tool, the second argument after [[win.overlay.ROLE]].
+pub const TOOL: str = "colour"
+
+priv const PICKED: store.Kept<colour.Picked> = store.Kept { name: "colour.picked" }
+
+/// What the tool says to the program, one JSON value in each line.
+@derive(Eq, Show, std.Json)
+priv enum Word {
+    Took { colour: colour.Rgb },
+    /// About the last one that was taken.
+    NotCopied { message: str },
+    Failed { message: str },
+}
+
+/// What came of one call of `pick`.
+priv struct Haul { picked: colour.Picked = colour.Picked {}, trouble: Option<action.Error> = .None, not_copied: Option<action.Error> = .None }
+
+pub bundle Whole = { Live }
+
+pub layer Live: colour.Actions needs { action.Host, store.Store, win.overlay.Stage, std.tasks.Tasks } {
+    fn picked(out: action.Stream<colour.Picked>) fails { action.Error } { PICKED.watch(out)? }
+    fn convert(input: colour.Written) -> colour.Colour fails { action.Error } {
+        match colour.read(input.text) {
+            .Some(c) => colour.Colour.of(c),
+            .None => fail action.Error {
+                reason: .Invalid, message: "this is not a colour", next: "write it as HEX, RGB, HSL or OKLCH, such as #2E7D5B or hsl(154, 46%, 34%)", code: "colour.unreadable",
+            },
+        }
+    }
+    fn pick(input: colour.Pick) -> colour.Picked fails { action.Error } {
+        let haul = std.sync.Mutex.new(Haul {})
+        let shown = try win.overlay.Stage.show(TOOL, std.json.encode(input), |line| -> () { haul.with { mut h => take_in(mut h, line) } })
+        let Haul { picked, trouble, not_copied } = std.sync.Mutex.into_inner(move haul)
+        if trouble is .Some(e) { fail e }
+        if shown is .Err(e) { fail cannot_show("$e") }
+        if not_copied is .Some(e) { fail e }
+        picked
+    }
+    fn clear() -> colour.Picked fails { action.Error } {
+        let before = std.sync.Mutex.new(colour.Picked {})
+        let result = try PICKED.edit { mut p => before.with { mut b => b = std.mem.replace(mut p, colour.Picked {}) } }
+        let cleared = std.sync.Mutex.into_inner(move before)
+        let _ = result?
+        cleared
+    }
+    fn put_back(input: colour.Picked) fails { action.Error } {
+        let _ = PICKED.edit { mut p => p = input.with(p.colours) }?
+    }
+}
+
+/// A line of the tool. Each colour is kept at once, so that none is lost if the tool dies.
+priv fn take_in(mut haul: Haul, line: str) needs { store.Store, action.Host } {
+    match try std.json.decode<Word>(line) {
+        .Ok(.Took { colour }) => {
+            haul.picked = haul.picked.with([colour])
+            haul.not_copied = .None
+            try { let _ = PICKED.edit { mut p => p = p.with([colour]) }? } catch { e => haul.trouble = .Some(e) }
+        },
+        .Ok(.NotCopied { message }) => {
+            let last = if haul.picked.colours.is_empty() { "the colour" } else { "${haul.picked.colours[0]}" }
+            haul.not_copied = .Some(action.Error {
+                reason: .Unavailable, message: "$last is kept but could not be copied: $message", next: "copy it from the list of picked colours", code: "colour.not_copied",
+            })
+        },
+        .Ok(.Failed { message }) => haul.trouble = .Some(cannot_show(message)),
+        .Err(_) => {},
+    }
+}
+
+priv fn cannot_show(why: str) -> action.Error {
+    action.Error { reason: .Unavailable, message: "the magnifier cannot be shown: $why", next: "try again", code: "colour.no_picker" }
+}

@@ -1,0 +1,217 @@
+/// What can be planned, and what the power timer answers.
+namespace power
+
+/// What the computer is to do.
+@derive(Copy, Eq, Show, std.Json, action.Schema)
+@std.Json(rename_all: "snake_case")
+pub enum What { ShutDown, Restart, Sleep }
+
+@derive(Copy, Eq, Show, std.Json, action.Schema)
+pub struct Plan {
+    pub what: What,
+    /// When, in milliseconds since 1970.
+    pub at: i64,
+    pub kind: Kind,
+    /// Since when it is planned, in milliseconds since 1970.
+    pub since: i64,
+}
+
+/// How a plan ended.
+@derive(Copy, Eq, Show, std.Json, action.Schema)
+@std.Json(rename_all: "snake_case")
+pub enum How {
+    Cancelled,
+    /// The computer slept and woke, or Windows started anew after the order.
+    Done,
+    /// The computer slept then. Nothing happens on waking.
+    Asleep,
+    /// The program was started less than a minute before.
+    StartedLate,
+    /// Found by a new start of the program after its moment. The program did not run then, or could not note down
+    /// what it did: the store looks the same.
+    Unknown,
+    /// As `Unknown`, and Windows has not started since: if it got the order, it may still carry it out.
+    MaybeHeld,
+    /// The moment went by before the program could act: the clock was set, or the computer was too busy.
+    Passed,
+    /// The stored plan could not be read until it was too late.
+    Unread,
+    /// Windows refused, or never answered.
+    Refused,
+    /// Windows took the order, and somebody said that it was stopped at the screen of the computer.
+    Held,
+}
+
+@derive(Copy, Eq, Show, std.Json, action.Schema)
+pub struct Ended { pub plan: Plan, pub how: How }
+
+@derive(Eq, Show, std.Json, action.Schema)
+pub struct State {
+    pub plan: Option<Plan>,
+    /// The last plan that ended.
+    pub ended: Option<Ended>,
+    /// The computer goes down now, and that cannot be stopped any more.
+    pub is_going: bool,
+    /// Windows took this order and the computer is still on. It may go down as soon as a program closes. Only the
+    /// screen of the computer can stop that, and whether somebody did is not known. A person ends this with
+    /// `power.settle`.
+    pub held: Option<Plan>,
+    /// The last change could not be stored: a new start of the program goes back to `stored`.
+    pub is_unsaved: bool,
+    /// The plan that the store holds. Another than `plan`, or none, only while `is_unsaved`.
+    pub stored: Option<Plan>,
+    /// The stored plan could not be read when the program started. If there was one, it is lost.
+    pub has_lost: bool,
+    /// Whether the computer has a sleep mode.
+    pub can_sleep: bool,
+    /// None while Windows never told it: then only spans can be planned.
+    pub zone: Option<Zone>,
+    /// When this was said, in milliseconds since 1970: a phone's own clock may be wrong.
+    pub now: i64,
+}
+
+pub const CHANGES: action.Topic<State> = action.Topic { name: "power.changes" }
+
+@derive(Eq, Show, std.Json, action.Schema)
+@std.Json(deny_unknown_fields)
+pub struct Order {
+    pub what: What,
+    /// How long from now, or when: `1h30`, `90 min`, `23:30`, `tomorrow 7am`, `7h sáng mai`.
+    pub time: str = "",
+    /// In milliseconds since 1970. With `time` it says which of several readings is meant. Without, it is
+    /// the moment itself, at most 7 days ahead.
+    pub at: Option<i64> = .None,
+    /// Only without `time`: a span stays as long as it is when somebody sets the clock. Otherwise the clock counts.
+    pub kind: Option<Kind> = .None,
+}
+
+/// Which plan is meant. Somebody else may have changed it since it was shown.
+@derive(Copy, Eq, Show, std.Default, std.Json, action.Schema)
+@std.Json(deny_unknown_fields)
+pub struct Shown {
+    /// The moment of that plan. Without it, whatever is planned.
+    pub at: Option<i64> = .None,
+    /// Its `since`. By that `power.cancel` finds the plan also when its moment has changed.
+    pub since: Option<i64> = .None,
+}
+
+@derive(Eq, Show, std.Json, action.Schema)
+@std.Json(deny_unknown_fields)
+pub struct Typed { pub time: str }
+
+/// An [[Order]] that asks first. What is to happen is in the name of its action, since each asks in its own words.
+@derive(Eq, Show, std.Json, action.Schema)
+@std.Json(deny_unknown_fields)
+pub struct Soon {
+    /// As in `power.plan`, such as `1 min`.
+    pub time: str = "",
+    /// As in `power.plan`.
+    pub at: Option<i64> = .None,
+    /// As in `power.plan`.
+    pub kind: Option<Kind> = .None,
+}
+
+/// One meaning of a typed time.
+@derive(Eq, Show, std.Json, action.Schema)
+pub struct Reading {
+    /// In milliseconds since 1970.
+    pub at: i64,
+    pub kind: Kind,
+    /// Day and clock on the computer, such as `today 23:42`.
+    pub text: str,
+}
+
+@derive(Eq, Show, std.Json, action.Schema)
+pub struct Planned {
+    pub plan: Plan,
+    /// Day and clock on the computer, such as `today 23:42`.
+    pub text: str,
+    /// The plan that this one took the place of.
+    pub before: Option<Plan>,
+    /// Everything the typed time can mean, nearest first. One of them is planned.
+    pub readings: Vec<Reading>,
+    /// It could not be stored, so a new start of the program goes back to what was planned before.
+    pub is_unsaved: bool,
+}
+
+@derive(Copy, Eq, Show, std.Default, std.Json, action.Schema)
+@std.Json(deny_unknown_fields)
+pub struct Settings {
+    /// Close programs even when they have unsaved work, which is then lost. When off, a program that asks to
+    /// save can hold the computer on.
+    pub closes_unsaved: bool = false,
+}
+
+/// The plan that `off` cancelled. Only `restore` brings it back.
+@derive(Copy, Eq, Show, std.Default, std.Json, action.Schema)
+pub struct Left { pub plan: Option<Plan> = .None }
+
+pub fn Soon.order(soon: Soon, what: What) -> Order { Order { what, time: soon.time.clone(), at: soon.at, kind: soon.kind } }
+
+/// A plan nearer than this asks first, because its countdown would hardly be seen.
+pub const SOON_MS: i64 = 2 * MINUTE_MS
+/// The last part of a plan is an alarm this long. Nothing ever happens without it.
+pub const ALARM_MS: i64 = MINUTE_MS
+
+/// Shuts the computer down, restarts it or lets it sleep, now or at a time.
+@derive(action.Api)
+pub shareable service power.Actions {
+    /// What is planned, and how the last plan ended.
+    @action.read
+    fn watch(out: action.Stream<State>) fails { action.Error }
+    /// What a typed time means, nearest first. Plans nothing.
+    @action.read
+    fn read(input: Typed) -> Vec<Reading> fails { action.Error }
+    /// Plans one thing. It takes the place of the plan before. When the time can mean several moments, the
+    /// nearest is planned unless `at` names another.
+    fn plan(input: Order) -> Planned fails { action.Error }
+    /// Plans to shut down less than two minutes ahead.
+    @action.dangerous
+    @action.asks(en: "Shut down in less than two minutes? Everything on the PC closes. Work that is not saved can be lost.", vi: "Tắt máy trong chưa đầy hai phút nữa? Mọi thứ trên máy tính sẽ đóng. Việc chưa lưu có thể mất.")
+    fn shut_down_soon(input: Soon) -> Planned fails { action.Error }
+    /// Plans to restart less than two minutes ahead.
+    @action.dangerous
+    @action.asks(en: "Restart in less than two minutes? Everything on the PC closes. Work that is not saved can be lost.", vi: "Khởi động lại trong chưa đầy hai phút nữa? Mọi thứ trên máy tính sẽ đóng. Việc chưa lưu có thể mất.")
+    fn restart_soon(input: Soon) -> Planned fails { action.Error }
+    /// Plans to sleep less than two minutes ahead.
+    @action.dangerous
+    @action.asks(en: "Put the PC to sleep in less than two minutes? Open programs stay open.", vi: "Cho máy ngủ trong chưa đầy hai phút nữa? Các chương trình vẫn mở.")
+    fn sleep_soon(input: Soon) -> Planned fails { action.Error }
+    /// Moves the plan 30 minutes on.
+    fn later(input: Shown) -> Planned fails { action.Error }
+    /// Drops the plan. Fails when the computer goes down all the same, because Windows has an order already.
+    fn cancel(input: Shown) -> State fails { action.Error }
+    /// The person has read why the computer stayed on, or that a plan was lost: takes that away.
+    @action.person
+    fn dismiss() -> State fails { action.Error }
+    /// The person knows that Windows no longer waits to go down, see `held`. Changes nothing in Windows.
+    @action.person
+    fn settle() -> State fails { action.Error }
+    /// Shuts the computer down at once. Unsaved work can be lost. A plan stays.
+    @action.person
+    @action.dangerous
+    @action.asks(en: "Shut down now? Everything on the PC closes. Work that is not saved can be lost.", vi: "Tắt máy ngay? Mọi thứ trên máy tính sẽ đóng. Việc chưa lưu có thể mất.")
+    fn shut_down_now() fails { action.Error }
+    /// Restarts the computer at once. Unsaved work can be lost. A plan stays.
+    @action.person
+    @action.dangerous
+    @action.asks(en: "Restart now? Everything on the PC closes. Work that is not saved can be lost.", vi: "Khởi động lại ngay? Mọi thứ trên máy tính sẽ đóng. Việc chưa lưu có thể mất.")
+    fn restart_now() fails { action.Error }
+    /// Lets the computer sleep at once. A plan stays.
+    @action.person
+    @action.dangerous
+    @action.asks(en: "Put the PC to sleep now? Open programs stay open.", vi: "Cho máy ngủ ngay? Các chương trình vẫn mở.")
+    fn sleep_now() fails { action.Error }
+    /// The settings, now and whenever they change.
+    @action.read
+    fn settings(out: action.Stream<Settings>) fails { action.Error }
+    /// Changes settings: name only the ones to change.
+    @action.person
+    fn set(input: action.Patch<Settings>) -> Settings fails { action.Error }
+    @action.background
+    fn countdown(stop: action.Stop)
+    @action.off
+    fn off() -> Left fails { action.Error }
+    @action.restore
+    fn restore(left: Left) fails { action.Error }
+}

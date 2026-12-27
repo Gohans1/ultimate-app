@@ -1,0 +1,207 @@
+/// The page of the power timer.
+namespace power.face
+
+pub fn own(about: face.About) -> face.Face {
+    face.Face {
+        about: about.clone(), app: power.Actions.ByName.app,
+        follows, page, glance: .Some(glance), glance_follows: .Some(follows), done: .Some(done), wrong: .Some(error_words), finds: .Some(finds),
+    }
+}
+
+priv fn follows(move _facts: face.Facts) -> Vec<face.Follow> { [face.follow(power.Actions.Api.watch()), face.follow(power.Actions.Api.settings())] }
+
+priv fn page(move facts: face.Facts) -> face.Page {
+    let l = look_at(facts)
+    let body: Vec<face.Piece> = []
+    if l.news is .Some(news) { troubles(l, news, mut body) }
+    if l.plan() is .Some(plan) { planned(l, plan, facts, mut body) }
+    body.push(.Heading { words: if l.plan() is .Some(_) { face.words("Plan something else instead", "Đổi sang hẹn khác") } else { face.words("What and when", "Làm gì, lúc nào") }, note: face.same("") })
+    choose(l, facts, mut body)
+
+    let settings = facts.heard(power.Actions.Api.settings()) ?? power.Settings {}
+    let turned = action.Patch<power.Settings> { fields: std.json.encode(power.Settings { closes_unsaved: !settings.closes_unsaved }) }
+    body.push(.Heading { words: face.words("When it happens", "Khi đến giờ"), note: face.same("") })
+    body.push(.Setting {
+        name: face.words("Close programs even with unsaved work", "Đóng cả chương trình chưa lưu"), says: if settings.closes_unsaved {
+            face.words("What is not saved is lost.", "Việc chưa lưu sẽ mất.")
+        } else { face.words("A program that asks to save can hold the PC on.", "Chương trình đang hỏi lưu có thể giữ máy không tắt.") },
+        control: .Switch { on: settings.closes_unsaved, does: face.call(power.Actions.Api.set(turned)) }, using: .Ready,
+    })
+    body.push(.Text {
+        words: face.words(
+            "A minute before, this PC and your open phone page show a countdown with Cancel. If the PC sleeps through the time, the plan is dropped. It never goes off as it wakes up.",
+            "Trước một phút, máy tính và trang đang mở trên điện thoại hiện đếm ngược kèm nút Huỷ. Nếu lúc đó máy đang ngủ, hẹn giờ bị bỏ. Máy không bao giờ tắt ngay khi vừa thức dậy.",
+        ), tone: .Plain,
+    })
+    let now: Vec<face.Button> = []
+    for (what, words) in [
+        (power.What.ShutDown, face.words("Shut down now…", "Tắt máy ngay…")), (.Restart, face.words("Restart now…", "Khởi động lại ngay…")), (.Sleep, face.words("Sleep now…", "Ngủ ngay…")),
+    ] {
+        if l.can(what) { now.push(face.Button { words: words.clone(), does: now_call(what), look: .Quiet, icon: .Some(sign(what)) }) }
+    }
+    body.push(.Buttons(now))
+    face.Page { body, ticks: true }
+}
+
+priv fn sign(what: power.What) -> icons.Icon { match what { .ShutDown => .Power, .Restart => .RotateCw, .Sleep => .Moon } }
+
+priv fn Look.can(l: Look, what: power.What) -> bool { !(what is .Sleep) || (if l.news is .Some(news) { news.can_sleep } else { true }) }
+
+/// What went wrong and waits for the person.
+priv fn troubles(l: Look, news: power.State, mut body: Vec<face.Piece>) {
+    if news.held is .Some(held) {
+        body.push(.Note { tone: .Bad, words: power.held_words(held.what), buttons: [face.Button { words: face.words("It was stopped", "Đã dừng rồi"), does: face.call(power.Actions.Api.settle()) }] })
+    }
+    let dismiss = face.Button { words: face.words("Dismiss", "Ẩn đi"), does: face.call(power.Actions.Api.dismiss()) }
+    if news.has_lost { body.push(.Note { tone: .Warn, words: power.lost_words(), buttons: [dismiss.clone()] }) }
+    if news.is_unsaved { body.push(.Note { tone: .Warn, words: power.unsaved_words(news.plan, news.stored, news.now, news.zone), buttons: [] }) }
+    if news.ended is .Some(ended) && !(ended.how is .Cancelled | .Done) { body.push(.Note { tone: .Warn, words: ended.words(news.zone), buttons: [dismiss.clone()] }) }
+    let _ = l
+}
+
+priv fn planned(l: Look, plan: power.Plan, facts: face.Facts, mut body: Vec<face.Piece>) {
+    let left = power.span_words(std.num.max(0i64, plan.at - l.now))
+    let below = if facts.lost is .Some(_) { face.words("Not known whether this still holds.", "Chưa biết hẹn này còn hiệu lực không.") } else { face.words("in ${left.en}", "còn ${left.vi}") }
+    body.push(.Clock { lamp: .Some(.Live), above: happens(plan.what), clock: power.clock_in(plan.at, l.zone()), below })
+    body.push(.Buttons(l.stop_buttons()))
+}
+
+priv fn Look.stop_buttons(l: Look) -> Vec<face.Button> {
+    [
+        face.Button { words: face.words("Cancel", "Huỷ"), does: face.call(power.Actions.Api.cancel(l.shown())), look: .Main },
+        face.Button { words: face.words("Delay 30 min", "Lùi 30 phút"), does: face.call(power.Actions.Api.later(l.shown())) },
+    ]
+}
+
+priv fn happens(what: power.What) -> action.Words {
+    match what { .ShutDown => face.words("Shuts down", "Tắt máy"), .Restart => face.words("Restarts", "Khởi động lại"), .Sleep => face.words("Goes to sleep", "Ngủ") }
+}
+
+priv fn choose(l: Look, facts: face.Facts, mut body: Vec<face.Piece>) {
+    let whats: Vec<face.Pick> = []
+    let chosen = 0u64
+    for what in [power.What.ShutDown, .Restart, .Sleep] {
+        if !l.can(what) { continue }
+        if what == l.what { chosen = whats.len() }
+        whats.push(face.Pick { words: choice_words(what), does: face.keep("power.what", match what { .ShutDown => "", .Restart => "restart", .Sleep => "sleep" }) })
+    }
+    body.push(.Alone(facts.say(face.words("What to do", "Làm gì")), .Choice { options: whats, chosen }))
+    let spans: Vec<face.Pick> = []
+    let pressed: Option<u64> = .None
+    for minutes in PRESETS {
+        if l.preset == .Some(minutes) { pressed = .Some(spans.len()) }
+        spans.push(face.Pick { words: if minutes == 90 { face.words("1 h 30 min", "1 giờ rưỡi") } else { power.span_words(minutes.to_i64() * power.MINUTE_MS) }, does: .Several([face.keep("power.preset", "$minutes"), face.keep("power.typed", ""), face.keep("power.missing", "")]) })
+    }
+    body.push(.Presets { options: spans, chosen: pressed })
+
+    let submit: face.Does = match l.choice() {
+        .Ready { when, .. } => {
+            let time = if l.preset is .Some(minutes) { "$minutes min" } else { l.typed.clone() }
+            .Several([plan_call(power.Order { what: l.what, time, at: .Some(when.at) }, l.now), face.keep("power.preset", ""), face.keep("power.typed", ""), face.keep("power.meant", "")])
+        }
+        // The program asks Windows again.
+        .NoZone => face.call(power.Actions.Api.plan(power.Order { what: l.what, time: l.typed.clone() }))
+        _ => face.keep("power.missing", "yes")
+    }
+    body.push(.Field {
+        key: "power time", name: face.words("Or type how long, or at what time", "Hoặc gõ sau bao lâu, hay lúc mấy giờ"), example: face.words("1h30, 23:30, 7am", "1h30, 23:30, 7h sáng"), value: l.typed.clone(), icon: .None,
+        typed: .Keep { key: "power.typed" }, wrong: l.field_words() ?? face.same(""), enter: submit.clone(), using: .Ready,
+    })
+    if l.preset is .None && l.choice() is .Ready { when, others } {
+        if others.len() > 0 || when.kind is .Span { body.push(.Text { words: l.reading_words(when), tone: .Plain }) }
+        if others.len() > 0 {
+            body.push(.Buttons([face.Button { words: ors(l.reading_words(other)), does: face.keep("power.meant", "${other.at}"), look: .Quiet } for other in others]))
+        }
+    }
+    // Cancel is the main one while something is planned.
+    body.push(.Buttons([face.Button { words: l.submit_words(), does: submit, look: if l.plan() is .Some(_) { .Plain } else { .Main } }]))
+}
+
+priv fn ors(words: action.Words) -> action.Words { face.words("or ${words.en}", "hoặc ${words.vi}") }
+
+priv fn glance(move facts: face.Facts) -> Vec<face.Piece> {
+    let l = look_at(facts)
+    let hour = plan_call(power.Order { what: .ShutDown, time: "60 min", at: .Some(l.now + 60 * power.MINUTE_MS) }, l.now)
+    if l.plan() is .Some(plan) {
+        let left = power.span_words(std.num.max(0i64, plan.at - l.now))
+        return [.Heading { words: happens(plan.what), note: face.words("in ${left.en}", "còn ${left.vi}") }, .Clock { lamp: .None, above: face.same(""), clock: power.clock_in(plan.at, l.zone()), below: face.same("") }, .Buttons([l.stop_buttons()[1].clone(), face.Button { look: .Plain, ..l.stop_buttons()[0].clone() }])]
+    }
+    [.Heading { words: face.words("Shut down", "Tắt máy"), note: face.same("") }, .Buttons([
+        face.Button { words: face.words("In 1 h", "Sau 1 giờ"), does: hour }, face.Button { words: face.words("Choose a time", "Chọn giờ"), does: face.go("/power"), look: .Quiet },
+    ])]
+}
+
+priv fn done(move facts: face.Facts, move done: face.Done) -> Option<face.Said> {
+    let l = look_at(facts)
+    let undo = face.words("Undo", "Hoàn tác")
+    match done.action {
+        "power.plan" | "power.later" | "power.shut_down_soon" | "power.restart_soon" | "power.sleep_soon" => {
+            let planned: power.Planned = (try std.json.decode<power.Planned>(done.output)).ok()?
+            let clock = power.clock_in(planned.plan.at, l.zone())
+            let what = happens(planned.plan.what)
+            .Some(face.Said {
+                words: face.words("${what.en} at $clock.", "${what.vi} lúc $clock."),
+                button: .Some((undo, if planned.before is .Some(before) { again(before, l.now) } else { face.call(power.Actions.Api.cancel(power.Shown { at: .Some(planned.plan.at), since: .Some(planned.plan.since) })) })),
+            })
+        }
+        "power.cancel" => {
+            let state: power.State = (try std.json.decode<power.State>(done.output)).ok()?
+            let ended = state.ended?
+            if !(ended.how is .Cancelled) { return .Some(face.Said { words: ended.words(state.zone) }) }
+            let clock = power.clock_in(ended.plan.at, state.zone)
+            // Nothing here may promise that the PC stays on while Windows waits, or while the disk brings the plan back.
+            let is_sure = !state.is_unsaved && state.held is .None && !state.is_going
+            let words = if is_sure { face.words("The plan for $clock is cancelled. The PC stays on.", "Đã huỷ hẹn lúc $clock. Máy vẫn bật.") } else { face.words("The plan for $clock was cancelled.", "Đã huỷ hẹn lúc $clock.") }
+            .Some(face.Said { words, button: .Some((undo, again(ended.plan, l.now))) })
+        }
+        _ => .None
+    }
+}
+
+// The command field
+
+/// Longer ones first: "tat may" before "tat".
+priv const VERBS: [(str, u32); 14] = [
+    ("shut down", 0), ("shutdown", 0), ("turn off", 0), ("power off", 0), ("tat may", 0), ("tat", 0), ("khoi dong lai", 1), ("restart", 1), ("reboot", 1), ("cho may ngu", 2), ("sleep", 2), ("ngu", 2), ("cancel", 3), ("huy", 3),
+]
+
+priv fn finds(move facts: face.Facts, move typed: str) -> Vec<face.Row> {
+    let text = fold.squeeze(fold.plain(typed))
+    let l = look_at(facts)
+    for i in 0..VERBS.len {
+        let (verb, at) = VERBS[i]
+        if !text.starts_with(verb) || (text.len() > verb.len() && text.byte(verb.len()) != ' ') { continue }
+        let rest = text[verb.len()..].trim().clone()
+        if at == 3 {
+            let plan = l.plan() ?? return []
+            return [face.Row { key: "cancel", words: face.words("Cancel the plan", "Huỷ hẹn"), below: power.when_words(plan.at, l.now, l.zone()), does: face.call(power.Actions.Api.cancel(l.shown())) }]
+        }
+        let what: power.What = if at == 0 { .ShutDown } else if at == 1 { .Restart } else { .Sleep }
+        let order = order_words(what)
+        if rest == "" { return [face.Row { key: "power", words: order.clone(), icon: .Some(sign(what)), below: face.words("Add a time: 1h30, 23:30, 7am", "Gõ thêm giờ: 1h30, 23:30, 7h sáng"), does: face.go("/power") }] }
+        return offers(l, what, rest)
+    }
+    // A time alone, such as "30p", is meant for one of these.
+    if text == "" || !(text.byte(0) >= '0' && text.byte(0) <= '9') { return [] }
+    let out: Vec<face.Row> = []
+    for what in [power.What.ShutDown, .Restart, .Sleep] {
+        if l.can(what) { for row in offers(l, what, text) { out.push(row.clone()) } }
+    }
+    out
+}
+
+/// The plans that `time` can mean.
+priv fn offers(l: Look, what: power.What, time: str) -> Vec<face.Row> {
+    let order = order_words(what)
+    let found = power.read_in(time, l.now, l.zone()) catch { _ => return [] }
+    let out: Vec<face.Row> = []
+    for when in found {
+        let day = power.when_words(when.at, l.now, l.zone())
+        let span = power.span_words(when.at - l.now)
+        out.push(face.Row {
+            key: "power ${order.en} ${when.at}", words: face.words("${order.en} ${day.en}", "${order.vi} ${day.vi}"), icon: .Some(sign(what)),
+            below: face.words("In ${span.en}. You can cancel until then.", "Sau ${span.vi}. Bạn có thể huỷ trước lúc đó."), does: plan_call(power.Order { what, time: time.clone(), at: .Some(when.at) }, l.now),
+        })
+    }
+    out
+}

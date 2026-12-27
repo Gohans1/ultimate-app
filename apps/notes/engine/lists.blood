@@ -1,0 +1,87 @@
+/// The places, the pins and the folders, as they are now and while somebody looks at them.
+namespace notes.engine
+
+/// So many looks later a list is read again, and at once after a change that this program made.
+priv const READ_EVERY: u32 = 12
+priv const LOOK_EVERY_MS: i64 = 250
+
+priv fn shelf(files: notes.files.NoteFiles) -> notes.Shelf needs { notes.files.Disk, std.tasks.Tasks } fails { action.Error } {
+    files.check() catch { bad => fail no_places(bad.why) }
+    let roots = files.roots()
+    // Pins that cannot be read hide no place.
+    let pins = files.pins() ?? []
+    let changed = files.changed([pin.clone() for pin in pins if notes.rules.is_note(pin)])
+    let pinned: Vec<notes.Pinned> = []
+    for pin in pins {
+        let spot = spot_of(pin) ?? continue
+        pinned.push(notes.Pinned { address: pin.clone(), name: spot.title(), path: spot.full(roots), is_note: notes.rules.is_note(pin), is_changed: changed.contains(pin) })
+    }
+    notes.Shelf {
+        places: [notes.Place { address: notes.rules.make_href(root.name, []), name: root.name.clone(), path: root.path.clone() } for root in roots]
+        pins: pinned
+    }
+}
+
+priv fn folder(files: notes.files.NoteFiles, address: str) -> notes.Folder needs { notes.files.Disk, std.tasks.Tasks } fails { action.Error } {
+    let spot = spot_of(address)?
+    let listing = files.list(spot.root, spot.path()) catch { error => fail error_of(error) }
+    let pins = files.pins() ?? []
+    notes.Folder {
+        address: spot.address()
+        name: spot.title()
+        path: spot.full(files.roots())
+        folders: entries(spot, listing.folders, [], pins)
+        notes: entries(spot, listing.notes, listing.changed, pins)
+        others: entries(spot, listing.others, [], [])
+    }
+}
+
+/// The pinned ones first.
+priv fn entries(spot: Spot, names: Vec<str>, changed: Vec<str>, pins: Vec<str>) -> Vec<notes.Entry> {
+    let all: Vec<notes.Entry> = []
+    for name in names {
+        let address = spot.inside(name).address()
+        all.push(notes.Entry { is_pinned: pins.contains(address), is_changed: changed.contains(name), name: name.clone(), address })
+    }
+    let out: Vec<notes.Entry> = [one.clone() for one in all if one.is_pinned]
+    for one in all { if !one.is_pinned { out.push(one.clone()) } }
+    out
+}
+
+/// Sends what `look` finds, now and whenever it is another one. The disk may be busy for a moment, so later only the same
+/// trouble twice ends it.
+priv fn follow<T: std.Json>(desk: Desk, out: action.Stream<T>, look: |notes.files.NoteFiles| -> Result<T, action.Error>)
+    needs { notes.files.Disk, std.tasks.Tasks } fails { action.Error }
+{
+    sweep_once(desk)
+    let turn = turn_of(desk)
+    let shown = look(desk.files)?
+    let is_open = out.send(shown)
+    let last = std.json.encode(shown)
+    let had_trouble = false
+    while is_open {
+        for _ in 0..READ_EVERY {
+            if !out.wait(std.time.millis(LOOK_EVERY_MS)) { return }
+            if turn_of(desk) != turn { break }
+        }
+        turn = turn_of(desk)
+        match look(desk.files) {
+            .Ok(now) => {
+                had_trouble = false
+                let text = std.json.encode(now)
+                if text == last { continue }
+                last = text
+                is_open = out.send(now)
+            }
+            .Err(error) => {
+                if had_trouble { fail error }
+                had_trouble = true
+            }
+        }
+    }
+}
+
+/// The lists that somebody looks at are read again at once.
+priv fn touch(desk: Desk) { desk.saves.with { mut s => s.turn += 1 } }
+
+priv fn turn_of(desk: Desk) -> u64 { desk.saves.with { mut s => s.turn } }

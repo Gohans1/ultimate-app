@@ -1,0 +1,123 @@
+namespace notes.engine
+
+/// Where the program keeps `roots.json`, `pins.json` and the states of the notes.
+pub shareable service Home {
+    fn folder() -> str
+}
+
+pub layer Home.At(path: str): Home {
+    fn folder() -> str { path.clone() }
+}
+
+/// The program provides `notes.files.Calls` beside it.
+pub bundle Whole = { Live }
+
+pub layer Live: notes.Actions needs { Home, notes.files.Disk, win.desktop.Desktop, win.desktop.Pictures, win.http.Web, std.tasks.Tasks } {
+    let desk: Desk = new_desk()
+    defer close(move desk)
+
+    fn watch_shelf(out: action.Stream<notes.Shelf>) fails { action.Error } { follow(desk, out, { files => try shelf(files) })? }
+    fn watch_folder(input: notes.At, out: action.Stream<notes.Folder>) fails { action.Error } { follow(desk, out, { files => try folder(files, input.address) })? }
+    fn open(input: notes.Open, out: action.Stream<notes.News>) fails { action.Error } { watch(desk, input, out)? }
+    fn save(input: notes.Save) -> notes.Saved fails { action.Error } { save_text(desk, input)? }
+    fn save_state(input: notes.Save) -> notes.Saved fails { action.Error } { keep_state(desk, input)? }
+    fn save_position(input: notes.SavePosition) fails { action.Error } { keep_position(desk, input)? }
+    fn find(input: notes.Search) -> notes.Found fails { action.Error } { with_files(desk, { files => try search(files, input) })? }
+    fn look(input: notes.At) -> notes.Looked fails { action.Error } { with_files(desk, { files => try file_text(files, input.address) })? }
+    fn picture(input: notes.PictureAt) -> notes.Picture fails { action.Error } { picture_at(desk, input.source)? }
+
+    fn places() -> notes.Shelf fails { action.Error } { with_files(desk, { files => try shelf(files) })? }
+    fn list(input: notes.At) -> notes.Folder fails { action.Error } { with_files(desk, { files => try folder(files, input.address) })? }
+    fn list_subject(input: notes.At) -> Option<str> fails { action.Error } { .Some(spot_of(input.address)?.title()) }
+    fn read(input: notes.At) -> notes.Read fails { action.Error } { with_files(desk, { files => try read(files, input.address) })? }
+    fn read_subject(input: notes.At) -> Option<str> fails { action.Error } { .Some(spot_of(input.address)?.title()) }
+    fn search(input: notes.Search) -> notes.Found fails { action.Error } { with_files(desk, { files => try search(files, input) })? }
+
+    fn replace(input: notes.Replace) -> notes.Written fails { action.Error } { rewrite(desk, input.address, .None, { text => try replaced(text, input.old, input.new) })? }
+    fn append(input: notes.Append) -> notes.Written fails { action.Error } { rewrite(desk, input.address, .None, { text => .Ok(appended(text, input.text)) })? }
+    fn write(input: notes.Write) -> notes.Written fails { action.Error } { rewrite(desk, input.address, .Some(input.version.clone()), { _text => .Ok(input.text.clone()) })? }
+
+    fn undo(input: notes.At) -> notes.Written fails { action.Error } {
+        with_note(desk, input.address, { mut note => if note.undo() is .Some(_) { .Ok(()) } else { .Err(nothing("There is nothing to undo.", "notes.nothing_to_undo")) } })?
+    }
+    fn redo(input: notes.At) -> notes.Written fails { action.Error } {
+        with_note(desk, input.address, { mut note => if note.redo() is .Some(_) { .Ok(()) } else { .Err(nothing("There is nothing to redo.", "notes.nothing_to_redo")) } })?
+    }
+    fn mark_reviewed(input: notes.At) -> notes.Written fails { action.Error } {
+        with_note(desk, input.address, { mut note => { note.mark_reviewed(); .Ok(()) } })?
+    }
+    fn put_back_read(input: notes.At) -> notes.Written fails { action.Error } {
+        let now = now_ms()
+        with_note(desk, input.address, { mut note => { note.discard_changes(now); .Ok(()) } })?
+    }
+    fn mark(input: notes.MarkLine) -> notes.Written fails { action.Error } { with_note(desk, input.address, { mut note => try mark(mut note, input.line, input.on) })? }
+
+    fn create(input: notes.Create) -> notes.At fails { action.Error } { create(desk, input)? }
+    fn rename(input: notes.Rename) -> notes.At fails { action.Error } {
+        let spot = note_at(input.address)?
+        let name = with_list(desk, { files => (try files.rename_note(spot.root, spot.path(), input.name)).map_err({ move e => error_of(e) }) })?
+        notes.At { address: spot.folder().inside(name).address() }
+    }
+    fn pin(input: notes.At) fails { action.Error } { change_pins(desk, .Pin(spot_of(input.address)?.address()))? }
+    fn unpin(input: notes.At) fails { action.Error } { change_pins(desk, .Unpin(input.address.clone()))? }
+    fn move_pin(input: notes.MovePin) fails { action.Error } {
+        change_pins(desk, if input.behind is .Some(other) { .MoveBehind(input.address.clone(), other.clone()) } else { .MoveFirst(input.address.clone()) })?
+    }
+    fn copy_as_utf8(input: notes.At) -> notes.At fails { action.Error } {
+        let spot = note_at(input.address)?
+        let name = with_list(desk, { files => (try files.copy_as_utf8(spot.root, spot.path())).map_err({ move e => error_of(e) }) })?
+        notes.At { address: spot.folder().inside(name).address() }
+    }
+    fn add_place(input: notes.AddPlace) -> notes.Place fails { action.Error } {
+        let name = with_list(desk, { files => (try files.add_root(input.path)).map_err({ move e => place_error(e) }) })?
+        notes.Place { address: notes.rules.make_href(name, []), name, path: input.path.trim().clone() }
+    }
+    fn add_subject(input: notes.AddPlace) -> Option<str> fails { action.Error } { .Some(input.path.trim().clone()) }
+    fn remove_place(input: notes.At) fails { action.Error } {
+        let spot = spot_of(input.address)?
+        with_list(desk, { files => (try files.remove_root(spot.root)).map_err({ move e => error_of(e) }) })?
+    }
+    fn remove_subject(input: notes.At) -> Option<str> fails { action.Error } { .Some(spot_of(input.address)?.root.clone()) }
+    fn show(input: notes.At) fails { action.Error } {
+        let spot = spot_of(input.address)?
+        let path = with_files(desk, { files => .Ok(spot.full(files.roots())) })?
+        win.desktop.Pictures.show(path) catch { _ => fail error_of(.Missing) }
+    }
+    fn open_link(input: notes.WebPage) fails { action.Error } {
+        win.desktop.Desktop.open_page(input.url) catch { error => fail action.Error { reason: .Unavailable, message: error.message, next: "set a browser as the default program for web pages", code: "notes.browser" } }
+    }
+}
+
+priv fn nothing(message: str, code: str) -> action.Error { action.Error { reason: .Conflict, message: message.clone(), next: "look at the note: it is as it was", code: code.clone() } }
+
+priv fn with_files<T>(desk: Desk, work: |notes.files.NoteFiles| -> Result<T, action.Error>) -> T needs { notes.files.Disk } fails { action.Error } {
+    sweep_once(desk)
+    work(desk.files)?
+}
+
+/// The same for work after which a list looks different.
+priv fn with_list<T>(desk: Desk, work: |notes.files.NoteFiles| -> Result<T, action.Error>) -> T needs { notes.files.Disk } fails { action.Error } {
+    let done = try with_files(desk, work)
+    touch(desk)
+    done?
+}
+
+priv fn change_pins(desk: Desk, change: notes.rules.PinChange) needs { notes.files.Disk } fails { action.Error } {
+    with_list(desk, { files => (try files.change_pins(change)).map_err({ move e => error_of(e) }) })?
+}
+
+priv fn create(desk: Desk, input: notes.Create) -> notes.At needs { notes.files.Disk } fails { action.Error } {
+    let folder = spot_of(input.folder)?
+    let name = with_list(desk, { files => (try files.create_note(folder.root, folder.path(), input.name)).map_err({ move e => error_of(e) }) })?
+    let address = folder.inside(name).address()
+    // The first text of a note is nothing that anybody still has to read, for no state knows another one.
+    if input.text != "" { let _ = rewrite(desk, address, .None, { _text => .Ok(input.text.clone()) })? }
+    if input.pin { change_pins(desk, .Pin(address.clone()))? }
+    notes.At { address }
+}
+
+priv fn file_text(files: notes.files.NoteFiles, address: str) -> notes.Looked needs { notes.files.Disk } fails { action.Error } {
+    let spot = note_at(address)?
+    let bytes = files.read_text(spot.root, spot.path()) catch { error => fail error_of(error) }
+    notes.Looked { address: spot.address(), path: spot.full(files.roots()), text: std.text.from_utf8_lossy(bytes) }
+}

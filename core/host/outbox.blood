@@ -1,0 +1,185 @@
+/// What is still to be sent to which device. Knows no files, no network and no clock.
+namespace host
+
+/// Between two messages about the same thing.
+priv const APART_MS: i64 = 10_000
+/// How long an alarm without an end of its own is worth sending, and how long a notice is.
+priv const ALARM_MS: i64 = 60_000
+priv const NOTICE_MS: i64 = 60 * 60_000
+priv const LONGEST_MS: i64 = 24 * 60 * 60_000
+/// More than this many for one device are more than anybody reads: the oldest go.
+priv const MOST_LETTERS: u64 = 20
+/// Devices to which something is sent at the same time. Each holds a thread.
+priv const MOST_SENDING: u64 = 8
+/// What is not known to be sent is tried so often, with this pause that grows.
+priv const SEND_TRIES: u32 = 3
+priv const PAUSE_MS: i64 = 5_000
+
+@derive(Eq, Show)
+priv struct Letter {
+    /// What a device shows has one place for each tag, so a newer one takes the place of the older.
+    priv tag: str,
+    /// The status that it is about. When that is gone or seen, nobody needs the letter any more.
+    priv status: Option<str> = .None,
+    priv app: str,
+    priv text: action.Words,
+    priv until: Option<i64> = .None,
+    priv expires: i64,
+    priv tries: u32 = 0,
+}
+
+/// Not before `at`. `since` when: a clock that was set back since then makes it void.
+@derive(Eq)
+priv struct Rest { priv since: i64, priv at: i64 }
+
+priv struct Tray { priv device: str, priv letters: Vec<Letter> = [], priv rest: Rest, priv sending: Option<u64> = .None }
+
+/// An alarm that nobody has seen. `is_new`: what it says now is in no tray yet.
+priv struct Alarm { priv status: str, priv text: action.Words, priv until: Option<i64>, priv is_new: bool }
+
+pub struct Outbox {
+    priv last: u64 = 0,
+    priv trays: Vec<Tray> = [],
+    priv alarms: Vec<Alarm> = [],
+    /// When there was last something about a tag. Older than [[APART_MS]] it is left out.
+    priv told: Vec<(str, Rest)> = [],
+}
+
+/// One message on its way.
+@derive(Eq, Show)
+priv struct Parcel { priv number: u64, priv device: str, priv letter: Letter }
+
+priv fn Rest.is_over(rest: Rest, now: i64) -> bool { now >= rest.at || now < rest.since }
+
+/// The devices that are to get something from now on. What waits for one that is gone is dropped.
+pub fn Outbox.set_devices(mut box: Outbox, devices: Vec<str>) {
+    box.trays.retain { t => holds_name(devices, t.device) }
+    for d in devices {
+        for i in 0..box.trays.len() { if box.trays[i].device == d { break } } else { box.trays.push(Tray { device: d.clone(), rest: Rest { since: 0, at: 0 } }) }
+    }
+}
+
+/// `statuses`: all there are. `quiet`: the mini apps that send nothing.
+pub fn Outbox.see_statuses(mut box: Outbox, statuses: Vec<action.Status>, quiet: Vec<str>) {
+    let loud: Vec<action.Status> = [s.clone() for s in statuses if s.alarm is .Some(_) && !s.is_seen && !holds_name(quiet, action.app_of(s.name))]
+    box.alarms.retain { a => stands(loud, a.status) }
+    for tray in mut box.trays { tray.letters.retain { l => match l.status { .Some(name) => stands(loud, name), .None => true } } }
+    for s in loud {
+        let i = for i in 0..box.alarms.len() { if box.alarms[i].status == s.name { break i } } else {
+            // One that begins waits for nothing. Only an agent could begin its questions again and again.
+            if action.app_of(s.name) != "app" { box.told.retain { t => t.0 != s.name } }
+            box.alarms.push(Alarm { status: s.name.clone(), text: s.text.clone(), until: s.until, is_new: true })
+            continue
+        }
+        if box.alarms[i].text == s.text && box.alarms[i].until == s.until { continue }
+        box.alarms[i].text = s.text.clone()
+        box.alarms[i].until = s.until
+        box.alarms[i].is_new = true
+    }
+}
+
+priv fn stands(statuses: Vec<action.Status>, name: str) -> bool {
+    for s in statuses { if s.name == name { return true } }
+    false
+}
+
+pub fn Outbox.add_notice(mut box: Outbox, notice: action.Notice, now: i64) {
+    box.last += 1
+    let letter = Letter { tag: "${notice.app}.notice.${box.last}", app: notice.app.clone(), text: notice.text.clone(), expires: now + NOTICE_MS }
+    for tray in mut box.trays { tray.put(letter) }
+}
+
+/// For one device, so that the person sees whether it works.
+pub fn Outbox.add_test(mut box: Outbox, device: str, now: i64) {
+    let text = action.Words { en: "This is how a notification looks here", vi: "Thông báo ở đây trông như thế này" }
+    for i in 0..box.trays.len() { if box.trays[i].device == device { box.trays[i].put(Letter { tag: "app.test", app: "app", text: text.clone(), expires: now + ALARM_MS }) } }
+}
+
+priv fn Tray.put(mut tray: Tray, letter: Letter) {
+    tray.letters.retain { l => l.tag != letter.tag }
+    tray.letters.push(letter.clone())
+    if tray.letters.len() > MOST_LETTERS { let _ = tray.letters.try_remove(0) }
+}
+
+/// All questions of agents share one place, so that ten of them do not fill the screen of a phone.
+priv fn tag_of(status: str) -> str { if action.app_of(status) == "app" { "app.ask" } else { status.clone() } }
+
+/// What to begin to send now. Each has to come back through [[Outbox.sent]].
+pub fn Outbox.take(mut box: Outbox, now: i64) -> Vec<Parcel> {
+    box.hand_out(now)
+    let busy: u64 = 0
+    for t in box.trays { if t.sending is .Some(_) { busy += 1 } }
+    let parcels: Vec<Parcel> = []
+    for i in 0..box.trays.len() {
+        box.trays[i].letters.retain { l => l.expires > now }
+        if busy >= MOST_SENDING || box.trays[i].sending is .Some(_) || !box.trays[i].rest.is_over(now) || box.trays[i].letters.len() == 0 { continue }
+        let first = for k in 0..box.trays[i].letters.len() { if box.trays[i].letters[k].status is .Some(_) { break k } } else { 0 }
+        let letter = box.trays[i].letters.try_remove(first) ?? continue
+        box.last += 1
+        busy += 1
+        box.trays[i].sending = .Some(box.last)
+        parcels.push(Parcel { number: box.last, device: box.trays[i].device.clone(), letter })
+    }
+    parcels
+}
+
+/// Puts what alarms say now into the trays, the newest for each tag.
+pub fn Outbox.hand_out(mut box: Outbox, now: i64) {
+    box.told.retain { t => !t.1.is_over(now) }
+    for i in 0..box.alarms.len() {
+        if !box.alarms[i].is_new { continue }
+        let tag = tag_of(box.alarms[i].status)
+        let is_early = for t in box.told { if t.0 == tag { break true } } else { false }
+        if is_early { continue }
+        let newest = i
+        for k in i..box.alarms.len() { if box.alarms[k].is_new && tag_of(box.alarms[k].status) == tag { box.alarms[k].is_new = false; newest = k } }
+        let until = box.alarms[newest].until
+        let expires = match until { .Some(at) => if at > now { std.num.min(at, now + LONGEST_MS) } else { now + ALARM_MS }, .None => now + ALARM_MS }
+        let letter = Letter { tag, status: .Some(box.alarms[newest].status.clone()), app: action.app_of(box.alarms[newest].status).clone(), text: box.alarms[newest].text.clone(), until, expires }
+        for tray in mut box.trays { tray.put(letter) }
+        box.told.push((letter.tag.clone(), Rest { since: now, at: now + APART_MS }))
+    }
+}
+
+/// When [[Outbox.take]] may have something, if nothing else happens until then.
+pub fn Outbox.next(box: Outbox, now: i64) -> Option<i64> {
+    let next: Option<i64> = .None
+    for a in box.alarms { if a.is_new { for t in box.told { if t.0 == tag_of(a.status) { next = sooner(next, t.1.at) } } } }
+    let busy: u64 = 0
+    for t in box.trays { if t.sending is .Some(_) { busy += 1 } }
+    if busy >= MOST_SENDING { return next }
+    for t in box.trays { if t.sending is .None && t.letters.len() > 0 { next = sooner(next, std.num.max(t.rest.at, now)) } }
+    next
+}
+
+priv fn sooner(a: Option<i64>, b: i64) -> Option<i64> { match a { .Some(x) => .Some(std.num.min(x, b)), .None => .Some(b) } }
+
+/// What became of a parcel. False when it was given up.
+pub fn Outbox.sent(mut box: Outbox, parcel: Parcel, how: Sending, now: i64) -> bool {
+    let i = for i in 0..box.trays.len() { if box.trays[i].sending == .Some(parcel.number) { break i } } else { return true }
+    box.trays[i].sending = .None
+    match how {
+        .Sent => true
+        .Gone => { box.trays[i].letters = []; true }
+        .Later { seconds } => {
+            box.trays[i].rest = Rest { since: now, at: now + seconds.to_i64() * 1000 }
+            box.put_back(i, parcel.letter)
+            true
+        }
+        .Failed { .. } => {
+            let letter = parcel.letter.clone()
+            letter.tries += 1
+            if letter.tries >= SEND_TRIES { return false }
+            box.trays[i].rest = Rest { since: now, at: now + PAUSE_MS * letter.tries.to_i64() }
+            box.put_back(i, letter)
+            true
+        }
+    }
+}
+
+/// Unless there is something newer, or nobody needs it any more.
+pub fn Outbox.put_back(mut box: Outbox, i: u64, letter: Letter) {
+    for l in box.trays[i].letters { if l.tag == letter.tag { return } }
+    if letter.status is .Some(name) { for a in box.alarms { if a.status == name { break } } else { return } }
+    if box.trays[i].letters.len() < MOST_LETTERS { let _ = try box.trays[i].letters.insert(0, letter.clone()) }
+}

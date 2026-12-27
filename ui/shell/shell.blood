@@ -1,0 +1,339 @@
+/// The state of the window and what changes it. What the program knows is in `client`, what only this window has is here.
+namespace shell
+
+pub struct Shell {
+    pub client: client.Client
+    look: kit.Look
+    alarms: kit.Alarms = kit.Alarms {}
+    menu: kit.Shown<kit.Menu>
+    /// What the open menu offers.
+    entries: Vec<face.Entry> = []
+    question: kit.Shown<kit.Question>
+    /// The picture of the open note that covers the window.
+    large: kit.Shown<kit.Large>
+    notices: kit.Notices
+    /// The round of the notices whose end is on its way.
+    timed: u32 = 0
+    /// What the button of the notice does.
+    undo: Option<(action.Words, face.Does)> = .None
+    command: kit.Shown<kit.Command>
+    found: Vec<client.Found> = []
+    /// The state of the fields that choose a name, by their key.
+    combos: Map<str, choose.Combo> = Map.new()
+    slid: Option<Slid> = .None
+    /// The mini apps whose pages the sidebar shows.
+    opened: Vec<str> = []
+    /// The groups of the sidebar whose mini apps are hidden.
+    folded: Vec<face.Group> = []
+    /// The note that is open on the page.
+    pub pane: notepad.Pane
+    pub studio: Studio = Studio {}
+    /// The window is in front, so what is on the screen is being read.
+    pub is_front: bool = true
+    /// What only the program around it can do.
+    priv orders: Vec<Order> = []
+}
+
+/// A slider that is dragged, or whose value has no answer yet.
+struct Slid { name: str, set: face.Takes, value: i32, round: u32, rests: bool }
+
+priv const SLIDER_RESTS: i64 = 250
+
+pub enum Order {
+    Copy(str),
+    /// The text of the clipboard goes to [[Msg.Note]].
+    Paste,
+    /// To be given to [[Shell.new]] the next time. An empty value is to be forgotten.
+    Keep { key: str, value: str },
+    ToFront,
+    /// A small picture of the portrait, and the answer to [[AtStudio.Captured]].
+    Capture { purpose: str, size: lumen.Size },
+    /// The portrait as a file among the person's pictures, and the answer to [[AtStudio.Saved]].
+    Export(str),
+    /// A file, marked in its folder.
+    Show(str),
+    /// The program behind it ended, or is another version: both have to be started anew.
+    Restart,
+}
+
+pub enum Msg {
+    Nothing
+    /// A press on something named `words`.
+    Does(face.Does, action.Words)
+    Typed(face.Takes, str)
+    /// The slider with this name is dragged to this value.
+    Slid { name: str, set: face.Takes, moving: Option<face.Takes>, value: i32 }
+    /// It has not moved since this round.
+    Rests(u32)
+    /// The field `key`, in which `chosen` holds.
+    Names { key: str, chosen: str, takes: face.Takes, from: face.Names, choosing: choose.Choosing }
+    Menu(kit.Menu, Vec<face.Entry>)
+    InMenu(kit.InMenu)
+    Answer(bool)
+    Notice(kit.AtNotice)
+    /// Shows or hides the pages of a mini app in the sidebar.
+    Branch(str)
+    /// Shows or hides the mini apps of a group.
+    Fold(face.Group)
+    Command
+    InCommand(kit.AtCommand)
+    Back
+    Forward
+    /// In the open note.
+    Note(notepad.At)
+    /// The room that the open note has.
+    NoteSized { wide: f32, high: f32 }
+    /// A picture that the open note wanted is ready.
+    Picture(notepad.Arrived)
+    NoPicture { key: str, why: str }
+    ShutPicture
+    /// On the page of Lumen.
+    Studio(AtStudio)
+    // From the program at the other end.
+    Heard(str)
+    Closed
+    Tick(i64)
+    /// The program at the other end is gone for good.
+    StartAnew
+}
+
+/// `kept` is what this window was told to keep.
+pub fn Shell.new(move client: client.Client, move look: kit.Look, move kept: Map<str, str>) -> Shell {
+    client.find_again(mut kept)
+    Shell {
+        pane: notepad.Pane.new(move kept)
+        client: move client, look: move look, menu: kit.Shown<kit.Menu> {}, question: kit.Shown<kit.Question> {}, large: kit.Shown<kit.Large> {}, notices: kit.Notices.new(), command: kit.Shown<kit.Command> {},
+    }
+}
+
+/// The sidebar as it was in the window before.
+pub fn Shell.unfold(mut s: Shell, opened: Vec<str>, folded: Vec<face.Group>) {
+    s.opened = opened.clone()
+    s.folded = folded.clone()
+}
+
+pub fn Shell.opened_now(s: Shell) -> Vec<str> { s.opened.clone() }
+
+pub fn Shell.folded_now(s: Shell) -> Vec<face.Group> { s.folded.clone() }
+
+pub fn Shell.take_orders(mut s: Shell) -> Vec<Order> { std.mem.take(mut s.orders) }
+
+fn Shell.say(s: Shell, words: action.Words) -> str { s.client.say(words) }
+
+fn Shell.own(s: Shell, en: str, vi: str) -> str { s.client.own(en, vi) }
+
+fn window() -> ui.Id { ui.Id.root().child("window") }
+
+pub fn on(mut s: Shell, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Nothing => {}
+        .Does(does, words) => s.client.act(does, words)
+        .Typed(takes, value) => s.client.act(takes.text(value), face.same(""))
+        .Slid { name, set, moving, value } => {
+            let round = if s.slid is .Some(before) { before.round + 1 } else { 0 }
+            s.slid = .Some(Slid { name, set: move set, value, round, rests: false })
+            // One at a time: what the pointer passed while an answer was on its way is not worth showing any more.
+            if moving is .Some(takes) && s.client.facts.sent.is_empty() { s.client.act(takes.number(value), face.same("")) }
+            cmds.after(std.time.millis(SLIDER_RESTS), .Rests(round))
+        }
+        .Rests(round) => if s.slid is .Some(slid) && slid.round == round && !slid.rests {
+            let does = slid.set.number(slid.value)
+            s.slid = .Some(Slid { rests: true, ..slid.clone() })
+            s.client.act(does, face.same(""))
+        }
+        .Names { key, chosen, takes, from, choosing } => s.name(key, chosen, takes, from, move choosing, mut cmds)
+        .Menu(menu, entries) => {
+            s.entries = move entries
+            cmds.focus(kit.open_menu(mut s.menu, window().child("menu"), s.menu_entries(), move menu))
+        }
+        .InMenu(inside) => {
+            let (chosen, focus) = kit.in_menu(mut s.menu, window().child("menu"), s.menu_entries(), move inside)
+            cmds.focus(focus)
+            let at = if chosen is .Some(key) { std.num.parse_u64(key) ?? s.entries.len() } else { s.entries.len() }
+            if at < s.entries.len() {
+                let entry = s.entries[at].clone()
+                s.client.act(entry.does, entry.words)
+            }
+        }
+        .Answer(yes) => {
+            s.client.answer(yes)
+            s.question.hide()
+            if s.question.what is .Some(asked) { cmds.focus(asked.from) }
+        }
+        .Notice(at) => {
+            if at is .Do && s.undo is .Some((words, does)) {
+                let (words, does) = (words.clone(), does.clone())
+                s.client.act(does, words)
+            }
+            s.notices.update(at)
+        }
+        .Branch(name) => {
+            let without: Vec<str> = [one.clone() for one in s.opened if one != name]
+            if without.len() == s.opened.len() { without.push(name) }
+            s.opened = without
+        }
+        .Fold(group) => {
+            let without: Vec<face.Group> = [one for one in s.folded if one != group]
+            if without.len() == s.folded.len() { without.push(group) }
+            s.folded = without
+        }
+        .Command => if !s.command.there { s.open_command(mut cmds) } else { s.command.hide() }
+        .InCommand(at) => s.in_command(move at)
+        .Back => s.client.back()
+        .Forward => s.client.forward()
+        .Note(at) => notepad.on(mut s.pane, move at, s.client.facts.now)
+        .NoteSized { wide, high } => s.pane.sized(wide, high)
+        .Picture(one) => if !s.studio.picture_came(one) { s.pane.picture_came(one) }
+        .Studio(at) => s.at_studio(move at)
+        .ShutPicture => {
+            let small = s.pane.shut_large()
+            if small is .Some(image) && s.large.what is .Some(one) { s.large.what = .Some(kit.Large { image, ..one.clone() }) }
+        }
+        .NoPicture { key, why } => s.pane.picture_failed(key, why)
+        .Heard(text) => s.client.receive(text)
+        .Closed => s.client.closed()
+        .StartAnew => s.orders.push(.Restart)
+        .Tick(now) => {
+            let _ = s.client.tick(now)
+            s.pane.tick(s.is_front, now)
+        }
+    }
+    s.settle(mut cmds)
+    if s.notices.clock() is .Some(round) && round != s.timed {
+        s.timed = round
+        cmds.after(s.notices.stays(), .Notice(.Over(round)))
+    }
+    move cmds
+}
+
+/// Where the piece with this key stands, see [[pieces]].
+priv fn place_id(s: Shell, key: str) -> ui.Id { (s.panel_id() ?? page_id(s.client.facts.place)).child("$key place") }
+
+/// Takes over what the client has for the window.
+fn Shell.settle(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
+    s.take_news(mut cmds)
+    let _ = s.client.refresh()
+    s.write(mut cmds)
+    s.follow_studio()
+    s.let_go()
+    s.alarms.stand(s.standing())
+    if s.client.question is .Some(asked) {
+        if !s.question.there {
+            let question = kit.Question {
+                title: s.say(asked.title), says: s.say(asked.says), deed: s.say(asked.deed), cancel: s.own("Cancel", "Huỷ"), danger: asked.is_danger, from: window().child("frame"),
+            }
+            cmds.focus(question.first(window().child("question")))
+            s.question.show(move question)
+        }
+    } else { s.question.hide() }
+}
+
+priv fn Shell.take_news(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
+    for news in s.client.take_news() {
+        match news {
+            .Said(said) => {
+                s.undo = said.button.clone()
+                s.notices.say(kit.Notice { says: s.say(said.words), button: if said.button is .Some((words, _)) { s.say(words) } else { "" } })
+            }
+            .Item { tag, item } => if lumen.room.is_own(tag) { s.studio_heard(tag, item) } else { s.pane.hear(tag, item, s.client.facts.now) }
+            .Ended { tag, result } => if lumen.room.is_own(tag) { s.studio_ended(tag, result) } else { s.pane.ended(tag, result, s.client.facts.now) }
+            .Back => s.pane.back(s.client.facts.now)
+            .Focus(key) => cmds.focus(kit.field_text(place_id(s, key).child(key).child("field")))
+            .Tell(word) => if word == SHOW { s.orders.push(.Show(s.studio.saved.clone())) } else if s.studio.is_here { s.tell_studio(word) } else { s.pane.tell(word, s.client.facts.now) }
+            .Failed(words) => s.notices.fail(kit.Notice { says: s.say(words) })
+            .Stay(key, value) => s.orders.push(.Keep { key: key.clone(), value: value.clone() })
+            .Copy(text) => s.orders.push(.Copy(text.clone()))
+            .Notify(_) => {}
+            .ToFront => s.orders.push(.ToFront)
+            .Search => if !s.command.there { s.open_command(mut cmds) }
+            .Moved => {
+                s.combos = Map.new()
+                let name = s.client.facts.place[0].clone()
+                if !s.opened.contains(name) { s.opened.push(name) }
+            }
+            // The window has the key of this start; another one means another program.
+            .Changed | .Stranger => s.orders.push(.Restart)
+        }
+    }
+}
+
+fn Shell.menu_entries(s: Shell) -> Vec<kit.Entry> {
+    let out: Vec<kit.Entry> = []
+    for i in 0..s.entries.len() {
+        let entry = s.entries[i]
+        out.push(kit.Entry { key: "$i", words: s.say(entry.words), icon: entry.icon, danger: entry.is_danger, parted: entry.is_parted, using: s.using(entry.using, entry.does) })
+    }
+    out
+}
+
+fn Shell.using(s: Shell, using: face.Use, does: face.Does) -> kit.Use {
+    match move s.client.using(using, does) { .Ready => .Ready, .Off(why) => .Off(why), .Waiting(why) => .Waiting(why), .Unanswered => .Unanswered }
+}
+
+fn names_of(from: face.Names) -> choose.Names { choose.Names { all: [one.name.clone() for one in from.all], recent: from.recent.clone(), none: from.none.clone() } }
+
+/// What was chosen elsewhere shows as soon as nothing is typed here and no answer is awaited.
+priv fn Shell.let_go(mut s: Shell) {
+    if !s.client.facts.sent.is_empty() { return }
+    if s.slid is .Some(slid) && slid.rests { s.slid = .None }
+    let kept: Map<str, choose.Combo> = Map.new()
+    for key in s.combos.keys() { if s.combos.get_view(key) is .Some(combo) && (combo.open || combo.is_draft()) { kept.insert(key.clone(), combo.to_owned()) } }
+    s.combos = kept
+}
+
+/// The state of the field `key`, in which `chosen` holds until the person touches it.
+fn Shell.combo_at(s: Shell, key: str, chosen: str) -> choose.Combo { s.combos.get(key) ?? choose.Combo.new(chosen) }
+
+priv fn Shell.name(mut s: Shell, key: str, chosen: str, takes: face.Takes, from: face.Names, move choosing: choose.Choosing, mut cmds: ui.Cmds<Msg>) {
+    let combo = s.combos.remove(key) ?? choose.Combo.new(chosen)
+    let before = combo.chosen.clone()
+    let opens = choosing is .Open | .Pick(_)
+    combo.update(move choosing, names_of(from))
+    if opens { cmds.focus(kit.combo_text(place_id(s, key).child("$key box").child("$key place").child(key))) }
+    if combo.chosen != before { s.client.act(takes.json(from.json_of(combo.chosen)), face.same("")) }
+    s.combos.insert(key.clone(), move combo)
+}
+
+// The alarm place
+
+priv fn Shell.standing(s: Shell) -> Vec<kit.Alarm> {
+    [kit.Alarm {
+        key: one.key.clone(), call: match one.kind { .Countdown => .Countdown, .Urgent => .Urgent, .Question => .Question }, icon: one.icon, title: one.title.clone(), says: one.says.clone(), named: one.named.clone(),
+    } for one in s.client.alarms()]
+}
+
+// The command field
+
+priv fn Shell.open_command(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
+    s.command.show(kit.Command {})
+    s.search()
+    cmds.focus(kit.command_text(window().child("command")))
+}
+
+priv fn Shell.in_command(mut s: Shell, move at: kit.AtCommand) {
+    let many = s.found.len()
+    let now = std.mem.take(mut s.command.what) ?? return
+    let take: Option<u64> = .None
+    let is_new = false
+    match move at {
+        .Typed(typed) => {
+            now.typed = move typed
+            now.lit = 0
+            is_new = true
+        }
+        .Up => if many > 0 { now.lit = (now.lit + many - 1) % many }
+        .Down => if many > 0 { now.lit = (now.lit + 1) % many }
+        .Take => { take = .Some(now.lit) }
+        .Do(i) => { take = .Some(i) }
+        .Close => s.command.hide()
+    }
+    s.command.what = .Some(move now)
+    if is_new { s.search() }
+    if take is .Some(i) && i < many {
+        s.command.hide()
+        let (does, words) = (s.found[i].does.clone(), s.found[i].words.clone())
+        s.client.act(does, words)
+    }
+}
+
+priv fn Shell.search(mut s: Shell) { s.found = s.client.search(if s.command.what is .Some(command) { command.typed.clone() } else { "" }) }

@@ -1,0 +1,154 @@
+/// How the studio is looked at: around the set, near or far, or from above, with soft flights between.
+namespace lumen.client
+
+/// A place around the middle of the set.
+@derive(Copy)
+priv struct Around { radius: f64, down: f64, turn: f64 }
+
+@derive(Copy)
+priv struct Flight { start: Around, end: Around, from: f64, start_ms: i64, lasts: f64 }
+
+pub struct Studio {
+    pub is_top: bool = false,
+    priv frame: Frame,
+    /// How much wider it is than beside the portrait.
+    priv ratio: f64 = 1.0,
+    /// The look has a lamp so high that it needs room above.
+    priv is_tall: bool = false,
+    /// 0 in the room, 1 above it.
+    priv height: f64 = 0.0,
+    priv at: Around,
+    /// Where it was before it went above.
+    priv resume: Around,
+    priv flight: Option<Flight> = .None,
+}
+
+priv const ABOVE: Around = Around { radius: 34.0, down: 0.000294, turn: 0.0 }
+priv const LOWEST: f64 = 1.33
+priv const RADIANS_PER_HEIGHT: f64 = 4.1469023 // of the frame, when a finger turns the room
+
+priv fn home() -> Around {
+    let (x, y, z) = (
+        lumen.STUDIO_EYE[0] - lumen.STUDIO_TARGET[0], lumen.STUDIO_EYE[1] - lumen.STUDIO_TARGET[1]
+        lumen.STUDIO_EYE[2] - lumen.STUDIO_TARGET[2]
+    )
+    let radius = x.hypot(y).hypot(z)
+    Around { radius, down: std.f64.acos(y / radius), turn: std.f64.atan2(x, z) }
+}
+
+priv fn mix(from: f64, to: f64, part: f64) -> f64 { from + (to - from) * part }
+
+pub fn Studio.new(frame: Frame) -> Studio { Studio { frame, at: home(), resume: home() } }
+
+/// The frame has a new size, `ratio` times as wide as beside the portrait.
+pub fn Studio.resize(mut s: Studio, frame: Frame, ratio: f64) {
+    s.frame = frame
+    s.ratio = ratio
+}
+
+/// Leaves room above for high lamps. Only a new look decides that, never a lamp that is moved.
+pub fn Studio.make_room(mut s: Studio, look: lumen.Look) { s.is_tall = look.lamps.any(|l| l.height >= 2.7) }
+
+pub fn Studio.is_moving(s: Studio) -> bool { s.flight is .Some(_) }
+
+/// Flies above the set or into it: to the start, or with `is_back` to where it was.
+pub fn Studio.go(mut s: Studio, to_top: bool, is_back: bool, now_ms: i64) {
+    if to_top && !s.is_top { s.resume = if s.flight is .Some(f) { f.end } else { s.at } }
+    let end = if to_top { ABOVE } else if is_back { s.resume } else { home() }
+    let off = end.turn - s.at.turn
+    end.turn = s.at.turn + std.f64.atan2(std.f64.sin(off), std.f64.cos(off))
+    let lasts = if to_top != s.is_top && (to_top || is_back) { 300.0 } else { 150.0 }
+    s.is_top = to_top
+    s.flight = .Some(Flight { start: s.at, end, from: s.height, start_ms: now_ms, lasts })
+}
+
+/// Ends a flight at once, for people who asked their system for less movement.
+pub fn Studio.land(mut s: Studio) { s.fly(1.0) }
+
+/// Goes on with a flight.
+pub fn Studio.advance(mut s: Studio, now_ms: i64) {
+    if s.flight is .Some(f) { s.fly(((now_ms - f.start_ms).to_f64() / f.lasts).clamp(0.0, 1.0)) }
+}
+
+priv fn Studio.fly(mut s: Studio, part: f64) {
+    let .Some(f) = s.flight else { return }
+    let t = part * part * (3.0 - 2.0 * part)
+    s.height = mix(f.from, if s.is_top { 1.0 } else { 0.0 }, t)
+    s.at = Around {
+        radius: mix(f.start.radius, f.end.radius, t), down: mix(f.start.down, f.end.down, t)
+        turn: mix(f.start.turn, f.end.turn, t)
+    }.within(s.height)
+    if part >= 1.0 { s.flight = .None }
+}
+
+priv fn Around.within(a: Around, height: f64) -> Around {
+    Around {
+        radius: a.radius.clamp(mix(4.6, 14.0, height), mix(18.0, 59.0, height)), down: a.down.clamp(0.000001, LOWEST)
+        turn: a.turn
+    }
+}
+
+/// A finger went over the floor. From above that leads back into the room.
+pub fn Studio.turn_by(mut s: Studio, dx: f64, dy: f64, now_ms: i64) {
+    if s.is_top { s.go(false, true, now_ms) }
+    let unit = RADIANS_PER_HEIGHT / s.frame.height.max(1.0)
+    if s.flight is .Some(f) {
+        let end = Around { down: (f.end.down - unit * dy).clamp(0.04, LOWEST), turn: f.end.turn - unit * dx, ..f.end }
+        s.flight = .Some(Flight { end, ..f })
+        return
+    }
+    s.at = Around { down: s.at.down - unit * dy, turn: s.at.turn - unit * dx, ..s.at }.within(s.height)
+}
+
+/// The wheel, in dots. Up goes closer.
+pub fn Studio.wheel(mut s: Studio, dots: f64) {
+    if s.is_moving() { return }
+    s.at = Around { radius: s.at.radius * std.f64.pow(0.95, -dots * 0.0058), ..s.at }.within(s.height)
+}
+
+/// Two fingers that went `times` as far apart.
+pub fn Studio.pinch(mut s: Studio, times: f64) {
+    if s.is_moving() || times <= 0.0 { return }
+    s.at = Around { radius: s.at.radius / std.f64.pow(times, 0.58), ..s.at }.within(s.height)
+}
+
+/// The lens for this frame: half its height at the set, and how far everything is lifted in it.
+priv fn Studio.lens(s: Studio) -> (f64, f64) {
+    let aspect = s.frame.width / s.frame.height
+    // A narrow frame shows the set larger the wider it gets. Where its height is the limit, extra width still
+    // brings it a little closer.
+    let extra = (s.ratio.min(aspect * 2.67 / 3.01) - 1.0).max(0.0)
+    let gain = (if s.is_tall { 0.05 } else { 0.18 }) * (1.0 - (-2.5 * extra).exp())
+    let room = (3.01 / aspect).max(2.67) / (1.0 + gain)
+    let lift = if s.is_tall { 0.0 } else { 0.8 * gain }
+    let half = mix(room, 2.76 / aspect.min(1.0), s.height)
+    (half, (1.0 - s.height) * (0.146 / half + lift / 2.0))
+}
+
+/// What the shaders need to draw the studio.
+@derive(Copy)
+pub struct Shot { pub eye: math.Vec3, pub projection: math.Mat4, pub view: math.Mat4 }
+
+pub fn Studio.view(s: Studio) -> View {
+    let shot = s.shot()
+    View { eye: shot.eye, to_screen: shot.projection.mul(shot.view), frame: s.frame, from_top: s.is_top }
+}
+
+pub fn Studio.shot(s: Studio) -> Shot {
+    let (half, lift) = s.lens()
+    let (sine, cosine) = (std.f64.sin(s.at.down), std.f64.cos(s.at.down))
+    let middle = lumen.STUDIO_TARGET[1] * (1.0 - s.height)
+    let eye = math.Vec3.new(
+        (s.at.radius * sine * std.f64.sin(s.at.turn)).to_f32(), (middle + s.at.radius * cosine).to_f32()
+        (s.at.radius * sine * std.f64.cos(s.at.turn)).to_f32()
+    )
+    let angle = 2.0 * std.f64.atan(half / mix(11.15, 34.0, s.height))
+    let lens = math.Mat4.perspective_rh_no(angle.to_f32(), (s.frame.width / s.frame.height).to_f32(), 0.08, 90.0)
+    // A shift on the screen, not of the camera, keeps upright things upright
+    let lifted = math.Mat4.from_cols(
+        math.Vec4.new(1.0, 0.0, 0.0, 0.0), math.Vec4.new(0.0, 1.0, 0.0, 0.0), math.Vec4.new(0.0, 0.0, 1.0, 0.0)
+        math.Vec4.new(0.0, (2.0 * lift).to_f32(), 0.0, 1.0)
+    )
+    let look = math.Mat4.look_at_rh(eye, math.Vec3.new(0.0, middle.to_f32(), 0.0), math.Vec3.Y)
+    Shot { eye, projection: lifted.mul(lens), view: look }
+}

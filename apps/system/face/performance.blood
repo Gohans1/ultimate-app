@@ -1,0 +1,293 @@
+/// The graphs, one page for each device.
+namespace system.face
+
+priv const RANGE: str = "system.range"
+
+priv fn range(facts: face.Facts) -> u32 { if facts.kept(RANGE) == "" { MINUTE } else { 5 * MINUTE } }
+
+fn performance_follows(facts: face.Facts) -> Vec<face.Follow> {
+    let trail = range(facts)
+    let device = deeper(facts)
+    let wanted = if device == "memory" { face.follow(system.Actions.Api.memory(), trail) } else if device.starts_with("graphics") { face.follow(system.Actions.Api.graphics(), trail) } else if device.starts_with("disk") { face.follow(system.Actions.Api.disks(), trail) } else if device == "network" { face.follow(system.Actions.Api.network(), trail) } else if device == "battery" { face.follow(system.Actions.Api.battery()) } else { face.follow(system.Actions.Api.processor(), trail) }
+    [wanted, face.follow(system.Actions.Api.parts()), face.follow(system.Actions.Api.computer())]
+}
+
+fn performance(facts: face.Facts) -> face.Page {
+    let parts = facts.heard(system.Actions.Api.parts()) ?? system.Parts { cards: [], disks: [], wires: [], has_battery: false, is_whole: true }
+    let options: Vec<face.Pick> = [device_pick("processor", face.words("Processor", "Bộ xử lý")), device_pick("memory", face.words("Memory", "Bộ nhớ"))]
+    let names: Vec<str> = ["processor", "memory"]
+    for i in 0..parts.cards.len() {
+        let number = if parts.cards.len() == 1 { "" } else { " ${i + 1}" }
+        names.push("graphics$i")
+        options.push(device_pick("graphics$i", face.words("Graphics$number", "Đồ hoạ$number")))
+    }
+    for one in parts.disks {
+        names.push("disk${one.number}")
+        options.push(device_pick("disk${one.number}", disk_name(one)))
+    }
+    names.push("network")
+    options.push(device_pick("network", face.words("Network", "Mạng")))
+    if parts.has_battery {
+        names.push("battery")
+        options.push(device_pick("battery", face.words("Battery", "Pin")))
+    }
+    // "disk" alone is the first of them.
+    let device = if deeper(facts) == "" { "processor" } else { deeper(facts) }
+    let chosen = for i in 0..names.len() { if names[i].starts_with(device) { break i } } else { 0 }
+    let room = range(facts)
+    let body: Vec<face.Piece> = [
+        .Tabs { options, chosen },
+        .Alone("range", .Choice { options: [face.Pick { words: face.words("60 s", "60 giây"), does: face.keep(RANGE, "") }, face.Pick { words: face.words("5 min", "5 phút"), does: face.keep(RANGE, "5") }], chosen: if room == MINUTE { 0 } else { 1 } }),
+    ]
+    let side: Vec<face.Piece> = []
+    let name = names[chosen].clone()
+    let computer = facts.heard(system.Actions.Api.computer())
+    if name == "processor" { processor(facts, room, computer, mut body, mut side) } else if name == "memory" { memory(facts, room, computer, mut body, mut side) } else if name == "network" { network(facts, room, mut body) } else if name == "battery" { battery(facts, mut side) } else if name.starts_with("graphics") {
+        graphics(facts, room, std.num.parse_u64(name[8..]) catch { _ => 0 }, computer, mut body, mut side)
+    } else {
+        disk(facts, room, std.num.parse_u32(name[4..]) catch { _ => 0 }, computer, mut body, mut side)
+    }
+    face.Page { body, side, width: .Whole, is_live: true }
+}
+
+priv fn device_pick(name: str, words: action.Words) -> face.Pick { face.Pick { words: words.clone(), does: face.go("/system/performance/$name") } }
+
+/// "Disk 0 (C:)".
+priv fn disk_name(one: system.Part) -> action.Words {
+    let letters = if one.drives.is_empty() { "" } else { " (${std.text.join(["$letter:" for letter in one.drives], " ")})" }
+    face.words("Disk ${one.number}$letters", "Ổ ${one.number}$letters")
+}
+
+priv fn heading(en: str, vi: str, value: str) -> face.Piece { .Heading { words: face.words(en, vi), note: face.same(value) } }
+
+priv fn named(en: str, vi: str, line: face.Curve) -> face.Curve { face.Curve { name: face.words(en, vi), values: line.values.clone() } }
+
+/// A value with what it is called, or that the device does not say it.
+priv fn told(facts: face.Facts, en: str, vi: str, value: Option<str>) -> (action.Words, str) { (face.words(en, vi), value.clone() ?? facts.say(face.words("Not reported", "Không được báo"))) }
+
+/// A whole number with its unit.
+priv fn whole(facts: face.Facts, value: Option<f64>, unit: str) -> Option<str> { .Some("${facts.number(value?, 0)} $unit") }
+
+priv fn wide(value: Option<u32>) -> Option<f64> { .Some(value?.to_f64()) }
+
+priv fn sized(facts: face.Facts, value: Option<u64>) -> Option<str> { .Some(facts.size(value?)) }
+
+priv fn processor(facts: face.Facts, room: u32, computer: Option<system.Computer>, mut body: Vec<face.Piece>, mut side: Vec<face.Piece>) {
+    let trail = facts.trail(system.Actions.Api.processor())
+    let now = facts.heard(system.Actions.Api.processor()) ?? system.ProcessorLoad {}
+    body.push(heading("In use", "Đang dùng", facts.percent(now.used)))
+    body.push(.Graph { curves: [named("everything", "tất cả", curve([one.used for one in trail], 100.0, room)), named("Windows itself", "riêng Windows", curve([one.kernel for one in trail], 100.0, room))], high: 168, top: "100 %" })
+    let threads = now.threads.len()
+    if threads > 0 {
+        body.push(heading("Each of the $threads threads", "Từng luồng trong $threads luồng", ""))
+        let curves: Vec<face.Curve> = []
+        for i in 0..threads { curves.push(curve([.Some(one.threads[i]) for one in trail if one.threads.len() > i], 100.0, room)) }
+        body.push(.Cells { key: "threads", curves })
+    }
+    if now.watts is .Some(watts) {
+        let all: Vec<Option<f64>> = [one.watts for one in trail]
+        let top = scale_for(most_of(all), 50.0)
+        body.push(heading("Power", "Điện tiêu thụ", "${facts.number(watts, 0)} W"))
+        body.push(.Graph { curves: [curve(all, top, room)], high: 90, top: "${facts.number(top, 0)} W" })
+    }
+    let values: Vec<(action.Words, str)> = [told(facts, "Speed now", "Tốc độ lúc này", ghz(facts, now.mhz))]
+    if computer is .Some(all) {
+        side.push(.Heading { words: face.same(all.processor.name), note: face.same("") })
+        let cpu = all.processor.clone()
+        values.push(told(facts, "Base speed", "Tốc độ gốc", ghz(facts, cpu.base_mhz)))
+        let fast = cpu.cores - std.num.min(cpu.cores, cpu.efficient_cores)
+        let cores = if cpu.efficient_cores > 0 { facts.say(face.words("$fast fast, ${cpu.efficient_cores} saving", "$fast nhanh, ${cpu.efficient_cores} tiết kiệm")) } else { "${cpu.cores}" }
+        values.push((face.words("Cores", "Nhân"), cores))
+        values.push((face.words("Threads", "Luồng"), "${cpu.threads}"))
+        values.push((face.same("Cache 1, 2, 3"), "${facts.size(cpu.cache1)}, ${facts.size(cpu.cache2)}, ${facts.size(cpu.cache3)}"))
+        values.push((face.words("Virtualisation", "Ảo hoá"), facts.say(yes_no(cpu.has_virtualisation))))
+    } else { side.push(.Heading { words: face.words("Processor", "Bộ xử lý"), note: face.same("") }) }
+    if now.cores_watts is .Some(watts) { values.push((face.words("Cores only", "Riêng các nhân"), "${facts.number(watts, 0)} W")) }
+    if now.running is .Some(running) {
+        values.push((face.words("Processes", "Tiến trình"), facts.count(running.processes.to_u64())))
+        values.push((face.words("Threads, handles", "Luồng, handle"), "${facts.count(running.threads.to_u64())}, ${facts.count(running.handles.to_u64())}"))
+    }
+    values.push((face.words("Running for", "Đã chạy được"), if now.up == 0 { face.NOTHING.clone() } else { facts.span(now.up) }))
+    side.push(.Values(values))
+    side.push(.Buttons([face.button(face.words("Temperatures and fans", "Nhiệt độ và quạt"), face.go("/system/heat"))]))
+}
+
+priv fn ghz(facts: face.Facts, mhz: Option<u32>) -> Option<str> { .Some("${facts.number(mhz?.to_f64() / 1000.0, 2)} GHz") }
+
+priv fn memory(facts: face.Facts, room: u32, computer: Option<system.Computer>, mut body: Vec<face.Piece>, mut side: Vec<face.Piece>) {
+    let trail = facts.trail(system.Actions.Api.memory())
+    let .Some(now) = facts.heard(system.Actions.Api.memory()) else {
+        body.push(hint(face.words("Reading it…", "Đang đọc…")))
+        return
+    }
+    let used = now.total - std.num.min(now.total, now.available)
+    let free: Vec<Option<f64>> = [.Some(one.total.to_f64() - one.available.to_f64()) for one in trail]
+    let promised: Vec<Option<f64>> = [.Some(one.promised.to_f64()) for one in trail]
+    body.push(heading("In use", "Đang dùng", of_words(facts, used, now.total)))
+    body.push(.Graph { curves: [curve(free, std.f64.max(now.total.to_f64(), 1.0), room)], high: 168, top: facts.size(now.total) })
+    body.push(heading("Promised to programs", "Đã hứa cấp cho chương trình", of_words(facts, now.promised, now.promised_limit)))
+    body.push(.Graph { curves: [curve(promised, std.f64.max(now.promised_limit.to_f64(), 1.0), room)], high: 90, top: facts.size(now.promised_limit) })
+    if computer is .Some(all) {
+        let many = all.memory.modules.len()
+        side.push(heading("Modules", "Thanh RAM", facts.say(face.words("$many of ${all.memory.slots} slots", "$many trên ${all.memory.slots} khe"))))
+        side.push(.Values([module_row(facts, one) for one in all.memory.modules]))
+    }
+    side.push(heading("Where it goes", "Dùng vào đâu", ""))
+    let values: Vec<(action.Words, str)> = [
+        (face.words("Available", "Còn dùng được"), facts.size(now.available)), (face.words("Kept for speed", "Giữ sẵn cho nhanh"), facts.size(now.cached)), told(facts, "Free", "Trống hẳn", sized(facts, now.free)),
+        told(facts, "Standby", "Chờ dùng lại", sized(facts, now.standby)), told(facts, "Changed, not saved yet", "Đã đổi, chưa ghi", sized(facts, now.modified)), told(facts, "Compressed", "Đã nén", sized(facts, now.compressed)),
+        (face.words("Windows, may go to disk", "Windows, có thể ra ổ đĩa"), facts.size(now.paged_pool)), (face.words("Windows, stays", "Windows, luôn ở RAM"), facts.size(now.nonpaged_pool)),
+        (face.words("Read back from disk", "Đọc lại từ ổ đĩa"), if now.hard_faults is .Some(many) { "${facts.count(many)} /s" } else { face.NOTHING.clone() }),
+    ]
+    if now.page_file_total is .Some(total) { values.push((face.words("Page file", "File phân trang"), of_words(facts, now.page_file_used ?? 0, total))) }
+    side.push(.Values(values))
+}
+
+/// "16 GB DDR5, 6000 MT/s".
+fn module_row(facts: face.Facts, one: system.Module) -> (action.Words, str) {
+    let speed = if one.running is .Some(running) { ", $running MT/s" } else { "" }
+    (face.same(if one.slot == "" { "RAM" } else { one.slot.clone() }), "${facts.size(one.size)} ${one.kind}$speed")
+}
+
+priv fn graphics(facts: face.Facts, room: u32, at: u64, computer: Option<system.Computer>, mut body: Vec<face.Piece>, mut side: Vec<face.Piece>) {
+    let trail: Vec<system.CardLoad> = []
+    for look in facts.trail(system.Actions.Api.graphics()) { if look.len() > at { trail.push(look[at].clone()) } }
+    if trail.is_empty() {
+        body.push(hint(face.words("Reading it…", "Đang đọc…")))
+        return
+    }
+    let now = trail[trail.len() - 1].clone()
+    body.push(heading("In use", "Đang dùng", facts.percent(now.used)))
+    body.push(.Graph { curves: [curve([one.used for one in trail], 100.0, room)], high: 168, top: "100 %" })
+    if now.memory_total is .Some(total) && now.memory_used is .Some(used) {
+        body.push(heading("Its own memory", "Bộ nhớ riêng (VRAM)", of_words(facts, used, total)))
+        body.push(.Graph { curves: [curve([bits(one.memory_used) for one in trail], std.f64.max(total.to_f64(), 1.0), room)], high: 90, top: facts.size(total) })
+    }
+    if now.celsius is .Some(warm) {
+        body.push(heading("Temperature", "Nhiệt độ", "${facts.number(warm, 0)} °C"))
+        body.push(.Graph { curves: [curve([one.celsius for one in trail], 100.0, room)], high: 90, top: "100 °C" })
+    }
+    side.push(.Heading { words: face.same(now.name), note: face.same("") })
+    let values: Vec<(action.Words, str)> = [(engine_name(one.name), facts.percent(.Some(one.used))) for one in now.engines]
+    if now.borrowed is .Some(used) { values.push((face.words("Borrowed memory", "Bộ nhớ mượn"), if now.borrowed_limit is .Some(total) { of_words(facts, used, total) } else { facts.size(used) })) }
+    if now.power is .Some(part) { values.push((face.words("Power, of its limit", "Điện, so với giới hạn"), facts.percent(.Some(part)))) }
+    values.push(told(facts, "Power", "Điện tiêu thụ", whole(facts, now.watts, "W")))
+    values.push(told(facts, "Core speed", "Tốc độ nhân", whole(facts, wide(now.mhz), "MHz")))
+    values.push(told(facts, "Memory speed", "Tốc độ bộ nhớ", whole(facts, wide(now.memory_mhz), "MHz")))
+    values.push(told(facts, "Fan", "Quạt", whole(facts, wide(now.fan_rpm), turns(facts))))
+    if computer is .Some(all) && all.cards.len() > at {
+        let card = all.cards[at].clone()
+        if card.driver != "" { values.push((face.same("Driver"), if card.driver_date == "" { card.driver.clone() } else { "${card.driver}, ${card.driver_date}" })) }
+        if card.directx != "" { values.push((face.same("DirectX"), card.directx.clone())) }
+        if card.place is .Some(place) { values.push((face.words("Plugged in", "Khe cắm"), "PCI ${place.bus}.${place.device}.${place.function}")) }
+    }
+    side.push(.Values(values))
+}
+
+fn turns(facts: face.Facts) -> str { facts.say(face.words("rpm", "vòng/phút")) }
+
+priv fn engine_name(name: str) -> action.Words {
+    match name {
+        "Copy" => face.words("Copy", "Sao chép")
+        "VideoDecode" => face.words("Video decode", "Giải mã video")
+        "VideoEncode" => face.words("Video encode", "Mã hoá video")
+        "Compute" => face.words("Compute", "Tính toán")
+        _ => face.same(name.replace("_", " "))
+    }
+}
+
+priv fn speed_words(facts: face.Facts, value: Option<u64>) -> str { if value is .Some(bytes) { facts.speed(bytes) } else { face.NOTHING.clone() } }
+
+priv fn rate_words(facts: face.Facts, value: Option<f64>) -> str { if value is .Some(many) { facts.number(many, 0) } else { face.NOTHING.clone() } }
+
+priv fn disk(facts: face.Facts, room: u32, number: u32, computer: Option<system.Computer>, mut body: Vec<face.Piece>, mut side: Vec<face.Piece>) {
+    let trail: Vec<system.DiskLoad> = []
+    for look in facts.trail(system.Actions.Api.disks()) { for one in look { if one.disk == number { trail.push(one.clone()) } } }
+    if trail.is_empty() {
+        body.push(hint(face.words("Reading it…", "Đang đọc…")))
+        return
+    }
+    let now = trail[trail.len() - 1].clone()
+    body.push(heading("Busy", "Bận", facts.percent(now.busy)))
+    body.push(.Graph { curves: [curve([one.busy for one in trail], 100.0, room)], high: 168, top: "100 %" })
+    let read: Vec<Option<f64>> = [bits(one.read) for one in trail]
+    let written: Vec<Option<f64>> = [bits(one.written) for one in trail]
+    let top = scale_for(std.f64.max(most_of(read), most_of(written)) / 1048576.0, 1.0) * 1048576.0
+    body.push(heading("Reading and writing", "Đọc và ghi", "${speed_words(facts, now.read)}, ${speed_words(facts, now.written)}"))
+    body.push(.Graph { curves: [named("reads", "đọc", curve(read, top, room)), named("writes", "ghi", curve(written, top, room))], high: 120, top: facts.speed(top.to_u64()) })
+    side.push(.Heading { words: face.same(now.name), note: face.same("") })
+    let values: Vec<(action.Words, str)> = []
+    if computer is .Some(all) {
+        for one in all.disks {
+            if one.disk != number { continue }
+            let kind: Vec<str> = []
+            if one.size is .Some(size) { kind.push(facts.size(size)) }
+            if one.is_ssd is .Some(yes) { kind.push(if yes { "SSD" } else { "HDD" }) }
+            if one.connection != "" { kind.push(one.connection.clone()) }
+            values.push((face.words("Kind", "Loại"), std.text.join(kind, ", ")))
+        }
+    }
+    for one in now.drives { values.push((face.same(if one.name == "" { "${one.letter}:" } else { "${one.letter}: ${one.name}" }), facts.say(free_words(facts, one)))) }
+    values.push((face.words("Answers in", "Trả lời trong"), if now.answer_ms is .Some(ms) { "${facts.number(ms, 1)} ms" } else { "–" }))
+    values.push((face.words("Waiting", "Đang chờ"), if now.waiting is .Some(many) { "$many" } else { face.NOTHING.clone() }))
+    values.push((face.words("Reads, writes", "Lượt đọc, ghi"), "${rate_words(facts, now.reads)}, ${rate_words(facts, now.writes)} /s"))
+    values.push((face.words("Windows is on it", "Chứa Windows"), facts.say(yes_no(now.is_system))))
+    values.push((face.words("Page file is on it", "Chứa file phân trang"), facts.say(yes_no(now.has_page_file))))
+    side.push(.Values(values))
+}
+
+priv fn line_words(facts: face.Facts, value: Option<u64>) -> str { if value is .Some(bits) { facts.line_speed(bits) } else { face.NOTHING.clone() } }
+
+priv fn network(facts: face.Facts, room: u32, mut body: Vec<face.Piece>) {
+    let looks = facts.trail(system.Actions.Api.network())
+    let .Some(now) = facts.heard(system.Actions.Api.network()) else {
+        body.push(hint(face.words("Reading it…", "Đang đọc…")))
+        return
+    }
+    let down: Vec<str> = []
+    for one in now {
+        if !one.is_up {
+            down.push(one.name.clone())
+            continue
+        }
+        let received: Vec<Option<f64>> = []
+        let sent: Vec<Option<f64>> = []
+        for look in looks { for each in look { if each.wire == one.wire {
+            received.push(bits(each.received))
+            sent.push(bits(each.sent))
+        } } }
+        let top = scale_for(std.f64.max(most_of(received), most_of(sent)), 1e6)
+        let kind = wire_kind(one)
+        let (receives, sends) = (line_words(facts, one.received), line_words(facts, one.sent))
+        body.push(.Heading { words: face.same(one.name), note: face.words("${kind.en} · ${one.device}", "${kind.vi} · ${one.device}") })
+        body.push(.Graph { curves: [named("down $receives", "tải xuống $receives", curve(received, top, room)), named("up $sends", "tải lên $sends", curve(sent, top, room))], high: 110, top: facts.line_speed(top.to_u64()) })
+        let values: Vec<(action.Words, str)> = [told(facts, "The line can do", "Đường truyền tối đa", if one.speed is .Some(most) { .Some(facts.line_speed(most)) } else { .None })]
+        if one.signal is .Some(part) { values.push((face.words("Signal", "Sóng"), "$part %")) }
+        let (all_down, all_up) = (facts.size(one.received_total), facts.size(one.sent_total))
+        values.push((face.words("Since Windows started", "Từ khi mở máy"), facts.say(face.words("$all_down down, $all_up up", "$all_down xuống, $all_up lên"))))
+        if one.errors + one.dropped > 0 { values.push((face.words("Errors, dropped", "Lỗi, bị bỏ"), "${facts.count(one.errors)}, ${facts.count(one.dropped)}")) }
+        body.push(.Values(values))
+    }
+    if down.len() > 0 {
+        let names = std.text.join(down, ", ")
+        body.push(hint(face.words("Not connected: $names.", "Không kết nối: $names.")))
+    }
+}
+
+priv fn wire_kind(one: system.WireLoad) -> action.Words {
+    if one.is_virtual { return face.words("Made by a program", "Do chương trình tạo") }
+    match one.kind { .Cable => face.words("Cable", "Dây mạng"), .Wireless => face.same("Wi-Fi"), .Mobile => face.words("Mobile", "Mạng di động"), .Bluetooth => face.same("Bluetooth"), .Other => face.words("Other", "Khác") }
+}
+
+priv fn battery(facts: face.Facts, mut side: Vec<face.Piece>) {
+    let .Some(now) = facts.heard(system.Actions.Api.battery()) else {
+        side.push(hint(face.words("Reading it…", "Đang đọc…")))
+        return
+    }
+    side.push(heading("Battery", "Pin", if now.percent is .Some(part) { "$part %" } else { "" }))
+    side.push(.Values([
+        (face.words("Charging", "Đang sạc"), facts.say(yes_no(now.is_charging))), told(facts, "Time left", "Còn dùng được", if now.minutes_left is .Some(minutes) { .Some(facts.span(minutes.to_u64() * 60)) } else { .None }),
+        told(facts, "Power", "Công suất", whole(facts, now.watts, "W")), told(facts, "Holds when full", "Dung lượng hiện nay", whole(facts, now.full_wh, "Wh")), told(facts, "Held when new", "Dung lượng khi mới", whole(facts, now.new_wh, "Wh")),
+        told(facts, "Charged so often", "Số lần sạc", if now.cycles is .Some(many) { .Some("$many") } else { .None }),
+    ]))
+}

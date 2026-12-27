@@ -1,0 +1,444 @@
+/// A note that is open on a device. After each call the device does what [[OpenNote.take_orders]] says and draws what
+/// [[OpenNote.take_drawn]] says. All times are in ms.
+namespace notes.desk
+
+pub struct OpenNote {
+    pub address: str
+    pub phase: Phase = .Opening
+    pub note: notes.rules.Note
+    pub editor: editor.Editor
+    /// What the text here is based on.
+    pub file: notes.rules.NoteFile
+    pub status: Status = .Opening
+    /// How to join the two texts of a conflict, once the person wants to see that.
+    pub joining: Option<notes.rules.Joining> = .None
+    /// The unread changes, while they are shown in the text.
+    pub reading: Option<notes.rules.Reading> = .None
+    /// What the last undo or redo did, until the next key.
+    pub step: Option<Step> = .None
+    /// The caret is in the text, so changes are not marked in it.
+    pub is_writing: bool = false
+    /// The newest from the computer.
+    text: notes.Copy
+    state: notes.Copy
+    /// The version of `state` that the note has taken in.
+    pulled: str = ""
+    draft: Option<notes.rules.Draft>
+    pending: Option<notes.rules.Pending>
+    has_draft: bool
+    has_pending: bool
+    is_composing: bool = false
+    /// Pictures from the web that the person asked for.
+    pub fetched: Vec<str> = []
+    /// The text that is on its way to the computer.
+    saving: Option<Vec<u16>> = .None
+    sending: Option<Sending> = .None
+    tries: u64 = 0
+    // When to do it. 0: there is nothing to do.
+    save_at: i64 = 0
+    state_at: i64 = 0
+    draft_at: i64 = 0
+    place_at: i64 = 0
+    watch_at: i64 = 0
+    /// The text waits until then for its state to go first.
+    state_first: i64 = 0
+    place: Option<notes.Position> = .None
+    placed: Option<notes.Position> = .None
+    orders: Vec<Order> = []
+    drawn: Vec<Drawn> = [.All]
+}
+
+/// The units `at..to` were put in by a step, and `removed` stood there before.
+pub struct Step { pub at: u64, pub to: u64, pub removed: Vec<u16> }
+
+/// A state on its way.
+struct Sending { mine: notes.rules.NoteState, body: notes.rules.NoteState, json: Vec<u16> }
+
+@derive(Eq)
+pub enum Phase {
+    /// What the device had of it is shown, and cannot be changed yet.
+    Opening
+    Here
+    /// The computer does not give it. Unsent text that this device has is still shown.
+    Shut(action.Error)
+}
+
+@derive(Eq)
+pub enum Status {
+    Opening
+    Saved
+    Saving
+    /// Somebody else changed it just now.
+    Updated
+    /// It is tried again by itself.
+    Failed(action.Error)
+    /// Nothing is saved until the person has chosen between two texts.
+    Conflict { is_old: bool }
+}
+
+@derive(Eq)
+pub enum Order {
+    /// To begin `notes.open` anew. Whatever an earlier one still says does not count.
+    Watch(notes.Open)
+    Save(notes.Save)
+    SaveState(notes.Save)
+    SavePosition(notes.SavePosition)
+    /// To be there when this device opens the note again. An empty `value` is to be forgotten.
+    Keep { what: Kept, value: str }
+}
+
+/// What a device keeps of a note.
+@derive(Copy, Eq, Show)
+pub enum Kept {
+    /// Typed here and not on the computer.
+    Draft
+    /// Marks and steps that are not there.
+    Pending
+    /// How the note was, to show it at once.
+    Seen
+}
+
+/// What has to be drawn again.
+@derive(Eq)
+pub enum Drawn {
+    All
+    Lines(editor.Changed)
+    /// Only the caret, marks or what is lit.
+    Marks
+    /// This place of the text has to come into view, if it is not.
+    Show(u64)
+    /// Where it was read last.
+    Read(notes.Position)
+}
+
+/// The three as they were kept, each empty when there is none.
+@derive(std.Default)
+pub struct KeptHere { pub draft: str = "", pub pending: str = "", pub seen: str = "" }
+
+pub fn OpenNote.new(address: str, kept: KeptHere, view: editor.View) -> OpenNote {
+    let (text, state) = read_seen(kept.seen)
+    let shown = text.text.clone()
+    let draft = notes.rules.Draft.from_json(parse(kept.draft))
+    let o = OpenNote {
+        address: address.clone(), text, state
+        note: notes.rules.Note.open(shown, shown, .None, .None, false, 0)
+        editor: editor.Editor.new(shown, view)
+        file: notes.rules.NoteFile.new([], "")
+        has_draft: draft.is_some(), draft
+        has_pending: kept.pending != "", pending: notes.rules.Pending.from_json(parse(kept.pending))
+    }
+    o.watch()
+    o
+}
+
+pub fn OpenNote.take_orders(mut o: OpenNote) -> Vec<Order> { std.mem.take(mut o.orders) }
+
+pub fn OpenNote.take_drawn(mut o: OpenNote) -> Vec<Drawn> { std.mem.take(mut o.drawn) }
+
+pub fn OpenNote.is_here(o: OpenNote) -> bool { o.phase is .Here }
+
+/// All that was typed here is on the computer, or kept for the next time.
+pub fn OpenNote.is_settled(o: OpenNote) -> bool {
+    if !o.is_here() { return true }
+    o.saving is .None && o.sending is .None && (o.note.in_conflict || (!o.is_dirty() && !o.note.unsent) || o.status is .Failed(_))
+}
+
+/// The text here is not on the computer.
+pub fn OpenNote.is_dirty(o: OpenNote) -> bool { o.note.text() != o.file.saved.view_of() }
+
+// The computer
+
+fn OpenNote.watch(mut o: OpenNote) {
+    o.watch_at = 0
+    o.text.reconnect()
+    o.state.reconnect()
+    o.orders.push(.Watch(notes.Open { note: o.address.clone(), text: o.text.version.clone(), state: o.state.version.clone() }))
+}
+
+/// The connection is there again.
+pub fn OpenNote.back(mut o: OpenNote, now: i64) {
+    o.watch()
+    if o.note.unsent { o.state_at = now }
+    if o.is_dirty() { o.save_at = now }
+}
+
+pub fn OpenNote.hear(mut o: OpenNote, news: notes.News, now: i64) {
+    let is_lost = false
+    if news.text is .Some(newer) { is_lost = o.text.take(newer, news.at) is .Lost }
+    if news.state is .Some(newer) { if o.state.take(newer, news.at) is .Lost { is_lost = true } }
+    if is_lost {
+        o.text = notes.Copy.new()
+        o.state = notes.Copy.new()
+        o.watch()
+        return
+    }
+    if news.trouble is .Some(error) {
+        if o.is_here() { if !o.note.in_conflict { o.status = .Failed(error.clone()) } } else { o.shut(error) }
+        return
+    }
+    if o.is_here() {
+        if o.status is .Failed(_) { o.status = if o.is_dirty() { .Saving } else { .Saved } }
+        o.settle(now)
+    } else { o.open_here(news.position, now) }
+}
+
+/// `notes.open` ended: the note cannot be reached.
+pub fn OpenNote.ended(mut o: OpenNote, error: action.Error, now: i64) {
+    o.watch_at = now + notes.rules.CHECK_EVERY_MS
+    if !o.is_here() { o.shut(error) } else if !o.note.in_conflict { o.status = .Failed(error.clone()) }
+}
+
+priv fn OpenNote.shut(mut o: OpenNote, error: action.Error) {
+    if o.phase is .Shut(known) && known == error { return }
+    o.phase = .Shut(error.clone())
+    if o.draft is .Some(draft) { o.show(draft.text.clone()) }
+    o.drawn = [.All]
+}
+
+/// Another text in the same editor, before anything can be typed.
+priv fn OpenNote.show(mut o: OpenNote, text: [u16]) {
+    if o.note.text() == text { return }
+    let view = o.editor.shown_as()
+    o.note = notes.rules.Note.open(text, text, .None, .None, false, 0)
+    o.editor = editor.Editor.new(text, view)
+}
+
+fn OpenNote.remote(o: OpenNote) -> Option<notes.rules.NoteState> {
+    if o.state.version == "" { return .None }
+    notes.rules.NoteState.from_json(js.Json.parse(o.state.text) ?? js.Json.Null)
+}
+
+priv fn OpenNote.open_here(mut o: OpenNote, position: Option<notes.Position>, now: i64) {
+    o.file = notes.rules.NoteFile.new(o.text.text, o.text.version)
+    let text = o.file.saved.clone()
+    let status = Status.Saved
+    let common: Option<Vec<u16>> = .None
+    let is_own = false
+    if o.draft is .Some(draft) {
+        common = draft.common.clone()
+        is_own = !draft.in_conflict && o.pending is .None
+        match draft.fate(o.file, now.to_f64()) {
+            .Drop => o.forget_draft()
+            .Restore => { text = draft.text.clone(); status = .Saving }
+            .AskOld => { text = draft.text.clone(); status = .Conflict { is_old: true } }
+            .AskChanged => { text = draft.text.clone(); status = .Conflict { is_old: false } }
+        }
+    }
+    o.show(text)
+    o.note = notes.rules.Note.open(text, o.file.saved, o.remote(), o.pending, status is .Conflict { .. }, now, common)
+    if is_own && common is .Some(before) { o.note.typed_from(before) }
+    o.pending = .None
+    o.pulled = o.state.version.clone()
+    o.phase = .Here
+    if status is .Saving { o.save_at = now }
+    if o.note.unsent { o.state_at = now }
+    o.status = status
+    o.placed = position
+    o.look_at_changes()
+    o.drawn = [.All]
+    // What is new comes first; otherwise one reads on.
+    if o.reading is .Some(reading) && reading.shown.changes.len() > 0 { o.drawn.push(.Show(first_place(reading.shown.changes[0]))) } else if position is .Some(place) { o.drawn.push(.Read(place)) }
+    o.keep_seen()
+}
+
+/// Takes in what is new from the computer, as far as that is possible now.
+fn OpenNote.settle(mut o: OpenNote, now: i64) {
+    if o.saving is .Some(_) || o.is_composing { return }
+    let is_same = o.text.version == o.file.version
+    if is_same && o.text.text != o.file.saved { o.file = notes.rules.NoteFile.new(o.text.text, o.text.version) }
+    if is_same { return o.pull(now) }
+    // An answer to a conflict takes the newest text that is there then.
+    if o.note.in_conflict { return if o.joining is .Some(_) { o.show_conflict() } }
+    let fresh = o.text.text.clone()
+    if o.file.is_own(fresh) || o.note.text() == fresh.view_of() {
+        o.file = notes.rules.NoteFile.new(fresh, o.text.version)
+        return o.saved(fresh, now)
+    }
+    if o.is_dirty() {
+        o.note.start_conflict(o.file.saved)
+        o.status = .Conflict { is_old: false }
+        o.save_at = 0
+        o.look_at_changes()
+        o.drawn.push(.All)
+        return o.keep_draft(now)
+    }
+    let before = o.note.text().to_vec()
+    let remote = o.remote()
+    let is_mine = if remote is .Some(state) { o.note.is_from_device(fresh, state) } else { false }
+    if is_mine && remote is .Some(state) {
+        o.note.take_from_device(fresh, state.clone(), now)
+        o.pulled = o.state.version.clone()
+    } else { o.note.take_from_pc(fresh, now) }
+    o.file = notes.rules.NoteFile.new(fresh, o.text.version)
+    o.follow(before)
+    o.status = .Updated
+    if o.note.unsent { o.state_at = now + notes.rules.STATE_DELAY_MS }
+    o.keep_seen()
+}
+
+/// Marks, steps and what was read, from another device. The text is the same.
+priv fn OpenNote.pull(mut o: OpenNote, now: i64) {
+    if o.pulled == o.state.version || o.sending is .Some(_) { return }
+    if o.note.unsent {
+        // Both have something new, which goes there together.
+        o.state_at = now
+        return
+    }
+    if o.remote() is .Some(state) { if !o.note.pull(state) { return } }
+    o.pulled = o.state.version.clone()
+    if o.note.unsent { o.state_at = now + notes.rules.STATE_DELAY_MS }
+    o.look_at_changes()
+    o.drawn.push(.All)
+}
+
+// What goes to the computer
+
+/// Does what is due. The device calls it a few times each second.
+pub fn OpenNote.tick(mut o: OpenNote, now: i64) {
+    if is_due(o.watch_at, now) { o.watch() }
+    if !o.is_here() { return }
+    if is_due(o.state_at, now) && o.note.unsent { o.send_state() }
+    if is_due(o.save_at, now) { o.send_text(now) }
+    if is_due(o.draft_at, now) { o.keep_draft(now) }
+    if is_due(o.place_at, now) { o.send_place() }
+}
+
+/// When [[OpenNote.tick]] has something to do next.
+pub fn OpenNote.due(o: OpenNote) -> Option<i64> {
+    let next: Option<i64> = .None
+    for at in [o.watch_at, o.state_at, o.save_at, o.draft_at, o.place_at] {
+        if at != 0 && (if next is .Some(first) { at < first } else { true }) { next = .Some(at) }
+    }
+    next
+}
+
+priv fn is_due(at: i64, now: i64) -> bool { at != 0 && now >= at }
+
+priv fn OpenNote.send_text(mut o: OpenNote, now: i64) {
+    if o.note.in_conflict || o.saving is .Some(_) || o.is_composing { return }
+    if !o.is_dirty() {
+        o.save_at = 0
+        return
+    }
+    // Whoever sees the new text can so tell who typed it.
+    if o.note.unsent || o.sending is .Some(_) {
+        if o.state_first == 0 { o.state_first = now + notes.rules.STATE_HEAD_START_MS }
+        if o.sending is .None { o.send_state() }
+        if o.sending is .Some(_) && now < o.state_first {
+            o.save_at = now + 50
+            return
+        }
+    }
+    o.state_first = 0
+    o.save_at = 0
+    let sent = o.note.text().to_vec()
+    let _ = o.file.send(sent)
+    let change = notes.Change.between(o.file.version, o.file.saved, sent)
+    o.saving = .Some(sent)
+    o.orders.push(.Save(notes.Save { note: o.address.clone(), change }))
+}
+
+/// The answer to [[Order.Save]].
+pub fn OpenNote.text_answer(mut o: OpenNote, answer: Result<notes.Saved, action.Error>, now: i64) {
+    let sent = std.mem.take(mut o.saving) ?? return
+    match answer {
+        .Ok(done) => {
+            o.text.saved(sent, done)
+            o.file.sent(sent, done.version)
+            o.saved(sent, now)
+            o.settle(now)
+        }
+        .Err(error) => {
+            o.save_at = now + notes.rules.CHECK_EVERY_MS
+            if error.code == "notes.changed" { return o.settle(now) }
+            if error.code == "notes.unfit" {
+                // This device has another idea of the text than the computer.
+                o.text = notes.Copy.new()
+                o.watch()
+                return
+            }
+            o.status = .Failed(error.clone())
+            o.keep_draft(now)
+        }
+    }
+}
+
+/// The computer has `sent`.
+priv fn OpenNote.saved(mut o: OpenNote, sent: [u16], now: i64) {
+    o.note.text_saved()
+    if o.note.unsent && o.state_at == 0 { o.state_at = now + notes.rules.STATE_DELAY_MS }
+    if o.is_dirty() {
+        o.save_at = now + notes.rules.SAVE_DELAY_MS
+        if o.has_draft { o.keep_draft(now) }
+        return
+    }
+    o.save_at = 0
+    o.draft_at = 0
+    o.status = .Saved
+    o.forget_draft()
+    o.keep_seen()
+}
+
+priv fn OpenNote.send_state(mut o: OpenNote) {
+    if o.sending is .Some(_) { return }
+    o.state_at = 0
+    o.note.unsent = false
+    let body = if o.pulled == o.state.version { o.note.make_upload() } else {
+        o.pulled = o.state.version.clone()
+        o.note.meet(o.remote())
+    }
+    let json = js.Json.stringify(body.to_json())
+    let change = o.state.change_to(json)
+    o.sending = .Some(Sending { mine: o.note.state(), body, json })
+    o.orders.push(.SaveState(notes.Save { note: o.address.clone(), change }))
+}
+
+/// The answer to [[Order.SaveState]].
+pub fn OpenNote.state_answer(mut o: OpenNote, answer: Result<notes.Saved, action.Error>, now: i64) {
+    let sent = std.mem.take(mut o.sending) ?? return
+    match answer {
+        .Ok(done) => {
+            o.state.saved(sent.json, done)
+            o.pulled = o.state.version.clone()
+            o.note.sent(sent.mine, sent.body)
+            o.tries = 0
+            if o.note.unsent { o.state_at = now + notes.rules.STATE_DELAY_MS } else { o.forget_pending() }
+        }
+        .Err(error) => {
+            o.note.unsent = true
+            o.tries += 1
+            // Another device was faster. Its state comes in a moment, or is here already.
+            let is_here = error.code == "notes.changed" && o.pulled != o.state.version && o.tries < notes.rules.MAX_STATE_TRIES
+            o.state_at = if is_here { now } else { now + notes.rules.CHECK_EVERY_MS }
+            if error.code != "notes.changed" { o.keep_pending() }
+        }
+    }
+}
+
+/// Somebody scrolled.
+pub fn OpenNote.read_at(mut o: OpenNote, place: notes.Position, now: i64) {
+    o.place = .Some(place)
+    o.place_at = if o.place == o.placed { 0 } else { now + notes.rules.POSITION_DELAY_MS }
+}
+
+priv fn OpenNote.send_place(mut o: OpenNote) {
+    o.place_at = 0
+    let place = o.place ?? return
+    o.placed = .Some(place)
+    o.orders.push(.SavePosition(notes.SavePosition { note: o.address.clone(), position: place }))
+}
+
+/// The person goes somewhere else, or the page may be closed at any moment.
+pub fn OpenNote.leave(mut o: OpenNote, now: i64) {
+    if !o.is_here() { return }
+    if o.place_at != 0 { o.send_place() }
+    if o.is_dirty() || o.note.in_conflict { o.keep_draft(now) }
+    o.keep_pending()
+    if o.note.unsent && o.sending is .None { o.send_state() }
+    if o.is_dirty() {
+        // There may be no time to wait for the state.
+        o.state_first = now
+        o.send_text(now)
+    }
+    o.keep_seen()
+}

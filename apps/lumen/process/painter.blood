@@ -1,0 +1,118 @@
+/// The process that draws, as the program's window sees it. Nothing here waits for it: it gets one order at a time and the next when
+/// it has answered, so a pipe never fills, and it is ended when an answer takes too long.
+namespace lumen.process
+
+pub struct Painter {
+    priv child: std.sys.IoChild,
+    /// Its window, once it has one.
+    priv window: u64 = 0,
+    /// What came without its end of line yet.
+    priv text: str = "",
+    /// When the order was sent that is not done.
+    priv sent_ns: Option<u64> = .None,
+    /// What it was told to paint last.
+    priv scene: Scene = Scene {},
+    /// Pictures to take, before anything else is painted.
+    priv errands: Vec<Order> = [],
+    priv asked: u64 = 0,
+    priv asked_ns: Option<u64> = .None,
+    priv last_ask_ns: u64 = 0,
+}
+
+/// What it has to say to the window.
+pub enum Told {
+    /// This picture is there for the first time.
+    Shown(lumen.room.Stage),
+    /// A small picture as JPEG in Base64, or an empty one.
+    Captured { purpose: str, jpeg: str },
+    Saved { path: str, is_there: bool },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Failure {
+    /// It ended, or does not answer and is to be ended.
+    Gone,
+    /// This computer cannot draw it, or the files are not there.
+    Refused,
+}
+
+priv const NS_PER_S: u64 = 1_000_000_000
+/// A window that does not answer Windows can hold up ours, a drawing that takes long cannot.
+priv const ANSWER_LIMIT_NS: u64 = 3 * NS_PER_S
+/// The first order takes the files and the shaders in, on a computer that may be busy.
+priv const DRAWING_LIMIT_NS: u64 = 40 * NS_PER_S
+
+/// Starts this program again in its other role. Windows ends it when we are gone.
+pub fn Painter.start(window: u64, folder: str) -> Painter needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(std.sys.Process.self_path()?)
+    for word in [ROLE.clone(), "$window", folder.clone()] { std.sys.arg(mut command, word) }
+    Painter { child: std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: false })? }
+}
+
+pub fn Painter.capture(mut p: Painter, purpose: str, size: lumen.Size) { p.errands.push(.Capture { purpose: purpose.clone(), width: size.width, height: size.height }) }
+
+pub fn Painter.save(mut p: Painter, path: str) { p.errands.push(.Save { path: path.clone() }) }
+
+/// Hears what it says, asks while somebody uses the window whether it still answers, and sends the picture that is wanted now if
+/// it shows another one.
+pub fn Painter.step(mut p: Painter, scene: Scene, is_used: bool, now_ns: u64) -> Vec<Told> needs { Thread } fails { Failure } {
+    let told = p.hear()?
+    if p.asked_ns is .Some(at) && now_ns - at > ANSWER_LIMIT_NS { fail Failure.Gone }
+    if p.sent_ns is .Some(at) && now_ns - at > DRAWING_LIMIT_NS { fail Failure.Gone }
+    if p.window == 0 { return told }
+    if is_used && p.asked_ns is .None && now_ns - p.last_ask_ns > NS_PER_S {
+        p.asked += 1
+        p.asked_ns = .Some(now_ns)
+        p.last_ask_ns = now_ns
+        let _ = Thread.post(p.window, ASK, p.asked, 0)
+    }
+    if p.sent_ns is .Some(_) { return told }
+    if scene != p.scene {
+        p.scene = scene.clone()
+        p.send(.Paint(scene.clone()), now_ns)?
+    } else if !p.errands.is_empty() {
+        let first = p.errands.remove(0) ?? return told
+        p.send(first, now_ns)?
+    }
+    told
+}
+
+priv fn Painter.send(mut p: Painter, order: Order, now_ns: u64) fails { Failure } {
+    p.child.write_all(line_of(order)) catch { std.sys.IoError { .. } => fail Failure.Gone }
+    p.sent_ns = .Some(now_ns)
+}
+
+priv fn Painter.hear(mut p: Painter) -> Vec<Told> fails { Failure } {
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let count: Option<u64> = try { .Some(p.child.read_stdout_within(mut bytes, 0)?) } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => .None
+            std.sys.IoError { .. } => .Some(0)
+        }
+        if count is .None { break }
+        if count == .Some(0) { fail Failure.Gone }
+    }
+    p.text = "${p.text}${std.text.from_utf8_lossy(bytes.view_of())}"
+    let told: Vec<Told> = []
+    for line in take_lines(mut p.text) {
+        match std.json.decode<Answer>(line) catch { std.json.Bad { .. } => fail Failure.Gone } {
+            .Window { handle } => { p.window = handle }
+            .Here { number } => if number == p.asked { p.asked_ns = .None }
+            .Shown { stage } => told.push(.Shown(stage))
+            .Captured { purpose, jpeg } => told.push(.Captured { purpose: purpose.clone(), jpeg: jpeg.clone() })
+            .Saved { path, is_there } => told.push(.Saved { path: path.clone(), is_there })
+            .Refused => fail Failure.Refused
+            .Done => { p.sent_ns = .None }
+        }
+    }
+    told
+}
+
+/// How long the window may sleep: Windows wakes it when an answer comes, this is for the answers that do not.
+pub fn Painter.wait_ms(p: Painter) -> f64 { if p.window == 0 { 5.0 } else if p.asked_ns is .Some(_) || p.sent_ns is .Some(_) { 250.0 } else { 2000.0 } }
+
+/// Ends the process, whatever it is doing.
+pub fn Painter.end(move p: Painter) needs { std.sys.Process } {
+    let Painter { child, .. } = move p
+    child.abort()
+}

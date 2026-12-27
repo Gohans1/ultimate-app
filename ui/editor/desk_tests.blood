@@ -1,0 +1,156 @@
+/// A note being edited, for tests: its text with the undo steps, and the editor that shows it.
+namespace editor
+
+/// Stands for the caret in the texts of tests, and at both ends of a selection.
+const CARET: u16 = 0x2038
+
+enum Press {
+    Type(str)
+    Paste(str)
+    Return
+    /// Shift and Return.
+    Newline
+    Backspace
+    Delete
+    WordBack
+    WordAway
+    Tab
+    BackTab
+    /// The phone's keyboard put `words` in the place of `back` shown units before the caret and `ahead` behind it.
+    Take { back: u64, ahead: u64, words: str }
+}
+
+struct Desk { history: edits.History, editor: Editor, now: i64 }
+
+fn Desk.new(marked: str, view: View) -> Desk {
+    let text: Vec<u16> = []
+    let marks: Vec<u64> = []
+    for unit in js.units(marked) { if unit == CARET { marks.push(text.len()) } else { text.push(unit) } }
+    let desk = Desk { history: edits.History.new(text), editor: Editor.new(text, view), now: 10_000 }
+    if !marks.is_empty() { desk.editor.select(text, marks[0], marks[marks.len() - 1]) }
+    desk
+}
+
+fn Desk.press(mut desk: Desk, key: Press) -> Put {
+    let e = desk.editor
+    let text = desk.history.text.view_of()
+    let put = match key {
+        .Type(words) => e.type_text(text, js.units(words))
+        .Paste(words) => e.paste(text, js.units(words))
+        .Return => e.line_break(text, .Paragraph)
+        .Newline => e.line_break(text, .Line)
+        .Backspace => e.backspace(text)
+        .Delete => e.delete(text)
+        .WordBack => e.backspace(text, true)
+        .WordAway => e.delete(text, true)
+        .Tab => e.tab(text)
+        .BackTab => e.tab(text, true)
+        .Take { back, ahead, words } => e.take_around(text, back, ahead, js.units(words))
+    }
+    desk.take(put)
+    put
+}
+
+priv fn Editor.take_around(e: Editor, text: [u16], back: u64, ahead: u64, words: [u16]) -> Put {
+    let (_, caret) = e.ends()
+    let at = e.line_at(caret)
+    let line = e.lines[at]
+    let field = line.field_at(caret)
+    let shown = line.shown(field, text)
+    let place = std.num.min(line.fields[field].to_shown((caret - line.from).to_u32()), shown.len())
+    let from = place.saturating_sub(back)
+    e.take_words(text, at, field, edits.replace_range(shown, from, place + ahead, words), from + words.len())
+}
+
+fn Desk.take(mut desk: Desk, put: Put) {
+    let (next, _) = desk.editor.apply(desk.history.text, put)
+    desk.now += 5000
+    desk.history.record(next, desk.now, .Typed)
+}
+
+fn Desk.undo(mut desk: Desk) -> bool {
+    let .Some(change) = desk.history.undo() else { return false }
+    let _ = desk.editor.turn_back(desk.history.text, change)
+    true
+}
+
+/// The text with the caret in it, or both ends of the selection.
+fn Desk.marked(desk: Desk) -> str {
+    let (from, to) = desk.editor.selection()
+    let out = edits.replace_range(desk.history.text, to, to, [CARET])
+    if from < to { out = edits.replace_range(out, from, from, [CARET]) }
+    js.to_utf8(out)
+}
+
+/// What a reader sees: a sign for each frame and kind, and the words.
+fn Editor.seen(e: Editor, text: [u16]) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in e.lines {
+        let row = ""
+        for i in 0..line.frames.len() {
+            let is_open = i >= line.frames.len() - line.opens
+            row.push(match line.frames[i] {
+                .Quote => "> "
+                .Callout(_) => "! "
+                .Item(marker) => {
+                    if !is_open { "  " } else if marker.is_done is .Some(is_done) { if is_done { "[x] " } else { "[ ] " } } else if marker.number is .Some(number) { "$number. " } else { "- " }
+                }
+                .Details => "+ "
+                .Footnote(_) => "^ "
+            })
+        }
+        row.push(match line.kind {
+            .Paragraph => ""
+            .Heading(level) => "${"#".repeat(level.to_u64())} "
+            .Code => "` "
+            .Row { .. } => "| "
+            .Summary => "summary "
+            .Empty => "()"
+            .Rule => "rule"
+            .Formula => "formula"
+            .Properties => "properties"
+            .Grid => "grid"
+        })
+        if !line.kind.is_thing() {
+            for i in 0..line.fields.len() {
+                if i > 0 { row.push(" | ") }
+                row.push(js.to_utf8(line.shown(i, text)))
+            }
+        }
+        out.push(row)
+    }
+    out
+}
+
+fn Desk.seen(desk: Desk) -> str { std.text.join(desk.editor.seen(desk.history.text), "\n") }
+
+/// Presses `key` in `before`. What comes out other than `after` is added to `log`, so that one run shows all of it.
+fn check(mut log: str, view: View, before: str, key: Press, after: str) { check_keys(mut log, view, before, [key.clone()], after) }
+
+/// The same for several keys one after another.
+fn check_keys(mut log: str, view: View, before: str, keys: [Press], after: str) {
+    let desk = Desk.new(before, view)
+    let start = desk.history.text.clone()
+    let ends = desk.editor.ends()
+    for key in keys { let _ = desk.press(key) }
+    if desk.marked() != after { log.push("\n== in:\n$before\n-- got:\n${desk.marked()}\n-- not:\n$after\n") }
+    if !desk.undo() { return }
+    while desk.undo() {}
+    if desk.history.text != start || desk.editor.ends() != ends { log.push("\n== undo is wrong in:\n$before\n-- gives:\n${desk.marked()}\n") }
+}
+
+/// Random numbers that are the same in each run.
+@derive(Copy)
+struct Dice { state: u64 }
+
+fn Dice.roll(mut dice: Dice, sides: u64) -> u64 {
+    dice.state = dice.state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+    (dice.state >> 33) % sides
+}
+
+/// The words without blanks and line breaks.
+fn letters(words: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for unit in words { if !js.is_space(unit) { out.push(unit) } }
+    out
+}

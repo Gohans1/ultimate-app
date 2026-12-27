@@ -1,0 +1,256 @@
+/// Reading a typed time. A text is understood as a whole or not at all.
+namespace power
+
+/// "in 1 hour" is a span: it stays as long when somebody sets the clock. "at 23:30" is what the clock shows.
+@derive(Copy, Eq, Show, std.Json, action.Schema)
+@std.Json(rename_all: "snake_case")
+pub enum Kind { Span, Clock }
+
+/// One reading of a typed time.
+@derive(Copy, Eq, Show)
+pub struct When {
+    /// In milliseconds since 1970.
+    pub at: i64,
+    pub kind: Kind,
+}
+
+/// The words that nobody could make sense of, as they were typed, or the whole text.
+@derive(Eq, Show)
+pub struct NotUnderstood { pub what: str }
+
+/// The part of the day that a word names.
+@derive(Copy, Eq)
+priv enum Part { Morning, Noon, Afternoon, Evening, Night }
+
+/// Everything around the bare time.
+@derive(Copy)
+priv struct Around {
+    /// `at`, `lúc`.
+    is_clock: bool = false,
+    /// `in`, `sau`, `nữa`.
+    is_span: bool = false,
+    has_more: bool = false,
+    /// 0 for today, 1 for tomorrow.
+    day: Option<i64> = .None,
+    part: Option<Part> = .None,
+    /// `am` is 0 and `pm` is 12.
+    half: Option<u64> = .None,
+}
+
+priv struct DayWord { text: str, day: Option<i64> = .None, part: Option<Part> = .None }
+
+/// Before the time or after it. What ends like a shorter one stands before it.
+priv const DAY_WORDS: [DayWord; 21] = [
+    DayWord { text: "tomorrow", day: .Some(1) },
+    DayWord { text: "ngay mai", day: .Some(1) },
+    DayWord { text: "mai", day: .Some(1) },
+    DayWord { text: "today", day: .Some(0) },
+    DayWord { text: "hom nay", day: .Some(0) },
+    DayWord { text: "tonight", day: .Some(0), part: .Some(.Evening) },
+    DayWord { text: "sang nay", day: .Some(0), part: .Some(.Morning) },
+    DayWord { text: "trua nay", day: .Some(0), part: .Some(.Noon) },
+    DayWord { text: "chieu nay", day: .Some(0), part: .Some(.Afternoon) },
+    DayWord { text: "toi nay", day: .Some(0), part: .Some(.Evening) },
+    DayWord { text: "dem nay", day: .Some(0), part: .Some(.Night) },
+    DayWord { text: "in the morning", part: .Some(.Morning) },
+    DayWord { text: "sang", part: .Some(.Morning) },
+    DayWord { text: "trua", part: .Some(.Noon) },
+    DayWord { text: "in the afternoon", part: .Some(.Afternoon) },
+    DayWord { text: "chieu", part: .Some(.Afternoon) },
+    DayWord { text: "in the evening", part: .Some(.Evening) },
+    DayWord { text: "toi", part: .Some(.Evening) },
+    DayWord { text: "at night", part: .Some(.Night) },
+    DayWord { text: "dem", part: .Some(.Night) },
+    DayWord { text: "khuya", part: .Some(.Night) },
+]
+
+/// The 24-hour hour, 24 being the midnight at the end of the day, or nothing for `15h sáng`.
+priv fn Part.hour(part: Part, h: u64) -> Option<u64> {
+    let is_afternoon = h >= 1 && h <= 11
+    match part {
+        .Morning => if h <= 12 { .Some(h % 12) } else { .None },
+        .Noon => if h >= 10 && h <= 14 { .Some(h) } else if h is 1 | 2 { .Some(h + 12) } else { .None },
+        .Afternoon => if is_afternoon && h <= 6 { .Some(h + 12) } else if h >= 12 && h <= 18 { .Some(h) } else { .None },
+        .Evening => if is_afternoon && h >= 5 { .Some(h + 12) } else if h == 12 || h >= 17 { .Some(if h == 12 { 24 } else { h }) } else { .None },
+        .Night => if is_afternoon && h >= 8 { .Some(h + 12) } else if h == 12 { .Some(24) } else if h <= 5 || h >= 20 { .Some(h) } else { .None },
+    }
+}
+
+priv const LONGEST: u64 = 200
+priv const LONGEST_SPAN: u64 = 1440
+
+/// Everything that `text` can mean and that still lies ahead of `now`, nearest first and never empty. An hour
+/// from 1 to 12 that does not say which half of the day it means counts for both. Whoever plans shows the
+/// answer with its day, before or while it is planned.
+pub fn read(text: str, now: i64, zone: Zone) -> Vec<When> fails { NotUnderstood } {
+    if text.len() > LONGEST { fail not_understood(text) }
+    let typed = fold.squeeze(text)
+    let (bare, around) = take_apart(fold.plain(typed)) ?? fail not_understood(typed)
+    let found = meanings(bare, around, now, zone)
+    if found.is_empty() { fail not_understood(typed) }
+    found.sort_by { a, b => if a.at == b.at { b.kind.is_span().cmp(a.kind.is_span()) } else { a.at.cmp(b.at) } }
+    let last: Option<i64> = .None
+    let readings: Vec<When> = []
+    for when in found {
+        // What the clock shows alike is one reading.
+        let minute = std.i64.div_floor(when.at, MINUTE_MS)
+        if last != .Some(minute) { readings.push(when) }
+        last = .Some(minute)
+    }
+    readings
+}
+
+/// Nobody knows what the clock on the wall shows, and the text names a time on it.
+@derive(Copy)
+pub struct NoZone {}
+
+/// As [[read]]. Without a zone only spans can be told: they are the same everywhere.
+pub fn read_in(text: str, now: i64, zone: Option<Zone>) -> Vec<When> fails { NotUnderstood, NoZone } {
+    if zone is .Some(known) { return read(text, now, known)? }
+    if text.len() > LONGEST { fail not_understood(text) }
+    let typed = fold.squeeze(text)
+    let (bare, around) = take_apart(fold.plain(typed)) ?? fail not_understood(typed)
+    let spans = [when for when in meanings(bare, around, now, Zone {}) if when.kind.is_span()]
+    if spans.is_empty() { fail NoZone {} }
+    spans
+}
+
+priv fn Kind.is_span(kind: Kind) -> bool { kind is .Span }
+
+/// Takes one word after the other away from the ends until a bare time is left.
+priv fn take_apart(text: str) -> Option<(BareTime, Around)> {
+    let (rest, around) = (text.clone(), Around {})
+    loop {
+        if read_bare(rest) is .Some(bare) { return .Some((bare, around)) }
+        rest = take_one(rest, mut around) ?? return .None
+    }
+}
+
+priv fn take_one(text: str, mut around: Around) -> Option<str> {
+    if take_front(text, mut around) is .Some(rest) { return .Some(rest) }
+    if take_more(text, mut around) is .Some(rest) { return .Some(rest) }
+    if take_day(text, mut around) is .Some(rest) { return .Some(rest) }
+    take_half(text, mut around)
+}
+
+priv fn after(text: str, word: str) -> Option<str> {
+    if text.starts_with("$word ") { .Some(text[word.len() + 1..].clone()) } else { .None }
+}
+
+/// `7h sang`, and `7hsang` too.
+priv fn before(text: str, word: str) -> Option<str> {
+    if !text.ends_with(word) || text.len() == word.len() { return .None }
+    let end = text.len() - word.len()
+    let last = text.byte(end - 1)
+    if last == ' ' { .Some(text[..end - 1].clone()) } else if last == 'h' || std.text.is_ascii_digit(last) { .Some(text[..end].clone()) } else { .None }
+}
+
+priv fn take_front(text: str, mut around: Around) -> Option<str> {
+    if around.is_clock || around.is_span { return .None }
+    for word in ["vao luc", "luc", "vao", "at"] {
+        if after(text, word) is .Some(rest) { around.is_clock = true; return .Some(rest) }
+    }
+    for word in ["in", "after", "sau", "trong"] {
+        if after(text, word) is .Some(rest) { around.is_span = true; return .Some(rest) }
+    }
+    .None
+}
+
+/// `1 tiếng nữa`, also after `sau`.
+priv fn take_more(text: str, mut around: Around) -> Option<str> {
+    if around.has_more || !text.ends_with(" nua") { return .None }
+    around.has_more = true
+    around.is_span = true
+    before(text, "nua")
+}
+
+priv fn take_day(text: str, mut around: Around) -> Option<str> {
+    for i in 0..DAY_WORDS.len {
+        let word = DAY_WORDS[i]
+        if word.day is .Some(_) && around.day is .Some(_) || word.part is .Some(_) && around.part is .Some(_) { continue }
+        let front = after(text, word.text)
+        let rest = (if front is .Some(_) { front } else { before(text, word.text) }) ?? continue
+        if word.day is .Some(_) { around.day = word.day }
+        if word.part is .Some(_) { around.part = word.part }
+        return .Some(rest)
+    }
+    .None
+}
+
+/// `7am`, `7 p.m.`
+priv fn take_half(text: str, mut around: Around) -> Option<str> {
+    if around.half is .Some(_) { return .None }
+    for (word, half) in [("am", 0u64), ("a.m", 0), ("a.m.", 0), ("pm", 12), ("p.m", 12), ("p.m.", 12)] {
+        let rest = before(text, word) ?? continue
+        around.half = .Some(half)
+        return .Some(rest)
+    }
+    .None
+}
+
+priv fn meanings(bare: BareTime, around: Around, now: i64, zone: Zone) -> Vec<When> {
+    let says_clock = around.is_clock || around.day is .Some(_) || around.part is .Some(_) || around.half is .Some(_)
+    if says_clock && around.is_span { return [] }
+    let found: Vec<When> = []
+    if !says_clock && (around.is_span || bare.alone != .Clock) {
+        let minutes = bare.span ?? return []
+        if minutes == 0 || minutes > LONGEST_SPAN { return [] }
+        found.push(When { at: now + minutes.to_i64() * MINUTE_MS, kind: .Span })
+    }
+    if says_clock || (!around.is_span && bare.alone != .Span) {
+        let hour = bare.hour ?? return []
+        for h in hours(hour, bare.is_sure, around) {
+            if next(h * 60 + bare.minute, around, now, zone) is .Some(at) { found.push(When { at, kind: .Clock }) }
+        }
+    }
+    found
+}
+
+priv fn hours(hour: u64, is_sure: bool, around: Around) -> Vec<u64> {
+    if around.half is .Some(half) {
+        if hour < 1 || hour > 12 { return [] }
+        let h = hour % 12 + half
+        let part = around.part ?? return [h]
+        // `11pm tonight` says it twice and has to mean the same.
+        let end_of_day = if h == 0 { 24 } else { h }
+        return if part.hour(h) == .Some(h) { [h] } else if part.hour(end_of_day) == .Some(end_of_day) { [end_of_day] } else { [] }
+    }
+    if around.part is .Some(part) { return if part.hour(hour) is .Some(h) { [h] } else { [] } }
+    if hour >= 1 && hour <= 12 && !is_sure { [hour % 12, hour % 12 + 12] } else { [hour] }
+}
+
+/// The next time the clock shows `shown`, which may be the midnight at the end of the day.
+priv fn next(shown: u64, around: Around, now: i64, zone: Zone) -> Option<i64> {
+    let today = zone.wall(now).day
+    // The small hours of tonight belong to tomorrow.
+    let is_past_midnight = around.day == .Some(0) && shown < 360 && around.part is .Some(.Evening | .Night)
+    let (day, minute) = (if is_past_midnight { today + 1 } else { today }, shown.to_i64())
+    if around.day is .Some(d) { return zone.showing(day + d, minute, now) }
+    let found = zone.showing(today, minute, now)
+    if found is .Some(_) { found } else { zone.showing(today + 1, minute, now) }
+}
+
+priv fn Zone.showing(zone: Zone, day: i64, minute: i64, now: i64) -> Option<i64> {
+    zone.moment(if minute == 1440 { WallTime { day: day + 1, minute: 0 } } else { WallTime { day, minute } }, now)
+}
+
+priv const OTHER_WORDS: [str; 33] = [
+    "am", "pm", "vao", "luc", "at", "in", "after", "sau", "trong", "tomorrow", "ngay", "mai", "today", "hom", "nay", "tonight", "the",
+    "morning", "afternoon", "evening", "night", "sang", "trua", "chieu", "toi", "dem", "khuya", "nua", "ruoi", "half", "a", "an", "and",
+]
+
+priv fn is_known(word: str) -> bool {
+    for i in 0..OTHER_WORDS.len { if OTHER_WORDS[i] == word { return true } }
+    word is "one" | "mot" | "noon" | "midnight" || is_time_like(word)
+}
+
+priv fn not_understood(text: str) -> NotUnderstood {
+    if text.len() > LONGEST { return NotUnderstood { what: shortened(text) } }
+    let unknown = [word.clone() for word in text.split(" ") if !is_known(fold.plain(word))]
+    NotUnderstood { what: shortened(if unknown.is_empty() { text } else { std.text.join(unknown, " ") }) }
+}
+
+/// Goes into messages, so a long one is cut.
+priv fn shortened(text: str) -> str {
+    if text.len() <= 60 { text.clone() } else { "${text[..text.floor_char_boundary(60)]}…" }
+}

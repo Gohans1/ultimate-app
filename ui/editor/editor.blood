@@ -1,0 +1,281 @@
+/// A note on the screen. The text is not here: its owner passes it in, and calls `follow` after each change to it.
+namespace editor
+
+pub struct Editor {
+    priv view: View
+    pub doc: markdown.Document
+    pub lines: Vec<Line>
+    /// How many lines each part of the note has. The first count is for blank lines above all parts.
+    priv counts: Vec<u64>
+    /// Nothing in the note can be shown, such as when it is only a comment, and one empty line stands in for it.
+    priv has_stand_in: bool
+    /// The selection goes from here to `caret`, in either direction.
+    priv anchor: u64
+    priv caret: u64
+    /// What was selected before the last changes.
+    priv selections: Vec<Before>
+    /// The place at the top of the screen. The drawing sets it when someone scrolls and scrolls back to it after all
+    /// else, such as another view, another width or a change that came from the PC.
+    pub top: Place
+}
+
+@derive(Copy, Eq, Show)
+pub struct Place {
+    pub at: u64 = 0
+    /// How much of the height of its line is above the edge, from 0 to 1.
+    pub part: f32 = 0.0
+}
+
+/// The change that took `removed` units away at `at`, and what was selected before it.
+@derive(Copy)
+priv struct Before { at: u64, removed: u64, anchor: u64, caret: u64 }
+
+priv const MAX_SELECTIONS: u64 = 100
+
+/// `removed` lines from `at` on were replaced by `added` new ones. All others look as before, at most further up or down.
+@derive(Copy, Eq, Show)
+pub struct Changed { pub at: u64, pub removed: u64, pub added: u64 }
+
+/// What a key does to the text: `text` comes to stand at `from..to`, and the caret at `caret`. Often it only moves the
+/// caret. A page into which the browser has typed something else has to be drawn again then.
+@derive(Eq)
+pub struct Put {
+    pub from: u64
+    pub to: u64
+    pub text: Vec<u16>
+    pub caret: u64
+    /// The other end of what is selected afterwards, if something is.
+    pub anchor: Option<u64> = .None
+    /// The key cannot do its work here without damage to the note, so it does nothing. The screen should say so.
+    pub is_refused: bool = false
+}
+
+pub fn Editor.new(text: [u16], view: View) -> Editor {
+    let e = Editor { view, doc: markdown.Document.new(text), lines: [], counts: [], has_stand_in: false, anchor: 0, caret: 0, selections: [], top: Place {} }
+    e.show_as(text, view)
+    e
+}
+
+pub fn Editor.shown_as(e: Editor) -> View { e.view }
+
+/// Where the selection starts, and its other end with the caret. Without a selection both are the same place.
+pub fn Editor.ends(e: Editor) -> (u64, u64) { (e.anchor, e.caret) }
+
+/// Does what a key says, and gives the text that its owner has to keep from now on.
+pub fn Editor.apply(mut e: Editor, text: [u16], put: Put) -> (Vec<u16>, Changed) {
+    let next = edits.replace_range(text, put.from, put.to, put.text)
+    // As the undo steps keep it: without what is the same at both ends.
+    let edit = edits.Edit.between(text, next)
+    let (anchor, caret) = e.ends()
+    if !edit.removed.is_empty() || !edit.inserted.is_empty() {
+        if e.selections.len() == MAX_SELECTIONS { e.selections.drop_front(1) }
+        e.selections.push(Before { at: edit.start, removed: edit.removed.len(), anchor, caret })
+    }
+    let changed = e.follow(next, put.from, put.to - put.from, put.text.len())
+    e.select(next, put.anchor ?? put.caret, put.caret)
+    (next, changed)
+}
+
+/// Follows an undo or redo, after which the note is `text`. An undo selects again what was selected before the change.
+pub fn Editor.turn_back(mut e: Editor, text: [u16], change: edits.Change) -> Changed {
+    let changed = e.follow(text, change.start, change.end - change.start, change.text.len())
+    e.select(text, change.caret, change.caret)
+    for i in 0..e.selections.len() {
+        let before = e.selections[e.selections.len() - 1 - i]
+        if before.at != change.start || before.removed != change.text.len() { continue }
+        e.select(text, before.anchor, before.caret)
+        break
+    }
+    changed
+}
+
+/// Changes the view. The selection stays on its words.
+pub fn Editor.show_as(mut e: Editor, text: [u16], view: View) {
+    e.view = view
+    e.lines = []
+    e.counts = []
+    for i in 0..e.doc.parts.len() + 1 {
+        let made = e.lines_of(text, i)
+        e.counts.push(made.len())
+        e.lines.append_move(made)
+    }
+    e.stand_in(text)
+    e.anchor = e.settle(text, e.anchor)
+    e.caret = e.settle(text, e.caret)
+}
+
+priv fn Editor.stand_in(mut e: Editor, text: [u16]) {
+    e.has_stand_in = e.lines.is_empty()
+    if !e.has_stand_in { return }
+    let b = Building.new(text.len())
+    // Below the comment, or whatever is there.
+    let lead = if text.is_empty() || js.ends_with(text, ['\n', '\n']) { "" } else if text[text.len() - 1] == '\n' { "\n" } else { "\n\n" }
+    b.push(.Empty, [Field { from: 0, to: 0, runs: [], room: room_of(lead, "") }], .Some(0), .Some(0))
+    e.lines = b.lines
+}
+
+/// Takes in that `removed` units at `at` became `added` others, which made `text`, such as a change from another device.
+/// The selection keeps its words.
+pub fn Editor.follow(mut e: Editor, text: [u16], at: u64, removed: u64, added: u64) -> Changed {
+    let redrawn = e.doc.update(text, at, removed, added)
+    e.top.at = moved(e.top.at, at, removed, added)
+    if e.has_stand_in {
+        let count = e.lines.len()
+        e.anchor = moved(e.anchor, at, removed, added)
+        e.caret = moved(e.caret, at, removed, added)
+        let view = e.view
+        e.show_as(text, view)
+        return Changed { at: 0, removed: count, added: e.lines.len() }
+    }
+    // Blank lines belong to the part above them, so that one is new as well.
+    let from = redrawn.at
+    let old_to = redrawn.at + redrawn.removed + 1
+    let new_to = redrawn.at + redrawn.added + 1
+    for other in redrawn.others {
+        if other < redrawn.at { from = std.num.min(from, other + 1) } else if other + 2 > new_to {
+            old_to += other + 2 - new_to
+            new_to = other + 2
+        }
+    }
+    let first: u64 = 0
+    for i in 0..from { first += e.counts[i] }
+    let old: u64 = 0
+    for i in from..old_to { old += e.counts[i] }
+    for i in first..e.lines.len() { if e.lines[i].from >= at + removed { e.lines[i].from = e.lines[i].from + added - removed } }
+    let made: Vec<Line> = []
+    let counts: Vec<u64> = []
+    for i in from..new_to {
+        let some = e.lines_of(text, i)
+        counts.push(some.len())
+        made.append_move(some)
+    }
+    replace(mut e.counts, from, old_to, counts)
+    let changed = Changed { at: first, removed: old, added: made.len() }
+    // Another definition can change a picture whose line stays the same.
+    if redrawn.others.is_empty() { changed = e.leave_equal(made, changed, at, at + added) }
+    made.drop_front(changed.at - first)
+    made.truncate(changed.added)
+    replace(mut e.lines, changed.at, changed.at + changed.removed, made)
+    if e.lines.is_empty() {
+        e.stand_in(text)
+        changed.added = 1
+    }
+    e.anchor = e.settle(text, moved(e.anchor, at, removed, added))
+    e.caret = e.settle(text, moved(e.caret, at, removed, added))
+    changed
+}
+
+/// `changed` without the lines at both ends of `made` that are there already. The new text is `from..to`.
+priv fn Editor.leave_equal(e: Editor, made: [Line], move changed: Changed, from: u64, to: u64) -> Changed {
+    let old = e.lines.view_of()[changed.at..changed.at + changed.removed]
+    let most = std.num.min(old.len(), made.len())
+    let head: u64 = 0
+    while head < most && made[head].whole_end() <= from && made[head] == old[head] { head += 1 }
+    let tail: u64 = 0
+    while tail < most - head && made[made.len() - 1 - tail].from >= to && made[made.len() - 1 - tail] == old[old.len() - 1 - tail] { tail += 1 }
+    Changed { at: changed.at + head, removed: old.len() - head - tail, added: made.len() - head - tail }
+}
+
+/// Where the line ends with all signs that belong to it.
+fn Line.whole_end(line: Line) -> u64 { std.num.max(line.end(), line.from + (line.block_to ?? 0).to_u64()) }
+
+/// Puts the selection somewhere, as near as a caret can get.
+pub fn Editor.select(mut e: Editor, text: [u16], anchor: u64, caret: u64) {
+    e.anchor = e.settle(text, anchor)
+    e.caret = e.settle(text, caret)
+}
+
+/// Puts the caret where `at` is seen. The signs before a heading are not, so a place among them is the start of its words.
+pub fn Editor.go_to(mut e: Editor, text: [u16], at: u64) {
+    let next = e.line_at(at) + 1
+    let place = std.num.min(at, text.len())
+    if next < e.lines.len() && place > e.lines[next - 1].end() {
+        let start = e.lines[next].start()
+        if !text[place..start].any({ unit => unit == '\n' }) && (place == 0 || text[e.lines[next - 1].end()..place].any({ unit => unit == '\n' })) { place = start }
+    }
+    e.select(text, place, place)
+}
+
+pub fn Editor.selection(e: Editor) -> (u64, u64) { (std.num.min(e.anchor, e.caret), std.num.max(e.anchor, e.caret)) }
+
+/// The line for a place in the text.
+pub fn Editor.line_at(e: Editor, at: u64) -> u64 {
+    let low: u64 = 0
+    let high = e.lines.len() - 1
+    while low < high {
+        let middle = (low + high + 1) / 2
+        if e.lines[middle].start() <= at { low = middle } else { high = middle - 1 }
+    }
+    low
+}
+
+/// The nearest place in a field where a caret can stand: never inside a sign, such as the address
+/// of a link, or between the two halves of a character.
+fn Editor.settle(e: Editor, text: [u16], at: u64) -> u64 {
+    let line = e.lines[e.line_at(at)]
+    let field = line.fields[line.field_at(at)]
+    let place = std.num.clamp(at, line.from + field.from.to_u64(), line.from + field.to.to_u64())
+    if place > line.from + field.from.to_u64() && place < text.len() && is_low(text[place]) && !is_low(text[place - 1]) { place -= 1 }
+    for run in field.runs {
+        let start = line.from + run.from.to_u64()
+        let end = line.from + run.to.to_u64()
+        // A `\` belongs to the letter behind it.
+        let is_escape = run.kind is .Sign && end == place && text[start] == '\\' && place < line.from + field.to.to_u64()
+        if run.kind == .Text || start >= place || !(place < end || is_escape) { continue }
+        return if run.kind is .Close(kind) && kind is .Link | .Code | .Key | .Math { end } else { start }
+    }
+    place
+}
+
+/// The lines of the part `i - 1` and of the blank lines below it; for 0 those above all parts.
+priv fn Editor.lines_of(e: Editor, text: [u16], i: u64) -> Vec<Line> {
+    let base = if i == 0 { 0 } else { e.doc.parts[i - 1].from }
+    let is_last = i == e.doc.parts.len()
+    let end = if is_last { text.len() } else { e.doc.parts[i].from }
+    if e.view == .Source {
+        // A byte order mark is no line.
+        if i == 0 && !is_last && end == 1 && text[0] == 0xFEFF { return [] }
+        return source_lines(text, base, end, e.doc.parts.view_of()[i.saturating_sub(1)..i], is_last)
+    }
+    let b = Building.new(base)
+    if i == 0 {
+        b.push_gap(text, 0, end, if is_last { .All } else { .Before })
+    } else {
+        b.push_block(text, e.doc.parts[i - 1].block)
+        let to = base + e.doc.parts[i - 1].block.to.to_u64()
+        b.push_gap(text, std.num.min(to, end), end, if is_last { .Behind } else { .Between })
+    }
+    b.lines
+}
+
+fn moved(place: u64, at: u64, removed: u64, added: u64) -> u64 {
+    if place <= at { place } else if place >= at + removed { place - removed + added } else { at + added }
+}
+
+/// Puts `new` in the place of `from..to`, in the same memory: a new list for a big note costs milliseconds on Windows.
+priv fn replace<T: std.Storable>(mut all: Vec<T>, from: u64, to: u64, move new: Vec<T>) {
+    let count = new.len()
+    let end = all.len()
+    let at = from
+    for item in move new {
+        if at < to { all[at] = move item } else { all.push(move item) }
+        at += 1
+    }
+    if count > to - from { rotate(mut all, to, end) }
+    if count < to - from {
+        rotate(mut all, from + count, to)
+        all.truncate(end - (to - from - count))
+    }
+}
+
+/// Moves what stands from `middle` on in front of `from..middle`.
+priv fn rotate<T: std.Storable>(mut all: Vec<T>, from: u64, middle: u64) {
+    let end = all.len()
+    reverse(mut all, from, middle)
+    reverse(mut all, middle, end)
+    reverse(mut all, from, end)
+}
+
+priv fn reverse<T: std.Storable>(mut all: Vec<T>, from: u64, to: u64) {
+    for i in 0..(to - from) / 2 { all.swap(from + i, to - 1 - i) }
+}

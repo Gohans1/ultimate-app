@@ -1,0 +1,99 @@
+namespace draw.engine
+
+pub fn red(s: Sheet, x: i32, y: i32) -> u32 { s.under.at(x, y) >> 16 & 255 }
+pub fn at(x: i32, y: i32) -> win.overlay.Point { win.overlay.Point { x, y } }
+pub fn path(points: Vec<win.overlay.Point>) -> Shape { Shape { form: .Path { points: points.clone(), has_head: false }, colour: 0xFF0000, thick: 5, opacity: 255 } }
+pub const PAPER: win.overlay.Area = win.overlay.Area { left: -100, top: -50, right: 200, bottom: 150 }
+
+/// The whole paper, drawn from nothing.
+pub fn drawn(shapes: Vec<Shape>) -> Vec<u32> {
+    let s = Sheet.new(PAPER)
+    s.rebuild(shapes, PAPER)
+    s.under.pixels.clone()
+}
+
+test "a line is as thick as it says, with round ends and smooth edges" {
+    let s = Sheet.new(PAPER)
+    s.lay(path([at(-20, 0), at(20, 0)]), PAPER)
+    // 5 pixels: the middle one and two on each side.
+    std.test.assert_eq("across", [red(s, 0, y) for y in -3i32..4], [0u32, 255, 255, 255, 255, 255, 0])
+    std.test.assert_eq("along", (red(s, -22, 0), red(s, -23, 0), red(s, 22, 0), red(s, 23, 0)), (255u32, 0u32, 255u32, 0u32))
+    // hypot(2, 2) = 2.83 from the end: 3 - 2.83 = 0.17 of the pixel.
+    std.test.assert_eq("corner", red(s, 22, 2), 44)
+}
+
+test "a see-through stroke is as light where it crosses itself" {
+    let s = Sheet.new(PAPER)
+    s.lay(Shape { opacity: 128, ..path([at(-20, 0), at(20, 0), at(0, 20), at(0, -20)]) }, PAPER)
+    std.test.assert_eq("crossing", s.under.at(0, 0), s.under.at(-15, 0))
+}
+
+test "drawing by hand looks like drawing at once" {
+    for form in 0..3 {
+        let s = Sheet.new(PAPER)
+        let before: Vec<Piece> = []
+        let points: Vec<win.overlay.Point> = []
+        let last: Option<Shape> = .None
+        for to in [at(-60, -30), at(-20, 40), at(90, 100), at(150, 10), at(60, 5), at(-90, 140), at(-88, 141)] {
+            points.push(to)
+            let now = match form {
+                0 => path(points),
+                1 => Shape { form: .Path { points: points.clone(), has_head: true }, ..path(points) },
+                _ => Shape { form: .Box { from: points[0], to }, ..path(points) },
+            }
+            let _ = s.redraw(before, now.pieces(), 5)
+            before = now.pieces()
+            last = .Some(now)
+        }
+        let shape = last ?? return
+        std.test.assert_eq("seen, $form", s.seen(PAPER, 0xFF0000, 255).pixels == drawn([shape.clone()]), true)
+        s.settle(shape.areas(), 0xFF0000, 255)
+        std.test.assert_eq("settled, $form", s.under.pixels == drawn([shape.clone()]), true)
+        std.test.assert_eq("nothing is left over, $form", [c for c in s.covered if c > 0].len(), 0)
+    }
+}
+
+test "a slanted line touches little of the screen" {
+    let p = Piece { from: at(0, 0), to: at(1900, 1000) }
+    let pixels = 0
+    for a in p.areas(5) { pixels += a.width() * a.height() }
+    assert pixels < 1900 * 1000 / 15
+}
+
+test "undo gives back what was erased, in its old order" {
+    let shapes: Vec<Shape> = [path([at(-20, 0), at(20, 0)]), Shape { colour: 0x0000FF, ..path([at(0, -20), at(0, 20)]) }, path([at(100, 100), at(120, 100)])]
+    let d = Drawing {}
+    for s in shapes { d.add(s) }
+    let (one, two) = (d.erase(false, |s| -> bool { s.is_touched(at(-18, 1), 4) }), d.erase(true, |s| -> bool { s.is_touched(at(0, 15), 4) }))
+    assert !one.is_empty() && !two.is_empty()
+    std.test.assert_eq("left", d.shapes, [shapes[2].clone()])
+    std.test.assert_eq("nothing there", d.erase(false, |s| -> bool { s.is_touched(at(-90, 0), 4) }), [])
+    let areas = d.undo()
+    std.test.assert_eq("all back at once", d.shapes, shapes)
+    let s = Sheet.new(PAPER)
+    s.lay(shapes[2], PAPER)
+    for a in areas { s.rebuild(d.shapes, a) }
+    std.test.assert_eq("looks the same", s.under.pixels == drawn(shapes), true)
+    let _ = d.undo()
+    std.test.assert_eq("the last one goes", d.shapes.len(), 2)
+    let _ = d.erase(true, |_| -> bool { true })
+    let _ = d.undo()
+    std.test.assert_eq("a new stroke of the eraser is a step of its own", d.shapes.len(), 2)
+    for _ in 0..5 { let _ = d.undo() }
+    std.test.assert_eq("no further than the beginning", d.shapes, [])
+}
+
+test "Shift makes a line level, upright or slanted by 45 degrees" {
+    std.test.assert_eq("level", straight(at(10, 10), at(90, 30)), at(90, 10))
+    std.test.assert_eq("upright", straight(at(10, 10), at(0, -90)), at(10, -90))
+    std.test.assert_eq("slanted", straight(at(10, 10), at(-30, 60)), at(-40, 60))
+}
+
+test "the head of an arrow opens backwards" {
+    let sides = head([at(0, 0), at(100, 0)], 5)
+    std.test.assert_eq("two", sides.len(), 2)
+    for s in sides { assert s.from == at(100, 0) && s.to.x < 80 && s.to.x > 60 }
+    assert sides[0].to.y == -sides[1].to.y
+    std.test.assert_eq("a press alone has none", head([at(5, 5)], 5), [])
+    std.test.assert_eq("nor a hand that stood still", head([at(5, 5), at(5, 5)], 5), [])
+}

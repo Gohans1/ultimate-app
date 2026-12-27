@@ -1,0 +1,260 @@
+/// What stands around every page: the search, the alarms, what runs. The window and the web page draw it alike.
+namespace client
+
+pub fn Client.say(c: Client, words: action.Words) -> str { c.facts.language.pick(words) }
+
+/// Words of whoever draws.
+pub fn Client.own(c: Client, en: str, vi: str) -> str { if c.facts.language is .Vi { vi.clone() } else { en.clone() } }
+
+/// For the ear, where the eye sees a small bar.
+pub fn Client.changed(c: Client) -> str { c.own("Changed since you read it", "Đã đổi từ lần bạn đọc") }
+
+/// Whether something can be pressed, in the language of the person.
+pub enum Using {
+    Ready,
+    Off(str),
+    Waiting(str),
+    /// Nobody answers. A press then says that nothing was changed.
+    Unanswered,
+}
+
+/// Waiting while its call has no answer.
+pub fn Client.using(c: Client, using: face.Use, does: face.Does) -> Using {
+    match using {
+        .Off(why) => return .Off(c.say(why))
+        .Waiting(why) => return .Waiting(c.say(why))
+        .Ready => {}
+    }
+    if does is .Call(request) {
+        for sent in c.facts.sent { if sent == request { return .Waiting(c.own("Sending…", "Đang gửi…")) } }
+        if c.facts.lost is .Some(_) { return .Unanswered }
+    }
+    .Ready
+}
+
+/// The first sentence, and the others.
+pub fn halves(text: str) -> (str, str) {
+    match try text.find(". ") {
+        .Ok(at) => (text[..at].clone(), text[at + 2..].clone())
+        .Err(_) => (text.clone(), "")
+    }
+}
+
+/// `0:58`, or `1:02:03`.
+pub fn count(ms: i64) -> str {
+    let s = std.num.max(0i64, (ms + 999) / 1000)
+    let (h, m, sec) = (s / 3600, s / 60 % 60, s % 60)
+    let two = if sec < 10 { "0$sec" } else { "$sec" }
+    if h > 0 { "$h:${if m < 10 { "0$m" } else { "$m" }}:$two" } else { "$m:$two" }
+}
+
+// The sidebar
+
+/// The groups of the mini apps, from top to bottom, with those that are switched on. A group without any is not there.
+pub fn Client.groups(c: Client) -> Vec<(face.Group, Vec<u64>)> {
+    let out: Vec<(face.Group, Vec<u64>)> = []
+    for group in face.GROUPS {
+        let inside: Vec<u64> = [i for i in 0..c.faces.len() if c.faces[i].about.group == group && c.is_on(c.faces[i].about.name)]
+        if !inside.is_empty() { out.push((group, inside)) }
+    }
+    out
+}
+
+/// The names of the open page from the mini app down, and where each leads.
+pub fn Client.crumbs(c: Client) -> Vec<(action.Words, str)> {
+    let out: Vec<(action.Words, str)> = []
+    let one = c.face() ?? return out
+    out.push((one.about.title.clone(), "/${one.about.name}"))
+    for section in one.sections { if section.name == c.facts.section() { out.push((section.title.clone(), "/${one.about.name}/${section.name}")) } }
+    for (words, place) in c.page.deeper { out.push((words.clone(), if place == "" { c.address() } else { place.clone() })) }
+    out
+}
+
+/// What stands below a mini app in the sidebar, and which of that is the open page or leads to it.
+pub fn Client.branches(c: Client, one: face.Face) -> (Vec<face.Branch>, Option<u64>) {
+    let all = one.branches_of(c.facts)
+    let here = "${c.address()}/"
+    let best: Option<u64> = .None
+    for i in 0..all.len() {
+        if !here.starts_with("${all[i].place}/") { continue }
+        if best is .Some(old) && all[old].place.len() >= all[i].place.len() { continue }
+        best = .Some(i)
+    }
+    (all, best)
+}
+
+/// The most urgent thing that goes on in a mini app.
+pub fn Client.lamp_of(c: Client, name: str) -> Option<face.Lamp> {
+    let out: Option<face.Lamp> = .None
+    for status in c.statuses {
+        if action.app_of(status.name) != name { continue }
+        if lamp_for(status.mood) is .Some(lamp) {
+            if lamp is .Failed { return .Some(lamp) }
+            if out is .None || lamp is .Live { out = .Some(lamp) }
+        }
+    }
+    out
+}
+
+priv fn lamp_for(mood: action.Mood) -> Option<face.Lamp> {
+    match mood {
+        .Quiet => .None
+        .Working | .Good => .Some(.Live)
+        .Waiting => .Some(.Waiting)
+        .Alert => .Some(.Failed)
+    }
+}
+
+/// Something that goes on.
+pub struct Running {
+    pub name: str
+    pub lamp: face.Lamp
+    pub title: str
+    pub below: str
+    /// When it ends, `23:42`, or "" when the title says so.
+    pub time: str
+    /// The least of what can be done about it, because there is little room.
+    pub button: Option<face.Button>
+}
+
+/// At most `most`; Activity has all.
+pub fn Client.running(c: Client, most: u64) -> Vec<Running> {
+    let out: Vec<Running> = []
+    for status in c.statuses {
+        let lamp = lamp_for(status.mood) ?? continue
+        if status.name.starts_with("app.") || out.len() == most { continue }
+        let (title, says) = halves(c.say(status.text))
+        let below = if status.until is .Some(until) {
+            "${c.own("in", "còn")} ${count(until - c.facts.now)}"
+        } else if says != "" { says } else if c.find(action.app_of(status.name)) is .Some(one) { c.say(one.about.title) } else { "" }
+        out.push(Running {
+            name: status.name.clone(), lamp, title, below, time: if status.until is .Some(until) && !title.contains(c.facts.clock(until)) { c.facts.clock(until) } else { "" },
+            button: if status.offers.len() > 0 { .Some(offered(status.offers[0])) } else { .None },
+        })
+    }
+    out
+}
+
+/// The button of a status. How dangerous its action is cannot be known from there, and the program asks when it needs to.
+priv fn offered(one: action.Offer) -> face.Button {
+    face.button(one.label, .Call(action.Request<action.Nothing> { action: one.action.clone(), input: one.input.clone(), danger: .Change, streams: false }))
+}
+
+// The alarms
+
+/// What needs the person within seconds.
+pub struct Alarm {
+    /// The same as long as it stands.
+    pub key: str
+    pub kind: AlarmKind
+    pub icon: icons.Icon
+    /// A number that runs stands at the end: "Shuts down at 23:42, in 0:58".
+    pub title: str
+    pub says: str
+    /// What a stranger may have chosen, each with a word of ours before it: ("Phone", "Pixel 9").
+    pub named: Vec<(str, str)> = []
+    pub buttons: Vec<face.Button>
+}
+
+@derive(Copy, Eq)
+pub enum AlarmKind { Countdown, Urgent, Question }
+
+/// Statuses with an alarm that nobody has seen, and questions.
+pub fn Client.alarms(c: Client) -> Vec<Alarm> {
+    let out: Vec<Alarm> = []
+    for status in c.statuses {
+        // The questions come with more from `asks`.
+        if status.alarm is .None || status.is_seen || status.name.starts_with("app.ask.") { continue }
+        let which: icons.Icon = if c.find(action.app_of(status.name)) is .Some(shown) { shown.about.icon } else { .TriangleAlert }
+        let (title, says) = halves(c.say(status.text))
+        let title = if status.until is .Some(until) { "$title, ${c.own("in", "còn")} ${count(until - c.facts.now)}" } else { title }
+        let buttons: Vec<face.Button> = []
+        for i in 0..std.num.min(3u64, status.offers.len()) { buttons.push(face.Button { look: if i == 0 { .Main } else { .Plain }, ..offered(status.offers[i]) }) }
+        if status.until is .None { buttons.push(face.button(face.words("Dismiss", "Ẩn đi"), face.call(app.Actions.Api.see(app.Seen { name: status.name.clone() })))) }
+        out.push(Alarm { key: status.name.clone(), kind: if status.until is .Some(_) { .Countdown } else { .Urgent }, icon: which, title, says, buttons })
+    }
+    for ask in c.asks {
+        let named: Vec<(str, str)> = []
+        if ask.phone != "" { named.push((c.own("Phone", "Điện thoại"), ask.phone.clone())) }
+        if ask.subject != "" { named.push((c.own("About", "Về"), ask.subject.clone())) }
+        if ask.input != "" && ask.input != "{}" { named.push((c.own("With", "Với"), ask.input.clone())) }
+        let buttons: Vec<face.Button> = [
+            face.Button { look: .Main, ..answer(ask, face.words("Refuse", "Từ chối"), .No) },
+            answer(ask, face.words("Allow once", "Cho phép lần này"), .Once),
+        ]
+        // A phone is asked for each thing anew.
+        if ask.phone == "" { buttons.push(answer(ask, face.words("Always allow", "Luôn cho phép"), .Always)) }
+        let left = c.own("Refused by itself in", "Tự từ chối sau")
+        out.push(Alarm {
+            key: "app.ask.${ask.ask}", kind: .Question, icon: .Bot, title: c.say(ask.question).replace("{subject}", c.own("this", "mục này")),
+            says: "$left ${count(ask.until - c.facts.now)}", named, buttons,
+        })
+    }
+    out
+}
+
+priv fn answer(ask: app.Ask, words: action.Words, verdict: app.Verdict) -> face.Button { face.button(words, face.call(app.Actions.Api.answer(app.Answer { ask: ask.ask, verdict }))) }
+
+// The search
+
+/// So many lines at most, so that they never fill the window.
+priv const MOST_FOUND: u64 = 8
+
+/// A line under the search field, and what Enter does.
+pub struct Found {
+    pub words: action.Words
+    pub below: action.Words = action.Words { en: "", vi: "" }
+    /// The mini app it belongs to.
+    pub note: action.Words = action.Words { en: "", vi: "" }
+    pub icon: icons.Icon
+    pub does: face.Does
+}
+
+pub fn Client.search(c: Client, typed: str) -> Vec<Found> {
+    let found: Vec<Found> = []
+    // What the words mean to a mini app comes first, then the pages.
+    if typed.trim() != "" {
+        for i in 0..c.faces.len() {
+            if !c.is_on(c.faces[i].about.name) { continue }
+            for row in c.faces[i].found_by(c.facts, typed) {
+                found.push(Found { words: row.words.clone(), below: row.below.clone(), note: c.faces[i].about.title.clone(), icon: row.icon ?? c.faces[i].about.icon, does: row.does.clone() })
+            }
+        }
+    }
+    for best in [true, false] {
+        for i in 0..c.faces.len() {
+            let about = c.faces[i].about.clone()
+            if !c.is_on(about.name) { continue }
+            if fits(typed, "${about.title.en} ${about.title.vi}", about.also) is .Some(rank) && rank == best {
+                found.push(Found { words: about.title.clone(), below: about.says.clone(), icon: about.icon, does: face.go("/${about.name}") })
+            }
+            if typed.trim() == "" { continue }
+            for section in c.faces[i].sections {
+                if fits(typed, "${section.title.en} ${section.title.vi}", section.also) is .Some(rank) && rank == best {
+                    found.push(Found { words: section.title.clone(), note: about.title.clone(), icon: about.icon, does: face.go("/${about.name}/${section.name}") })
+                }
+            }
+        }
+    }
+    found.truncate(MOST_FOUND)
+    found
+}
+
+/// Whether every typed word begins a word of the name (true) or of what people call it (false). An empty field fits all names.
+priv fn fits(typed: str, name: str, also: str) -> Option<bool> {
+    let (in_name, in_all) = (true, true)
+    let names = fold.plain(name)
+    let others = fold.plain(also)
+    for word in fold.plain(typed).split(" ") {
+        if word == "" { continue }
+        let there = begins(names, word)
+        in_name = in_name && there
+        in_all = in_all && (there || begins(others, word))
+    }
+    if in_name { .Some(true) } else if in_all { .Some(false) } else { .None }
+}
+
+priv fn begins(words: str, start: str) -> bool {
+    for word in words.split(" ") { if word.starts_with(start) { return true } }
+    false
+}

@@ -1,0 +1,208 @@
+/// All notes that this device has open, and what goes between them and the computer. A note that the person has left stays
+/// until its text is on the computer, and one with text that never got there opens by itself when the computer is back.
+namespace notes.desk
+
+pub struct Desk {
+    pub notes: Vec<OpenNote> = []
+    /// What the device has kept, by the keys of [[Outgoing.Keep]].
+    priv kept: Map<str, str>
+    /// Notes are kept so that they show at once the next time.
+    priv keeps_seen: bool
+    priv seen: notes.rules.Seen
+    /// Notes that the person does not look at.
+    priv left: Vec<str> = []
+    /// How the person reads and writes all notes, until another view is chosen.
+    priv view: editor.View
+    priv is_view_new: bool = false
+    /// Something else is kept than when [[Desk.new_waiting]] looked.
+    priv is_kept_new: bool = true
+    priv told: str = ""
+}
+
+/// What the device has to do.
+@derive(Eq)
+pub enum Outgoing {
+    /// Its answers go to [[Desk.hear]] and [[Desk.ended]] with this tag. A call with the same tag before it is given up.
+    Begin { tag: str, request: action.Request<action.Nothing> }
+    End { tag: str }
+    /// To be given to [[Desk.new]] the next time. An empty `value` is to be forgotten.
+    Keep { key: str, value: str }
+}
+
+priv const SEEN: str = "seen"
+priv const VIEW: str = "view"
+priv const SOURCE: str = "source"
+
+/// `kept` has everything that was kept before.
+pub fn Desk.new(move kept: Map<str, str>, keeps_seen: bool) -> Desk {
+    let seen = notes.rules.Seen.new()
+    if (try std.json.decode<Vec<str>>(kept.get(SEEN) ?? "[]")) is .Ok(addresses) {
+        for address in addresses { if kept.get_view(key_of(.Seen, address)) is .Some(copy) { let _ = seen.add(address, copy.len()) } }
+    }
+    let view: editor.View = if (kept.get(VIEW) ?? "") == SOURCE { .Source } else { .Visual }
+    Desk { kept: move kept, keeps_seen, seen, view }
+}
+
+fn key_of(what: Kept, address: str) -> str { match what { .Draft => "draft $address", .Pending => "pending $address", .Seen => "seen $address" } }
+
+pub fn Desk.find(d: Desk, address: str) -> Option<u64> {
+    for i in 0..d.notes.len() { if d.notes[i].address == address { return .Some(i) } }
+    .None
+}
+
+/// Opens a note, or shows it again. Gives where it is in `notes`.
+pub fn Desk.open(mut d: Desk, address: str) -> u64 {
+    d.left.retain { one => one != address }
+    if d.find(address) is .Some(at) {
+        d.notes[at].show_as(d.view)
+        return at
+    }
+    d.notes.push(OpenNote.new(address, d.kept_of(address), d.view))
+    d.notes.len() - 1
+}
+
+/// The person may have chosen another view for the note `at`; the others follow when they are opened.
+pub fn Desk.follow_view(mut d: Desk, at: u64) {
+    let now = d.notes[at].editor.shown_as()
+    if now == d.view { return }
+    d.view = now
+    d.is_view_new = true
+}
+
+priv fn Desk.kept_of(d: Desk, address: str) -> KeptHere {
+    KeptHere { draft: d.kept.get(key_of(.Draft, address)) ?? "", pending: d.kept.get(key_of(.Pending, address)) ?? "", seen: d.kept.get(key_of(.Seen, address)) ?? "" }
+}
+
+/// The person looks at something else now.
+pub fn Desk.leave(mut d: Desk, address: str, now: i64) {
+    let at = d.find(address) ?? return
+    d.notes[at].leave(now)
+    d.notes[at].write(false)
+    if !d.left.contains(address) { d.left.push(address.clone()) }
+}
+
+/// Notes with text or marks that are not on the computer yet.
+pub fn Desk.waiting(d: Desk) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in d.kept.keys() {
+        let address = key.strip_prefix("draft ") ?? key.strip_prefix("pending ") ?? continue
+        if !out.contains(address) && is_waiting(d.kept_of(address)) { out.push(address.clone()) }
+    }
+    out
+}
+
+/// The news for [[notes.WAITING]], when other notes wait than the last time.
+pub fn Desk.new_waiting(mut d: Desk) -> Option<str> {
+    if !d.is_kept_new { return .None }
+    d.is_kept_new = false
+    let now = std.text.join(d.waiting(), "\n")
+    if now == d.told { return .None }
+    d.told = now.clone()
+    .Some(now)
+}
+
+/// The connection is there, for the first time or again.
+pub fn Desk.back(mut d: Desk, now: i64) {
+    for note in mut d.notes { note.back(now) }
+    for address in d.waiting() {
+        if d.find(address) is .Some(_) { continue }
+        let _ = d.open(address)
+        d.left.push(address.clone())
+    }
+}
+
+pub fn Desk.hear(mut d: Desk, tag: str, item: str, now: i64) {
+    let (what, address) = cut(tag)
+    let at = d.find(address) ?? return
+    if what != "open" { return }
+    match try std.json.decode<notes.News>(item) {
+        .Ok(news) => d.notes[at].hear(news, now)
+        .Err(_) => d.notes[at].ended(unreadable(), now)
+    }
+}
+
+pub fn Desk.ended(mut d: Desk, tag: str, result: Result<str, action.Error>, now: i64) {
+    let (what, address) = cut(tag)
+    let at = d.find(address) ?? return
+    match what {
+        "open" => d.notes[at].ended(if result is .Err(error) { error.clone() } else { unreadable() }, now)
+        "save" => d.notes[at].text_answer(saved_of(result), now)
+        "state" => d.notes[at].state_answer(saved_of(result), now)
+        // Where it was read is no loss.
+        _ => {}
+    }
+}
+
+/// What a call is for, and which note.
+priv fn cut(tag: str) -> (str, str) {
+    let at = tag.find(" ") ?? tag.len() - 1
+    (tag[..at].clone(), tag[at + 1..].clone())
+}
+
+priv fn saved_of(result: Result<str, action.Error>) -> Result<notes.Saved, action.Error> {
+    match result {
+        .Ok(output) => match try std.json.decode<notes.Saved>(output) { .Ok(saved) => .Ok(saved), .Err(_) => .Err(unreadable()) }
+        .Err(error) => .Err(error.clone())
+    }
+}
+
+priv fn unreadable() -> action.Error { action.Error { reason: .Unknown, message: "the answer cannot be read", code: "wire.unreadable" } }
+
+pub fn Desk.tick(mut d: Desk, now: i64) { for note in mut d.notes { note.tick(now) } }
+
+/// When [[Desk.tick]] has something to do next.
+pub fn Desk.due(d: Desk) -> Option<i64> {
+    let next: Option<i64> = .None
+    for note in d.notes { if note.due() is .Some(at) && (if next is .Some(first) { at < first } else { true }) { next = .Some(at) } }
+    next
+}
+
+/// What the device has to do since the last time.
+pub fn Desk.take_out(mut d: Desk) -> Vec<Outgoing> {
+    let out: Vec<Outgoing> = []
+    for i in 0..d.notes.len() {
+        let address = d.notes[i].address.clone()
+        for order in d.notes[i].take_orders() {
+            match order {
+                .Watch(open) => out.push(begin("open $address", notes.Actions.Api.open(open)))
+                .Save(save) => out.push(begin("save $address", notes.Actions.Api.save(save)))
+                .SaveState(save) => out.push(begin("state $address", notes.Actions.Api.save_state(save)))
+                .SavePosition(save) => out.push(begin("place $address", notes.Actions.Api.save_position(save)))
+                .Keep { what, value } => d.keep(what, address, value, mut out)
+            }
+        }
+    }
+    if std.mem.take(mut d.is_view_new) { d.put(VIEW, if d.view == .Source { SOURCE } else { "" }, mut out) }
+    let still: Vec<str> = []
+    for address in d.left {
+        let at = d.find(address) ?? continue
+        let is_over = match d.notes[at].phase { .Opening => !is_waiting(d.kept_of(address)), .Shut(_) => true, .Here => d.notes[at].is_settled() }
+        if is_over {
+            out.push(.End { tag: "open $address" })
+            let _ = d.notes.try_remove(at)
+        } else { still.push(address.clone()) }
+    }
+    d.left = still
+    out
+}
+
+priv fn begin<T>(tag: str, request: action.Request<T>) -> Outgoing { .Begin { tag: tag.clone(), request: face.plain(request) } }
+
+priv fn Desk.keep(mut d: Desk, what: Kept, address: str, value: str, mut out: Vec<Outgoing>) {
+    if what == .Seen {
+        if !d.keeps_seen { return }
+        if value == "" { let _ = d.seen.remove(address) } else {
+            for gone in d.seen.add(address, value.len()) { d.put(key_of(.Seen, gone), "", mut out) }
+        }
+        d.put(SEEN, std.json.encode(d.seen.keys()), mut out)
+        if !d.seen.keys().contains(address) { return }
+    }
+    d.put(key_of(what, address), value, mut out)
+}
+
+priv fn Desk.put(mut d: Desk, key: str, value: str, mut out: Vec<Outgoing>) {
+    if (d.kept.get(key) ?? "") == value { return }
+    if value == "" { let _ = d.kept.remove(key) } else { d.kept.insert(key.clone(), value.clone()) }
+    d.is_kept_new = true
+    out.push(.Keep { key: key.clone(), value: value.clone() })
+}

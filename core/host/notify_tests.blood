@@ -1,0 +1,164 @@
+namespace host
+
+/// What went out, and what to answer.
+priv shareable service Posted {
+    fn all() -> Vec<str>
+    fn answer(how: Sending)
+}
+
+/// Sends to nobody. An address with `slow` does not answer before `over`.
+priv layer NotedPush(over: std.tasks.CancelSource): Push, Posted needs { std.sys.Clock } {
+    let sent: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    defer drop_sent(move sent)
+    let how: std.sync.Mutex<Sending> = std.sync.Mutex.new<Sending>(.Sent)
+    defer drop_how(move how)
+    fn new_keys() -> PushKeys { PushKeys { public: "public-key", secret: "secret-key" } }
+    fn is_address(address: str) -> bool { address.starts_with("https://push.test/") }
+    fn send(keys: PushKeys, to: app.Subscription, message: str, is_urgent: bool, seconds: u32) -> Sending {
+        assert keys.secret == "secret-key" && message.len() <= MOST_PUSHED && seconds > 0
+        sent.with { mut s => s.push("${to.address[18..]} $is_urgent $message") }
+        if to.address.contains("slow") { while !over.is_cancelled() { std.time.sleep(std.time.millis(10)) } }
+        how.with { mut h => h.clone() }
+    }
+    fn all() -> Vec<str> { sent.with { mut s => s.clone() } }
+    fn answer(next: Sending) { how.with { mut h => h = next.clone() } }
+}
+
+priv fn drop_sent(move sent: std.sync.Mutex<Vec<str>>) { let _ = std.sync.Mutex.into_inner(move sent) }
+priv fn drop_how(move how: std.sync.Mutex<Sending>) { let _ = std.sync.Mutex.into_inner(move how) }
+
+priv const TWO_PHONES: str = r#"{"devices":[{"id":"p","name":"Pixel 9","added":0,"seen":0,"hash":"-"},{"id":"q","name":"Pixel 9","added":0,"seen":0,"hash":"-"}]}"#
+
+priv fn at(address: str) -> app.Subscription { app.Subscription { address: "https://push.test/$address", key: "k", auth: "a" } }
+
+/// Waits until so many went out, at most five seconds.
+priv fn posted(n: u64) -> Vec<str> needs { Posted, std.sys.Clock } {
+    for _ in 0..500 { if Posted.all().len() >= n { break }; pause(10) }
+    Posted.all()
+}
+
+priv fn send_to_two(source: std.tasks.CancelSource, over: std.tasks.CancelSource) needs { std.test.Asserts, Notify, Posted, action.Host, store.Store, std.sys.Clock } {
+    defer { over.cancel(); source.cancel() }
+    let line = says("power.countdown", "The computer turns off")
+    pause(200)
+    action.Host.show(line)
+    let first = posted(2)
+    std.test.assert_eq("both", first.len(), 2)
+    // One of them does not answer, and the other one goes on.
+    action.NOTICES.publish(action.Notice { app: "league", text: action.Words { en: "Ban confirmed", vi: "Đã cấm" }, reaches: true })
+    action.NOTICES.publish(action.Notice { app: "league", text: action.Words { en: "Not worth it", vi: "" } })
+    let second = posted(3)
+    assert second.len() == 3 && second[2].starts_with("quick false {") && second[2].contains("Ban confirmed")
+    for s in first { assert s.contains(" true {\"tag\":\"power.countdown\",\"app\":\"power\",\"text\":\"The computer turns off\",\"is_alarm\":true") }
+    // A phone that is locked out gets nothing more, although nobody told `Notify`.
+    let _ = PHONES.edit({ mut p => p.devices.retain { d => d.id != "p" } }) catch { _ => { assert false; return } }
+    action.NOTICES.publish(action.Notice { app: "league", text: action.Words { en: "Pick confirmed", vi: "" }, reaches: true })
+    pause(300)
+    std.test.assert_eq("no more", Posted.all().len(), 3)
+    for _ in 0..100 { if (try Notify.state("p")) is .Ok(n) && !n.is_on { break }; pause(10) }
+    assert (try Notify.state("p")) is .Ok(n) && !n.is_on
+}
+
+test "alarms and notices reach every device that wants them, and a service that hangs holds up only its own" {
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    let over = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move over)
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, NotedPush(over), Secrets.Plain, Notify.Live } {
+        assert store.Store.save("app.phones", TWO_PHONES, 0)?
+        assert Notify.state("p")? == app.Notifying { is_on: false, key: "" } && store.Store.load("app.push")? is .None
+        std.test.assert_eq("key", Notify.prepare("p")?, app.Notifying { is_on: false, key: "public-key" })
+        Notify.subscribe("p", at("quick"))?
+        Notify.subscribe("q", at("slow"))?
+        assert Notify.state("p")?.is_on
+        let _ = all { Notify.run(action.Stop.of(source)), send_to_two(source, over) }
+    }
+}
+
+priv fn device_ends(source: std.tasks.CancelSource) needs { std.test.Asserts, Notify, Posted, std.sys.Clock } {
+    defer source.cancel()
+    Posted.answer(.Gone)
+    if (try Notify.send_test("p")) is .Err(_) { assert false }
+    std.test.assert_eq("one", posted(1).len(), 1)
+    for _ in 0..500 { if (try Notify.state("p")) is .Ok(n) && !n.is_on { break }; pause(10) }
+    assert (try Notify.send_test("p")) is .Err(e) && e.code == "app.no_notifications"
+}
+
+test "a device that ended its subscription is forgotten, and only its own" {
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    let over = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move over)
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, NotedPush(over), Secrets.Plain, Notify.Live } {
+        assert store.Store.save("app.phones", TWO_PHONES, 0)?
+        for (id, address) in [("p", "http://push.test/x"), ("p", "https://push.test/${"x".repeat(3000)}"), ("stranger", "https://push.test/x")] {
+            assert (try Notify.subscribe(id, app.Subscription { address: address.clone(), key: "k", auth: "a" })) is .Err(e) && !e.message.contains("push.test")
+        }
+        Notify.subscribe("p", at("one"))?
+        Notify.subscribe("q", at("two"))?
+        let _ = all { Notify.run(action.Stop.of(source)), device_ends(source) }
+        assert Notify.state("q")?.is_on
+    }
+}
+
+test "a list that makes no sense gives new keys, and the person is told" {
+    let over = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move over)
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, NotedPush(over), Secrets.Plain, Notify.Live } {
+        assert store.Store.save("app.phones", TWO_PHONES, 0)? && store.Store.save("app.push", r#"{"sealed":"made elsewhere"}"#, 0)?
+        std.test.assert_eq("new key, nobody", Notify.state("p")?, app.Notifying { is_on: false, key: "public-key" })
+        std.test.assert_eq("told", [s.name.clone() for s in action.Host.statuses()], [NOTIFY_LOST])
+        Notify.subscribe("p", at("one"))?
+        std.test.assert_eq("over", action.Host.statuses().len(), 0)
+    }
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, NotedPush(over), Secrets.Plain, Notify.Live } {
+        assert store.Store.save("app.phones", TWO_PHONES, 0)? && store.Store.save("app.push", r#"{"sealed":"plain:{\"keys\":7}"}"#, 0)?
+        std.test.assert_eq("new key, nobody", Notify.state("p")?, app.Notifying { is_on: false, key: "public-key" })
+        std.test.assert_eq("told", [s.name.clone() for s in action.Host.statuses()], [NOTIFY_LOST])
+        Notify.subscribe("p", at("one"))?
+        std.test.assert_eq("over", action.Host.statuses().len(), 0)
+    }
+}
+
+test "without anybody who wants notifications the work ends at once" {
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, Push.Nowhere, Secrets.Plain, Notify.Live } {
+        Notify.run(action.Stop.of(source))
+        assert store.Store.load("app.push")? is .None
+    }
+}
+
+/// The connection says which device it is, and an agent is no device.
+priv fn notify_by_phone() needs { std.test.Asserts, Crew, Apps, Guard, Notify, Guests } {
+    defer Crew.close()
+    let subscribe = std.json.encode(call(1, "app.notify_me", r#"{"address":"https://push.test/x","key":"k","auth":"a"}"#))
+    for client in [agent(), Client { kind: .CommandLine }] { assert answer_one(client, subscribe) is .Failed { error, .. } && error.code == "app.refused" }
+    assert answer_one(window(), subscribe) is .Failed { error, .. } && error.code == "app.no_notifications"
+    assert answer_one(PHONE, subscribe) == .Done { id: 1, output: "{}" }
+    let look = std.json.encode(call(2, "app.notifications", "{}"))
+    std.test.assert_eq("on", answer_one(PHONE, look), .Done { id: 2, output: r#"{"is_on":true,"key":"public"}"# })
+    std.test.assert_eq("the other one", answer_one(Client { kind: .Phone, id: "q" }, look), .Done { id: 2, output: r#"{"is_on":false,"key":"public"}"# })
+    let named = std.json.encode(call(3, "app.stop_notifications", r#"{"id":"q"}"#))
+    assert answer_one(PHONE, named) is .Failed { .. }
+    let stop = std.json.encode(call(4, "app.stop_notifications", "{}"))
+    assert answer_one(PHONE, stop) is .Done { .. }
+    std.test.assert_eq("off", answer_one(PHONE, look), .Done { id: 2, output: r#"{"is_on":false,"key":"public"}"# })
+}
+
+test "a phone switches its own notifications on and off, and nobody else does" {
+    let apps: Vec<action.App> = [app.Actions.ByName.app(), egg.Actions.ByName.app()]
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, egg.engine.Live, EggAndProgram, Crew.Live(apps), Switches.Live(apps), Counting, Guard.Live, Push.Nowhere, Secrets.Plain, Notify.Live, Guests.Live } {
+        assert store.Store.save("app.phones", TWO_PHONES, 0)?
+        let _ = all { run_crew(), notify_by_phone() }
+    }
+}
+
+test "a message always fits, however long its text is" {
+    let letter = Letter { tag: "egg.timer", app: "egg", text: action.Words { en: "\"đ".repeat(4000), vi: "" }, expires: 0 }
+    let out = pushed_text(letter, .En)
+    assert out.len() <= MOST_PUSHED && out.len() > 500 && (try std.json.decode<wire.Pushed>(out)) is .Ok(p) && p.text.ends_with("…") && p.vi is .None
+    // The device chooses between the two.
+    let both = pushed_text(Letter { text: action.Words { en: "\"đ".repeat(4000), vi: "\"đ".repeat(4000) }, ..letter }, .System)
+    assert both.len() <= MOST_PUSHED && (try std.json.decode<wire.Pushed>(both)) is .Ok(p) && p.text.len() > 200 && p.vi is .Some(vi) && vi.ends_with("…")
+}

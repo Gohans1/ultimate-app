@@ -1,0 +1,187 @@
+/// A made-up Tailscale, for tests here and in what uses this package: it runs nothing and answers the commands
+/// as the real program does.
+namespace win.tailscale
+
+/// Steers a [[Program.Fake]] and reads back what was asked of it.
+pub shareable service Program.Control {
+    /// From now on it is in this state. It starts [[State.On]], as `my-pc.example.ts.net`.
+    fn become(state: State)
+    fn allow_https(allowed: bool)
+    /// Somebody signs in to the network in which this computer has this name. Each keeps its own addresses.
+    fn sign_in(name: str)
+    /// This computer gets another name in its network. What it kept stays under the old one, and is not removed.
+    fn rename(name: str)
+    /// A later version writes this into every handler as well, as in `"Later":1`.
+    fn write_also(member: str)
+    /// Another program adds this address, or changes what is at its port and path.
+    fn put(mapping: Mapping)
+    /// Another program removes everything at this port.
+    fn remove(port: u32)
+    /// Another program does [[put]] just before the next change of ours is written.
+    fn put_before_change(mapping: Mapping)
+    /// The next run whose arguments start with `start` answers this and does nothing.
+    fn answer(start: str, printed: Printed)
+    /// Every run from now on takes this long.
+    fn take(time: std.time.Duration)
+    /// The arguments of every run, with spaces between them.
+    fn runs() -> Vec<str>
+    /// The arguments of every run that could change something.
+    fn changes() -> Vec<str>
+}
+
+priv struct Pretended {
+    pub state: State = .On
+    pub https: bool = true
+    pub name: str = "my-pc.example.ts.net"
+    /// What the networks keep that nobody is signed in to now.
+    pub elsewhere: Vec<(str, Vec<Mapping>)> = []
+    /// The old name, with what is kept under it.
+    pub earlier: Vec<(str, Vec<Mapping>)> = []
+    pub also: str = ""
+    pub stored: Vec<Mapping> = []
+    pub sudden: Vec<Mapping> = []
+    pub answers: Vec<(str, Printed)> = []
+    pub runs: Vec<str> = []
+    pub time: std.time.Duration = std.time.millis(0)
+}
+
+pub layer Program.Fake: Program, Program.Control needs { std.sys.Clock } {
+    let m: std.sync.Mutex<Pretended> = std.sync.Mutex.new<Pretended>(Pretended {})
+    defer forget(move m)
+
+    fn become(state: State) { m.with { mut p => p.state = state } }
+    fn allow_https(allowed: bool) { m.with { mut p => p.https = allowed } }
+    fn sign_in(name: str) { m.with { mut p => p.sign_in(name) } }
+    fn rename(name: str) {
+        m.with { mut p =>
+            p.earlier.push((p.name.clone(), std.mem.take(mut p.stored)))
+            p.name = name.clone()
+        }
+    }
+    fn write_also(member: str) { m.with { mut p => p.also = ",$member" } }
+    fn put(mapping: Mapping) { m.with { mut p => p.store(mapping) } }
+    fn remove(port: u32) { m.with { mut p => p.stored.retain { s => s.port != port } } }
+    fn put_before_change(mapping: Mapping) { m.with { mut p => p.sudden.push(mapping.clone()) } }
+    fn answer(start: str, printed: Printed) { m.with { mut p => p.answers.push((start.clone(), printed.clone())) } }
+    fn take(time: std.time.Duration) { m.with { mut p => p.time = time } }
+    fn runs() -> Vec<str> { m.with { mut p => p.runs.clone() } }
+    fn changes() -> Vec<str> { m.with { mut p => [r.clone() for r in p.runs if !r.ends_with("--json")] } }
+
+    fn run(args: [str], limit: std.time.Duration) -> Option<Printed> fails { std.sys.IoError } {
+        let _ = limit
+        let time = m.with { mut p => p.time }
+        if time > std.time.millis(0) { std.sys.Clock.sleep(time) }
+        m.with { mut p => p.run(args.to_vec()) }
+    }
+}
+
+/// What [[Program.Control]] stores for `http://127.0.0.1:<local>` at HTTPS port `port`.
+pub fn pretended(port: u32, local: u32) -> Mapping {
+    Mapping { port, path: "/", url: "https://my-pc.example.ts.net:$port/", target: .Proxy { url: "http://127.0.0.1:$local" }, public: false }
+}
+
+/// All that a test provides to get a made-up [[Tailscale]].
+pub bundle Test = { Program.Fake, Tailscale.Live }
+
+priv fn forget(move m: std.sync.Mutex<Pretended>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+priv fn said(move out: str) -> Printed { Printed { out, errors: "", code: .Some(0), cut: false } }
+priv fn refused(move errors: str) -> Printed { Printed { out: "", errors, code: .Some(1), cut: false } }
+
+priv fn Pretended.store(mut p: Pretended, mapping: Mapping) {
+    p.stored.retain { s => !(s.port == mapping.port && s.path == mapping.path) }
+    p.stored.push(mapping.clone())
+}
+
+priv fn Pretended.sign_in(mut p: Pretended, name: str) {
+    p.elsewhere.push((p.name.clone(), p.stored.clone()))
+    let kept = p.elsewhere.find({ e => e.0 == name })
+    p.stored = match kept { .Some((_, stored)) => stored.clone(), .None => [] }
+    p.elsewhere.retain { e => e.0 != name }
+    p.name = name.clone()
+}
+
+priv fn Pretended.run(mut p: Pretended, args: Vec<str>) -> Option<Printed> {
+    let line = std.text.join(args, " ")
+    p.runs.push(line.clone())
+    if p.answers.find_index({ a => line.starts_with(a.0) }) is .Some(i) {
+        if p.answers.try_remove(i) is .Some((_, printed)) { return .Some(printed) }
+    }
+    if p.state is .Missing { return .None }
+    if p.state is .Silent { return .Some(refused("failed to connect to local tailscaled")) }
+    if line == "status --json" { return .Some(said(p.status())) }
+    // While nobody is signed in it shows none of what it keeps.
+    if line == "serve status --json" { return .Some(said(if p.state is .SignedOut { "{}\n" } else { p.config() })) }
+    if line == "up" {
+        if p.state is .SignedOut { return .Some(Printed { out: "", errors: "To authenticate, visit the address", code: .None, cut: false }) }
+        p.state = .On
+        return .Some(said(""))
+    }
+    match p.state {
+        .Off => return .Some(refused("Tailscale is stopped.")),
+        .SignedOut => return .Some(refused("Logged out.")),
+        .Unapproved => return .Some(refused("Machine is not yet approved by tailnet admin.")),
+        .OtherUser => return .Some(refused("unexpected state: InUseOtherUser")),
+        _ => {}
+    }
+    for sudden in p.sudden.clone() { p.store(sudden) }
+    p.sudden = []
+    let to = args[args.len() - 1]
+    let port = port_at_end(to)
+    if args.len() == 4 && line.starts_with("serve --bg --https=") && (to == Own.V4.url(port) || to == Own.V6.url(port)) {
+        if !p.https { return .Some(said("Serve is not enabled on your tailnet.\nTo enable, visit:\n\n         https://login.tailscale.com/f/serve?node=example\n\n")) }
+        p.store(Mapping { target: .Proxy { url: to.clone() }, ..pretended(port_of(args[2].strip_prefix("--https=") ?? ""), port) })
+        return .Some(said("Available within your tailnet:\n"))
+    }
+    if args.len() == 4 && line.starts_with("serve --https=") && line.ends_with(" --set-path=/ off") {
+        let gone = port_of(args[1].strip_prefix("--https=") ?? "")
+        let count = p.stored.len()
+        p.stored.retain { s => !(s.port == gone && s.path == "/") }
+        return .Some(if p.stored.len() < count { said("") } else { refused("error: failed to remove web serve: handler does not exist") })
+    }
+    .Some(refused("this command does not belong here"))
+}
+
+priv fn Pretended.status(p: Pretended) -> str {
+    let word = match p.state {
+        .On => "Running",
+        .Off => "Stopped",
+        .Starting => "Starting",
+        .SignedOut => "NeedsLogin",
+        .Unapproved => "NeedsMachineAuth",
+        .OtherUser => "InUseOtherUser",
+        .Missing | .Silent => "NoState",
+    }
+    let domains = if p.https && p.state is .On { "[\"${p.name}\"]" } else { "null" }
+    "{\"Version\":\"1.106.6\",\"BackendState\":\"$word\",\"Self\":{\"DNSName\":\"${p.name}.\",\"TailscaleIPs\":[\"100.64.0.1\",\"fd7a:115c:a1e0::1\"]},\"CertDomains\":$domains}"
+}
+
+priv fn Pretended.config(p: Pretended) -> str {
+    let tcp: Vec<str> = []
+    let web: Vec<str> = []
+    let funnel: Vec<str> = []
+    p.write(p.name, p.stored, mut tcp, mut web, mut funnel)
+    for (name, stored) in p.earlier { p.write(name, stored, mut tcp, mut web, mut funnel) }
+    if web.is_empty() { return "{}\n" }
+    "{\"TCP\":{${std.text.join(tcp, ",")}},\"Web\":{${std.text.join(web, ",")}},\"AllowFunnel\":{${std.text.join(funnel, ",")}}}\n"
+}
+
+priv fn Pretended.write(p: Pretended, name: str, stored: Vec<Mapping>, mut tcp: Vec<str>, mut web: Vec<str>, mut funnel: Vec<str>) {
+    let ports: Vec<u32> = []
+    for s in stored { if !ports.contains(s.port) { ports.push(s.port) } }
+    ports.sort()
+    for port in ports {
+        tcp.push("\"$port\":{\"HTTPS\":true}")
+        let handlers: Vec<str> = []
+        for s in stored {
+            if s.port != port { continue }
+            let inner = match s.target {
+                .Proxy { url } => "{\"Proxy\":${std.json.encode(url)}${p.also}}",
+                .Tcp { to: what } | .Served { what } | .Unknown { what } => "{\"Text\":${std.json.encode(what)}}",
+            }
+            handlers.push("${std.json.encode(s.path)}:$inner")
+            if s.public { funnel.push("\"$name:$port\":true") }
+        }
+        web.push("\"$name:$port\":{\"Handlers\":{${std.text.join(handlers, ",")}}}")
+    }
+}

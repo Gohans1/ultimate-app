@@ -1,0 +1,84 @@
+/// Decodes vertices of `EXT_meshopt_compression`, 256 at a time.
+namespace lumen.model
+
+pub const BLOCK: u64 = 256
+/// A block is never longer: for each of 8 bytes a header and 16 groups of 24.
+priv const MOST: u64 = 8 * (4 + 16 * 24)
+/// Every stream ends with its first vertex, padded to this length. No group is longer either.
+priv const TAIL: u64 = 32
+
+pub struct Vertices {
+    priv reader: Reader,
+    priv stride: u64,
+    priv left: u64,
+    /// The vertex before, which the next one is told from.
+    priv last: [u8; 8],
+}
+
+pub fn Vertices.open(file: u32, s: Stream) -> Vertices needs { lumen.model.Files } fails { Broken } {
+    if s.stride != 4 && s.stride != 8 { fail Broken { what: "vertices of an unexpected size" } }
+    if s.len < TAIL + 1 { fail Broken { what: "a stream of vertices is too short" } }
+    let first = Reader.open(file, s.at + s.len - s.stride, s.stride)?
+    first.fill(s.stride)
+    let last: [u8; 8] = [0; 8]
+    for k in 0..s.stride { last[k] = first.seen()[k] }
+    let reader = Reader.open(file, s.at, s.len)?
+    reader.fill(1)
+    if reader.seen()[0] != 0xa0 { fail Broken { what: "vertices in an unknown format" } }
+    reader.skip(1)
+    Vertices { reader: move reader, stride: s.stride, left: s.count, last }
+}
+
+/// The next vertices, at most [[BLOCK]], one after the other. Returns how many there were.
+pub fn Vertices.next(mut v: Vertices, mut out: [u8]) -> u64 needs { lumen.model.Files } fails { Broken } {
+    let count = std.num.min(v.left, BLOCK)
+    if out.len() < count * v.stride { fail Broken { what: "too little room for vertices" } }
+    v.reader.fill(MOST + TAIL)
+    let taken = block(v.reader.seen(), v.stride, count, mut v.last, mut out)?
+    v.reader.skip(taken)
+    v.left -= count
+    count
+}
+
+/// Vertices lie by columns: first the first byte of all of them, in groups of 16.
+priv fn block(
+    source: [u8], stride: u64, count: u64, mut last: [u8; 8], mut out: [u8],
+) -> u64 fails { Broken } {
+    let groups = (count + 15) / 16
+    let headers = (groups + 3) / 4
+    let at: u64 = 0
+    for k in 0..stride {
+        if source.len() < at + headers + TAIL { fail Broken { what: "a stream of vertices ends early" } }
+        let header = at
+        at += headers
+        let value = last[k]
+        for group in 0..groups {
+            if source.len() < at + TAIL { fail Broken { what: "a stream of vertices ends early" } }
+            let mode = (source[header + group / 4] >> ((group % 4) * 2).to_u8()) & 3
+            let bits: u64 = match mode { 0 => 0, 1 => 2, 2 => 4, _ => 8 }
+            // Small numbers lie packed in front. The largest of them says that the number follows behind.
+            let packed = at
+            let most: u8 = if bits == 8 { 255 } else { (1u8 << bits.to_u8()) - 1 }
+            at += bits * 2
+            for i in 0u64..16 {
+                let delta: u8 = 0
+                if bits == 8 {
+                    delta = source[packed + i]
+                } else if bits > 0 {
+                    let place = i * bits
+                    delta = (source[packed + place / 8] >> (8 - bits - place % 8).to_u8()) & most
+                    if delta == most {
+                        delta = source[at]
+                        at += 1
+                    }
+                }
+                let vertex = group * 16 + i
+                if vertex >= count { continue }
+                value = value.wrapping_add((delta >> 1) ^ 0u8.wrapping_sub(delta & 1))
+                out[vertex * stride + k] = value
+            }
+        }
+        last[k] = value
+    }
+    at
+}

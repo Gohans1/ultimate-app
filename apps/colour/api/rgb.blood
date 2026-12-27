@@ -1,0 +1,177 @@
+/// A colour of the screen, and how people and style sheets write it.
+namespace colour
+
+/// An sRGB colour. It shows as `#2E7D5B`, and is that text in JSON too.
+@derive(Copy, Eq)
+pub struct Rgb { pub r: u8, pub g: u8, pub b: u8 }
+
+impl std.Show for Rgb {
+    fn show(c: Rgb, mut out: str) { out.push("#${std.text.fmt_hex_u64_upper(c.number().to_u64(), 6)}") }
+}
+
+impl std.Json for Rgb {
+    fn to_json(c: Rgb, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, "$c") }
+    fn from_json(bytes: [u8], mut at: u64) -> Rgb fails { std.json.Bad } { std.Json.from_json_at<Rgb>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Rgb fails { std.json.Bad } {
+        let start = at
+        let text = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        read(text) ?? fail not_a_colour(start)
+    }
+    fn absent() -> Rgb fails { std.json.Bad } { fail not_a_colour(0) }
+}
+
+impl action.Schema for Rgb {
+    fn schema(more: str, mut out: std.bytes.Bytes) { action.Schema.schema<str>(more, mut out) }
+}
+
+/// `0xRRGGBB`.
+pub fn Rgb.of(number: u32) -> Rgb {
+    Rgb { r: (number >> 16 & 255).to_u8(), g: (number >> 8 & 255).to_u8(), b: (number & 255).to_u8() }
+}
+
+pub fn Rgb.number(c: Rgb) -> u32 { c.r.to_u32() << 16 | c.g.to_u32() << 8 | c.b.to_u32() }
+
+/// `rgb(46, 125, 91)`
+pub fn Rgb.rgb_text(c: Rgb) -> str { "rgb(${c.r}, ${c.g}, ${c.b})" }
+
+/// `hsl(154, 46%, 34%)`
+pub fn Rgb.hsl_text(c: Rgb) -> str {
+    let (r, g, b) = (c.r.to_f64() / 255.0, c.g.to_f64() / 255.0, c.b.to_f64() / 255.0)
+    let (most, least) = (std.f64.max(r, std.f64.max(g, b)), std.f64.min(r, std.f64.min(g, b)))
+    let (light, spread) = ((most + least) / 2.0, most - least)
+    let saturation = if spread == 0.0 { 0.0 } else { spread / (1.0 - std.f64.abs(2.0 * light - 1.0)) }
+    let sixth = if spread == 0.0 { 0.0 } else if most == r { (g - b) / spread } else if most == g { (b - r) / spread + 2.0 } else { (r - g) / spread + 4.0 }
+    "hsl(${degrees(sixth * 60.0, 0)}, ${fixed(saturation * 100.0, 0)}%, ${fixed(light * 100.0, 0)}%)"
+}
+
+/// `oklch(53.1% 0.095 161.9)`. A whole number for the hue would move bright greens by 24 of 255.
+pub fn Rgb.oklch_text(c: Rgb) -> str {
+    let lab = oklab_of([linear(c.r), linear(c.g), linear(c.b)])
+    let chroma = fixed(std.f64.hypot(lab[1], lab[2]), 3)
+    // Of a grey only rounding errors are left, and they have no hue.
+    let hue = if chroma == "0.000" { "0" } else { degrees(std.f64.atan2(lab[2], lab[1]) * 180.0 / PI, 1) }
+    "oklch(${fixed(lab[0] * 100.0, 1)}% $chroma $hue)"
+}
+
+/// How well white text can be read on it, from 1 to 21. WCAG 2 asks for 4.5.
+pub fn Rgb.white_contrast(c: Rgb) -> f64 { 1.05 / (c.luminance() + 0.05) }
+
+/// The same for black text.
+pub fn Rgb.black_contrast(c: Rgb) -> f64 { (c.luminance() + 0.05) / 0.05 }
+
+/// `4.2`
+pub fn contrast_text(contrast: f64) -> str { fixed(contrast, 1) }
+
+priv fn Rgb.luminance(c: Rgb) -> f64 { 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b) }
+
+/// Reads a colour in each of the forms above, also as style sheets write them: `#2e7`, `rgb(46 125 91)`,
+/// `rgb(18% 49% 36%)`, `hsl(154deg 46% 34%)`, `oklch(0.531 0.095 162)`. HEX may come without `#`. None for
+/// anything else, and for colours that are see-through. An OKLCH colour that no screen shows keeps lightness
+/// and hue and loses chroma.
+pub fn read(text: str) -> Option<Rgb> {
+    let words = std.text.ascii_lower_str(text.trim())
+    if !words.ends_with(")") { return read_hex(words) }
+    let open = (try std.text.split_once(words, "(")).ok()?
+    let inner = open.after[..open.after.len() - 1].clone()
+    let numbers = inner.replace(",", " ")
+    let parts = std.text.split_whitespace(numbers)
+    if parts.len() != 3 { return .None }
+    match open.before {
+        "rgb" => read_rgb(parts),
+        "hsl" => read_hsl(parts),
+        "oklch" => read_oklch(parts),
+        _ => .None,
+    }
+}
+
+priv fn read_hex(words: str) -> Option<Rgb> {
+    let digits = if words.starts_with("#") { words[1..].clone() } else { words.clone() }
+    let number: u32 = 0
+    for i in 0..digits.len() {
+        let digit = digit_of(digits.byte(i))?
+        if digits.len() == 3 { number = number << 8 | digit * 17 } else { number = (number & 0xFFFFFF) << 4 | digit }
+    }
+    if digits.len() == 3 || digits.len() == 6 { .Some(Rgb.of(number)) } else { .None }
+}
+
+priv fn digit_of(byte: u8) -> Option<u32> {
+    if std.text.is_ascii_digit(byte) { .Some(byte.to_u32() - 48) } else if std.text.is_ascii_hexdigit(byte) { .Some(byte.to_u32() - 87) } else { .None }
+}
+
+priv fn read_rgb(parts: Vec<str>) -> Option<Rgb> {
+    let (r, g, b) = (channel(parts[0])?, channel(parts[1])?, channel(parts[2])?)
+    .Some(rgb_of([r, g, b]))
+}
+
+/// 0 to 1, from `46` or `18%`.
+priv fn channel(part: str) -> Option<f64> {
+    let value = if part.ends_with("%") { percent(part)? } else { number_of(part)? / 255.0 }
+    .Some(std.f64.clamp(value, 0.0, 1.0))
+}
+
+priv fn read_hsl(parts: Vec<str>) -> Option<Rgb> {
+    let hue = turn(parts[0])?
+    let saturation = std.f64.clamp(percent(parts[1])?, 0.0, 1.0)
+    let light = std.f64.clamp(percent(parts[2])?, 0.0, 1.0)
+    let half = saturation * std.f64.min(light, 1.0 - light)
+    let channels: Vec<f64> = []
+    // From CSS Color 4, "Converting HSL Colors to sRGB".
+    for n in [0.0f64, 8.0, 4.0] {
+        let k = (n + hue / 30.0) % 12.0
+        channels.push(light - half * std.f64.max(-1.0, std.f64.min(std.f64.min(k - 3.0, 9.0 - k), 1.0)))
+    }
+    .Some(rgb_of(channels))
+}
+
+priv fn read_oklch(parts: Vec<str>) -> Option<Rgb> {
+    let light = std.f64.clamp(if parts[0].ends_with("%") { percent(parts[0])? } else { number_of(parts[0])? }, 0.0, 1.0)
+    let chroma = std.f64.max(if parts[1].ends_with("%") { percent(parts[1])? * 0.4 } else { number_of(parts[1])? }, 0.0)
+    let hue = turn(parts[2])? * PI / 180.0
+    let (a, b) = (std.f64.cos(hue), std.f64.sin(hue))
+    let whole = linear_of([light, a * chroma, b * chroma])
+    if is_shown(whole) { return .Some(rgb_of([gamma(v) for v in whole])) }
+    let (inside, outside): (f64, f64) = (0.0, chroma)
+    for _ in 0..24 {
+        let middle = (inside + outside) / 2.0
+        if is_shown(linear_of([light, a * middle, b * middle])) { inside = middle } else { outside = middle }
+    }
+    .Some(rgb_of([gamma(v) for v in linear_of([light, a * inside, b * inside])]))
+}
+
+/// A little beyond the edge is a rounded number and no other colour.
+priv fn is_shown(light: Vec<f64>) -> bool {
+    for v in light { if v < -0.005 || v > 1.005 { return false } }
+    true
+}
+
+/// Degrees from 0 to 360, from `162` or `162deg`.
+priv fn turn(part: str) -> Option<f64> {
+    let hue = number_of(if part.ends_with("deg") { part[..part.len() - 3] } else { part })? % 360.0
+    .Some(if hue < 0.0 { hue + 360.0 } else { hue })
+}
+
+priv fn percent(part: str) -> Option<f64> {
+    if !part.ends_with("%") { return .None }
+    .Some(number_of(part[..part.len() - 1])? / 100.0)
+}
+
+priv fn number_of(part: str) -> Option<f64> {
+    let number = (try std.num.parse_f64(part)).ok()?
+    if std.f64.abs(number) < 1000000.0 { .Some(number) } else { .None }
+}
+
+priv fn rgb_of(parts: Vec<f64>) -> Rgb { Rgb { r: byte_of(parts[0]), g: byte_of(parts[1]), b: byte_of(parts[2]) } }
+
+priv fn byte_of(part: f64) -> u8 { std.f64.round(std.f64.clamp(part, 0.0, 1.0) * 255.0).to_u8() }
+
+priv fn fixed(x: f64, decimals: u64) -> str { std.text.fmt_f64_fixed(x, decimals) }
+
+/// From 0 to less than 360.
+priv fn degrees(angle: f64, decimals: u64) -> str {
+    let text = fixed(if angle < 0.0 { angle + 360.0 } else { angle }, decimals)
+    if text.starts_with("360") { fixed(0.0, decimals) } else { text }
+}
+
+priv fn not_a_colour(at: u64) -> std.json.Bad {
+    std.json.Bad { at, field: .None, expected: "a colour such as #2E7D5B", found: .Str }
+}

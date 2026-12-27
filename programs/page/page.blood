@@ -1,0 +1,124 @@
+/// What `page.js` calls. Each call changes the page and returns how many bytes its answer has, which `page_answer` hands over:
+/// what the script has to do, see `web.Site.answer`.
+namespace page
+
+
+priv struct Open {
+    priv site: web.Asleep
+    priv post: parcel.Post
+    /// What the last call hands over.
+    priv answer: Vec<u8> = []
+}
+
+/// The longest answer to take in, in bytes. A note may be long, and a phone has less memory than a computer.
+priv const MAX_ANSWER: u64 = 32 << 20
+
+/// `page` for the other calls. `language`: the one of last time, until the program tells. `system`: that of the browser. `kept`: see `web.Site.new`.
+@export("page_open")
+pub fn open(now: f64, offset: i32, address: [u8], language: [u8], system: [u8], kept: [u8]) -> u64 { std.hot.box_new<Open>(Open { site: web.Site.new(pages.all(), now.to_i64(), offset, std.text.from_utf8_lossy(address), app.Language.of(std.text.from_utf8_lossy(language)), app.Language.of(std.text.from_utf8_lossy(system)), std.text.from_utf8_lossy(kept)).sleep(), post: parcel.Post.new(MAX_ANSWER) }) }
+
+priv fn change(page: u64, what: |mut web.Site| -> ()) -> u32 {
+    let Open { site: asleep, post, answer: _ } = std.hot.box_take<Open>(page)
+    let site = asleep.wake(pages.all())
+    what(mut site)
+    let answer = std.bytes.of_str(site.answer())
+    for (lane, text) in site.take_out() { post.add(lane, text.clone()) }
+    let length = answer.len().to_u32()
+    std.hot.box_put<Open>(page, Open { site: site.sleep(), post, answer })
+    length
+}
+
+@export("page_answer")
+pub fn answer(page: u64, mut out: [u8]) {
+    let open = std.hot.box_take<Open>(page)
+    let _ = std.slice.copy_bytes(mut out, open.answer)
+    std.hot.box_put<Open>(page, move open)
+}
+
+// The connection, whose long messages come packed and in pieces: see `parcel`.
+
+@export("page_connected")
+pub fn connected(page: u64) {
+    let open = std.hot.box_take<Open>(page)
+    open.post = parcel.Post.new(MAX_ANSWER)
+    std.hot.box_put<Open>(page, move open)
+}
+
+@export("page_closed")
+pub fn closed(page: u64) -> u32 { change(page) { mut site => site.closed() } }
+
+/// The program said something. 0 when that was only a part of it.
+@export("page_hear")
+pub fn hear(page: u64, bytes: [u8], is_binary: bool, now: f64) -> u32 {
+    let open = std.hot.box_take<Open>(page)
+    let frame: parcel.Frame = if is_binary { .Binary { bytes: bytes.to_vec() } } else { .Text { text: std.text.from_utf8_lossy(bytes) } }
+    let words = (try open.post.take(move frame, nanoseconds(now))).ok() ?? .None
+    std.hot.box_put<Open>(page, move open)
+    if words is .Some(text) { change(page) { mut site => site.hear(text) } } else { 0 }
+}
+
+/// How long the next frame to send is, with [[BINARY]] when it is one of bytes. 0 when there is nothing to send now. Ask after
+/// every other call.
+@export("page_frame")
+pub fn frame(page: u64, now: f64) -> u32 {
+    let open = std.hot.box_take<Open>(page)
+    let mark = 0u32
+    match move open.post.next(nanoseconds(now)) {
+        .Some(.Text { text }) => { open.answer = std.bytes.of_str(text) }
+        .Some(.Binary { bytes }) => {
+            open.answer = bytes
+            mark = BINARY
+        }
+        .None => { open.answer = [] }
+    }
+    let length = open.answer.len().to_u32()
+    std.hot.box_put<Open>(page, move open)
+    length | mark
+}
+
+priv const BINARY: u32 = 1 << 31
+
+/// `performance.now()` as `parcel` wants it.
+priv fn nanoseconds(now: f64) -> u64 { (now * 1_000_000.0).to_u64() }
+
+// The person
+
+/// How notifications stand in this browser, and where it takes them when it has just begun to: an `app.Subscription`.
+@export("page_push")
+pub fn push(page: u64, state: [u8], subscription: [u8]) -> u32 { change(page) { mut site => site.pushes(std.text.from_utf8_lossy(state), std.text.from_utf8_lossy(subscription)) } }
+
+@export("page_paired")
+pub fn paired(page: u64, wrong: [u8]) -> u32 { change(page) { mut site => site.paired(std.text.from_utf8_lossy(wrong)) } }
+
+/// What was done in the open note: a `paper.Deed` as JSON.
+@export("page_note")
+pub fn note(page: u64, deed: [u8], now: f64) -> u32 {
+    change(page) { mut site =>
+        site.client.facts.now = now.to_i64()
+        site.write(std.text.from_utf8_lossy(deed))
+    }
+}
+
+/// What was done on a picture of Lumen, or `` when its next picture is due, see `web.Site.touch`.
+@export("page_touch")
+pub fn touch(page: u64, deed: [u8], now: f64) -> u32 {
+    change(page) { mut site =>
+        site.client.facts.now = now.to_i64()
+        site.touch(std.text.from_utf8_lossy(deed))
+    }
+}
+
+@export("page_captured")
+pub fn captured(page: u64, purpose: [u8], jpeg: [u8]) -> u32 { change(page) { mut site => site.captured(std.text.from_utf8_lossy(purpose), std.text.from_utf8_lossy(jpeg)) } }
+
+@export("page_sized")
+pub fn sized(page: u64, is_phone: bool) -> u32 { change(page) { mut site => site.sized(is_phone) } }
+
+@export("page_visit")
+pub fn visit(page: u64, address: [u8]) -> u32 { change(page) { mut site => site.visit(std.text.from_utf8_lossy(address)) } }
+
+@export("page_tick")
+pub fn tick(page: u64, now: f64) -> u32 { change(page) { mut site => site.tick(now.to_i64()) } }
+
+@export("page_event")
+pub fn event(page: u64, number: u32, value: [u8]) -> u32 { change(page) { mut site => site.event(number.to_u64(), std.text.from_utf8_lossy(value)) } }

@@ -1,0 +1,278 @@
+/// The window role: a process of its own that shows the pages and does nothing else. It ends when the window is closed,
+/// and with it all the memory that a picture takes.
+namespace ultimate
+
+/// The first word of the program that shows the window. The host starts it, and writes [[WindowKey]] to its input.
+pub const WINDOW_ROLE: str = "window"
+
+@derive(std.Json)
+pub struct WindowKey {
+    pub port: u16
+    pub key: str
+    pub place: str = ""
+    /// Only the alarms, over other programs: see [[run_aside]].
+    pub is_aside: bool = false
+}
+
+priv const TITLE: str = "Ultimate"
+priv const WIDTH: f32 = 1280.0
+priv const HEIGHT: f32 = 820.0
+/// The narrowest that every page is made for.
+priv const MIN_WIDTH: f32 = 720.0
+priv const MIN_HEIGHT: f32 = 520.0
+/// While something moves the display sets the pace. This is only for when it doesn't.
+priv const MOVING_WAIT_MS: u64 = 8
+priv const IDLE_WAIT_MS: u64 = 1000
+/// How fast the page catches up with the wheel.
+priv const WHEEL_EASE_MS: f64 = 45.0
+/// Longer than any answer of the program.
+priv const MAX_ANSWER: u64 = 128 << 20
+
+pub bundle Around = {
+    lumen.process.Thread, win.desktop.Pictures, Inbox, DeskApi, ui.WindowHost, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.TlsRoots, std.tasks.Tasks,
+}
+
+pub fn show_window(told: str, home: str) -> u8 needs { Around } {
+    let key = std.json.decode<WindowKey>(told) catch {
+        _ => {
+            std.sys.Stdio.eprintln("error: the window is opened by the program itself\nnext: run `ultimate open`")
+            return 2
+        }
+    }
+    let out = std.sync.Channel.unbounded<(u64, str)>()
+    defer out.release()
+    let errands = std.sync.Channel.unbounded<Errand>()
+    defer errands.release()
+    let ended = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move ended)
+    let code: u8 = 0
+    scope {
+        let line = fork { talk(key, out, ended) }
+        // Two, so that a slow place in the web does not keep the others waiting.
+        let first = fork { if !key.is_aside { fetch_pictures(key, errands) } }
+        let second = fork { if !key.is_aside { fetch_pictures(key, errands) } }
+        code = if key.is_aside { run_aside(out) } else { run_window(out, errands, key.place, home) }
+        // Whatever the connection still waits for is worth nothing without a window.
+        std.sys.Process.exit(code)
+        line.join()
+        first.join()
+        second.join()
+    }
+    code
+}
+
+// The connection
+
+/// Keeps a connection, and tries anew whenever it is lost.
+priv fn talk(key: WindowKey, out: std.sync.Channel<(u64, str)>, ended: std.tasks.CancelSource)
+    needs { Inbox, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks }
+{
+    let wait: i64 = 100
+    while !ended.token().wait_timeout(wait.to_u64() * 1_000_000) {
+        wait = std.num.min(wait * 2, 3_000)
+        let end = (try socket.connect(key.port, "/api/socket", [("Authorization", "Bearer ${key.key}")], MAX_ANSWER)).ok() ?? continue
+        wait = 100
+        // What was meant for the connection before is asked anew by the client.
+        while out.try_recv() is .Ok(_) {}
+        let _ = all { hear(end), say(end, out) }
+        end.close()
+        Inbox.put(.Closed)
+    }
+}
+
+priv fn hear(end: socket.Socket) needs { Inbox, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    while end.receive() is .Some(text) { Inbox.put(.Heard(text)) }
+}
+
+priv fn say(end: socket.Socket, out: std.sync.Channel<(u64, str)>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    while (try out.recv()) is .Ok((lane, text)) { if !end.send(lane, text) { return } }
+}
+
+// The window
+
+priv struct Desk {
+    shell: shell.Shell
+    /// Points the wheel has turned that the page has not scrolled yet, and when it last did.
+    wheel: f64 = 0.0
+    wheel_at: f64 = 0.0
+    /// The keys that are held while it turns.
+    wheel_mods: u32 = 0
+    /// Where the caret of the open note is, as an input method was told last.
+    caret: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+priv fn run_window(out: std.sync.Channel<(u64, str)>, errands: std.sync.Channel<Errand>, place: str, home: str) -> u8 needs { Around } {
+    let sh = ui.Window.open(WIDTH, HEIGHT, TITLE, .Dark, .Standard { min_w_pt: MIN_WIDTH, min_h_pt: MIN_HEIGHT })
+    defer sh.close()
+    if !sh.is_open() { return 1 }
+    load_fonts(mut sh)
+    let window = window_titled(TITLE)
+    Inbox.wake(window)
+    defer Inbox.wake(0)
+    give_icon(window)
+    bring_to_front(window)
+
+    let scene = ui.Scene.open<shell.Msg>(4096, WIDTH, HEIGHT)
+    let first = client.Client.new(pages.all(), host.now_ms(), utc_offset(), true, system_language())
+    let desk = Desk { shell: shell.Shell.new(move first, kit.Look.new(theme.Theme.standard(true).colours(), wants_still()), kept_drafts(home)) }
+    let memory = Memory.load(home)
+    memory.give_back(window, place, mut desk.shell)
+    if place == app.SEARCH { ui.dispatch_with(mut scene, mut desk.shell, .Command, shell.draw, shell.on) }
+    let easel = Easel {}
+    defer Easel.close(move easel)
+    let events: [ui.engine.HostEvent; 32] = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 32]
+    loop {
+        let is_moving = show(mut scene, mut desk, mut sh)
+        let is_new = easel.follow(mut scene, mut desk, window)
+        let moving = fit_note(mut scene, mut desk, mut sh) || is_moving || is_new
+        let _ = sh.set_cursor(desk.shell.cursor())
+        let many = sh.poll(wait_ms(scene, moving, sooner(sooner(memory.due(now_ms()), desk.shell.wait(host.now_ms())), easel.wait())), mut events)
+        desk.shell.is_front = DeskApi.front() == window
+        // What is typed after a quiet while has its own time, not that of the last picture.
+        let _ = desk.shell.client.tick(host.now_ms())
+        for i in 0..many { if !take(mut scene, mut desk, mut sh, events[i]) { return 0 } }
+        catch_up(mut scene, mut desk, mut sh)
+        for wanted in move desk.shell.take_wanted() { let _ = errands.try_send(Errand { wanted: move wanted, scale: scale_of(window) }) }
+        for id in desk.shell.take_gone() { sh.release_image(id) }
+        memory.keep(window, desk.shell, now_ms())
+        for (lane, text) in desk.shell.client.take_out() { let _ = out.try_send((lane, text.clone())) }
+        for order in desk.shell.take_orders() {
+            match order {
+                .Copy(text) => { let _ = sh.clipboard_write(text) }
+                .Paste => if sh.clipboard_read() is .Some(text) && text != "" { ui.dispatch_with(mut scene, mut desk.shell, .Note(.Paste(text)), shell.draw, shell.on) }
+                .Keep { key, value } => { let _ = keep_draft(home, key, value) }
+                .ToFront => bring_to_front(window)
+                .Capture { purpose, size } => easel.capture(purpose, size)
+                .Export(name) => if !easel.export(name) { ui.dispatch_with(mut scene, mut desk.shell, .Studio(.Saved { path: "", is_there: false }), shell.draw, shell.on) }
+                .Show(path) => { let _ = try win.desktop.Pictures.show(path) }
+                .Restart => {
+                    start_anew()
+                    return 0
+                }
+            }
+        }
+    }
+}
+
+/// The folder `name` beside the program.
+fn beside(name: str) -> str needs { std.sys.Process } { std.path.join(std.path.parent_in(std.path.host_flavor(), std.sys.Process.self_path() ?? "") ?? ".", name) }
+
+priv fn load_fonts(mut sh: ui.Window) needs { ui.WindowHost, std.sys.Stdio, std.sys.Process } {
+    let folder = beside("fonts")
+    for face in icons.Face.values() {
+        if !sh.font(kit.slot(face), "$folder/${face.file()}", kit.weight_step(face)) { std.sys.Stdio.eprintln("not loaded: $folder/${face.file()}") }
+    }
+}
+
+priv fn start_anew() needs { std.sys.Process, std.sys.Stdio } {
+    try {
+        let command = std.sys.command(std.sys.Process.self_path()?)
+        std.sys.arg(mut command, "open")
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false, detached: true })?
+        if move child.detach() is .Err(std.sys.IoDetachError { child: left, .. }) { std.sys.IoChild.abort(move left) }
+    } catch { std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("error: the program cannot be started: $kind") }
+}
+
+priv fn now_ms() -> f64 needs { ui.WindowHost } { ui.WindowHost.now_ns().to_f64() / 1_000_000.0 }
+
+/// Draws the next picture if there is one. True while something moves.
+priv fn show(mut scene: ui.Scene<shell.Msg>, mut desk: Desk, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    let kind = scene.step_host_with_deferred(desk.shell, mut sh, shell.draw)
+    let moving = scene.wants_frame_now() || desk.wheel != 0.0
+    if kind is .Idle {
+        if sh.needs_active_disarm(moving) { let _ = sh.present(mut scene, kind, moving) }
+        return moving
+    }
+    sh.encode(scene, kind)
+    let _ = sh.present(mut scene, kind, moving)
+    moving
+}
+
+/// Tells the open note how much room it was given, and how wide letters are when it is the first one. True when that is new,
+/// so there is another picture to draw.
+priv fn fit_note(mut scene: ui.Scene<shell.Msg>, mut desk: Desk, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    if !desk.shell.pane.is_open() { return false }
+    let is_first = desk.shell.pane.needs_widths()
+    if is_first { desk.shell.pane.measure(notepad.Widths.new({ text, face => sh.measure_text(text, 100.0, kit.slot(face), "") })) }
+    let room = scene.rect_of(shell.note_id())
+    let is_new = if room is .Some(rect) { desk.shell.pane.outgrew(rect.w, rect.h) } else { false }
+    if is_new && room is .Some(rect) { ui.dispatch_with(mut scene, mut desk.shell, .NoteSized { wide: rect.w, high: rect.h }, shell.draw, shell.on) } else if is_first { scene.invalidate() }
+    if room is .Some(rect) && desk.shell.pane.caret() is .Some(caret) && caret != desk.caret {
+        desk.caret = caret
+        let _ = sh.set_ime_cursor(ui.ImeCursor.at(ui.Rect.new(rect.x + caret.x, rect.y + caret.y, caret.w, caret.h), 0, 0))
+    }
+    is_new || is_first
+}
+
+priv fn sooner(a: Option<f64>, b: Option<i64>) -> Option<f64> {
+    let .Some(ms) = b else { return a }
+    .Some(std.f64.min(a ?? ms.to_f64(), ms.to_f64()))
+}
+
+/// How long nothing is due.
+priv fn wait_ms(scene: ui.Scene<shell.Msg>, moving: bool, due: Option<f64>) -> u64 needs { ui.WindowHost } {
+    if moving { return MOVING_WAIT_MS }
+    let wait = IDLE_WAIT_MS.to_f64()
+    if due is .Some(ms) { wait = std.f64.min(wait, ms) }
+    if scene.next_deadline_ns() is .Some(due) { wait = std.f64.min(wait, due.to_f64() / 1_000_000.0 - now_ms()) }
+    std.f64.ceil(std.f64.max(wait, 0.0)).to_u64()
+}
+
+priv const CTRL: u32 = 1
+
+/// False once the window is to close.
+priv fn take(mut scene: ui.Scene<shell.Msg>, mut desk: Desk, mut sh: ui.Window, event: ui.engine.HostEvent) -> bool needs { ui.WindowHost } {
+    if event.kind == ui.engine.EV_QUIT { return false }
+    if event.kind == ui.engine.EV_SCROLL && event.a == 0 && event.mods & CTRL == 0 {
+        if desk.wheel == 0.0 { desk.wheel_at = now_ms() }
+        desk.wheel_mods = event.mods
+        desk.wheel -= event.b.to_f64() / 16.0 * 4.0
+        return true
+    }
+    sh.route_event_with(event, mut scene, mut desk.shell, shell.draw, shell.on)
+}
+
+/// What happened besides the events: news of the program, the clock and the wheel's glide.
+priv fn catch_up(mut scene: ui.Scene<shell.Msg>, mut desk: Desk, mut sh: ui.Window) needs { Inbox, ui.WindowHost, std.sys.Clock } {
+    while Inbox.take() is .Some(news) {
+        ui.dispatch_with(mut scene, mut desk.shell, msg_of(move news, mut sh), shell.draw, shell.on)
+    }
+    let now = host.now_ms()
+    if desk.shell.client.tick(now) || desk.shell.wait(now) == .Some(0) { ui.dispatch_with(mut scene, mut desk.shell, .Tick(now), shell.draw, shell.on) }
+    if desk.wheel != 0.0 {
+        let turned = turn_wheel(mut desk)
+        route(mut scene, mut desk, mut sh, ui.engine.EV_SCROLL, desk.wheel_mods, std.f64.round(-turned * 16.0).to_i32())
+    }
+    route(mut scene, mut desk, mut sh, ui.engine.EV_TICK, 0, 0)
+}
+
+fn msg_of(move news: News, mut sh: ui.Window) -> shell.Msg needs { ui.WindowHost } {
+    match move news {
+        .Heard(text) => .Heard(text)
+        .Closed => .Closed
+        .Picture { key, is_large, made, why } => match move made {
+            .Some(one) => .Picture(notepad.Arrived { key, is_large, id: sh.upload_image(one.pixels, one.w.to_u64(), one.h.to_u64()), wide: one.wide, high: one.high, bytes: one.pixels.len(), labels: one.labels })
+            // The one in the note stays.
+            .None => if is_large { .Nothing } else { .NoPicture { key, why } }
+        }
+    }
+}
+
+fn route(mut scene: ui.Scene<shell.Msg>, mut desk: Desk, mut sh: ui.Window, kind: u32, mods: u32, b: i32) needs { ui.WindowHost } {
+    let _ = sh.route_event_with(ui.engine.HostEvent { kind, mods, a: 0, b, t_ns: ui.WindowHost.now_ns() }, mut scene, mut desk.shell, shell.draw, shell.on)
+}
+
+/// The points to scroll now: a notch of the wheel is a glide, not a jump.
+priv fn turn_wheel(mut desk: Desk) -> f64 needs { ui.WindowHost } {
+    let now = now_ms()
+    let part = 1.0 - std.f64.exp(-std.f64.min(now - desk.wheel_at, 50.0) / WHEEL_EASE_MS)
+    desk.wheel_at = now
+    if std.f64.abs(desk.wheel) < 1.0 {
+        let last = desk.wheel
+        desk.wheel = 0.0
+        return last
+    }
+    let turned = desk.wheel * part
+    desk.wheel -= turned
+    turned
+}

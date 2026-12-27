@@ -1,0 +1,99 @@
+namespace ultimate
+
+priv layer NoWindow: host.Program {
+    fn open_window(_at: app.OpenAt) {}
+    fn at_sign_in() -> app.AtSignIn fails { action.Error } { .Off }
+    fn start_at_sign_in(_on: bool) fails { action.Error } {}
+    fn quit() {}
+}
+
+priv const PHONE_HOST: str = "my-pc.example.ts.net:8450"
+
+/// The answer to one call over HTTP. `headers` say who calls.
+priv fn call_over_http(port: u16, action: str, input: str, headers: str) -> str needs { std.sys.Net } {
+    let call = std.json.encode(wire.Ask.Call { id: 1, action: action.clone(), input: input.clone(), confirm: "" })
+    server.ask_with(port, "POST /api/call", "${headers}Content-Type: application/json\r\n", std.bytes.of_str(call))
+}
+
+/// What stands between `start` and the next `end`.
+priv fn part_of(text: str, start: str, end: str) -> str {
+    let at = (text.find(start) ?? return "") + start.len()
+    let rest = text[at..].clone()
+    rest[..rest.find(end) ?? rest.len()].clone()
+}
+
+priv fn paired_cookie(port: u16, window: str) -> str needs { std.sys.Net } {
+    let code = part_of(call_over_http(port, "app.pair", "{}", window), "\"code\":\"", "\"")
+    let answer = server.ask_with(port, "POST /api/pair", "Content-Type: application/json\r\n", std.bytes.of_str("{\"code\":\"$code\",\"name\":\"Pixel 9\"}"))
+    part_of(answer, "Set-Cookie: ", ";")
+}
+
+priv fn ask_from_everywhere() needs { host.Crew, server.Site, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } {
+    defer host.Crew.close()
+    server.while_serving { port =>
+        let window = "Authorization: Bearer w\r\n"
+        let vietnamese = "Accept-Language: vi-VN,vi;q=0.9\r\n"
+        let page = "Cookie: ${paired_cookie(port, window)}\r\n"
+        let _ = call_over_http(port, "app.set", "{\"address\":\"$PHONE_HOST\"}", window)
+        let phone = "Host: $PHONE_HOST\r\nOrigin: https://$PHONE_HOST\r\nCookie: ${paired_cookie(port, window)}\r\n"
+        for (who, headers) in [("window", window.clone()), ("page on a PC", page.clone()), ("phone", phone.clone())] {
+            std.test.assert_eq(who, part_of(call_over_http(port, "app.settings", "{}", "$headers$vietnamese"), "\"language\":\"", "\""), "en")
+        }
+        let _ = call_over_http(port, "app.set", "{\"language\":\"vi\"}", phone)
+        for (who, headers) in [("window, chosen", window.clone()), ("page on a PC, chosen", page.clone()), ("phone, chosen", phone.clone())] {
+            std.test.assert_eq(who, part_of(call_over_http(port, "app.settings", "{}", "${headers}Accept-Language: en-US\r\n"), "\"language\":\"", "\""), "vi")
+        }
+    } catch { std.sys.IoError { .. } => { assert false } }
+}
+
+test "every device gets English at first and then what the person chose, whatever language it reports" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null, store.Store.Memory, action.Host.Live, NoWindow, host.Bell.Silent,
+        host.Guests.Live, host.Guard.Live, host.Devices.Live, host.Push.Nowhere, host.Secrets.Plain, host.Notify.Live, host.Crew.Live(alone()), host.Switches.Live(alone()),
+        app.engine.Live, Alone, NoMiniApps, Site(Keys { window: "w", command_line: "c", mcp: "m" }, "no such folder"),
+    } {
+        let _ = all { host.run_crew(), ask_from_everywhere() }
+    }
+}
+
+priv fn ask_for_pictures() needs { host.Crew, server.Site, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } {
+    defer host.Crew.close()
+    server.while_serving { port =>
+        let page = "Cookie: ${paired_cookie(port, "Authorization: Bearer w\r\n")}\r\n"
+        let drawn = "GET /api/diagram?text=flowchart%20TD%0AA--%3EB"
+        for asked in [drawn.clone(), "GET /api/picture?app=notes&source=a.png"] {
+            std.test.assert_eq("a stranger asks $asked", part_of(server.ask_with(port, asked, "", []), "HTTP/1.1 ", " "), "401")
+        }
+        let whole = server.ask_with(port, drawn, page, [])
+        std.test.assert_eq("a diagram", part_of(whole, "HTTP/1.1 ", " "), "200")
+        assert whole.contains("image/svg+xml") && whole.contains("<svg") && whole.contains(PICTURE_MAY)
+        let wrong = server.ask_with(port, "GET /api/diagram?text=gantt", page, [])
+        std.test.assert_eq("no diagram", part_of(wrong, "HTTP/1.1 ", " "), "422")
+        assert wrong.contains("Line 1: ")
+    } catch { std.sys.IoError { .. } => { assert false } }
+}
+
+test "pictures and diagrams are for paired devices only, and a diagram that cannot be drawn says why" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null, store.Store.Memory, action.Host.Live, NoWindow, host.Bell.Silent,
+        host.Guests.Live, host.Guard.Live, host.Devices.Live, host.Push.Nowhere, host.Secrets.Plain, host.Notify.Live, host.Crew.Live(alone()), host.Switches.Live(alone()),
+        app.engine.Live, Alone, NoMiniApps, Site(Keys { window: "w", command_line: "c", mcp: "m" }, "no such folder"),
+    } {
+        let _ = all { host.run_crew(), ask_for_pictures() }
+    }
+}
+
+/// The program without its mini apps, which would need all of Windows.
+priv fn alone() -> Vec<action.App> { [app.Actions.ByName.app()] }
+
+priv layer Alone: host.Apps needs { app.Actions } {
+    fn check(name: str, input: str) fails { action.Error } { app.Actions.ByName.check(name, input)? }
+    fn run(name: str, input: str, line: action.Line) -> str fails { action.Error } { app.Actions.ByName.run(name, input, line)? }
+    fn subject(name: str, input: str) -> Option<str> fails { action.Error } { app.Actions.ByName.subject(name, input)? }
+    fn work(name: str, stop: action.Stop) { app.Actions.ByName.work(name, stop) }
+}
+
+priv layer NoMiniApps: host.MiniApps {
+    fn off(name: str) -> str fails { action.Error } { fail no_app(name) }
+    fn restore(name: str, _left: str) fails { action.Error } { fail no_app(name) }
+}

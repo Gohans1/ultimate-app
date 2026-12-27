@@ -1,0 +1,91 @@
+namespace system.engine
+
+/// What one process did on one engine of a card, in percent of the time.
+@derive(Eq, Show)
+pub struct Work { pub process: u32, pub card: u64, pub engine: u32, pub kind: str, pub used: f64 }
+
+/// Work of all processes, and the memory each holds on the cards.
+pub struct CardWork {
+    /// False after the first reading, and where Windows tells nothing about it.
+    pub is_known: bool = false
+    pub work: Vec<Work> = []
+    pub memory: Vec<win.sensors.ProgramMemory> = []
+}
+
+/// Read once for the cards and the programs together.
+pub fn Meters.card_work(mut m: Meters) -> CardWork needs { win.sensors.Raw, std.sys.Clock } {
+    if !m.work_opened {
+        m.work_opened = true
+        match win.sensors.Counters.open(win.sensors.graphics_counters()) { .Some(c) => m.work.push_linear(c), .None => {} }
+    }
+    let seconds = m.seconds(.Cards)
+    let readings: Vec<win.sensors.Reading> = if m.work.len() > 0 { m.work[0].read() } else { [] }
+    let totals: Map<(u32, u64, u32), u64> = Map.new()
+    let work: Vec<Work> = []
+    for e in win.sensors.engine_times(readings) {
+        let key = (e.process, e.card, e.engine)
+        if seconds is .Some(s) && m.work_before.lookup(key) is .Some(before) && win.sensors.growth(e.time, before) is .Some(time) && time > 0 {
+            work.push(Work { process: e.process, card: e.card, engine: e.engine, kind: e.kind.clone(), used: std.num.min(time.to_f64() / (s * 1e5), 100.0) })
+        }
+        totals.insert(key, e.time)
+    }
+    m.work_before = totals
+    CardWork { is_known: seconds is .Some(_) && !readings.is_empty(), work, memory: win.sensors.program_memory(readings) }
+}
+
+@derive(Eq, Show)
+priv struct EngineWork { pub engine: u32, pub kind: str, pub used: f64 }
+
+/// Percent of each engine that all processes together used.
+priv fn engines_of(work: [Work], card: u64) -> Vec<EngineWork> {
+    let list: Vec<EngineWork> = []
+    for w in work {
+        if w.card != card { continue }
+        let i = list.find_index({ e => e.engine == w.engine }) ?? {
+            list.push(EngineWork { engine: w.engine, kind: w.kind.clone(), used: 0.0 })
+            list.len() - 1
+        }
+        list[i].used = std.num.min(list[i].used + w.used, 100.0)
+    }
+    list
+}
+
+pub fn Meters.cards(mut m: Meters, work: CardWork, answers: CardAnswers) -> Vec<system.CardLoad> needs { win.sensors.Raw, std.sys.Clock } {
+    m.find_cards()
+    let list: Vec<system.CardLoad> = []
+    for i in 0..m.cards.len() {
+        let id = m.cards[i].id()
+        let row = system.CardLoad { card: id, name: m.card_names[i].clone() }
+        if work.is_known {
+            let used = 0.0
+            for e in engines_of(work.work, id) {
+                used = std.num.max(used, e.used)
+                // A card can have several engines of a kind; the busiest one speaks for them.
+                match row.engines.find_index({ k => k.name == e.kind }) {
+                    .Some(k) => row.engines[k].used = std.num.max(row.engines[k].used, short(e.used))
+                    .None => row.engines.push(system.Engine { name: e.kind.clone(), used: short(e.used) })
+                }
+            }
+            row.used = .Some(short(used))
+            row.engines.sort_by_key { e => e.name.clone() }
+        }
+        if m.cards[i].memory() is .Some(memory) {
+            row.memory_used = .Some(memory.own_used)
+            row.memory_total = .Some(memory.own_total)
+            row.borrowed = .Some(memory.shared_used)
+            row.borrowed_limit = .Some(memory.shared_total)
+        }
+        if m.cards[i].sensors() is .Some(s) {
+            row.celsius = s.temperature
+            row.fan_rpm = s.fan_rpm
+            row.power = s.power
+            row.memory_mhz = match s.memory_mhz { .Some(x) => .Some(x.to_u32()), .None => .None }
+        }
+        if answer_of(answers, m.card_places[i], std.sys.Clock.now()) is .Some(a) {
+            row.watts = a.watts
+            row.mhz = a.mhz
+        }
+        list.push(row)
+    }
+    list
+}

@@ -1,0 +1,136 @@
+namespace win.dress
+
+pub shareable extern service DressApi {
+    fn begin(@ptr path: [u16], empty: i32) -> u64 = "BeginUpdateResourceW";
+    fn put(update: u64, kind: u64, name: u64, language: u16, @ptr data: [u8], size: u32) -> i32 = "UpdateResourceW";
+    fn end(update: u64, discard: i32) -> i32 = "EndUpdateResourceW";
+}
+
+pub bundle Live = { DressApi }
+
+/// `version`: three numbers, `1.2.3`.
+pub struct Dress { pub icon: Vec<u8>, pub manifest: str, pub name: str, pub version: str }
+
+/// Takes the place of all that the file at `path` had.
+pub fn put_on(path: str, dress: Dress) needs { DressApi, win.sys.Kernel } fails { win.sys.OsError } {
+    let update = win.sys.check_handle(DressApi.begin(win.sys.wide(path), 1))?
+    errdefer DressApi.end(update, 1)
+    let (group, pictures) = pictures_of(dress.icon)
+    for i in 0..pictures.len() { put(update, ICON, i + 1, pictures[i])? }
+    put(update, ICON_GROUP, 1, group)?
+    put(update, VERSION, 1, version_of(dress))?
+    put(update, MANIFEST, 1, std.bytes.of_str(dress.manifest))?
+    win.sys.check(DressApi.end(update, 0))?
+}
+
+/// The manifest inside a program, or "".
+pub fn manifest_in(program: [u8]) -> str {
+    let from = find(program, "<assembly", 0) ?? return ""
+    let to = find(program, "</assembly>", from) ?? return ""
+    std.text.from_utf8_lossy(program[from..to + 11])
+}
+
+/// So a click on the program opens no console, and in a console it writes there and the console waits for it. Windows before
+/// 11 24H2 does not know it, and shows a console for the moment that the program needs to start its other role.
+/// <https://learn.microsoft.com/en-us/windows/console/console-allocation-policy>
+pub fn without_console(manifest: str) -> str {
+    let policy = "<consoleAllocationPolicy xmlns=\"http://schemas.microsoft.com/SMI/2024/WindowsSettings\">detached</consoleAllocationPolicy>"
+    manifest.replace("</windowsSettings>", "$policy</windowsSettings>")
+}
+
+priv const ICON: u64 = 3
+priv const ICON_GROUP: u64 = 14
+priv const VERSION: u64 = 16
+priv const MANIFEST: u64 = 24
+priv const ENGLISH: u16 = 0x409
+
+priv fn put(update: u64, kind: u64, name: u64, data: [u8]) needs { DressApi, win.sys.Kernel } fails { win.sys.OsError } {
+    win.sys.check(DressApi.put(update, kind, name, ENGLISH, data, data.len().to_u32()))?
+}
+
+priv fn find(within: [u8], text: str, from: u64) -> Option<u64> {
+    let wanted = std.bytes.of_str(text)
+    let i = from
+    while i + wanted.len() <= within.len() {
+        if within[i] == wanted[0] && within[i..i + wanted.len()] == wanted[..] { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn number_at(data: [u8], at: u64) -> u64 { data[at].to_u64() | data[at + 1].to_u64() << 8 | data[at + 2].to_u64() << 16 | data[at + 3].to_u64() << 24 }
+
+/// Taken apart from an `.ico` file: `GRPICONDIR` and the pictures, whose numbers begin with 1. An entry of the group is that
+/// of the file with the number of the picture in place of where it lies.
+fn pictures_of(ico: [u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let group: Vec<u8> = ico[..6].to_vec()
+    let pictures: Vec<Vec<u8>> = []
+    for i in 0..ico[4].to_u64() {
+        let entry = ico[6 + i * 16..22 + i * 16]
+        let (size, at) = (number_at(entry, 8), number_at(entry, 12))
+        group.append_copy(entry[..12].to_vec())
+        group.push_u16_le((i + 1).to_u16())
+        pictures.push(ico[at..at + size].to_vec())
+    }
+    (group, pictures)
+}
+
+/// One block of `VS_VERSIONINFO`: its length, that of its value, whether it is text, its name, the value and what is inside.
+priv fn block(name: str, is_text: bool, value: [u8], inside: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_le(0)
+    out.push_u16_le(if is_text { value.len() / 2 } else { value.len() }.to_u16())
+    out.push_u16_le(if is_text { 1 } else { 0 })
+    out.append_copy(wide_bytes(name))
+    pad(mut out)
+    out.append_copy(value.to_vec())
+    for one in inside {
+        pad(mut out)
+        out.append_copy(one)
+    }
+    let size = out.len()
+    out[0] = (size % 256).to_u8()
+    out[1] = (size / 256).to_u8()
+    out
+}
+
+priv fn pad(mut out: Vec<u8>) { while out.len() % 4 != 0 { out.push(0) } }
+
+priv fn wide_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for unit in win.sys.wide(text) { out.push_u16_le(unit) }
+    out
+}
+
+/// Task Manager shows the `FileDescription`.
+fn version_of(dress: Dress) -> Vec<u8> {
+    let numbers: Vec<u32> = [(try std.num.parse_u32(part)).ok() ?? 0 for part in dress.version.split(".")]
+    let fixed: Vec<u8> = []
+    let (high, low) = (numbers[0] << 16 | numbers[1], numbers[2] << 16)
+    // VS_FIXEDFILEINFO: signature, its version, file, product, mask, flags, Windows NT, a program.
+    for word in [0xFEEF04BDu32, 0x10000, high, low, high, low, 0x3F, 0, 0x40004, 1, 0, 0, 0] { fixed.push_u32_le(word) }
+    let texts: Vec<Vec<u8>> = [block(name, true, wide_bytes(text), []) for (name, text) in [
+        ("FileDescription", dress.name.clone()), ("ProductName", dress.name.clone()), ("InternalName", dress.name.clone()),
+        ("FileVersion", dress.version.clone()), ("ProductVersion", dress.version.clone()),
+    ]]
+    let languages: Vec<u8> = []
+    languages.push_u16_le(ENGLISH)
+    languages.push_u16_le(1200)
+    block("VS_VERSION_INFO", false, fixed, [
+        block("StringFileInfo", true, [], [block("040904B0", true, [], texts)]),
+        block("VarFileInfo", true, [], [block("Translation", false, languages, [])]),
+    ])
+}
+
+test "the parts of an icon file" {
+    let ico: Vec<u8> = [0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0, 3, 0, 0, 0, 22, 0, 0, 0, 7, 8, 9]
+    let (group, pictures) = pictures_of(ico)
+    std.test.assert_eq("group", group, [0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0, 3, 0, 0, 0, 1, 0])
+    std.test.assert_eq("pictures", pictures, [[7, 8, 9]])
+}
+
+test "the manifest of a program keeps what it had" {
+    let program = std.bytes.of_str("MZ..<assembly><windowsSettings><a/></windowsSettings></assembly>PAD")
+    let made = without_console(manifest_in(program))
+    assert made.starts_with("<assembly><windowsSettings><a/><consoleAllocationPolicy") && made.ends_with("detached</consoleAllocationPolicy></windowsSettings></assembly>")
+}

@@ -1,0 +1,70 @@
+namespace lumen.engine
+
+/// The shelf is written whole with every change.
+priv const MOST_PRESETS: u64 = 200
+priv const LONGEST_NAME: u64 = 80
+/// In bytes of Base64. A picture of the size that [[lumen.Save]] asks for has about 30,000.
+priv const LARGEST_THUMB: u64 = 200_000
+priv const LARGEST_PICTURE: u64 = 12_000_000
+/// A phone may need seconds to draw and send a large picture.
+priv const PATIENCE_NS: u64 = 15_000_000_000
+
+pub bundle Whole = { Live }
+
+pub layer Live: lumen.Actions needs { action.Host, store.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let desk: std.sync.Mutex<Desk> = std.sync.Mutex.new(Desk { last: 0, waiting: [] })
+    defer close(move desk)
+
+    fn looks() -> Vec<lumen.Choice> {
+        [lumen.Choice { id: l.id.clone(), name: l.name.clone(), category: l.category, tip: l.tip.clone() } for l in lumen.looks()]
+    }
+    fn setup(input: lumen.Which) -> lumen.Setup fails { action.Error } {
+        for l in lumen.looks() { if l.id == input.id { return l.setup() } }
+        preset(input.id)?.setup.clone()
+    }
+    fn presets(out: action.Stream<lumen.Shelf>) fails { action.Error } {
+        out.follow_or_fail(NEWS) { try shelf() }?
+    }
+    fn thumb(input: lumen.Which) -> lumen.Picture fails { action.Error } {
+        let _ = preset(input.id)?
+        let kept = store.Store.load(thumb_name(input.id))? ?? fail no_thumb()
+        action.read_json<lumen.Picture>(kept.text, "the picture")?
+    }
+    fn save(input: lumen.Save) -> lumen.Preset fails { action.Error } { keep(input)? }
+    fn remove(input: lumen.Which) fails { action.Error } {
+        let _ = preset(input.id)?
+        edit(.Remove { id: input.id.clone() })?
+        store.Store.remove(thumb_name(input.id))?
+    }
+    fn remove_subject(input: lumen.Which) -> Option<str> fails { action.Error } {
+        for p in shelf()?.presets { if p.id == input.id { return .Some(p.name.clone()) } }
+        .None
+    }
+    fn show(input: lumen.Setup) fails { action.Error } {
+        order(.Show { setup: lumen.Setup.of(input.rig()?) })?
+    }
+    fn picture() -> lumen.Picture fails { action.Error } {
+        let way = std.sync.Channel.new<lumen.Picture>(1)
+        defer std.sync.Channel.release(move way)
+        let number = desk.with { mut d => wait_for(mut d, way) }
+        defer desk.with { mut d => let _ = give(mut d, number, .None) }
+        order(.Draw { number })?
+        match way.recv_timeout(PATIENCE_NS) {
+            .Ok(picture) => picture
+            .Err(_) => fail action.Error { reason: .Unavailable, message: "the open Lumen sent no picture", next: "look whether it still loads, then try again", code: "lumen.no_answer" }
+        }
+    }
+    fn orders(out: action.Stream<lumen.Order>) { out.pass_on(lumen.ORDERS) }
+    fn answer(input: lumen.Answer) fails { action.Error } {
+        check_picture(input.picture, LARGEST_PICTURE)?
+        // With Lumen open twice, the slower one comes too late, which is no fault of anybody
+        desk.with { mut d => give(mut d, input.number, .Some(input.picture.clone())) }
+    }
+}
+
+priv fn order(order: lumen.Order) needs { action.Host } fails { action.Error } {
+    if !action.Host.is_followed(lumen.ORDERS.name) {
+        fail action.Error { reason: .Conflict, message: "Lumen is not open", next: "open Lumen in the window or on the phone", code: "lumen.not_open" }
+    }
+    lumen.ORDERS.publish(order)
+}

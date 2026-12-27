@@ -1,0 +1,397 @@
+/// What the power timer knows, and how it changes. Memory is the truth and the store follows it.
+namespace power.engine
+
+priv const SETTINGS: store.Kept<power.Settings> = store.Kept { name: "power.settings" }
+priv const KEPT: store.Kept<Saved> = store.Kept { name: "power.plan" }
+
+/// What outlives the program. The last end stays too: from it a cancelled plan can be made again.
+@derive(Eq, std.Json, std.Default)
+priv struct Saved {
+    /// Tells a plan that no longer reads as one from no plan.
+    has_plan: bool = false,
+    plan: Option<power.Plan> = .None,
+    /// See [[Desk]].
+    offset: Option<i32> = .None,
+    ended: Option<power.Ended> = .None,
+    order: Option<Given> = .None,
+    has_lost: bool = false,
+    is_dismissed: bool = false,
+}
+
+/// What Windows was told. For all but sleep only a new start of Windows proves that it was done.
+@derive(Copy, Eq, std.Json)
+priv struct Given {
+    plan: power.Plan,
+    /// In milliseconds since 1970.
+    at: i64,
+    /// How long Windows had been running then.
+    up_ms: i64,
+    /// How long it had slept by then since it started.
+    slept_ms: i64,
+}
+
+priv bundle Around = { action.Host, store.Store, win.power.Power, std.sys.Clock, std.tasks.Tasks, std.Log }
+
+/// Empty until somebody needs it: making the engine reads no file and asks Windows nothing.
+priv struct Desk {
+    can_sleep: Option<bool> = .None,
+    /// Whether the plan of the last run of the program was looked up.
+    is_loaded: bool = false,
+    /// What was looked up was not compared with the clocks yet.
+    is_old: bool = false,
+    /// How often the store could not be read so far.
+    failed_looks: u32 = 0,
+    /// Since when it could not, in milliseconds since 1970.
+    unread_from: Option<i64> = .None,
+    /// What was stored could not be understood.
+    has_lost: bool = false,
+    /// Whether the store holds the same.
+    is_saved: bool = true,
+    /// The plan that the store holds.
+    stored: Option<power.Plan> = .None,
+    /// Since when the store refuses to, in milliseconds since 1970.
+    unsaved_since: Option<i64> = .None,
+    /// The last one that Windows told.
+    zone: Option<power.Zone> = .None,
+    /// How far the clock on the wall is ahead of the steady one, in milliseconds.
+    ahead: Option<i64> = .None,
+    plan: Option<power.Plan> = .None,
+    /// How far the wall is ahead of UTC at the moment of the plan, in minutes. When that changes, a plan for a
+    /// time on the clock moves.
+    offset: Option<i32> = .None,
+    /// When a span is over, on the steady clock. It may have been.
+    due: i64 = 0,
+    /// How long the computer had slept at the last look.
+    slept_ms: i64 = 0,
+    /// Since when the last minute is announced, on the steady clock. Only while the plan is shown and can be
+    /// cancelled: see [[stop_alarm]].
+    alarm_from: Option<u64> = .None,
+    /// When the countdown wanted to look again, on the steady clock.
+    look_by: Option<u64> = .None,
+    going: Option<Going> = .None,
+    /// Windows got this and the computer is still on: it waits for a program, or somebody stopped it at the screen.
+    /// Nothing tells which.
+    held: Option<Given> = .None,
+    ended: Option<power.Ended> = .None,
+    /// The person has read how the last plan ended.
+    is_dismissed: bool = false,
+}
+
+/// The order that Windows gets in this moment, or got less than a minute ago.
+@derive(Copy)
+priv struct Going {
+    given: Given,
+    /// On the steady clock.
+    since: u64,
+    /// Given by the countdown, and not by a person.
+    is_planned: bool,
+}
+
+priv fn state_of(d: Desk, here: Here) -> power.State {
+    let held: Option<power.Plan> = if d.held is .Some(h) { .Some(h.plan) } else { .None }
+    power.State {
+        plan: d.plan, ended: d.ended, is_going: d.going is .Some(_), held, is_unsaved: d.unsaved_since is .Some(_), stored: d.stored,
+        has_lost: d.has_lost, can_sleep: d.can_sleep ?? false, zone: here.zone, now: here.now,
+    }
+}
+
+priv fn Desk.saved(d: Desk) -> Saved {
+    let order: Option<Given> = if d.going is .Some(going) { .Some(going.given) } else { d.held }
+    Saved { has_plan: d.plan is .Some(_), plan: d.plan, offset: d.offset, ended: d.ended, order, has_lost: d.has_lost, is_dismissed: d.is_dismissed }
+}
+
+/// Everybody hears of the change. Called under the lock, so that news comes in the order of the changes.
+priv fn tell(d: Desk, here: Here) needs { action.Host } {
+    power.CHANGES.publish(state_of(d, here))
+    show_all(d, here)
+}
+
+priv fn mark_changed(mut d: Desk, here: Here) needs { action.Host } {
+    d.is_saved = false
+    tell(d, here)
+}
+
+priv fn put_plan(mut d: Desk, plan: power.Plan, here: Here) needs { action.Host } {
+    stop_alarm(mut d)
+    d.has_lost = false
+    d.is_dismissed = true
+    d.slept_ms = here.slept_ms
+    set_plan(mut d, plan, here)
+    mark_changed(mut d, here)
+}
+
+/// Only time in which a person could cancel counts as warning. So whatever takes that away, an order on its way
+/// or a plan that is taken off, ends the alarm here, and the next one is a whole minute again.
+priv fn stop_alarm(mut d: Desk) needs { action.Host } {
+    // The same name rings again only after it was gone.
+    if d.alarm_from is .Some(_) { action.Host.clear(COUNTDOWN) }
+    d.alarm_from = .None
+}
+
+priv fn set_plan(mut d: Desk, plan: power.Plan, here: Here) {
+    d.due = here.steady.to_i64() + (plan.at - here.now) * 1_000_000
+    d.offset = here_offset_at(here, plan.at)
+    d.plan = .Some(plan)
+}
+
+/// Takes the plan away.
+priv fn end_plan(mut d: Desk, how: power.How, here: Here) needs { action.Host } {
+    let plan = d.plan ?? return
+    d.plan = .None
+    stop_alarm(mut d)
+    set_ended(mut d, plan, how, here)
+}
+
+priv fn set_ended(mut d: Desk, plan: power.Plan, how: power.How, here: Here) needs { action.Host } {
+    let ended = power.Ended { plan: plan, how }
+    d.ended = .Some(ended)
+    d.is_dismissed = !is_missed(how)
+    mark_changed(mut d, here)
+    if is_missed(how) { notify(ended.words(here.zone)) }
+}
+
+/// The computer stayed on although whoever planned it expects it to be off.
+priv fn is_missed(how: power.How) -> bool { !(how is .Cancelled | .Done) }
+
+priv fn notify(text: action.Words) needs { action.Host } {
+    action.NOTICES.publish(action.Notice { app: "power", text: text.clone(), mood: .Alert, reaches: true })
+}
+
+/// From now on nobody knows what becomes of the order.
+priv fn hold(mut d: Desk, given: Given, here: Here) needs { action.Host } {
+    d.held = .Some(given)
+    d.going = .None
+    mark_changed(mut d, here)
+    notify(power.held_words(given.plan.what))
+}
+
+/// The countdown begins anew from what is true now. Every action that changes something calls it, for the
+/// countdown also saves what could not be saved. The countdown itself never does.
+priv fn restart_countdown() needs { action.Host } {
+    action.Host.stop(power.Actions.Api.countdown())
+    action.Host.start(power.Actions.Api.countdown())
+}
+
+/// Looks up what the last run of the program left, once, and asks Windows nothing.
+priv fn load(desk: std.sync.Mutex<Desk>) needs { Around } fails { action.Error } {
+    if desk.with({ mut d => d.is_loaded }) { return }
+    // Damaged: nothing can tell any more whether something was planned. Held by another program: try again.
+    let found: Option<Saved> = try { .Some(KEPT.get()?) } catch { e => if e.code == store.DAMAGED { .None } else { fail e } }
+    let sound = (found ?? Saved { has_plan: true }).checked(std.time.wall_ns() / 1_000_000)
+    desk.with { mut d =>
+        if d.is_loaded { return }
+        d.is_loaded = true
+        let .Some(saved) = sound else {
+            lose(mut d)
+            return
+        }
+        d.ended = saved.ended
+        d.held = saved.order
+        d.plan = saved.plan
+        d.stored = saved.plan
+        d.offset = saved.offset
+        if saved.offset is .Some(offset) { d.zone = .Some(power.Zone { offset }) }
+        d.has_lost = saved.has_lost
+        d.is_dismissed = saved.is_dismissed
+        d.is_old = d.plan is .Some(_) || d.held is .Some(_) || missed(d) is .Some(_) || d.has_lost || is_open(d)
+    }
+}
+
+/// The same, or none when something in it cannot be. Nothing is calculated with a stored number before this:
+/// a sum that does not fit would end the program at every start.
+priv fn Saved.checked(saved: Saved, now: i64) -> Option<Saved> {
+    if saved.has_plan && saved.plan is .None { return .None }
+    if saved.plan is .Some(plan) {
+        // Nobody can plan that far, not even from another time zone.
+        if !is_sound(plan) || plan.at > now + FARTHEST_MS + 2 * power.DAY_MS { return .None }
+    }
+    if saved.offset is .Some(offset) { if offset < -FARTHEST_ZONE || offset > FARTHEST_ZONE { return .None } }
+    if saved.ended is .Some(ended) { if !is_sound(ended.plan) { return .None } }
+    if saved.order is .Some(order) {
+        if !is_sound(order.plan) || !is_sane(order.at) || order.up_ms < 0 || order.slept_ms < 0 { return .None }
+    }
+    .Some(saved.clone())
+}
+
+/// In minutes. No zone on earth is further from UTC than 14 hours.
+priv const FARTHEST_ZONE: i32 = 1440
+
+priv fn is_sound(plan: power.Plan) -> bool { is_sane(plan.at) && is_sane(plan.since) }
+
+/// Between 1970 and the year 9999.
+priv fn is_sane(at: i64) -> bool { at >= 0 && at < 253_370_764_800_000 }
+
+/// What was stored cannot be read as a plan. Nothing is shut down because of it.
+priv fn lose(mut d: Desk) needs { action.Host } {
+    d.has_lost = true
+    d.is_old = true
+    d.is_saved = false
+    notify(power.lost_words())
+}
+
+/// Decides, when the first look at the clocks is taken, what still holds of the last run.
+priv fn settle_old(mut d: Desk, here: Here) needs { action.Host, win.power.Power } {
+    if !d.is_old { return }
+    if is_open(d) && d.ended is .Some(ended) && not_noted(ended.plan, here) == .Unknown {
+        d.ended = .Some(power.Ended { plan: ended.plan, how: .Unknown })
+        d.is_saved = false
+    }
+    if std.mem.take(mut d.held) is .Some(given) {
+        if has_started_since(given, here) || (given.plan.what == .Sleep && here.slept_ms - given.slept_ms > SLEPT_MS) {
+            set_ended(mut d, given.plan, .Done, here)
+        } else if given.plan.what == .Sleep {
+            // The order went with the program that gave it.
+            set_ended(mut d, given.plan, .Refused, here)
+        } else { hold(mut d, given, here) }
+    }
+    if d.plan is .Some(plan) {
+        d.slept_ms = here.slept_ms
+        if !follow_zone(mut d, here) { set_plan(mut d, plan, here) }
+        let moved = d.plan ?? plan
+        if moved.at - here.now < power.ALARM_MS {
+            // The person would hardly see what is left of the last minute, as after waking.
+            let how = why_missed(d, moved, here)
+            end_plan(mut d, how, here)
+        }
+    }
+    d.is_old = false
+    tell(d, here)
+}
+
+/// Why the plan of the last run is not carried out, as far as anybody can know.
+priv fn why_missed(d: Desk, plan: power.Plan, here: Here) -> power.How needs { win.power.Power } {
+    // Since then this program has been running.
+    let from = d.unread_from ?? here.now
+    if from <= plan.at - power.ALARM_MS { return .Unread }
+    if from < plan.at { return .StartedLate }
+    not_noted(plan, here)
+}
+
+/// The moment has passed and the store still holds the plan. That is so when the program did not run, and also when
+/// it gave the order and the disk was full.
+priv fn not_noted(plan: power.Plan, here: Here) -> power.How needs { win.power.Power } {
+    if plan.what == .Sleep || here.now - win.power.Power.up_ms() > plan.at { .Unknown } else { .MaybeHeld }
+}
+
+/// It was said that Windows may still go down, and only a new start of Windows settles that.
+priv fn is_open(d: Desk) -> bool { if d.ended is .Some(ended) { ended.how == .MaybeHeld } else { false } }
+
+/// Whether Windows started after it got this order. The wall may have been set meanwhile, so either sign counts.
+priv fn has_started_since(given: Given, here: Here) -> bool needs { win.power.Power } {
+    let up = win.power.Power.up_ms()
+    up < given.up_ms || here.now - up > given.at
+}
+
+/// Brings what is planned in line with clocks and zone, which somebody may have set.
+priv fn catch_up(mut d: Desk, here: Here) needs { action.Host } {
+    give_up_sleep(mut d, here)
+    let ahead = here.now - (here.steady / 1_000_000).to_i64()
+    let is_clock_set = std.i64.abs(ahead - (d.ahead ?? ahead)) > 1000
+    let is_first = d.ahead is .None
+    if is_clock_set || is_first { d.ahead = .Some(ahead) }
+    // Also when it is told for the first time after somebody had to do without.
+    let is_zone_new = here.zone != d.zone && (d.zone is .Some(_) || !is_first)
+    let was_without = d.zone is .None
+    d.zone = here.zone
+    let .Some(plan) = d.plan else {
+        if is_zone_new && was_without { tell(d, here) }
+        return
+    }
+    let is_moved = follow_zone(mut d, here)
+    // "In 1 hour" stays an hour when somebody sets the clock.
+    let at = here.now + (d.due - here.steady.to_i64()) / 1_000_000
+    if plan.kind == .Span && std.i64.abs(at - plan.at) > 1000 {
+        plan.at = at
+        d.offset = here_offset_at(here, at)
+        d.plan = .Some(plan)
+        is_moved = true
+    }
+    if is_moved { mark_changed(mut d, here) } else if is_clock_set || is_zone_new { tell(d, here) }
+}
+
+/// The order to sleep answers after waking. When the computer stays awake for a minute, no answer will come.
+priv fn give_up_sleep(mut d: Desk, here: Here) needs { action.Host } {
+    let going = d.going ?? return
+    if going.given.plan.what != .Sleep || ms_between(going.since, here.steady) - (here.slept_ms - going.given.slept_ms) < ANSWER_MS { return }
+    if going.is_planned {
+        // The countdown itself waits for that answer, so nothing that is planned now could run.
+        hold(mut d, going.given, here)
+    } else {
+        d.going = .None
+        set_ended(mut d, going.given.plan, .Refused, here)
+    }
+}
+
+/// "At 23:30" stays what the clock on the wall shows when the zone changes. Answers whether the plan moved.
+priv fn follow_zone(mut d: Desk, here: Here) -> bool {
+    let plan = d.plan ?? return false
+    let offset = here_offset_at(here, plan.at) ?? return false
+    let before = d.offset ?? offset
+    d.offset = .Some(offset)
+    if plan.kind != .Clock || before == offset { return false }
+    plan.at += (before.to_i64() - offset.to_i64()) * power.MINUTE_MS
+    set_plan(mut d, plan, here)
+    true
+}
+
+/// Before every action: what is planned, whether the computer can sleep, and the time zone, unless nobody
+/// ever told it.
+priv fn open(desk: std.sync.Mutex<Desk>) -> Option<power.Zone> needs { Around } fails { action.Error } {
+    load(desk)?
+    if desk.with({ mut d => d.can_sleep is .None }) {
+        let can_sleep = win.power.Power.can_sleep()
+        desk.with { mut d => d.can_sleep = .Some(can_sleep) }
+    }
+    zone_of(desk)
+}
+
+/// As Windows tells it now, or as it did last.
+priv fn zone_of(desk: std.sync.Mutex<Desk>) -> Option<power.Zone> needs { std.sys.Clock } {
+    let now: Option<power.Zone> = try zone_at(std.time.wall_ns() / 1_000_000)
+    if now is .Some(_) { now } else { desk.with({ mut d => d.zone }) }
+}
+
+/// Under the lock, before anything is changed.
+priv fn begin(mut d: Desk, zone: Option<power.Zone>) -> Here needs { Around } {
+    // Another call may have learnt it meanwhile.
+    let here = clocks(if zone is .Some(_) { zone } else { d.zone })
+    settle_old(mut d, here)
+    catch_up(mut d, here)
+    here
+}
+
+/// Brings the store up to date, and says whether it is. When it is not, everybody hears it, and the countdown
+/// tries again: a cancelled plan must not come back with the next start of the program.
+priv fn save(desk: std.sync.Mutex<Desk>) -> bool needs { Around } {
+    loop {
+        let now = desk.with { mut d => d.saved() }
+        try { let _ = KEPT.edit { mut kept => kept = now.clone() }? } catch {
+            e => {
+                std.Log.log(.Warn, "power", "cannot keep the plan", [.Str("error", e.message)])
+                desk.with { mut d =>
+                    d.is_saved = false
+                    if d.unsaved_since is .None {
+                        let here = clocks(d.zone)
+                        d.unsaved_since = .Some(here.now)
+                        tell(d, here)
+                    }
+                }
+                return false
+            }
+        }
+        // Somebody may have changed it meanwhile, and saved before this did.
+        let is_same = desk.with { mut d =>
+            d.stored = now.plan
+            let is_same = d.saved() == now
+            if is_same {
+                d.is_saved = true
+                if d.unsaved_since is .Some(_) {
+                    d.unsaved_since = .None
+                    tell(d, clocks(d.zone))
+                }
+            }
+            is_same
+        }
+        if is_same { return true }
+    }
+}

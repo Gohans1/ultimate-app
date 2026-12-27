@@ -1,0 +1,75 @@
+namespace draw.engine
+
+/// The name of the tool, the second argument after [[win.overlay.ROLE]].
+pub const TOOL: str = "draw"
+
+pub const SETTINGS: store.Kept<draw.Settings> = store.Kept { name: "draw.settings" }
+
+/// Each picture, when it was saved.
+pub const SAVED: action.Topic<draw.Saved> = action.Topic { name: "draw.saved" }
+
+/// Shown for as long as a finished drawing stays.
+pub const STAYS: str = "draw.stays"
+
+pub bundle Whole = { Live }
+
+pub layer Live: draw.Actions needs { action.Host, store.Store, win.overlay.Stage, win.desktop.Pictures, std.sys.Clock, std.tasks.Tasks } {
+    // What the next drawing begins with. `start` puts it down, and `board` takes it.
+    let next: std.sync.Mutex<Option<Order>> = std.sync.Mutex.new<Option<Order>>(.None)
+
+    fn settings(out: action.Stream<draw.Settings>) fails { action.Error } { SETTINGS.watch(out)? }
+    fn set(input: action.Patch<draw.Settings>) -> draw.Settings fails { action.Error } { SETTINGS.change(input)? }
+    fn start(input: draw.Start) fails { action.Error } {
+        if win.overlay.Stage.is_there(TOOL) {
+            win.overlay.Stage.end(TOOL)
+            return
+        }
+        let order = Order { language: input.language, settings: SETTINGS.get()? }
+        next.with { mut n => n = .Some(order) }
+        action.Host.start(draw.Actions.Api.board())
+    }
+    fn saved(out: action.Stream<draw.Saved>) { out.pass_on(SAVED) }
+    fn clear() { win.overlay.Stage.end(TOOL) }
+    fn show(input: draw.Saved) fails { action.Error } {
+        // Only a file of this folder: the name comes from outside.
+        let is_name = input.name.ends_with(".png") && !input.name.contains("\\") && !input.name.contains("/") && !input.name.contains(":")
+        if !is_name { fail action.Error { reason: .Invalid, message: "this is not the name of a saved picture", next: "take the name from the notice that told of it", code: "draw.no_picture" } }
+        let shown = try {
+            let path = "${folder()?}\\${input.name}"
+            win.desktop.Pictures.show(path)?
+        }
+        if shown is .Err(e) { fail action.Error { reason: .NotFound, message: "the picture cannot be shown: ${e.message}", next: "look in the folder `$FOLDER` of the pictures", code: "draw.no_picture" } }
+    }
+    fn board(stop: action.Stop) {
+        // All background work begins with the program, and then nobody wants to draw.
+        let order = next.with { mut n => std.mem.take(mut n) } ?? return
+        defer action.Host.clear(STAYS)
+        let shown = try win.overlay.Stage.show(TOOL, std.json.encode(order), |line| -> () { hear(line) })
+        if shown is .Err(e) { tell(cannot_draw()) }
+    }
+}
+
+/// A line of the tool.
+pub fn hear(line: str) needs { action.Host, win.overlay.Stage, std.sys.Clock } {
+    match try std.json.decode<Word>(line) {
+        .Ok(.Stays) => {
+            win.overlay.Stage.rest(TOOL)
+            action.Host.show(action.Status {
+                name: STAYS, mood: .Working, since: std.time.wall_ns() / 1_000_000,
+                text: action.Words { en: "Drawing, stays on the screen", vi: "Hình vẽ, đang ở trên màn hình" },
+                offers: [draw.Actions.Api.clear().offer(action.Words { en: "Clear", vi: "Xoá" })],
+            })
+        },
+        // Whoever follows shows a button for it too.
+        .Ok(.Saved { name }) => if action.Host.is_followed(SAVED.name) { SAVED.publish(draw.Saved { name }) } else {
+            tell(action.Words { en: "Saved in Pictures\\$FOLDER.", vi: "Đã lưu vào Pictures\\$FOLDER." })
+        },
+        .Ok(.NotSaved) => tell(action.Words { en: "The picture could not be saved. Check that there is room on the disk.", vi: "Không lưu được ảnh. Hãy xem ổ đĩa còn chỗ không." }),
+        .Ok(.Failed { .. }) => tell(cannot_draw()),
+        .Err(_) => {},
+    }
+}
+
+pub fn cannot_draw() -> action.Words { action.Words { en: "The drawing tools could not open. Try again.", vi: "Không mở được công cụ vẽ. Hãy thử lại." } }
+
+pub fn tell(text: action.Words) needs { action.Host } { action.NOTICES.publish(action.Notice { app: "draw", text: text.clone() }) }

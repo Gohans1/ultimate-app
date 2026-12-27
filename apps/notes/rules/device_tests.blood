@@ -1,0 +1,124 @@
+namespace notes.rules
+
+priv fn file_with(raw: str, version: str = "v1") -> NoteFile { NoteFile.new(js.units(raw), version) }
+
+test "a file with Windows line ends gets them back" {
+    let file = file_with("one\r\ntwo\nthree\rfour")
+    assert file.saved == js.units("one\ntwo\nthree\nfour")
+    assert file.with_line_ends(js.units("a\nb")) == js.units("a\r\nb")
+    assert file_with("one\ntwo").with_line_ends(js.units("a\nb")) == js.units("a\nb")
+}
+
+test "a save whose answer was lost is known again" {
+    let file = file_with("one\r\n")
+    assert file.send(js.units("two\n")) == js.units("two\r\n")
+    assert file.is_own(js.units("two\r\n"))
+    assert !file.is_own(js.units("three\n"))
+    for i in 0..5 { let _ = file.send(js.units("later $i")) }
+    assert !file.is_own(js.units("two\n"))
+    file.sent(js.units("later 4"), "v2")
+    assert !file.is_own(js.units("later 4"))
+    assert file.saved == js.units("later 4")
+}
+
+priv fn draft_of(text: str, base: str, at: f64, in_conflict: bool = false) -> Draft {
+    Draft { text: js.units(text), base: base.clone(), at, in_conflict, common: .Some(js.units("common")) }
+}
+
+test "only a recent draft on the same version goes in without a question" {
+    let file = file_with("saved")
+    assert draft_of("saved", "v0", 0.0).fate(file, 1000.0) == .Drop
+    assert draft_of("typed", "v1", 0.0).fate(file, 599_999.0) == .Restore
+    assert draft_of("typed", "v1", 0.0).fate(file, 600_000.0) == .AskOld
+    assert draft_of("typed", "v1", 0.0, true).fate(file, 1.0) == .AskOld
+    assert draft_of("typed", "v0", 0.0).fate(file, 1.0) == .AskChanged
+}
+
+test "a draft reads back as it was, also one of the old app" {
+    let draft = draft_of("typed", "\"abc\"", 1_700_000_000_123.0, true)
+    std.test.assert_eq("json", js.to_utf8(draft.to_json().stringify()), "{\"text\":\"typed\",\"base\":\"\\\"abc\\\"\",\"at\":1700000000123,\"conflict\":true,\"common\":\"common\"}")
+    assert Draft.from_json(draft.to_json()) == .Some(draft)
+    let first = js.Json.parse(js.units("{\"text\":\"a\",\"base\":\"b\"}"))?
+    assert Draft.from_json(first) == .Some(Draft { common: .None, ..draft_of("a", "b", 0.0) })
+    assert Draft.from_json(.Null) == .None
+}
+
+test "the device keeps sixteen copies and drops the oldest" {
+    let seen = Seen.new()
+    for i in 0..16 { assert seen.add("k$i", 10).is_empty() }
+    assert seen.add("k0", 10).is_empty()
+    assert seen.add("new", 10) == ["k1"]
+    assert seen.keys().len() == 16
+    assert seen.remove("k0")
+    assert !seen.remove("k0")
+}
+
+test "copies keep below two million characters, and one that is too long is not kept" {
+    let seen = Seen.new()
+    for i in 0..5 { assert seen.add("k$i", 400_000).is_empty() }
+    assert seen.add("small", 1) == ["k0"]
+    assert seen.add("small", 400_001) == ["small"]
+    assert seen.keys() == ["k1", "k2", "k3", "k4"]
+}
+
+test "a place is known by line and column" {
+    let lines = Lines.new(js.units("ab\n\ncde"))
+    assert lines.count() == 3
+    assert lines.place_of(0) == Place { line: 0, column: 0 }
+    assert lines.place_of(2) == Place { line: 0, column: 2 }
+    assert lines.place_of(3) == Place { line: 1, column: 0 }
+    assert lines.place_of(7) == Place { line: 2, column: 3 }
+    assert lines.start_of(2) == 4
+    assert lines.end_of(0) == 2
+    assert lines.end_of(2) == 7
+    assert lines.start_of(9) == 7
+}
+
+test "a reading position fits a text that got shorter" {
+    let position = ReadingPosition.new(12, 5.0, 20.0)
+    assert position == ReadingPosition { line: 12, within: 0.25 }
+    assert position.fit(4).line == 3
+    assert ReadingPosition.new(0, -3.0, 20.0).within == 0.0
+    std.test.assert_eq("json", js.to_utf8(position.to_json().stringify()), "{\"line\":12,\"within\":0.25}")
+    assert ReadingPosition.from_json(position.to_json()) == .Some(position)
+    assert ReadingPosition.from_json(.Null) == .None
+}
+
+priv fn select_through(start: u64, end: u64, at: u64, removed: str, inserted: str) -> (u64, u64) {
+    let edit = edits.Edit { start: at, removed: js.units(removed), inserted: js.units(inserted) }
+    let span = follow_selection(Span { start, end }, edit)
+    (span.start, span.end)
+}
+
+test "a selection stays on its words through an edit from outside" {
+    assert select_through(10, 12, 2, "ab", "x") == (9, 11)
+    assert select_through(1, 2, 5, "ab", "x") == (1, 2)
+    assert select_through(3, 20, 5, "abc", "") == (3, 17)
+}
+
+test "a caret stays a caret" {
+    assert select_through(6, 6, 5, "abc", "wxyz") == (9, 9)
+    assert select_through(8, 8, 5, "abc", "wxyz") == (9, 9)
+    assert select_through(5, 5, 5, "abc", "wxyz") == (5, 5)
+    assert select_through(5, 5, 5, "", "wxyz") == (5, 5)
+    assert select_through(9, 9, 5, "abc", "wxyz") == (10, 10)
+    assert select_through(7, 7, 5, "abc", "") == (5, 5)
+    // Two places changed, and the words around the caret between them are still there.
+    assert select_through(10, 10, 0, "one, here it is, two", "1 and more, here it is, 2") == (17, 17)
+}
+
+test "an edited line is all that changes in the file" {
+    let raw = "\u{FEFF}---\r\ntiêu đề: Rừng thu\r\n---\r\n\r\n# Cảnh 1 🌳\r\n\r\n> trích\r\n\r\n- một\r\n  - hai\r\n    - [ ] ba\r\n\r\n| a | b |\r\n|---|---|\r\n| áo | 5 |\r\n\r\n````md\r\n```js\r\nx = 1\r\n```\r\n````\r\n\r\ncuối"
+    let lines = js.split(js.units(raw), '\n')
+    let file = file_with(raw)
+    let where = Lines.new(file.saved)
+    for i in 0..lines.len() {
+        let text = file.saved.clone()
+        try text.insert((where.start_of(i) + where.end_of(i) + 1) / 2, 'ừ')
+        let sent = file.with_line_ends(text)
+        let after = js.split(sent, '\n')
+        assert after.len() == lines.len()
+        for k in 0..lines.len() { assert (after[k] == lines[k]) == (k != i) }
+        assert NoteFile.new(sent, "v2").saved == text
+    }
+}

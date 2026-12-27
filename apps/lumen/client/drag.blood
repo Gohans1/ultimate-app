@@ -1,0 +1,175 @@
+/// Takes a lamp by its body, its name, its height handle or its stand, and carries it through the studio.
+namespace lumen.client
+
+/// How the studio is looked at.
+@derive(Copy)
+pub struct View {
+    pub eye: math.Vec3,
+    /// From the room to the screen, -1 to 1.
+    pub to_screen: math.Mat4,
+    pub frame: Frame,
+    pub from_top: bool,
+}
+
+/// What of a lamp was taken.
+@derive(Copy, Eq, Show)
+pub enum Grab { Body, Name, Height, Stand }
+
+@derive(Copy, Eq, Show)
+pub struct Pointer { pub x: f64, pub y: f64, pub shift: bool }
+
+pub struct Drag {
+    /// As it stands in the room now, for [[Desk.move_lamp]].
+    pub lamp: lumen.Lamp,
+    /// Where its name is held.
+    pub grip: Spot,
+    pub has_moved: bool,
+    priv grab: Grab,
+    priv at: Pointer,
+    priv is_lifting: bool,
+    /// From the point of the stand that was taken to its middle.
+    priv stand_offset: math.Vec3,
+    /// The height the pointer moves at.
+    priv level: f32,
+    /// Where the held point is on the screen, -1 to 1.
+    priv held: Spot,
+    priv last: math.Vec3,
+    /// The way round the plinth, chosen once when the pointer enters it.
+    priv guide: Option<f64>,
+}
+
+priv const INNER: f64 = lumen.NEAREST.to_f64()
+/// The pointer has to go this far before it is a drag.
+priv const SLOP: f64 = 2.0
+
+priv fn wrap(degrees: f64) -> f64 { degrees - 360.0 * ((degrees + 180.0) / 360.0).floor() }
+
+pub fn View.project(v: View, p: math.Vec3) -> Spot {
+    let c = v.to_screen.mul_vec4(math.Vec4.new(p.x, p.y, p.z, 1.0))
+    Spot { x: (c.x / c.w).to_f64(), y: (c.y / c.w).to_f64() }
+}
+
+/// Where the line from the eye through a point of the screen meets the height `level`.
+pub fn View.on_level(v: View, s: Spot, level: f32) -> Option<math.Vec3> {
+    let .Some(from_screen) = v.to_screen.try_inverse() else { return .None }
+    let c = from_screen.mul_vec4(math.Vec4.new(s.x.to_f32(), s.y.to_f32(), 0.5, 1.0))
+    let direction = math.Vec3.new(c.x / c.w, c.y / c.w, c.z / c.w).sub(v.eye)
+    let steps = (level - v.eye.y) / direction.y
+    if !std.f32.is_finite(steps) || steps < 0.0 { return .None }
+    .Some(v.eye.add(direction.scale(steps)))
+}
+
+pub fn Drag.begin(
+    lamp: lumen.Lamp, at: Pointer, grip: Spot, grab: Grab, view: View, taken: Option<math.Vec3>,
+) -> Drag {
+    let stand = lamp.stand_position()
+    let origin = if grab == .Stand { taken ?? stand } else { lamp.position() }
+    Drag {
+        lamp, grip, has_moved: false, grab, at, is_lifting: grab == .Height || (grab != .Stand && at.shift)
+        stand_offset: if grab == .Stand { stand.sub(origin) } else { math.Vec3.ZERO }, level: origin.y
+        held: view.project(origin), last: lamp.position(), guide: .None
+    }
+}
+
+/// Whether it goes up and down now.
+pub fn Drag.is_lifted(d: Drag) -> bool { d.is_lifting }
+
+/// Moves to `to`. False when the lamp stays where it is.
+pub fn Drag.move_to(mut d: Drag, to: Pointer, view: View) -> bool {
+    let (dx, dy) = (to.x - d.at.x, to.y - d.at.y)
+    if (dx == 0.0 && dy == 0.0) || (!d.has_moved && dx.hypot(dy) < SLOP) { return false }
+    let from = d.lamp.position()
+    let screen = view.project(from)
+    let is_lifting = d.grab == .Height || (d.grab != .Stand && to.shift)
+    if is_lifting != d.is_lifting {
+        // From here on: what was moved before with or without Shift does not count again
+        d.held = screen
+        d.last = from
+        d.guide = .None
+        d.is_lifting = is_lifting
+    }
+    d.at = to
+    let next = if is_lifting {
+        if dy == 0.0 { return false }
+        let points = if view.from_top { view.frame.height * 0.32 } else {
+            let above = view.project(math.Vec3.new(from.x, from.y + 0.1, from.z))
+            ((above.y - screen.y).abs() * 5.0 * view.frame.height).max(64.0)
+        }
+        let height = (d.lamp.height.to_f64() - dy / points)
+            .clamp(lumen.LOWEST.to_f64(), lumen.HIGHEST.to_f64()).to_f32()
+        lumen.Lamp { height, ..d.lamp }.above_floor()
+    } else {
+        d.held.x += 2.0 * dx / view.frame.width
+        d.held.y -= 2.0 * dy / view.frame.height
+        if d.grab != .Stand { d.level = d.lamp.height }
+        let .Some(point) = view.on_level(d.held, d.level) else { return false }
+        let place = if d.grab == .Stand { source_above(d.lamp, point.add(d.stand_offset)) } else { point }
+        let (azimuth, distance) = d.around_plinth(place)
+        let moved = lumen.Lamp { azimuth, distance, ..d.lamp }.above_floor()
+        if d.grab != .Stand && moved.height != d.lamp.height {
+            d.guide = .None
+            d.last = moved.position()
+            d.held = view.project(d.last)
+        }
+        moved
+    }
+    if next.azimuth == d.lamp.azimuth && next.distance == d.lamp.distance && next.height == d.lamp.height {
+        return false
+    }
+    if d.grab == .Body || d.grab == .Stand {
+        // The name goes with the lamp, also when the pointer is past where the lamp can go
+        let now = view.project(next.position())
+        d.grip.x += (now.x - screen.x) * view.frame.width / 2.0
+        d.grip.y -= (now.y - screen.y) * view.frame.height / 2.0
+    } else {
+        if !is_lifting { d.grip.x += dx }
+        d.grip.y += dy
+    }
+    d.has_moved = true
+    d.lamp = next
+    true
+}
+
+/// Where a lamp is whose stand is at `stand`. There is no formula for it, but farther out the stand is farther too.
+priv fn source_above(l: lumen.Lamp, stand: math.Vec3) -> math.Vec3 {
+    let target = l.target()
+    let (dx, dz) = ((stand.x - target.x).to_f64(), (stand.z - target.z).to_f64())
+    let span = dx.hypot(dz)
+    let depth = l.mount_depth()
+    let rise = (l.height - target.y).to_f64()
+    let low = (span - depth).max(0.0)
+    let high = span
+    for _ in 0..26 {
+        let r = (low + high) * 0.5
+        if r + depth * r / r.hypot(rise).max(0.0000000001) < span { low = r } else { high = r }
+    }
+    let part = if span > 0.0 { (low + high) * 0.5 / span } else { 0.0 }
+    math.Vec3.new(target.x + (dx * part).to_f32(), l.height, target.z + (dz * part).to_f32())
+}
+
+/// Angle and distance for a point of the floor. A straight way through the plinth becomes a bow around it.
+fn Drag.around_plinth(mut d: Drag, p: math.Vec3) -> (f32, f32) {
+    let (x, z) = (p.x.to_f64(), p.z.to_f64())
+    let (dx, dz) = (x - d.last.x.to_f64(), z - d.last.z.to_f64())
+    let radius = x.hypot(z)
+    let degrees = 180.0 / std.f64.PI
+    let now = d.lamp.azimuth.to_f64()
+    let azimuth = std.f64.atan2(x, z) * degrees
+    if radius < INNER {
+        let guide = d.guide ?? {
+            let across = std.f64.atan2(dx, dz) * degrees + 90.0
+            let off = wrap(across - now).abs()
+            // From straight ahead both ways are as long
+            let turns = if (off - 90.0).abs() < 0.0001 { wrap(across).abs() > 90.0 } else { off > 90.0 }
+            wrap(if turns { across + 180.0 } else { across })
+        }
+        d.guide = .Some(guide)
+        azimuth = wrap(guide + wrap(azimuth - guide) * radius / INNER)
+    } else { d.guide = .None }
+    // Close to the middle an angle jumps; the lamp goes no farther than the pointer did
+    let limit = 180.0 * dx.hypot(dz) / INNER
+    let turn = wrap(azimuth - now)
+    if turn.abs() > limit { azimuth = wrap(now + turn.clamp(-limit, limit)) }
+    d.last = p
+    (azimuth.to_f32(), radius.to_f32().clamp(lumen.NEAREST, lumen.FARTHEST))
+}

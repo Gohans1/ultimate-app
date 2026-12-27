@@ -1,0 +1,343 @@
+/// The state, and what words do to it.
+namespace lumen.room
+
+pub struct Room {
+    pub desk: lumen.client.Desk
+    priv studio: lumen.client.Studio
+    priv looks: Vec<lumen.Look>
+    pub shelf: lumen.Shelf = lumen.Shelf {}
+    /// Pictures of the looks on it as JPEG in Base64, by number. An empty one is on its way.
+    priv thumbs: Map<str, str> = Map.new()
+    /// What stands beside the pictures.
+    pub tab: Tab = .Lights
+    /// The list of fixtures is open.
+    pub is_adding: bool = false
+    pub filter: Filter = Filter {}
+    /// The name under which the set is about to be kept.
+    pub naming: Option<str> = .None
+    /// Typed into a field for a colour, by what the colour is of, while it is not one yet.
+    priv typed: Option<(Tinted, str)> = .None
+    pub large: Option<Stage> = .None
+    pub before: Option<Before> = .None
+    priv last_still: u32 = 0
+    priv hands: Hands
+    priv names: Names = Names {}
+    pub is_phone: bool = false
+    priv asks: Vec<Ask> = []
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Stage { Portrait, Studio }
+
+/// On a phone the studio is one of them, for want of room.
+@derive(Copy, Eq, Show)
+pub enum Tab { Studio, Lights, Scene, Looks, Guide }
+
+pub struct Filter { pub typed: str = "", pub category: Option<lumen.Category> = .None }
+
+/// What a colour is of.
+@derive(Copy, Eq)
+enum Tinted { Lamp(u32), Paper }
+
+/// A picture from before, to compare with. The painter keeps it: a new number is a new one.
+pub struct Before {
+    pub number: u32
+    pub name: action.Words
+    /// To be drawn for it. None: what the portrait shows right now.
+    pub rig: Option<lumen.Rig>
+    /// How much of the picture it takes, from the left, in percent.
+    pub split: f32
+}
+
+/// What only the page or window around it can do.
+pub enum Ask {
+    Do(face.Does),
+    /// To begin, with the answers under this tag.
+    Begin { tag: str, request: action.Request<action.Nothing> },
+    End { tag: str },
+    Say(action.Words),
+    /// A small picture of the portrait, for [[Room.captured]] with the same word.
+    Capture { purpose: str, size: lumen.Size },
+    /// The portrait as a file with this name.
+    Export { name: str },
+}
+
+pub const SHELF: str = "lumen shelf"
+pub const ORDERS: str = "lumen orders"
+priv const SAVE: str = "lumen save"
+priv const FIRST: lumen.client.Frame = lumen.client.Frame { width: 400.0, height: 400.0 }
+
+pub fn Room.new() -> Room {
+    let looks = lumen.looks()
+    Room {
+        desk: lumen.client.Desk.new(looks[0]), studio: lumen.client.Studio.new(FIRST), looks: move looks, hands: Hands { frame: FIRST }
+        asks: [
+            .Begin { tag: SHELF, request: face.plain(lumen.Actions.Api.presets()) }
+            .Begin { tag: ORDERS, request: face.plain(lumen.Actions.Api.orders()) }
+        ]
+    }
+}
+
+/// The page is left. What was made stays for the next time.
+pub fn Room.close(mut r: Room) {
+    let _ = r.let_go()
+    r.before = .None
+    r.asks = [.End { tag: SHELF }, .End { tag: ORDERS }]
+}
+
+/// The page is there again.
+pub fn Room.open(mut r: Room) {
+    r.asks = [
+        .Begin { tag: SHELF, request: face.plain(lumen.Actions.Api.presets()) }
+        .Begin { tag: ORDERS, request: face.plain(lumen.Actions.Api.orders()) }
+    ]
+}
+
+pub fn Room.take_asks(mut r: Room) -> Vec<Ask> { std.mem.take(mut r.asks) }
+
+/// Whether one of its calls has this tag.
+pub fn is_own(tag: str) -> bool { tag.starts_with("lumen ") }
+
+pub fn Room.hear(mut r: Room, tag: str, item: str, now: i64) {
+    if tag == SHELF && (try std.json.decode<lumen.Shelf>(item)) is .Ok(shelf) {
+        r.shelf = shelf
+        r.want_thumbs()
+    }
+    if tag == ORDERS && (try std.json.decode<lumen.Order>(item)) is .Ok(order) {
+        match order {
+            .Show { setup } => if (try setup.rig()) is .Ok(rig) {
+                r.before = .None
+                r.desk.show(rig, now)
+                r.asks.push(.Say(face.words("An agent changed the lights. Undo brings yours back.", "Một trợ lý AI đã đổi đèn. Hoàn tác để lấy lại bộ của bạn.")))
+            }
+            .Draw { number } => r.asks.push(.Capture { purpose: "answer $number", size: lumen.Size { width: 960, height: 858 } })
+        }
+    }
+}
+
+pub fn Room.ended(mut r: Room, tag: str, result: Result<str, action.Error>, now: i64) {
+    if tag.starts_with(THUMB) {
+        // One that has no picture keeps its ground.
+        if result is .Ok(text) && (try std.json.decode<lumen.Picture>(text)) is .Ok(picture) { r.thumbs.insert(tag[THUMB.len()..].clone(), picture.jpeg.clone()) }
+        return
+    }
+    match result {
+        .Ok(text) => if tag == SAVE && (try std.json.decode<lumen.Preset>(text)) is .Ok(preset) {
+            r.naming = .None
+            if (try preset.look()) is .Ok(look) {
+                r.desk.start(look, now)
+                r.filter = Filter { category: .Some(.Own) }
+            }
+            r.asks.push(.Say(face.words("Saved. It is in Looks on every device.", "Đã lưu. Có trong Bộ đèn trên mọi thiết bị.")))
+        }
+        .Err(e) => if tag == SAVE { r.asks.push(.Say(face.same(e.message))) }
+    }
+}
+
+/// The picture that [[Ask.Capture]] wanted, as JPEG in Base64.
+pub fn Room.captured(mut r: Room, purpose: str, jpeg: str) {
+    let picture = lumen.Picture { jpeg: jpeg.clone() }
+    if purpose == "save" {
+        let name = (r.naming ?? "").trim().clone()
+        if name == "" { return }
+        r.asks.push(.Begin { tag: SAVE, request: face.plain(lumen.Actions.Api.save(lumen.Save { name, setup: r.setup(), thumb: .Some(picture) })) })
+    } else if purpose.starts_with("answer ") {
+        let number: Option<i64> = try purpose["answer ".len()..].parse_i64()
+        let .Some(number) = number else { return }
+        r.asks.push(.Do(face.call(lumen.Actions.Api.answer(lumen.Answer { number: number.to_u64(), picture }))))
+    }
+}
+
+/// The set as it shines now, to keep.
+fn Room.setup(r: Room) -> lumen.Setup { lumen.Setup.of(lumen.Rig { lamps: r.desk.lit(), ..r.desk.session.set.rig.clone() }) }
+
+/// How a slider of `what` stands to the number behind it: in hundredths of a metre, in tenths of a stop.
+fn scale_of(what: str) -> f32 { match what { "height" | "distance" => 100.0, "exposure" => 10.0, _ => 1.0 } }
+
+/// Does what a word says. See [[Room.panel]] for who says them.
+pub fn Room.tell(mut r: Room, word: str, now: i64) {
+    let parts: Vec<str> = [one.clone() for one in word.split(" ")]
+    let first = parts[0].clone()
+    let rest = if word.len() > first.len() { word[first.len() + 1..].clone() } else { "" }
+    let number = (try std.num.parse_f32(parts[parts.len() - 1])).ok()
+    let id: u32 = if parts.len() > 1 { (try std.num.parse_u32(parts[1])).ok() ?? 0 } else { 0 }
+    match first {
+        "tab" => { r.tab = tab_of(rest); r.is_adding = false }
+        "adding" => { r.is_adding = !r.is_adding; r.tab = .Lights }
+        "find" => { r.filter.typed = rest }
+        "category" => { r.filter.category = category_of(rest) }
+        "naming" => { r.naming = .Some(if rest == "" { "" } else { rest }); r.tab = .Looks }
+        "nameless" => { r.naming = .None }
+        "save" => if (r.naming ?? "").trim() != "" { r.asks.push(.Capture { purpose: "save", size: lumen.Size { width: 320, height: 286 } }) }
+        "export" => r.asks.push(.Export { name: "Lumen - ${for_file(r.desk.session.set.look.name.en)}.png" })
+        "large" => { r.large = if rest == "portrait" { .Some(.Portrait) } else if rest == "studio" { .Some(.Studio) } else { .None } }
+        "top" => r.studio.go(true, false, now)
+        "inside" => r.studio.go(false, true, now)
+        "home" => r.studio.go(false, false, now)
+        "still" => { r.desk.is_still = true }
+        "compare" => r.compare(false)
+        "hold" => r.compare(true)
+        "split" => if r.before is .Some(before) && number is .Some(n) { r.before = .Some(Before { split: n.clamp(0.0, 100.0), ..before.clone() }) }
+        "escape" => r.escape(now)
+        _ => r.light(first, id, rest, number, now)
+    }
+}
+
+/// The words that change the set.
+fn Room.light(mut r: Room, first: str, id: u32, rest: str, number: Option<f32>, now: i64) {
+    let last = rest.split(" ")
+    let value = last[last.len() - 1].clone()
+    match first {
+        "look" => {
+            if r.look_of(rest) is .Some(look) { r.start(look, now) }
+        }
+        "next" | "previous" => {
+            if r.desk.lesson is .Some(_) { return }
+            let at = lumen.client.next_look(r.looks, r.desk.session.set.look.id, first == "next")
+            let look = r.looks[at].clone()
+            if look.id != r.desk.session.set.look.id { r.start(look, now) }
+        }
+        "undo" => r.desk.undo()
+        "redo" => r.desk.redo()
+        "reset" => { r.before = .None; r.desk.reset(now) }
+        "frame" => r.desk.restore_frame(now)
+        "cameras" => { r.desk.reset_camera(now); r.studio.go(false, false, now) }
+        "mono" => r.desk.set_mono(!r.desk.mono.is_on, now)
+        "learn" => {
+            r.large = .None
+            r.is_adding = false
+            r.tab = .Lights
+            r.desk.learn(now)
+        }
+        "keep" => r.desk.keep_lesson(now)
+        "step" => r.desk.go_to(id.to_u64(), .Build, now)
+        "solo" | "without" => if r.desk.lesson is .Some(lesson) {
+            let wanted: lumen.Shown = if first == "solo" { .Solo } else { .Without }
+            r.desk.go_to(lesson.index, if lesson.shown == wanted { .Build } else { wanted }, now)
+        }
+        "again" => r.desk.reset_lesson_lamp(now)
+        "choose" => { r.desk.choose(id, now); r.tab = if r.is_phone && r.tab == .Studio { .Studio } else { .Lights } }
+        "shut" => { r.desk.open = 0 }
+        "on" => r.desk.toggle(id, now)
+        "alone" => { r.desk.solo = if r.desk.solo == id { 0 } else { id } }
+        "all" => { r.desk.solo = 0 }
+        "add" => if fixture_of(rest) is .Some(fixture) && r.desk.add(fixture, now) { r.is_adding = false }
+        "copy" => { let _ = r.desk.duplicate(id, now) }
+        "drop" => { let _ = r.desk.remove(id, now) }
+        "kind" => if fixture_of(value) is .Some(fixture) { r.desk.set_fixture(id, fixture, now) }
+        "aim" => if r.lamp(id) is .Some(l) { r.desk.change(lumen.Lamp { aim: match value { "chest" => .Chest, "backdrop" => .Backdrop, _ => .Face }, ..l }, .Once, now) }
+        "colour" => r.tint(.Lamp(id), value, now)
+        "sweep" => r.tint(.Paper, value, now)
+        "kelvin" => if number is .Some(k) { r.desk.set_colour(id, lumen.Colour.of_kelvin(k * 100.0), .Some(k * 100.0), .Repeated { control: 7, lamp: id }, now) }
+        "power" | "size" | "beam" | "azimuth" | "height" | "distance" => if r.lamp(id) is .Some(l) && number is .Some(n) { r.desk.change(moved(l, control_of(first), n / scale_of(first)), .Repeated { control: control_number(first), lamp: id }, now) }
+        "closer" => r.desk.zoom_step(true, now)
+        "farther" => r.desk.zoom_step(false, now)
+        "whole" => r.desk.set(.Zoom, 100.0, .Once, now)
+        "exposure" | "turn" | "scene" | "camera" | "zoom" => if number is .Some(n) { r.desk.set(setting_of(first), n / scale_of(first), .Repeated { control: control_number(first), lamp: 0 }, now) }
+        _ => {}
+    }
+}
+
+/// The lamp with this number, also while a lesson has a copy of it.
+fn Room.lamp(r: Room, id: u32) -> Option<lumen.Lamp> {
+    if r.desk.lesson is .Some(lesson) { for l in lesson.lamps { if l.id == id { return .Some(l) } } }
+    r.desk.lamp(id)
+}
+
+fn Room.start(mut r: Room, look: lumen.Look, now: i64) {
+    r.is_adding = false
+    // A picture that was held stays, to look at another set beside it.
+    if r.before is .Some(before) && before.rig is .Some(_) { r.before = .None }
+    r.studio.make_room(look)
+    r.desk.start(look, now)
+}
+
+priv fn Room.look_of(r: Room, id: str) -> Option<lumen.Look> {
+    for one in r.looks { if one.id == id { return .Some(one.clone()) } }
+    for one in r.shelf.presets { if one.id == id { return (try one.look()).ok() } }
+    .None
+}
+
+/// Takes a colour as soon as what was typed is one.
+fn Room.tint(mut r: Room, what: Tinted, text: str, now: i64) {
+    let .Some(colour) = lumen.Colour.of_text(if text.starts_with("#") { text } else { "#$text" }) else {
+        r.typed = .Some((what, text.clone()))
+        return
+    }
+    r.typed = .None
+    match what {
+        .Lamp(id) => r.desk.set_colour(id, colour, .None, .Repeated { control: 6, lamp: id }, now)
+        .Paper => r.desk.set_sweep(colour, .Repeated { control: 13, lamp: 0 }, now)
+    }
+}
+
+/// Before and after: with the look as it began when something was changed, and otherwise, or with `holds`, with what shows now.
+fn Room.compare(mut r: Room, holds: bool) {
+    if r.before is .Some(_) { r.before = .None; return }
+    r.last_still += 1
+    let rig: Option<lumen.Rig> = if holds { .None } else { r.desk.original() }
+    if rig is .None { r.asks.push(.Say(face.words("The view is held. Change a light or choose another look.", "Đã giữ hình này. Hãy đổi một đèn hoặc chọn bộ khác."))) }
+    r.before = .Some(Before { number: r.last_still, name: r.desk.session.set.look.name.clone(), rig: move rig, split: 50.0 })
+}
+
+/// One thing after the other closes.
+priv fn Room.escape(mut r: Room, now: i64) {
+    if r.let_go() { return }
+    if r.naming is .Some(_) { r.naming = .None } else if r.is_adding { r.is_adding = false } else if r.before is .Some(_) { r.before = .None } else if r.desk.lesson is .Some(_) { r.desk.learn(now) } else if r.large is .Some(_) { r.large = .None } else {
+        r.desk.open = 0
+        r.desk.solo = 0
+    }
+}
+
+priv fn tab_of(word: str) -> Tab { match word { "studio" => .Studio, "scene" => .Scene, "looks" => .Looks, "guide" => .Guide, _ => .Lights } }
+
+const FIXTURES: [lumen.Fixture; 9] = [.Softbox, .Octabox, .Stripbox, .Fresnel, .LedPanel, .Tube, .BareBulb, .Reflector, .BlackFlag]
+
+/// `LedPanel`, without the name of the type.
+fn word_of<T: std.Show>(one: T) -> str {
+    let all = "$one"
+    let at = all.rfind(".") ?? return all
+    all[at + 1..].clone()
+}
+
+priv fn fixture_of(word: str) -> Option<lumen.Fixture> {
+    for one in FIXTURES { if word_of(one) == word { return .Some(one) } }
+    .None
+}
+
+const CATEGORIES: [lumen.Category; 6] = [.Essentials, .Portrait, .Daylight, .Cinema, .Colour, .Own]
+
+priv fn category_of(word: str) -> Option<lumen.Category> {
+    for one in CATEGORIES { if word_of(one) == word { return .Some(one) } }
+    .None
+}
+
+/// So that two sliders are never one step back.
+priv fn control_number(word: str) -> u32 {
+    match word { "power" => 1, "size" => 2, "beam" => 3, "azimuth" => 4, "height" => 5, "distance" => 8, "exposure" => 9, "turn" => 10, "scene" => 11, "camera" => 12, _ => 14 }
+}
+
+priv fn control_of(word: str) -> lumen.Control { match word { "size" => .Size, "beam" => .Beam, "azimuth" => .Azimuth, "height" => .Height, "distance" => .Distance, _ => .Power } }
+
+priv fn setting_of(word: str) -> lumen.client.Setting { match word { "exposure" => .Exposure, "turn" => .Turn, "scene" => .SceneTurn, "camera" => .CameraTurn, _ => .Zoom } }
+
+fn moved(l: lumen.Lamp, control: lumen.Control, value: f32) -> lumen.Lamp {
+    let (least, most) = control.limits(l.fixture)
+    let n = value.clamp(least, most)
+    match control {
+        .Power => lumen.Lamp { power: n, ..l }
+        .Size => lumen.Lamp { size: n, ..l }
+        .Beam => lumen.Lamp { beam: n, ..l }
+        .Azimuth => lumen.Lamp { azimuth: n, ..l }
+        .Height => lumen.Lamp { height: n, ..l }
+        .Distance => lumen.Lamp { distance: n, ..l }
+    }
+}
+
+/// A look may be called anything, a file may not.
+fn for_file(name: str) -> str {
+    let out = name.clone()
+    for sign in ["\\", "/", ":", "*", "?", "\"", "<", ">", "|"] { out = out.replace(sign, "-") }
+    out
+}
