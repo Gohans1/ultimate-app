@@ -18,11 +18,17 @@ pub struct Shell {
     found: Vec<Found> = []
     /// The state of the fields that choose a name, by their key.
     combos: Map<str, kit.Combo> = Map.new()
+    slid: Option<Slid> = .None
     /// The mini apps whose pages the sidebar shows.
     opened: Vec<str> = []
     /// What only the program around it can do.
     priv orders: Vec<Order> = []
 }
+
+/// A slider that is dragged, or whose value has no answer yet.
+struct Slid { name: str, set: face.Takes, value: i32, round: u32, rests: bool }
+
+priv const SLIDER_RESTS: i64 = 250
 
 /// A line of the command field, and what Enter does.
 priv struct Found { shown: kit.Found, words: action.Words, does: face.Does }
@@ -30,7 +36,7 @@ priv struct Found { shown: kit.Found, words: action.Words, does: face.Does }
 pub enum Order {
     Copy(str),
     ToFront,
-    /// The program behind it is another version: this window has to be started anew.
+    /// The program behind it ended, or is another version: both have to be started anew.
     Restart,
 }
 
@@ -39,9 +45,12 @@ pub enum Msg {
     /// A press on something named `words`.
     Does(face.Does, action.Words)
     Typed(face.Takes, str)
-    Slid(face.Takes, i32)
+    /// The slider with this name is dragged to this value.
+    Slid { name: str, set: face.Takes, moving: Option<face.Takes>, value: i32 }
+    /// It has not moved since this round.
+    Rests(u32)
     /// The field `key`, in which `chosen` holds.
-    Names { key: str, chosen: str, takes: face.Takes, all: Vec<str>, recent: Vec<str>, choosing: kit.Choosing }
+    Names { key: str, chosen: str, takes: face.Takes, from: face.Names, choosing: kit.Choosing }
     Menu(kit.Menu, Vec<face.Entry>)
     InMenu(kit.InMenu)
     Answer(bool)
@@ -56,6 +65,8 @@ pub enum Msg {
     Heard(str)
     Closed
     Tick(i64)
+    /// The program at the other end is gone for good.
+    StartAnew
 }
 
 pub fn Shell.new(move client: client.Client, move look: kit.Look) -> Shell {
@@ -78,8 +89,19 @@ pub fn on(mut s: Shell, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .Nothing => {}
         .Does(does, words) => s.client.act(does, words)
         .Typed(takes, value) => s.client.act(takes.text(value), face.same(""))
-        .Slid(takes, value) => s.client.act(takes.number(value), face.same(""))
-        .Names { key, chosen, takes, all, recent, choosing } => s.name(key, chosen, takes, kit.Names { all: move all, recent: move recent }, move choosing, mut cmds)
+        .Slid { name, set, moving, value } => {
+            let round = if s.slid is .Some(before) { before.round + 1 } else { 0 }
+            s.slid = .Some(Slid { name, set: move set, value, round, rests: false })
+            // One at a time: what the pointer passed while an answer was on its way is not worth showing any more.
+            if moving is .Some(takes) && s.client.facts.sent.is_empty() { s.client.act(takes.number(value), face.same("")) }
+            cmds.after(std.time.millis(SLIDER_RESTS), .Rests(round))
+        }
+        .Rests(round) => if s.slid is .Some(slid) && slid.round == round && !slid.rests {
+            let does = slid.set.number(slid.value)
+            s.slid = .Some(Slid { rests: true, ..slid.clone() })
+            s.client.act(does, face.same(""))
+        }
+        .Names { key, chosen, takes, from, choosing } => s.name(key, chosen, takes, from, move choosing, mut cmds)
         .Menu(menu, entries) => {
             s.entries = move entries
             cmds.focus(kit.open_menu(mut s.menu, window().child("menu"), s.menu_entries(), move menu))
@@ -116,6 +138,7 @@ pub fn on(mut s: Shell, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .Forward => s.client.forward()
         .Heard(text) => s.client.receive(text)
         .Closed => s.client.closed()
+        .StartAnew => s.orders.push(.Restart)
         .Tick(now) => { let _ = s.client.tick(now) }
     }
     s.settle(mut cmds)
@@ -146,6 +169,7 @@ fn Shell.settle(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
         }
     }
     let _ = s.client.refresh()
+    s.let_go()
     s.alarms.stand(s.standing())
     if s.client.question is .Some(asked) {
         if !s.question.there {
@@ -181,16 +205,27 @@ fn Shell.using(s: Shell, using: face.Use, does: face.Does) -> kit.Use {
     .Ready
 }
 
+fn names_of(from: face.Names) -> kit.Names { kit.Names { all: [one.name.clone() for one in from.all], recent: from.recent.clone(), none: from.none.clone() } }
+
+/// What was chosen elsewhere shows as soon as nothing is typed here and no answer is awaited.
+priv fn Shell.let_go(mut s: Shell) {
+    if !s.client.facts.sent.is_empty() { return }
+    if s.slid is .Some(slid) && slid.rests { s.slid = .None }
+    let kept: Map<str, kit.Combo> = Map.new()
+    for key in s.combos.keys() { if s.combos.get_view(key) is .Some(combo) && (combo.open || combo.is_draft()) { kept.insert(key.clone(), combo.to_owned()) } }
+    s.combos = kept
+}
+
 /// The state of the field `key`, in which `chosen` holds until the person touches it.
 fn Shell.combo_at(s: Shell, key: str, chosen: str) -> kit.Combo { s.combos.get(key) ?? kit.Combo.new(chosen) }
 
-priv fn Shell.name(mut s: Shell, key: str, chosen: str, takes: face.Takes, names: kit.Names, move choosing: kit.Choosing, mut cmds: ui.Cmds<Msg>) {
+priv fn Shell.name(mut s: Shell, key: str, chosen: str, takes: face.Takes, from: face.Names, move choosing: kit.Choosing, mut cmds: ui.Cmds<Msg>) {
     let combo = s.combos.remove(key) ?? kit.Combo.new(chosen)
     let before = combo.chosen.clone()
     let opens = choosing is .Open | .Pick(_)
-    combo.update(move choosing, names)
+    combo.update(move choosing, names_of(from))
     if opens { cmds.focus(kit.combo_text(page_id(s.client.facts.place).child(key))) }
-    if combo.chosen != before { s.client.act(takes.text(combo.chosen), face.same("")) }
+    if combo.chosen != before { s.client.act(takes.json(from.json_of(combo.chosen)), face.same("")) }
     s.combos.insert(key.clone(), move combo)
 }
 

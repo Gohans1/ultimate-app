@@ -1,0 +1,286 @@
+/// The pages of the League of Legends helper.
+namespace league.face
+
+pub fn own() -> face.Face {
+    face.Face {
+        name: "league", title: face.same("League"), icon: .Swords, app: league.Actions.ByName.app,
+        says: face.words("Accepts matches, bans and picks in Arena", "Nhận trận, cấm và chọn tướng trong Arena"),
+        also: "league of legends lol auto accept match arena ban pick champion tu dong nhan tran cam chon tuong",
+        sections: [
+            face.Section { name: "live", title: face.words("Live", "Trực tiếp"), also: "queue match hang cho" },
+            face.Section { name: "arena", title: face.same("Arena"), also: "ban pick champion backup cam chon tuong du bi" },
+        ],
+        follows, page, glance: .Some(glance), glance_follows: .Some(glance_follows), done: .Some(done), wrong: .Some(wrong), finds: .Some(finds),
+    }
+}
+
+/// START was refused, so every field may show what it lacks.
+priv const TRIED: str = "league.tried"
+
+priv fn follows(move _facts: face.Facts) -> Vec<face.Follow> {
+    [face.follow(league.Actions.Api.watch()), face.follow(league.Actions.Api.settings()), face.follow(league.Actions.Api.champions())]
+}
+
+struct Look {
+    news: Option<league.State>
+    settings: league.Settings
+    champions: league.Champions
+    issues: Vec<league.Issue>
+    /// The fields whose emptiness counts as a mistake.
+    touched: Vec<league.Field>
+}
+
+fn look_at(facts: face.Facts) -> Look {
+    let settings = facts.heard(league.Actions.Api.settings()) ?? league.Settings {}
+    let champions = facts.heard(league.Actions.Api.champions()) ?? league.Champions {}
+    Look {
+        news: facts.heard(league.Actions.Api.watch()), settings, issues: league.setup_issues(settings, champions.owned_ids()),
+        touched: if facts.kept(TRIED) == "" { [] } else { [field for field in league.FIELDS] }, champions,
+    }
+}
+
+fn Look.is_connected(l: Look) -> bool { if l.news is .Some(news) { news.is_connected } else { false } }
+
+fn Look.running(l: Look) -> league.Running { if l.news is .Some(news) { news.running } else { .Off } }
+
+priv fn page(move facts: face.Facts) -> face.Page {
+    let l = look_at(facts)
+    let body = if facts.section() == "arena" { arena(l) } else { live(l, facts) }
+    face.Page { body, tools: tools(l), ticks: true }
+}
+
+priv fn tools(l: Look) -> Vec<face.Button> {
+    let link = face.Button {
+        words: if l.is_connected() { face.words("League is open", "League đang mở") } else { face.words("League is closed", "League chưa mở") },
+        does: face.call(league.Actions.Api.refresh()), icon: .Some(if l.is_connected() { .PlugZap } else { .Unplug }), look: .Quiet,
+    }
+    [link, start_button(l)]
+}
+
+fn start_button(l: Look) -> face.Button {
+    match l.running() {
+        .Off => face.Button { words: face.words("Start", "Bắt đầu"), does: start(l), icon: .Some(.Play), look: .Main }
+        .On => face.Button { words: face.words("Stop", "Dừng"), does: face.call(league.Actions.Api.stop()), icon: .Some(.Square) }
+        .Stopping => face.Button { words: face.words("Stop", "Dừng"), does: .Nothing, icon: .Some(.Square), using: .Waiting(face.words("Stopping…", "Đang dừng…")) }
+    }
+}
+
+/// With an unfinished setup it goes to the fields and marks them.
+fn start(l: Look) -> face.Does {
+    let every: Vec<league.Field> = [field for field in league.FIELDS]
+    for issue in l.issues { if issue.is_due(every) { return .Several([face.keep(TRIED, "yes"), face.go("/league/arena")]) } }
+    face.call(league.Actions.Api.start())
+}
+
+// Live
+
+/// The line of the automation, which is never shorter than what the mini app itself says.
+priv fn status_of(facts: face.Facts) -> Option<action.Status> {
+    for one in facts.heard(app.Actions.Api.statuses()) ?? [] { if one.name == "league" || one.name.starts_with("league.") { return .Some(one.clone()) } }
+    .None
+}
+
+priv fn live(l: Look, facts: face.Facts) -> Vec<face.Piece> {
+    let (stage, lamp) = stage_words(l)
+    let body: Vec<face.Piece> = []
+    let words = if l.running() is .On && status_of(facts) is .Some(status) { status.text.clone() } else { stage.clone() }
+    let (first, rest) = parted(words)
+    body.push(.State { lamp: .Some(lamp), words: first, below: rest })
+    let (at, is_failed) = step_of(l)
+    body.push(.Steps {
+        names: [face.words("In queue", "Trong hàng chờ"), face.words("Match found", "Có trận"), face.words("Champion select", "Chọn tướng"), face.words("In game", "Trong trận")], at, is_failed,
+    })
+    if (if l.news is .Some(news) { news.stage is .NeedsPlayer } else { false }) && facts.is_here {
+        body.push(.Buttons([face.Button { words: face.words("Show League", "Mở League"), does: face.call(league.Actions.Api.show()), look: .Main, icon: .Some(.Maximize2) }]))
+    }
+    let s = l.settings
+    body.push(.Setting {
+        name: face.words("Accept matches", "Tự nhận trận"), says: face.words("Within a second after one is found.", "Trong vòng một giây sau khi có trận."), using: .Ready,
+        control: .Switch { on: s.auto_accept, does: set("{\"auto_accept\":${!s.auto_accept}}") },
+    })
+    body.push(.Setting {
+        name: face.words("Ban and pick in Arena", "Cấm và chọn tướng trong Arena"), says: arena_words(l), using: .Ready,
+        control: .Buttons([face.Button { words: face.words("Change", "Đổi"), does: face.go("/league/arena") }]),
+    })
+    body.push(.Setting {
+        name: face.words("Screen during a match", "Màn hình khi vào trận"), says: face.words("Its own brightness for games.", "Độ sáng riêng cho lúc chơi."), using: .Ready,
+        control: .Buttons([face.Button { words: face.words("Open Screen", "Mở Màn hình"), does: face.go("/screen") }]),
+    })
+    let activity: Vec<league.Activity> = if l.news is .Some(news) { news.activity.clone() } else { [] }
+    if activity.len() > 0 {
+        body.push(.Heading { words: face.words("What it did", "Đã làm gì"), note: face.same("${activity.len()}") })
+        let rows: Vec<face.Row> = []
+        for i in 0..activity.len() {
+            let one = activity[i]
+            rows.push(face.Row { key: "$i ${one.at}", words: one.text.clone(), below: one.topic.words(), note: face.same(facts.clock(one.at)), lamp: if one.mood is .Alert { .Some(.Failed) } else { .None } })
+        }
+        body.push(.Rows(rows))
+    }
+    body
+}
+
+/// The first sentence stands large, the others below it.
+fn parted(words: action.Words) -> (action.Words, action.Words) {
+    let (en, en_rest) = cut(words.en)
+    let (vi, vi_rest) = cut(words.vi)
+    (face.words(en, vi), face.words(en_rest, vi_rest))
+}
+
+priv fn cut(text: str) -> (str, str) {
+    for mark in [". ", ": "] {
+        if (try text.find(mark)) is .Ok(at) { return (text[..at].clone(), text[at + 2..].clone()) }
+    }
+    if text.ends_with(".") { (text[..text.len() - 1].clone(), "") } else { (text.clone(), "") }
+}
+
+fn stage_words(l: Look) -> (action.Words, face.Lamp) {
+    let stage: league.Stage = if l.news is .Some(news) { news.stage } else { .NotStarted }
+    match stage {
+        .NotStarted => (face.words("Not running. Press Start, then queue in League as always", "Chưa chạy. Bấm Bắt đầu, rồi tìm trận trong League như mọi khi"), .Off)
+        .LeagueClosed => (face.words("League is closed. Open League. It is found by itself", "League chưa mở. Mở League lên, ứng dụng tự nhận ra"), .Waiting)
+        .Lobby => (face.words("Ready, not in the queue", "Sẵn sàng, chưa vào hàng chờ"), .Waiting)
+        .InQueue => (face.words("Waiting for a match", "Đang đợi trận"), .Live)
+        .MatchFound => (face.words("Match found", "Có trận"), .Live)
+        .Joining => (face.words("Accepted. Waiting for champion select", "Đã nhận trận. Đang đợi vào chọn tướng"), .Live)
+        .AcceptFailed => (face.words("Accepting again", "Đang nhận lại"), .Failed)
+        .ChampSelect => (face.words("Champion select", "Đang chọn tướng"), .Live)
+        .NeedsPlayer => (face.words("Pick your champion yourself", "Bạn hãy tự chọn tướng"), .Failed)
+        .InGame => (face.words("In game", "Đang trong trận"), .Live)
+        .Stopping => (face.words("Stopping…", "Đang dừng…"), .Off)
+        .GaveUp => (face.words("Stopped by itself. Champion select never came", "Đã tự dừng. Mãi không vào được chọn tướng"), .Failed)
+    }
+}
+
+/// Where the match is on its way, and whether it is stuck there.
+fn step_of(l: Look) -> (Option<u64>, bool) {
+    let stage: league.Stage = if l.news is .Some(news) { news.stage } else { .NotStarted }
+    match stage {
+        .InQueue => (.Some(0), false)
+        .MatchFound | .Joining => (.Some(1), false)
+        .AcceptFailed | .GaveUp => (.Some(1), true)
+        .ChampSelect => (.Some(2), false)
+        .NeedsPlayer => (.Some(2), true)
+        .InGame => (.Some(3), false)
+        .NotStarted | .LeagueClosed | .Lobby | .Stopping => (.None, false)
+    }
+}
+
+/// "Bans Teemo, picks Brand → Lux".
+fn arena_words(l: Look) -> action.Words {
+    let s = l.settings
+    if !s.auto_ban && !s.auto_pick { return face.words("Off", "Đang tắt") }
+    let en: Vec<str> = []
+    let vi: Vec<str> = []
+    if s.auto_ban && l.champions.name(s.ban) is .Some(name) {
+        en.push("bans $name")
+        vi.push("cấm $name")
+    }
+    if s.auto_pick {
+        let names: Vec<str> = []
+        for id in s.picks() { if l.champions.name(id) is .Some(name) { names.push(name) } }
+        if names.len() > 0 {
+            en.push("picks ${std.text.join(names, " → ")}")
+            vi.push("chọn ${std.text.join(names, " → ")}")
+        }
+    }
+    if en.is_empty() { return face.words("No champion chosen yet", "Chưa chọn tướng") }
+    face.words(sentence_case(std.text.join(en, ", ")), sentence_case(std.text.join(vi, ", ")))
+}
+
+/// Only for words that begin with an ASCII letter.
+priv fn sentence_case(text: str) -> str { "${text[..1].upper()}${text[1..]}" }
+
+// Arena
+
+priv fn arena(l: Look) -> Vec<face.Piece> {
+    let s = l.settings
+    let state = league.readiness(s, l.champions, l.is_connected(), l.issues, l.touched)
+    let body: Vec<face.Piece> = []
+    if state.tasks.is_empty() {
+        let more = if state.state is .Ready { arena_words(l) } else { state.reason ?? face.same("") }
+        let words = face.words("${state.mark.text.en}. ${more.en}", "${state.mark.text.vi}. ${more.vi}")
+        body.push(.Note { tone: .Plain, words, buttons: [] })
+    } else {
+        let en = std.text.join([task.en.clone() for task in state.tasks], " ")
+        let vi = std.text.join([task.vi.clone() for task in state.tasks], " ")
+        let paused = if l.running() is .On { face.words("Arena is paused until this is fixed. Matches are still accepted. ", "Arena tạm dừng cho tới khi sửa xong. Trận vẫn được nhận. ") } else { face.same("") }
+        body.push(.Note { tone: .Bad, words: face.words("${paused.en}$en", "${paused.vi}$vi"), buttons: [] })
+    }
+    body.push(.Setting {
+        name: face.words("Ban a champion", "Tự cấm tướng"), says: face.words("As soon as the ban begins.", "Ngay khi tới lượt cấm."), using: .Ready, control: .Switch { on: s.auto_ban, does: set("{\"auto_ban\":${!s.auto_ban}}") },
+    })
+    if s.auto_ban { body.push(champion(.Ban, l)) }
+    body.push(.Setting {
+        name: face.words("Pick a champion", "Tự chọn tướng"), says: face.words("The first of these that is free. You lock it in yourself.", "Tướng đầu tiên còn trống trong danh sách. Bạn tự khoá."), using: .Ready,
+        control: .Switch { on: s.auto_pick, does: set("{\"auto_pick\":${!s.auto_pick}}") },
+    })
+    if s.auto_pick { for field in league.PICK_FIELDS { body.push(champion(field, l)) } }
+    body
+}
+
+priv fn champion(field: league.Field, l: Look) -> face.Piece {
+    let id = l.settings.champion(field)
+    let mark = league.field_mark(field, l.settings, l.champions, l.issues, l.touched)
+    let all: Vec<face.Named> = []
+    let seen: Map<str, ()> = Map.new()
+    let lists = [l.champions.owned.clone(), l.champions.memory.names.clone()]
+    for i in 0..lists.len() {
+        // Once League has told which champions there are to choose from, only those count.
+        if i == 1 && lists[0].len() > 0 { break }
+        for one in lists[i] {
+            if seen.contains(one.name) { continue }
+            seen.insert(one.name.clone(), ())
+            all.push(face.Named { name: one.name.clone(), json: std.json.encode(one.id) })
+        }
+    }
+    all.push(face.Named { name: "", json: "0" })
+    let recent: Vec<str> = []
+    for one in l.champions.memory.recent(field) { if l.champions.name(one) is .Some(name) { recent.push(name) } }
+    let none = if field is .Ban | .Main { "" } else { "—" }
+    .Names {
+        key: "league.$field", name: field.words(), chosen: l.champions.name(id) ?? none.clone(), says: mark.text, tone: if mark.mood is .Alert { .Bad } else { .Plain }, using: .Ready,
+        from: face.Names { all, recent, none, nothing: if l.is_connected() { face.same("") } else { face.words("Open League to search all champions. Empty the field to see recent ones.", "Mở League để tìm mọi tướng. Xoá ô để xem các tướng gần đây.") } },
+        chooses: face.takes(league.Actions.Api.choose(league.Choice { field, champion: league.ChampionId.none() }), "champion"),
+    }
+}
+
+priv fn set(fields: str) -> face.Does { face.call(league.Actions.Api.set(action.Patch<league.Settings> { fields: fields.clone() })) }
+
+// What it adds to other places
+
+priv fn glance_follows(move _facts: face.Facts) -> Vec<face.Follow> { [face.follow(league.Actions.Api.watch()), face.follow(league.Actions.Api.settings()), face.follow(league.Actions.Api.champions())] }
+
+priv fn glance(move facts: face.Facts) -> Vec<face.Piece> {
+    let l = look_at(facts)
+    let (words, lamp) = stage_words(l)
+    let (first, _) = parted(words)
+    [
+        .Heading { words: face.same("League"), note: face.same("") },
+        .Rows([face.Row { key: "league", words: first, lamp: .Some(lamp), does: face.go("/league"), buttons: [start_button(l)] }]),
+    ]
+}
+
+priv fn done(move _facts: face.Facts, move done: face.Done) -> Option<face.Said> {
+    if done.action != league.Actions.Api.stop().action { return .None }
+    .Some(face.Said { words: face.words("League is no longer helped.", "Đã dừng trợ giúp League."), button: .Some((face.words("Undo", "Hoàn tác"), face.call(league.Actions.Api.start()))) })
+}
+
+priv fn wrong(move error: action.Error) -> Option<action.Words> {
+    match error.code {
+        "league.setup" => .Some(face.words("The Arena setup is not ready. Open League, Arena to see what is missing.", "Phần Arena chưa xong. Mở League, Arena để xem còn thiếu gì."))
+        "league.stopping" => .Some(face.words("It is still stopping. Try again in a moment.", "Đang dừng dở. Hãy thử lại sau giây lát."))
+        "league.closed" => .Some(face.words("League is closed or does not answer. Open it and try again.", "League chưa mở hoặc không trả lời. Hãy mở rồi thử lại."))
+        _ => .None
+    }
+}
+
+priv fn finds(move facts: face.Facts, move typed: str) -> Vec<face.Row> {
+    let text = fold.squeeze(fold.plain(typed))
+    if text.len() < 2 { return [] }
+    let fits = false
+    for one in ["start league", "stop league", "league start", "league stop", "accept matches", "bat league", "tat league", "tu nhan tran", "tim tran", "dung league"] { fits = fits || one.starts_with(text) }
+    if !fits { return [] }
+    let button = start_button(look_at(facts))
+    let words = if button.words.en == "Stop" { face.words("Stop helping in League", "Dừng trợ giúp League") } else { face.words("Accept matches in League", "Tự nhận trận trong League") }
+    [face.Row { key: "league run", words, icon: button.icon, does: button.does }]
+}
