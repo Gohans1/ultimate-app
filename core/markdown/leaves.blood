@@ -1,0 +1,155 @@
+/// Blocks that hold text and no other blocks.
+namespace markdown
+
+pub fn Blocks.read_indented_code(mut b: Blocks, text: [u16], line: u64, end: u64) -> bool {
+    if !b.is_deep(line) { return false }
+    let last = line + 1
+    let next = last
+    loop {
+        b.look(next)
+        if next >= end { break }
+        if b.is_blank(next) {
+            next += 1
+        } else if b.is_deep(next) {
+            next += 1
+            last = next
+        } else {
+            break
+        }
+    }
+    let content = b.content_of(text, line, last, 4 + b.indent, true)
+    // Further columns in front belong to the code, and with them perhaps half a tab.
+    b.enter(.Code(Code { info: [], is_fenced: false }), line, content.source_range().0)
+    b.keep(content)
+    b.close(last, b.lines[last - 1].to)
+    b.line = last
+    true
+}
+
+@derive(Copy)
+priv struct Fence { sign: u16, len: u64 }
+
+/// The fence that starts at `from` in a line that ends at `to`.
+priv fn fence_at(text: [u16], from: u64, to: u64) -> Option<Fence> {
+    let sign = unit_at(text, from)
+    if sign != '~' && sign != '`' { return .None }
+    let at = skip_units(text, from, sign)
+    if at - from < 3 || at > to { return .None }
+    if sign == '`' && js.index_of_unit(text[0..to], '`', at).is_some() { return .None }
+    .Some(Fence { sign, len: at - from })
+}
+
+priv fn skip_units(text: [u16], from: u64, unit: u16) -> u64 {
+    let at = from
+    while at < text.len() && text[at] == unit { at += 1 }
+    at
+}
+
+priv fn skip_blank_units(text: [u16], from: u64) -> u64 {
+    let at = from
+    while at < text.len() && is_blank_unit(text[at]) { at += 1 }
+    at
+}
+
+pub fn Blocks.read_fence(mut b: Blocks, text: [u16], line: u64, end: u64) -> bool {
+    if b.is_deep(line) { return false }
+    let start = b.start_of(line)
+    let .Some(fence) = fence_at(text, start, b.lines[line].to) else { return false }
+    let info = js.trim(resolved(text[start + fence.len..b.lines[line].to])).to_vec()
+    let next = line
+    let is_closed = false
+    loop {
+        next += 1
+        b.look(next)
+        if next >= end { break }
+        let from = b.start_of(next)
+        let to = b.lines[next].to
+        if from < to && b.lines[next].indent < b.indent { break }
+        if unit_at(text, from) != fence.sign || b.is_deep(next) { continue }
+        let behind = skip_units(text, from, fence.sign)
+        if behind - from < fence.len || skip_blank_units(text, behind) < to { continue }
+        is_closed = true
+        break
+    }
+    b.keep(b.content_of(text, line + 1, next, b.lines[line].indent, true))
+    b.add(.Code(Code { info, is_fenced: true }), line, if is_closed { next + 1 } else { next })
+    true
+}
+
+/// `***`, `---` or `___`, with spaces wherever.
+priv fn is_rule(text: [u16], from: u64, to: u64) -> bool {
+    let sign = unit_at(text, from)
+    if sign != '*' && sign != '-' && sign != '_' { return false }
+    let count: u64 = 0
+    for unit in text[from..to] {
+        if unit == sign { count += 1 } else if !is_blank_unit(unit) { return false }
+    }
+    count >= 3
+}
+
+pub fn Blocks.read_rule(mut b: Blocks, text: [u16], line: u64) -> bool {
+    if b.is_deep(line) || !is_rule(text, b.start_of(line), b.lines[line].to) { return false }
+    b.add(.Rule, line, line + 1)
+    true
+}
+
+/// How many `#` start a heading at `from`, or 0.
+priv fn heading_level(text: [u16], from: u64, to: u64) -> u64 {
+    let at = from
+    while at < to && text[at] == '#' { at += 1 }
+    let level = at - from
+    if level > 6 || (at < to && !is_blank_unit(text[at])) { return 0 }
+    level
+}
+
+pub fn Blocks.read_heading(mut b: Blocks, text: [u16], line: u64) -> bool {
+    if b.is_deep(line) { return false }
+    let start = b.start_of(line)
+    let end = b.lines[line].to
+    let level = heading_level(text, start, end)
+    if level == 0 { return false }
+    let from = start + level
+    let to = end
+    while to > from && is_blank_unit(text[to - 1]) { to -= 1 }
+    let closing = to
+    while closing > from && text[closing - 1] == '#' { closing -= 1 }
+    if closing > from && is_blank_unit(text[closing - 1]) { to = closing }
+    let content = Content.new(std.num.min(from + 1, end))
+    content.add(text, from, to)
+    content.trim()
+    b.keep(content)
+    b.add(.Heading(Heading { level: level.to_u8(), is_underlined: false }), line, line + 1)
+    true
+}
+
+/// Reads what is nothing else: a paragraph, or a heading with a line of `=` or `-` below.
+pub fn Blocks.read_paragraph(mut b: Blocks, text: [u16], line: u64, end: u64) {
+    let level: u8 = 0
+    let next = line + 1
+    loop {
+        b.look(next)
+        if next >= end || b.is_blank(next) { break }
+        let indent = b.lines[next].indent
+        if !b.is_deep(next) {
+            if indent >= b.indent { level = underline_level(text, b.start_of(next), b.lines[next].to) }
+            if level > 0 || (indent >= 0 && b.ends(text, next, end, .Paragraph)) { break }
+        }
+        next += 1
+    }
+    let content = b.content_of(text, line, next, b.indent, false)
+    content.trim()
+    // In `>\t1. a` markdown-it takes the `.` of the marker for text, so this can be before the line's start.
+    let from = content.source_range().0
+    b.keep(content)
+    let end_line = if level > 0 { next + 1 } else { next }
+    b.enter(if level > 0 { BlockKind.Heading(Heading { level, is_underlined: true }) } else { .Paragraph }, line, from)
+    b.close(end_line, b.lines[end_line - 1].to)
+    b.line = end_line
+}
+
+priv fn underline_level(text: [u16], from: u64, to: u64) -> u8 {
+    let sign = unit_at(text, from)
+    if sign != '=' && sign != '-' { return 0 }
+    if skip_blank_units(text, skip_units(text, from, sign)) < to { return 0 }
+    if sign == '=' { 1 } else { 2 }
+}

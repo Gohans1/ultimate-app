@@ -1,0 +1,144 @@
+/// What stays the same until Windows starts again.
+namespace win.sensors
+
+@derive(Copy, Eq, Show, Default)
+pub struct Layout {
+    pub sockets: u32 = 0
+    pub cores: u32 = 0
+    pub threads: u32 = 0
+    /// Cores of the fastest kind, and all others. The second is 0 when they are all alike.
+    pub fast_cores: u32 = 0
+    pub efficient_cores: u32 = 0
+    /// Bytes of all caches of a level together.
+    pub cache1: u64 = 0
+    pub cache2: u64 = 0
+    pub cache3: u64 = 0
+}
+
+/// A chain of `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX`: a kind, a size, then what belongs to the kind.
+pub fn parse_layout(d: [u8]) -> Layout {
+    let l = Layout {}
+    let classes: Vec<u8> = []
+    let at: u64 = 0
+    while holds(d, at, 8) {
+        let size = u32_at(d, at + 4).to_u64()
+        if size < 8 || !holds(d, at, size) { break }
+        match u32_at(d, at) {
+            0 => {
+                classes.push(u8_at(d, at + 9))
+                for g in 0..u16_at(d, at + 30).to_u64() {
+                    if !holds(d, at + 32 + g * 16, 16) { break }
+                    l.threads += u64_at(d, at + 32 + g * 16).popcount().to_u32()
+                }
+            }
+            2 => {
+                let bytes = u32_at(d, at + 12).to_u64()
+                match u8_at(d, at + 8) { 1 => l.cache1 += bytes, 2 => l.cache2 += bytes, 3 => l.cache3 += bytes, _ => {} }
+            }
+            3 => l.sockets += 1
+            _ => {}
+        }
+        at += size
+    }
+    l.cores = classes.len().to_u32()
+    let best: u8 = 0
+    for c in classes { best = std.num.max(best, c) }
+    l.fast_cores = [c for c in classes if c == best].len().to_u32()
+    l.efficient_cores = l.cores - l.fast_cores
+    l
+}
+
+/// Whether virtual computers can run here. Under a hypervisor Windows itself sees no such ability any more.
+pub fn has_virtualisation() -> bool needs { Raw } {
+    let a = Answer { data: Vec.filled<u8>(16, 0) } // `SYSTEM_HYPERVISOR_QUERY_INFORMATION`: the third byte says it runs
+    Raw.has_virtualisation() || Raw.system(91, mut a) && u8_at(a.data, 2) != 0
+}
+
+pub fn layout() -> Option<Layout> needs { Raw } { .Some(parse_layout(Raw.processor_layout() ?? return .None)) }
+
+@derive(Eq, Show)
+pub struct ProcessorName { pub name: str, pub base_mhz: Option<u32> }
+
+pub fn processor_name() -> ProcessorName needs { Raw } {
+    let values = Raw.values(.Computer, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
+    ProcessorName { name: text_value(values, "ProcessorNameString").trim(), base_mhz: number_value(values, "~MHz") }
+}
+
+@derive(Eq, Show)
+pub struct Windows {
+    /// Such as `Windows 11 Pro`.
+    pub name: str
+    /// Such as `26H2`.
+    pub version: str
+    /// Such as `26300.4351`.
+    pub build: str
+    /// Seconds since 1970.
+    pub installed: Option<u64>
+    /// Only programs signed by a trusted maker may start the computer. None where the firmware cannot do it.
+    pub secure_boot: Option<bool>
+}
+
+/// The first build that calls itself Windows 11. The registry still says 10 there.
+priv const WINDOWS_11: u64 = 22000
+
+pub fn windows() -> Windows needs { Raw } {
+    let values = Raw.values(.Computer, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+    let build = text_value(values, "CurrentBuildNumber")
+    let number = (try build.parse_u64()).ok() ?? 0
+    let name = text_value(values, "ProductName")
+    let revision = match number_value(values, "UBR") { .Some(r) => ".$r", .None => "" }
+    let secure = number_value(Raw.values(.Computer, r"SYSTEM\CurrentControlSet\Control\SecureBoot\State"), "UEFISecureBootEnabled")
+    Windows {
+        name: if number >= WINDOWS_11 { name.replace("Windows 10", "Windows 11") } else { name }
+        version: text_value(values, "DisplayVersion")
+        build: "$build$revision"
+        installed: match number_value(values, "InstallDate") { .Some(t) => .Some(t.to_u64()), .None => .None }
+        secure_boot: match secure { .Some(s) => .Some(s != 0), .None => .None }
+    }
+}
+
+@derive(Eq, Show)
+pub struct Screen {
+    /// Empty for the screen of a laptop.
+    pub name: str
+    pub width: u32
+    pub height: u32
+    pub hertz: Option<f64>
+    /// None where Windows does not tell.
+    pub has_hdr_on: Option<bool>
+}
+
+/// The screens in use, from `DISPLAYCONFIG_PATH_INFO` (72 bytes) and `DISPLAYCONFIG_MODE_INFO` (64 bytes).
+pub fn screens() -> Vec<Screen> needs { Raw } {
+    let (paths, modes) = Raw.displays() ?? return []
+    let list: Vec<Screen> = []
+    for i in 0..paths.len() / 72 {
+        let at = i * 72
+        let mode = u32_at(paths, at + 12).to_u64()
+        // Only a mode of the source kind (1) holds a size in pixels.
+        let has_mode = mode < 1024 && u32_at(modes, mode * 64) == 1
+        let above = u32_at(paths, at + 48)
+        let below = u32_at(paths, at + 52)
+        let target = paths[at + 20..at + 32]
+        let words = Raw.display_info(display_request(2, 420, target)) ?? []
+        let colour = Raw.display_info(display_request(9, 32, target))
+        list.push(Screen {
+            name: text_at(words, 36, 64)
+            width: if has_mode { u32_at(modes, mode * 64 + 16) } else { 0 }
+            height: if has_mode { u32_at(modes, mode * 64 + 20) } else { 0 }
+            hertz: if below == 0 { .None } else { .Some(above.to_f64() / below.to_f64()) }
+            has_hdr_on: match colour { .Some(c) => .Some(u32_at(c, 20) & 2 != 0), .None => .None }
+        })
+    }
+    list
+}
+
+/// `DISPLAYCONFIG_DEVICE_INFO_HEADER` and room for the answer. `target` is the card and its output.
+priv fn display_request(kind: u32, size: u64, target: [u8]) -> Vec<u8> {
+    let ask: Vec<u8> = []
+    ask.push_u32_le(kind)
+    ask.push_u32_le(size.to_u32())
+    ask.push_bytes(target)
+    ask.resize_u8(size, 0)
+    ask
+}

@@ -1,0 +1,157 @@
+namespace markdown
+
+fn read(text: str) -> Document { Document.new(js.units(text)) }
+
+/// The pieces of the block at `path`, as `kind:source` with shown text behind `=` where it differs.
+fn pieces_shown(text: str, pieces: Vec<Piece>, base: u64) -> str {
+    let units = js.units(text)
+    let shown: Vec<str> = []
+    for piece in pieces {
+        let source = js.to_utf8(units[base + piece.from.to_u64()..base + piece.to.to_u64()])
+        shown.push(match piece.kind {
+            .Text => source
+            .Swapped(other) => "{${source}=${js.to_utf8(other)}}"
+            .Hidden => "{${source}}"
+            .Open(_) => "<${source}<"
+            .Close(_) => ">${source}>"
+            .SoftBreak => "{soft}"
+            .HardBreak => "{hard}"
+            .Image(image) => "{image ${image.source} ${js.to_utf8(image.alt)}}"
+            .FootnoteMark(label) => "{note ${js.to_utf8(label)}}"
+            .Box(on) => if on { "{done}" } else { "{open}" }
+        })
+    }
+    std.text.join(shown, "|")
+}
+
+fn first_pieces(text: str) -> str {
+    let doc = read(text)
+    pieces_shown(text, doc.parts[0].block.pieces, doc.parts[0].from)
+}
+
+test "signs, escapes and entities keep their place in the source" {
+    assert first_pieces("a **b** \\* &amp; `c  d`") == "a |<**<|b|>**>| |{\\}|*| |{&amp;=&}| |<`<|c  d|>`>"
+    assert first_pieces("[a *b*](u \"t\")![x](y)") == "<[<|a |<*<|b|>*>|>](u \"t\")>|{image y x}"
+    assert first_pieces("see http://a.b/c now") == "see |<<|http://a.b/c|>>| now"
+    assert first_pieces("a  \nb\\\nc\nd") == "a|{hard}|b|{hard}|c|{soft}|d"
+}
+
+test "lines in a quote or list leave out what belongs to the block around" {
+    let text = "> - a *b\n>   c* d\n"
+    let doc = read(text)
+    let inner = doc.parts[0].block.blocks[0].blocks[0].blocks[0]
+    assert inner.kind == .Paragraph
+    assert pieces_shown(text, inner.pieces, 0) == "a |<*<|b|{soft}|c|>*>| d"
+    // The break takes the signs of the next line with it.
+    assert inner.pieces[3].to - inner.pieces[3].from == 5
+}
+
+test "code keeps its text and hides the indent of a list" {
+    let text = "- ```js x\n  a\n   b\n  ```\n"
+    let doc = read(text)
+    let code = doc.parts[0].block.blocks[0].blocks[0]
+    assert code.kind is .Code(_)
+    assert pieces_shown(text, code.pieces, 0) == "a\n|{  }| b\n"
+    if code.kind is .Code(it) { assert js.is(it.language(), "js") }
+}
+
+test "a cell shows an escaped line without its sign" {
+    let text = "a|b\n-|-\nx\\|y|\n"
+    let doc = read(text)
+    let row = doc.parts[0].block.blocks[1]
+    assert row.blocks.len() == 2
+    assert pieces_shown(text, row.blocks[0].pieces, 0) == "x|{\\}||y"
+    assert row.blocks[1].pieces.is_empty()
+}
+
+test "tasks have a box" {
+    let text = "- [ ] a\n- [x] b\n- [x](y) c\n"
+    let list = read(text).parts[0].block
+    let done: Vec<Option<bool>> = []
+    for item in list.blocks { if item.kind is .Item(it) { done.push(it.is_done) } }
+    assert done == [.Some(false), .Some(true), .None]
+    assert pieces_shown(text, list.blocks[1].blocks[0].pieces, 0) == "{done}| b"
+}
+
+test "an edit reads only the parts around it" {
+    let before = "# a\n\nfirst\n\nsecond\n\nthird\n\nfourth\n"
+    let doc = read(before)
+    let after = "# a\n\nfirst\n\nse**co**nd\n\nthird\n\nfourth\n"
+    // "co" becomes "**co**": two edits in one, as a paste over a selection would be.
+    let redrawn = doc.update(js.units(after), 14, 2, 6)
+    assert redrawn == Redrawn { at: 2, removed: 1, added: 1, others: [] }
+    assert doc.parts == read(after).parts
+    assert doc.parts[3].from == 24
+}
+
+test "an edit below blank lines keeps the line numbers when it opens a long block" {
+    let prose = "some plain words\n".repeat(400)
+    let doc = read("# T\n${prose}\n# End\n")
+    let after = "# T\n\n\n```\n${prose}\n# End\n"
+    let _ = doc.update(js.units(after), 4, 0, 6)
+    assert doc.parts == read(after).parts
+}
+
+test "wrong numbers for an edit do no harm" {
+    let after = "# b\n\nc\n"
+    let edits: Vec<(u64, u64, u64)> = [(0, 0, 0), (900, 0, 3), (2, 900, 1), (0, 0, 900)]
+    for edit in edits {
+        let doc = read("# a\n")
+        let _ = doc.update(js.units(after), edit.0, edit.1, edit.2)
+        assert doc.parts == read(after).parts
+    }
+}
+
+test "signs without an end are read again when it is typed far below" {
+    // What is there, what is typed at its end.
+    let cases: Vec<(str, str)> = [
+        ("<table><tr><td a=\"</table>\n\nfoo\n\n", "\">x</td></tr></table>"),
+        ("<table a=\"\n\nfoo\n\n", "\"><tr><td>x</td></tr></table>"),
+        ("<table><tr><td>x <!-- </td></tr></table>\n\nfoo\n\n", "--></table>"),
+        ("<details>\n```\n</details>\n\nfoo\n\n", "```\n</details>"),
+        ("<details>\n<details>\n~~~\n</details>\n</details>\n\nfoo\n\n", "~~~\n</details>\n</details>"),
+    ]
+    for it in cases {
+        let doc = read(it.0)
+        let _ = doc.update(js.units("${it.0}${it.1}"), js.units(it.0).len(), 0, js.units(it.1).len())
+        assert doc.parts == read("${it.0}${it.1}").parts
+        let _ = doc.update(js.units(it.0), js.units(it.0).len(), js.units(it.1).len(), 0)
+        assert doc.parts == read(it.0).parts
+    }
+    let before = "<table><tr\n\n\"><td>x</td></tr></table>"
+    let doc = read(before)
+    let after = js.units("<table><tr\n\n><td>x</td></tr></table>")
+    let _ = doc.update(after, 12, 1, 0)
+    assert doc.parts == Document.new(after).parts
+}
+
+test "a new definition reaches the links that use it" {
+    let doc = read("[a] b\n\nplain\n\nend\n")
+    let after = "[a] b\n\nplain\n\nend\n\n[a]: /x\n"
+    let redrawn = doc.update(js.units(after), 18, 0, 9)
+    assert redrawn.others == [0]
+    assert doc.parts == read(after).parts
+    assert doc.parts[0].block.pieces.len() == 4
+}
+
+test "deep and long nonsense ends in time and without a trap" {
+    for bit in ["> ", "- ", "*", "[", "![", "`", "&", "~~", "<", "(", "|", "\\", "a\n", "_a ", "**a ", "[a](", "http://", "@", "1. ", "==a", "$$a", "$$$$\n", ":a", "<!--", "<!--\n", "<kbd>", "<span style=color:red>a", "</b>",
+        "<details>\n", "<details><summary>\n", "<table>\n", "<table><tr><td>\n", "[^1]", "[^1]: ", "> [!NOTE]\n", "<a b=\"", "<table><!--", "<table><td a=\"", "<table a=\"\n"] {
+        let text = bit.repeat(4000)
+        assert read(text).parts.len() > 0
+    }
+}
+
+test "many starts that have no end of their own cost one search, not one each" {
+    // Taken as one search each, these would run for minutes.
+    let cases: Vec<(str, str, str)> = [
+        ("", "$$`a ", ""),
+        ("- a\n\n", "  <!-- a\n", "x -->\n"),
+        ("- a\n\n", "  <details>\n", "x\n</details>\n"),
+        ("- a\n\n", "  $$$$a\n", "x$$$$\n"),
+        ("<table><tr><td>", "<!-- ", "\n</table>"),
+        ("", "<table>\n\n", "</table>\n"),
+        ("", "<details>\n```\n", ""),
+    ]
+    for it in cases { assert read("${it.0}${it.1.repeat(60_000)}${it.2}").parts.len() > 0 }
+}

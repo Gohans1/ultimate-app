@@ -1,0 +1,114 @@
+namespace notes.rules
+
+priv const CONTEXT: u64 = 32
+priv const MIN_CLUE: u64 = 8
+
+/// A place the user marked, with the text on both sides of it to find it again.
+@derive(Eq)
+pub struct Mark {
+    /// Missing on marks of the first versions.
+    pub id: Option<Vec<u16>>
+    pub offset: u64
+    pub before: Vec<u16>
+    pub after: Vec<u16>
+}
+
+/// `id` must differ from every other mark's, on every device.
+pub fn Mark.new(text: [u16], offset: u64, move id: Vec<u16>) -> Mark {
+    let at = std.num.min(offset, text.len())
+    let from = std.num.min(offset.saturating_sub(CONTEXT), text.len())
+    Mark {
+        id: .Some(id)
+        offset
+        before: text[from..at].to_vec()
+        after: text[at..std.num.min(at + CONTEXT, text.len())].to_vec()
+    }
+}
+
+/// What tells marks apart: the id, or the text around a mark that has none.
+pub fn Mark.key(mark: Mark) -> Vec<u16> {
+    if mark.id is .Some(id) { return id.clone() }
+    let around = mark.before.clone()
+    js.push(mut around, mark.after)
+    around
+}
+
+/// Keeps marks on their character through `edit`, which made `text`. `.None` when no mark changed.
+pub fn follow_edit(marks: Vec<Mark>, edit: edits.Edit, text: [u16]) -> Option<Vec<Mark>> {
+    let changed = false
+    let moved = Vec.with_capacity<Mark>(marks.len())
+    for mark in marks {
+        let next = Mark.new(text, offset_after(mark, edit, text), mark.key())
+        if next.offset != mark.offset || next.before != mark.before || next.after != mark.after { changed = true }
+        moved.push(next)
+    }
+    if changed { .Some(in_order(move moved)) } else { .None }
+}
+
+/// Finds marks again in a text that may have changed since they were saved.
+pub fn relocate(marks: Vec<Mark>, text: [u16]) -> Vec<Mark> {
+    in_order(marks.map { mark =>
+        let from = std.num.min(mark.offset, text.len())
+        Mark.new(text, find_by_context(mark, text, from.to_i64()) ?? from, mark.key())
+    })
+}
+
+/// How many marks stand in each section.
+pub fn count_per_section(sections: Vec<markdown.Section>, marks: Vec<Mark>) -> Vec<u64> {
+    let counts = Vec.filled<u64>(sections.len(), 0)
+    for mark in marks {
+        if markdown.section_at(sections, mark.offset) is .Some(owner) { counts[owner] += 1 }
+    }
+    counts
+}
+
+/// The copy of `needle` closest to `from`; of two just as close, the later one.
+pub fn nearest_copy(text: [u16], needle: [u16], from: i64) -> Option<u64> {
+    let place = std.num.max(from, 0).to_u64()
+    let ahead = js.index_of(text, needle, place)
+    let behind = js.last_index_of(text, needle, place)
+    match (ahead, behind) {
+        (.Some(a), .Some(b)) => if a.to_i64() - from <= from - b.to_i64() { ahead } else { behind }
+        (.Some(_), .None) => ahead
+        _ => behind
+    }
+}
+
+priv fn offset_after(mark: Mark, edit: edits.Edit, text: [u16]) -> u64 {
+    let end = edit.start + edit.removed.len()
+    if mark.offset >= end && (!edit.removed.is_empty() || mark.offset > edit.start) {
+        return mark.offset - edit.removed.len() + edit.inserted.len()
+    }
+    if mark.offset <= edit.start { return mark.offset }
+    if edit.inserted.is_empty() { return edit.start }
+    // An outside edit in two places looks like one big replacement, so the text of a mark inside may still be there.
+    let from = edit.start.saturating_sub(CONTEXT)
+    let near = js.slice(text, from.to_i64(), (edit.start + edit.inserted.len() + CONTEXT).to_i64())
+    if find_by_context(mark, near, mark.offset.to_i64() - from.to_i64()) is .Some(found) { from + found } else { edit.start }
+}
+
+/// By the text on both sides, then by one side, since an edit next to a mark changes one of them.
+priv fn find_by_context(mark: Mark, text: [u16], offset: i64) -> Option<u64> {
+    let around = mark.before.clone()
+    js.push(mut around, mark.after)
+    if find_clue(text, around, mark.before.len(), 1, offset) is .Some(found) { return .Some(found) }
+    if find_clue(text, mark.after, 0, MIN_CLUE, offset) is .Some(found) { return .Some(found) }
+    find_clue(text, mark.before, mark.before.len(), MIN_CLUE, offset)
+}
+
+priv fn find_clue(text: [u16], clue: [u16], lead: u64, shortest: u64, offset: i64) -> Option<u64> {
+    if js.trim(clue).len() < shortest { return .None }
+    let .Some(found) = nearest_copy(text, clue, offset - lead.to_i64()) else { return .None }
+    .Some(found + lead)
+}
+
+/// Marks on one character become one: the last of them.
+priv fn in_order(move marks: Vec<Mark>) -> Vec<Mark> {
+    marks.sort_by { a, b => a.offset.cmp(b.offset) }
+    let out = Vec.with_capacity<Mark>(marks.len())
+    for mark in move marks {
+        if !out.is_empty() && out[out.len() - 1].offset == mark.offset { out.truncate(out.len() - 1) }
+        out.push(mark)
+    }
+    out
+}

@@ -1,0 +1,136 @@
+namespace notes.rules
+
+/// About what the old app's 1000 ms were good for on a fast PC; see README.md.
+priv const LINE_WORK: u64 = 20_000_000
+/// For all pairs of lines together; the old app had 200 ms.
+priv const WORD_WORK: u64 = 4_000_000
+
+/// A run of changed lines: `old_from..old_to` became `new_from..new_to`.
+@derive(Copy, Eq, Show)
+pub struct LineRun { pub old_from: u64, pub old_to: u64, pub new_from: u64, pub new_to: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct Span { pub start: u64, pub end: u64 }
+
+/// Old text to show struck out at a place of the current text.
+@derive(Eq)
+pub struct Struck {
+    pub at: u64
+    pub text: Vec<u16>
+    /// Lines that were behind the last one, so `text` starts with a line break instead of ending in one.
+    pub is_end: bool
+}
+
+/// A change someone made, placed in the current text.
+@derive(Eq)
+pub struct TextChange {
+    pub lines: LineRun
+    pub added: Vec<Span>
+    pub removed: Vec<Struck>
+    /// How many words there are to read.
+    pub words: u64
+}
+
+/// Everything that differs in `after`, in order. A note rewritten beyond recognition is replaced whole.
+pub fn inline_changes(before: [u16], after: [u16]) -> Vec<TextChange> {
+    let changes: Vec<TextChange> = []
+    if before == after { return changes }
+    let old = js.split(before, '\n')
+    let new = js.split(after, '\n')
+    let runs = changed_lines(old, new) ?? [LineRun { old_from: 0, old_to: old.len(), new_from: 0, new_to: new.len() }]
+    let starts = line_starts(new)
+    let work = WORD_WORK
+    for run in runs {
+        let by_word = changed_words(old, new, starts, run, mut work)
+        changes.push(by_word ?? changed_whole(old, new, starts, after, run))
+    }
+    changes
+}
+
+/// Where each line starts.
+priv fn line_starts(lines: Vec<[u16]>) -> Vec<u64> {
+    let starts = Vec.with_capacity<u64>(lines.len())
+    let at: u64 = 0
+    for line in lines {
+        starts.push(at)
+        at += line.len() + 1
+    }
+    starts
+}
+
+/// `.None` when comparing took too long.
+priv fn changed_lines(old: Vec<[u16]>, new: Vec<[u16]>) -> Option<Vec<LineRun>> {
+    let work = LINE_WORK
+    let .Some(pieces) = compare(old, new, mut work) else { return .None }
+    let runs: Vec<LineRun> = []
+    let old_at: u64 = 0
+    let new_at: u64 = 0
+    let is_open = false
+    for piece in pieces {
+        if piece.kind == .Same {
+            old_at += piece.count
+            new_at += piece.count
+            is_open = false
+            continue
+        }
+        if !is_open { runs.push(LineRun { old_from: old_at, old_to: old_at, new_from: new_at, new_to: new_at }) }
+        is_open = true
+        if piece.kind == .Removed { old_at += piece.count } else { new_at += piece.count }
+        runs[runs.len() - 1].old_to = old_at
+        runs[runs.len() - 1].new_to = new_at
+    }
+    .Some(runs)
+}
+
+/// `.None` unless as many lines came as went and each is much like the one it replaced.
+priv fn changed_words(old: Vec<[u16]>, new: Vec<[u16]>, starts: Vec<u64>, run: LineRun, mut work: u64) -> Option<TextChange> {
+    let count = run.old_to - run.old_from
+    if count != run.new_to - run.new_from { return .None }
+    let change = TextChange { lines: run, added: [], removed: [], words: 0 }
+    for i in 0..count {
+        let old_line = old[run.old_from + i]
+        let new_line = new[run.new_from + i]
+        let start = starts[run.new_from + i]
+        let at = start
+        let .Some(words) = compare_words(old_line, new_line, mut work) else { return .None }
+        for word in words {
+            match word.kind {
+                .Removed => {
+                    let gone = old_line[word.start..word.end]
+                    change.words += count_words(gone)
+                    change.removed.push(Struck { at, text: gone.to_vec(), is_end: false })
+                }
+                .Added => {
+                    change.words += count_words(new_line[word.start..word.end])
+                    change.added.push(Span { start: start + word.start, end: start + word.end })
+                    at = start + word.end
+                }
+                .Same => { at = start + word.end }
+            }
+        }
+    }
+    .Some(change)
+}
+
+priv fn changed_whole(old: Vec<[u16]>, new: Vec<[u16]>, starts: Vec<u64>, after: [u16], run: LineRun) -> TextChange {
+    let change = TextChange { lines: run, added: [], removed: [], words: 0 }
+    for i in run.old_from..run.old_to { change.words += count_words(old[i]) }
+    for i in run.new_from..run.new_to { change.words += count_words(new[i]) }
+    if run.new_from < run.new_to {
+        let start = starts[run.new_from]
+        let end = starts[run.new_to - 1] + new[run.new_to - 1].len()
+        // Blank lines have nothing to light up.
+        if !js.trim(after[start..end]).is_empty() { change.added.push(Span { start, end }) }
+    }
+    if run.old_from < run.old_to {
+        let is_end = run.new_to == new.len() && run.new_from == run.new_to
+        let text: Vec<u16> = []
+        for i in run.old_from..run.old_to {
+            if is_end { text.push('\n') }
+            js.push(mut text, old[i])
+            if !is_end { text.push('\n') }
+        }
+        change.removed.push(Struck { at: if is_end { after.len() } else { starts[run.new_from] }, text, is_end })
+    }
+    change
+}

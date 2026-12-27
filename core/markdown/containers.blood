@@ -1,0 +1,174 @@
+/// Blocks that hold other blocks.
+namespace markdown
+
+pub fn Blocks.read_quote(mut b: Blocks, text: [u16], line: u64, end: u64) -> bool {
+    if b.is_deep(line) || unit_at(text, b.start_of(line)) != '>' { return false }
+    let start = b.start_of(line)
+    let count = b.count
+    let saved: Vec<Line> = []
+    let ends_blank = false
+    let next = line
+    loop {
+        b.look(next)
+        if next >= end || b.is_blank(next) { break }
+        let old = b.lines[next]
+        if text[old.from + old.lead] == '>' && old.indent >= b.indent {
+            saved.push(old)
+            let inner = behind_quote_sign(text, old)
+            ends_blank = inner.from + inner.lead >= inner.to
+            b.lines[next] = inner
+            next += 1
+            continue
+        }
+        if ends_blank { break }
+        if b.ends(text, next, end, .Quote) {
+            b.count = next
+            if b.indent != 0 {
+                saved.push(old)
+                b.lines[next].indent -= b.indent
+            }
+            break
+        }
+        // A line that goes on with the paragraph above, without a sign of its own.
+        saved.push(old)
+        b.lines[next].indent = -1
+        next += 1
+    }
+    let indent = b.indent
+    b.indent = 0
+    b.enter(if b.take_callout(text, line) is .Some(callout) { BlockKind.Callout(callout) } else { .Quote }, line, start)
+    b.read_inside(text, line, next)
+    b.count = count
+    for i in 0..saved.len() { b.lines[line + i] = saved[i] }
+    b.indent = indent
+    b.close(b.line, b.end_of(line, b.line))
+    true
+}
+
+/// The rest of a line whose first sign is `>`. One space behind the sign belongs to it, and so does one column of a tab.
+priv fn behind_quote_sign(text: [u16], line: Line) -> Line {
+    let at = line.from + line.lead + 1
+    let first = line.indent + 1
+    let has_space = false
+    let keeps_tab = false
+    if unit_at(text, at) == ' ' {
+        at += 1
+        first += 1
+        has_space = true
+    } else if unit_at(text, at) == '\t' {
+        has_space = true
+        if (line.column + first) % 4 == 3 {
+            at += 1
+            first += 1
+        } else {
+            keeps_tab = true
+        }
+    }
+    let from = at
+    let column = first
+    while at < line.to && is_blank_unit(text[at]) {
+        column += if text[at] == '\t' { 4 - (column + line.column + if keeps_tab { 1 } else { 0 }) % 4 } else { 1 }
+        at += 1
+    }
+    Line { from, to: line.to, lead: at - from, indent: column - first, column: line.indent + 1 + if has_space { 1 } else { 0 } }
+}
+
+/// `- `, `* `, `+ `, `1. ` or `1) ` at the start of a line.
+@derive(Copy)
+priv struct Marker {
+    sign: u16
+    /// Behind the sign, where the space is.
+    behind: u64
+    number: Option<u32>
+}
+
+priv fn marker_at(text: [u16], from: u64, to: u64) -> Option<Marker> {
+    let at = from
+    let number: u32 = 0
+    while at < to && text[at] >= '0' && text[at] <= '9' {
+        if at - from == 9 { return .None }
+        number = number * 10 + (text[at] - '0').to_u32()
+        at += 1
+    }
+    if at >= to { return .None }
+    let sign = text[at]
+    let is_numbered = at > from
+    if is_numbered && sign != ')' && sign != '.' { return .None }
+    if !is_numbered && sign != '*' && sign != '-' && sign != '+' { return .None }
+    if at + 1 < to && !is_blank_unit(text[at + 1]) { return .None }
+    .Some(Marker { sign, behind: at + 1, number: if is_numbered { Option.Some(number) } else { .None } })
+}
+
+/// The marker of a list that may start at `line`.
+priv fn Blocks.first_marker(b: Blocks, text: [u16], line: u64) -> Option<Marker> {
+    let indent = b.lines[line].indent
+    if b.is_deep(line) || (b.list_indent >= 0 && indent - b.list_indent >= 4 && indent < b.indent) { return .None }
+    marker_at(text, b.start_of(line), b.lines[line].to)
+}
+
+pub fn Blocks.starts_list(b: Blocks, text: [u16], line: u64, going: Going) -> bool {
+    let .Some(marker) = b.first_marker(text, line) else { return false }
+    if going != .Paragraph || b.lines[line].indent < b.indent { return true }
+    // Inside a paragraph a number is a list only from 1 on, and only with text behind it.
+    (marker.number ?? 1) == 1 && skip_blank_units(text, marker.behind) < b.lines[line].to
+}
+
+pub fn Blocks.read_list(mut b: Blocks, text: [u16], line: u64, end: u64) -> bool {
+    let .Some(first) = b.first_marker(text, line) else { return false }
+    b.enter(.List(List { start: first.number, is_tight: true }), line, b.start_of(line))
+    let is_tight = true
+    let ended_blank = false
+    let marker = first
+    let next = line
+    loop {
+        let was_tight = b.is_tight
+        b.read_item(text, next, end, marker)
+        if !b.is_tight || ended_blank { is_tight = false }
+        b.is_tight = was_tight
+        ended_blank = b.line - next > 1 && b.is_blank(b.line - 1)
+        next = b.line
+        b.look(next)
+        if next >= end || b.lines[next].indent < b.indent || b.is_deep(next) || b.ends(text, next, end, .List) { break }
+        let .Some(other) = marker_at(text, b.start_of(next), b.lines[next].to) else { break }
+        if other.sign != first.sign { break }
+        marker = other
+    }
+    let inner = b.open.len() - 1
+    b.open[inner].kind = .List(List { start: first.number, is_tight })
+    b.close(next, b.end_of(line, next))
+    b.line = next
+    true
+}
+
+/// Reads one item and leaves in `b.is_tight` whether its blocks have no blank lines between them.
+priv fn Blocks.read_item(mut b: Blocks, text: [u16], line: u64, end: u64, marker: Marker) {
+    let old = b.lines[line]
+    let start = old.from + old.lead
+    let first = old.indent + (marker.behind - start).to_i64()
+    let column = first
+    let at = marker.behind
+    while at < old.to && is_blank_unit(text[at]) {
+        column += if text[at] == '\t' { 4 - (column + old.column) % 4 } else { 1 }
+        at += 1
+    }
+    let is_empty = at >= old.to
+    let space = if is_empty || column - first > 4 { 1 } else { column - first }
+    let list_indent = b.list_indent
+    b.list_indent = b.indent
+    b.indent = first + space
+    b.is_tight = true
+    b.lines[line].lead = at - old.from
+    b.lines[line].indent = column
+    b.enter(.Item(Item { is_done: .None, text_from: b.place(if is_empty { std.num.min(marker.behind + 1, old.to) } else { at }) }), line, start)
+    if is_empty && b.is_blank(line + 1) {
+        // An item may start with one blank line, not with two.
+        b.line = std.num.min(b.line + 2, end)
+    } else {
+        b.read_inside(text, line, end)
+    }
+    b.indent = b.list_indent
+    b.list_indent = list_indent
+    b.lines[line].lead = old.lead
+    b.lines[line].indent = old.indent
+    b.close(b.line, b.end_of(line, b.line))
+}

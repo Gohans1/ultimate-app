@@ -1,0 +1,84 @@
+/// Batteries, and how warm and worn the disks are.
+namespace system.engine
+
+priv fn read_battery() -> Option<system.Battery> needs { win.sensors.Raw } {
+    let b = win.sensors.battery() ?? return .None
+    let row = system.Battery { percent: b.percent, is_plugged_in: b.is_plugged_in, is_charging: b.is_charging, watts: b.watts }
+    if b.seconds_left is .Some(s) { row.minutes_left = .Some(s / 60) }
+    // A laptop with two batteries shows them as one, like Windows does.
+    for h in win.sensors.battery_health() {
+        row.new_wh = .Some((row.new_wh ?? 0.0) + h.new)
+        row.full_wh = .Some((row.full_wh ?? 0.0) + h.full)
+        if h.cycles is .Some(c) { row.cycles = .Some(std.num.max(row.cycles ?? 0, c)) }
+    }
+    .Some(row)
+}
+
+/// What a disk said, and the moment after which that is too old to show.
+priv struct Health { pub disk: system.DiskHealth, pub until: u64 }
+
+/// Seconds between two questions. A disk that spins needs 25 ms for an answer, and keeps its warmth.
+priv const EVERY_NVME: u64 = 10
+priv const EVERY_OTHER: u64 = 60
+
+priv fn watch_health(state: std.sync.Mutex<State>, stop: action.Stop) needs { action.Host, win.sensors.Raw, std.sys.Clock, std.tasks.Tasks } {
+    let next: Map<u32, u64> = Map.new()
+    let wake_at: u64 = 0
+    while is_wanted(state, .Health) {
+        if std.sys.Clock.now() >= wake_at { wake_at = ask_disks(state, mut next) }
+        if !stop.wait(std.time.millis(TURN)) { return stopped(state, .Health) }
+    }
+}
+
+/// Asks every disk that is due, one after the other, and answers when the next one is.
+priv fn ask_disks(state: std.sync.Mutex<State>, mut next: Map<u32, u64>) -> u64 needs { win.sensors.Raw, std.sys.Clock } {
+    let disks = win.sensors.disks()
+    let soonest = std.sys.Clock.now() + EVERY_OTHER * 1_000_000_000 // to see new ones
+    for i in 0..disks.len() {
+        let number = disks[i].number()
+        if (next.lookup(number) ?? 0) <= std.sys.Clock.now() {
+            let facts = disks[i].facts()
+            let every = (if facts.connection == "NVMe" { EVERY_NVME } else { EVERY_OTHER }) * 1_000_000_000
+            let row = system.DiskHealth { disk: number, name: facts.model.clone(), celsius: disks[i].temperature() }
+            if disks[i].health() is .Some(h) {
+                row.worn = .Some(h.worn)
+                row.written = .Some(h.written)
+                row.hours = .Some(h.hours)
+                row.warns = .Some(h.warns)
+            }
+            let now = std.sys.Clock.now()
+            next.insert(number, now + every)
+            keep_health(state, Health { disk: row, until: now + every * 3 })
+        }
+        soonest = std.num.min(soonest, next.lookup(number) ?? soonest)
+    }
+    std.Vec.drain_with(move disks) { move d => d.close() }
+    soonest
+}
+
+priv fn keep_health(state: std.sync.Mutex<State>, move health: Health) {
+    state.with { mut s =>
+        match s.health.find_index({ h => h.disk.disk == health.disk.disk }) { .Some(i) => s.health[i] = health, .None => s.health.push(health) }
+    }
+}
+
+/// Sends the disks whenever one said something new, or has been silent for too long.
+priv fn follow_health(state: std.sync.Mutex<State>, out: action.Stream<Vec<system.DiskHealth>>) needs { action.Host, std.sys.Clock, std.tasks.Tasks } {
+    let i = place_of(.Health)
+    state.with { mut s => s.readers[i] += 1 }
+    defer leave(state, i)
+    wake_for(state, .Health)
+    let last: Vec<system.DiskHealth> = []
+    while out.wait(std.time.millis(250)) {
+        let list = fresh_health(state)
+        if list != last {
+            if !out.send(list) { return }
+            last = list
+        }
+    }
+}
+
+priv fn fresh_health(state: std.sync.Mutex<State>) -> Vec<system.DiskHealth> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    state.with { mut s => [h.disk.clone() for h in s.health if h.until >= now] }
+}

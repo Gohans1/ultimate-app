@@ -1,0 +1,105 @@
+/// The actions that change something, and what callers are told when Windows or our rules say no.
+namespace system.engine
+
+priv fn told(p: win.control.Problem) -> action.Error {
+    match p {
+        .Gone => action.Error { reason: .NotFound, message: "it is not there, or not any more", next: "look at the list again", code: "system.gone" }
+        .Guarded => action.Error { reason: .Denied, message: "Windows needs or protects it, or it is this program, or nobody can tell what else would stop: nobody may do this, not even an administrator", code: "system.protected" }
+        .NeedsAdministrator => action.Error { reason: .Denied, message: "Windows allows this only to an administrator", next: "the window at the computer can ask Windows for it", code: "system.needs_administrator" }
+        .StillRuns => action.Error { reason: .Unavailable, message: "Windows was told, and it is not done yet", next: "look at the list again in a moment", code: "system.not_yet" }
+        .Held => action.Error { reason: .Denied, message: "the program that started it holds it to its priority", code: "system.held" }
+        .Failed { code: win.control.TURNED_OFF } => action.Error { reason: .Conflict, message: "the service is turned off, and Windows starts it for nobody", code: "system.turned_off" }
+        .Failed { code } => action.Error { reason: .Unavailable, message: "Windows refused with error $code", code: "system.refused" }
+    }
+}
+
+/// More at once is a mistake, and would not fit on a command line.
+priv const MOST_TARGETS: u64 = 200
+
+priv fn targets_of(input: system.Targets) -> Vec<win.control.Target> fails { action.Error } {
+    if input.processes.is_empty() || input.processes.len() > MOST_TARGETS {
+        fail action.Error { reason: .Invalid, message: "name 1 to $MOST_TARGETS processes", code: "system.how_many" }
+    }
+    let targets: Vec<win.control.Target> = []
+    for t in input.processes { if !targets.contains(target_of(t)) { targets.push(target_of(t)) } }
+    targets
+}
+
+/// Whether all of them hold services, or none: the question before one would be wrong for the other. Who has
+/// ended already is neither.
+priv fn check_kind(input: system.Targets, with_services: bool) needs { win.sensors.Raw } fails { action.Error } {
+    let (hosts, others) = count_hosts(input)
+    if !with_services && hosts > 0 {
+        fail action.Error { reason: .Invalid, message: "$hosts of these processes hold services, and what uses them would stop working", next: "a person at the computer can agree to `system.end_services` for them", code: "system.holds_services" }
+    }
+    if with_services && others > 0 {
+        fail action.Error { reason: .Invalid, message: "$others of these processes hold no services", next: "end them with `system.end`", code: "system.holds_none" }
+    }
+}
+
+/// How many of them hold services, and how many run without any.
+priv fn count_hosts(input: system.Targets) -> (u64, u64) needs { win.sensors.Raw } {
+    let services = win.sensors.services() ?? []
+    let hosts: u64 = 0
+    let others: u64 = 0
+    for p in win.sensors.processes() ?? [] {
+        if !input.processes.contains(system.Target { id: p.id, started: win.control.unix_ms(p.started) }) { continue }
+        if services.find_index({ s => s.process == .Some(p.id) }) is .Some(_) { hosts += 1 } else { others += 1 }
+    }
+    (hosts, others)
+}
+
+priv fn target_of(t: system.Target) -> win.control.Target { win.control.Target { id: t.id, started: t.started } }
+
+priv fn end_all(input: system.Targets) -> system.Ended needs { win.sensors.Raw, win.control.Power } fails { action.Error } {
+    let targets = targets_of(input)?
+    check_kind(input, false)?
+    try {
+        let ended = win.control.end_all(targets, own_path())?
+        system.Ended { ended, gone: targets.len().to_u32() - ended }
+    } catch { p => fail told(p) }
+}
+
+priv fn ask_ending(input: system.Targets, role: Option<str>) needs { win.sensors.Raw, win.control.Power, std.Log } fails { action.Error } {
+    let _ = targets_of(input)?
+    check_kind(input, false)?
+    ask_administrator(.End { processes: input.processes.clone() }, role)?
+}
+
+/// Asks for an administrator only when it needs one.
+priv fn end_hosts(input: system.Targets, role: Option<str>) needs { win.sensors.Raw, win.control.Power, std.Log } fails { action.Error } {
+    let targets = targets_of(input)?
+    check_kind(input, true)?
+    match try win.control.end_all(targets, own_path()) {
+        .Ok(_) => {}
+        .Err(.NeedsAdministrator) => ask_administrator(.End { processes: input.processes.clone() }, role)?
+        .Err(p) => fail told(p)
+    }
+}
+
+/// Asks all of them, or none when one of them is not to be touched.
+priv fn close_all(input: system.Targets) -> system.Closed needs { win.sensors.Raw, win.control.Power } fails { action.Error } {
+    let targets = targets_of(input)?
+    try { system.Closed { windows: win.control.close_all(targets, own_path())? } } catch { p => fail told(p) }
+}
+
+priv fn change_processors(input: system.NewProcessors) -> system.OldProcessors needs { win.sensors.Raw, win.control.Power } fails { action.Error } {
+    let _ = find_process(win.sensors.processes() ?? [], input.target)?
+    let there = processors_of(input.target.id) ?? fail action.Error { reason: .Denied, message: "Windows does not tell which processors this process uses", code: "system.hidden" }
+    let allowed: u64 = 0
+    for number in input.processors {
+        if !there.all.contains(number) {
+            fail action.Error { reason: .Invalid, message: "there is no processor $number", next: "take the numbers from `processors.all` of `system.process`", code: "system.processors" }
+        }
+        allowed = allowed | 1u64 << number
+    }
+    if allowed == 0 { fail action.Error { reason: .Invalid, message: "a process needs at least one processor", next: "name one or more of `processors.all` of `system.process`", code: "system.processors" } }
+    let old = try { win.control.set_processors(target_of(input.target), allowed, own_path())? } catch { p => fail told(p) }
+    system.OldProcessors { before: numbers_in(old) }
+}
+
+priv fn change_priority(target: system.Target, to: system.Priority) -> system.OldPriority needs { win.sensors.Raw, win.control.Power } fails { action.Error } {
+    let new: win.control.Priority = match to { .Low => .Low, .BelowNormal => .BelowNormal, .Normal => .Normal, .AboveNormal => .AboveNormal, .High => .High }
+    let old = try { win.control.set_priority(target_of(target), new, own_path())? } catch { p => fail told(p) }
+    system.OldPriority { before: match old { .Some(x) => .Some(priority_of(x)), .None => .None } }
+}

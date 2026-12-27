@@ -1,0 +1,59 @@
+namespace win.control
+
+/// A program that does nothing for half a minute, started here and ended here.
+priv fn sleeper() -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(r"C:\Windows\System32\PING.EXE")
+    for word in ["-n", "30", "127.0.0.1"] { std.sys.arg(mut command, word) }
+    std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false })?
+}
+
+priv fn priority_of(id: u32) -> Option<Priority> needs { Power } fails { Refused } {
+    let process = Power.open(id, LOOK)?
+    defer Power.close(process)
+    Priority.of_class(Power.priority(process))
+}
+
+@target(os: "windows") @timeout(ms: 60000)
+test "Windows itself: a child of this test gets another priority and is ended, and nobody with its number later" {
+    provide { std.sys.SystemProcess, Live, win.sensors.Live } {
+        let child = sleeper()?
+        defer child.abort()
+        let id = child.pid()
+        let starts = [unix_ms(p.started) for p in win.sensors.processes() ?? [] if p.id == id]
+        std.test.assert_eq("rows of the child", starts.len(), 1)
+        let me = Target { id, started: starts[0] }
+        std.test.assert_eq("ending", ending(id, "PING.EXE", ""), .Allowed)
+        std.test.assert_eq("its own program", ending(id, "PING.EXE", r"c:\windows\system32\ping.exe"), .Never)
+
+        // A program that started this test may hold it and its children to one priority. Then it says so.
+        let before = priority_of(id)?
+        match try set_priority(me, .BelowNormal, "") {
+            .Ok(old) => assert old == before && priority_of(id)? == .Some(.BelowNormal)
+            .Err(e) => assert e == .Held && priority_of(id)? == before
+        }
+
+        let all = win.sensors.Raw.process_processors(id) ?? (0, 0)
+        assert all.0 != 0
+        match try set_processors(me, 1u64 << std.u64.trailing_zeros(all.0), "") {
+            .Ok(old) => assert old == all.0
+            .Err(e) => assert e == .Held
+        }
+
+        let earlier = Target { id, started: me.started - 1 }
+        assert end_all([earlier], "")? == 0 && (try end_all([me], r"C:\Windows\System32\ping.exe")) == .Err(.Guarded)
+        assert child.try_wait()? is .None
+        // Twice in one call, as a double click does it, and once more when it is over.
+        assert end_all([me, me], "")? == 1
+        assert end_all([me], "")? == 0
+    }
+}
+
+/// The parts of Windows whose end would start the computer again. Only looked at.
+@target(os: "windows")
+test "Windows itself: what holds its innermost services is never ended" {
+    provide { win.sensors.Live } {
+        let hosts = Hosts.new()
+        let list = hosts.look() ?? []
+        std.test.assert_eq("may be ended", [hosts.may_end(s.process ?? 0, "svchost.exe") for s in list if s.name is "RpcSs" | "DcomLaunch" | "LSM"], [false, false, false])
+    }
+}

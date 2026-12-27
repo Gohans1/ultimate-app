@@ -1,0 +1,172 @@
+namespace notes.rules
+
+/// The PC refuses an address past about 16 KB.
+priv const MAX_QUERY: u64 = 8000
+
+/// One change of the pins, named by addresses. Only such changes go to the PC, never the whole list, which may be old:
+/// two devices can send theirs at the same moment, and what the other one did stays.
+@derive(Eq)
+pub enum PinChange {
+    /// A new pin goes to the end. One that is there already keeps its place.
+    Pin(str)
+    Unpin(str)
+    MoveFirst(str)
+    /// The first one goes right behind the second one.
+    MoveBehind(str, str)
+}
+
+/// Makes the change in a list of pins. A move does nothing when either pin is gone by now.
+pub fn PinChange.apply(change: PinChange, mut hrefs: Vec<str>) {
+    match change {
+        .Pin(href) => { if !hrefs.contains(href) { hrefs.push(href.clone()) } }
+        .Unpin(href) => hrefs.retain { known => known != href }
+        .MoveFirst(href) => move_pin(mut hrefs, href, .None)
+        .MoveBehind(href, other) => { if href != other && hrefs.contains(other) { move_pin(mut hrefs, href, .Some(other.clone())) } }
+    }
+}
+
+priv fn move_pin(mut hrefs: Vec<str>, href: str, behind: Option<str>) {
+    if !hrefs.contains(href) { return }
+    let moved: Vec<str> = []
+    if behind is .None { moved.push(href.clone()) }
+    for known in hrefs {
+        if known != href { moved.push(known.clone()) }
+        if behind == Option.Some(known.clone()) { moved.push(href.clone()) }
+    }
+    hrefs = moved
+}
+
+pub fn PinChange.to_json(change: PinChange) -> js.Json {
+    match change {
+        .Pin(href) => js.Json.object([("pin", .String(js.units(href)))])
+        .Unpin(href) => js.Json.object([("unpin", .String(js.units(href)))])
+        .MoveFirst(href) => js.Json.object([("move", .String(js.units(href))), ("behind", .Null)])
+        .MoveBehind(href, other) => js.Json.object([("move", .String(js.units(href))), ("behind", .String(js.units(other)))])
+    }
+}
+
+/// `.None` for anything else.
+pub fn PinChange.from_json(value: js.Json) -> Option<PinChange> {
+    if value.get("pin") is .Some(.String(href)) { return .Some(.Pin(js.to_utf8(href))) }
+    if value.get("unpin") is .Some(.String(href)) { return .Some(.Unpin(js.to_utf8(href))) }
+    let .Some(.String(href)) = value.get("move") else { return .None }
+    match value.get("behind") {
+        .Some(.String(other)) => .Some(.MoveBehind(js.to_utf8(href), js.to_utf8(other)))
+        .Some(.Null) => .Some(.MoveFirst(js.to_utf8(href)))
+        _ => .None
+    }
+}
+
+/// The pins as the screen shows them, in the owner's order: the PC's, and on top of them the user's changes the PC has not
+/// confirmed yet.
+pub struct Pins {
+    pub hrefs: Vec<str>
+    /// The PC's list, as far as this device knows.
+    priv saved: Vec<str>
+    /// In the order they were made.
+    priv sending: Vec<PinChange>
+}
+
+pub fn Pins.new(hrefs: Vec<str>) -> Pins { Pins { hrefs: hrefs.clone(), saved: hrefs.clone(), sending: [] } }
+
+pub fn Pins.has(pins: Pins, href: str) -> bool { pins.hrefs.contains(href) }
+
+/// The user presses a pin.
+pub fn Pins.toggle(mut pins: Pins, href: str) {
+    pins.make(if pins.has(href) { PinChange.Unpin(href.clone()) } else { PinChange.Pin(href.clone()) })
+}
+
+/// The user moves a pin one place up. The first one stays.
+pub fn Pins.move_up(mut pins: Pins, href: str) {
+    let .Some(at) = pins.hrefs.find_index { known => known == href } else { return }
+    if at == 0 { return }
+    pins.make(if at == 1 { PinChange.MoveFirst(href.clone()) } else { PinChange.MoveBehind(href.clone(), pins.hrefs[at - 2].clone()) })
+}
+
+/// One place down. The last one stays.
+pub fn Pins.move_down(mut pins: Pins, href: str) {
+    let .Some(at) = pins.hrefs.find_index { known => known == href } else { return }
+    if at + 1 < pins.hrefs.len() { pins.make(.MoveBehind(href.clone(), pins.hrefs[at + 1].clone())) }
+}
+
+priv fn Pins.make(mut pins: Pins, move change: PinChange) {
+    change.apply(mut pins.hrefs)
+    pins.sending.push(change)
+}
+
+/// What the PC has to hear next. Changes go out one after another: the next one after `settle`.
+pub fn Pins.to_send(pins: Pins) -> Option<PinChange> { if pins.sending.is_empty() { .None } else { .Some(pins.sending[0].clone()) } }
+
+/// The PC's answer to `to_send`. A refused change is taken back; what the user changed since stays.
+pub fn Pins.settle(mut pins: Pins, is_saved: bool) {
+    let .Some(change) = pins.sending.try_remove(0) else { return }
+    if is_saved { change.apply(mut pins.saved) }
+    pins.show()
+}
+
+/// The PC's list arrived.
+pub fn Pins.load(mut pins: Pins, hrefs: Vec<str>) {
+    pins.saved = hrefs.clone()
+    pins.show()
+}
+
+/// A note was renamed. Its pin keeps its place, also in changes that are still on their way.
+pub fn Pins.rename(mut pins: Pins, old: str, new: str) {
+    pins.saved = pins.saved.map { href => renamed(href, old, new) }
+    pins.sending = pins.sending.map { change => match change {
+        .Pin(href) => PinChange.Pin(renamed(href, old, new))
+        .Unpin(href) => PinChange.Unpin(renamed(href, old, new))
+        .MoveFirst(href) => PinChange.MoveFirst(renamed(href, old, new))
+        .MoveBehind(href, other) => PinChange.MoveBehind(renamed(href, old, new), renamed(other, old, new))
+    } }
+    pins.show()
+}
+
+priv fn renamed(href: str, old: str, new: str) -> str { if href == old { new.clone() } else { href.clone() } }
+
+priv fn Pins.show(mut pins: Pins) {
+    pins.hrefs = pins.saved.clone()
+    for change in pins.sending { change.apply(mut pins.hrefs) }
+}
+
+/// The questions to the PC which pinned notes have unread changes, split so that each fits in an address.
+pub fn Pins.change_queries(pins: Pins) -> Vec<str> {
+    let queries: Vec<str> = []
+    for href in pins.hrefs {
+        if !is_note(href) { continue }
+        let part = "note=${js.encode_uri_component(href)}"
+        let last = queries.len()
+        if last > 0 && queries[last - 1].len() + 1 + part.len() <= MAX_QUERY {
+            queries[last - 1].push("&$part")
+        } else {
+            queries.push(part)
+        }
+    }
+    queries
+}
+
+/// A folder the PC allows, by the name that addresses use.
+@derive(Eq)
+pub struct Root { pub name: str, pub path: str }
+
+/// One line of the Pinned list.
+@derive(Eq)
+pub struct PinnedRow {
+    pub href: str
+    pub name: str
+    pub path: str
+    pub is_note: bool
+    pub has_changes: bool
+}
+
+/// The Pinned list. `changed` has the notes with unread changes.
+pub fn Pins.rows(pins: Pins, roots: Vec<Root>, changed: Vec<str>) -> Vec<PinnedRow> {
+    pins.hrefs.map { href =>
+        let parts = split_href(href)
+        let root = parts.try_remove(0) ?? ""
+        let place = roots.find_index { known => known.name == root }
+        let path = full_path(root, if place is .Some(at) { .Some(roots[at].path.clone()) } else { .None }, parts)
+        let name = if parts.is_empty() { root } else { parts[parts.len() - 1].clone() }
+        PinnedRow { href: href.clone(), name, path, is_note: is_note(href), has_changes: changed.contains(href) }
+    }
+}
