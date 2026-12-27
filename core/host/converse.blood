@@ -1,8 +1,11 @@
 /// One connection of a client.
 namespace host
 
-/// Items that wait for a client before the actions that send them wait too.
+/// Items of one call that wait for the client before the action that sends them waits too.
 priv const WAITING: u64 = 256
+/// Calls that have not ended for the client. No more than [[MAX_CALLS_EACH]] of them run, so the others are
+/// answers that wait for a client that reads nothing and goes on calling.
+priv const MAX_OPEN: u64 = 1000
 
 /// How long a client that is sent away has to take the reason.
 priv const LAST_WORDS_MS: u64 = 500
@@ -19,8 +22,11 @@ priv const MAX_SUBJECT: u64 = 80
 /// The number of the message that ends a connection. No call has it.
 priv const GOODBYE: u64 = 0
 
+/// The one action that depends on who calls it, so it is carried out here, where that is known.
+priv const ANSWER: str = "app.answer"
+
 /// `has_place`: it counts among the calls that this client may have at a time.
-priv linear struct Open { priv id: u64, priv stop: std.tasks.CancelSource, priv has_place: bool }
+priv linear struct Open { priv line: action.Line, priv has_place: bool }
 
 /// A call whose question has to be worked out first, which may take a moment.
 priv linear struct Asking { priv name: str, priv input: str, priv confirm: str, priv line: action.Line }
@@ -46,21 +52,23 @@ pub fn converse(version: str, who: || -> Result<Client, action.Error>, receive: 
     defer std.tasks.CancelSource.close(move gone)
     let guest = Guests.enter(client, out.sink(), gone.share())
     defer Guests.leave(guest)
-    if who() is .Err(why) { let _ = send(GOODBYE, farewell(why)); return }
-    if !send(GOODBYE, std.json.encode(wire.Tell.Hello { version: version.clone(), contract: Crew.contract() })) { return }
+    let (first, is_welcome): (str, bool) = match who() {
+        .Ok(_) => (std.json.encode(wire.Tell.Hello { version: version.clone(), contract: Crew.contract() }), true)
+        .Err(why) => (farewell(why), false)
+    }
 
     let open = std.sync.Mutex.new<Vec<Open>>([])
     defer drop_open(move open, client)
-    let room = std.sync.Shared.new(std.sync.Semaphore.new(WAITING))
-    defer std.sync.Shared.release(move room)
     let askings = std.sync.Channel.unbounded<Asking>()
     defer std.sync.Channel.close_drain(move askings) { move a => asking_drop(move a) }
     let silent = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move silent)
+    let greeted = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move greeted)
     let _ = all {
-        listen(client, open, out, room, gone, askings, receive),
+        listen(client, open, out, gone, greeted, askings, receive),
         ask_in_turn(client, askings, gone),
-        speak(client, open, out, room, gone, silent, send),
+        speak(client, first, is_welcome, open, out, gone, greeted, silent, send),
         send_away(open, out, gone, silent, close),
     }
 }
@@ -73,8 +81,8 @@ priv fn drop_open(move open: std.sync.Mutex<Vec<Open>>, client: Client) needs { 
 
 /// Whether it had a place.
 priv fn close_one(move o: Open) -> bool {
-    let Open { stop, has_place, .. } = move o
-    std.tasks.CancelSource.close(move stop)
+    let Open { line, has_place } = move o
+    line.close()
     has_place
 }
 
@@ -84,23 +92,24 @@ priv fn send_away(open: std.sync.Mutex<Vec<Open>>, out: std.sync.Channel<action.
 {
     gone.token().wait()
     // `begin` looks at `gone` under the same lock, so no call can come after this.
-    open.with { mut o => for i in 0..o.len() { o[i].stop.cancel() } }
+    open.with { mut o => for i in 0..o.len() { o[i].line.stop() } }
     out.close()
     let _ = silent.token().wait_timeout(LAST_WORDS_MS * 1_000_000)
     close()
 }
 
-priv fn listen(client: Client, open: std.sync.Mutex<Vec<Open>>, out: std.sync.Channel<action.Message>, room: std.sync.Shared<std.sync.Semaphore>, gone: std.tasks.CancelSource, askings: std.sync.Channel<Asking>, receive: || -> Option<str>)
-    needs { Crew, Apps, Guard, Guests }
+priv fn listen(client: Client, open: std.sync.Mutex<Vec<Open>>, out: std.sync.Channel<action.Message>, gone: std.tasks.CancelSource, greeted: std.tasks.CancelSource, askings: std.sync.Channel<Asking>, receive: || -> Option<str>)
+    needs { Crew, Apps, Guard, Guests, std.tasks.Tasks }
 {
     defer askings.close()
     defer gone.cancel()
+    greeted.token().wait()
     while receive() is .Some(text) {
         if gone.is_cancelled() { return }
         match try std.json.decode<wire.Ask>(text) {
             .Ok(.Call { id, action: name, input, confirm }) => {
                 let has_place = Guests.take(client)
-                match move open.with({ mut o => begin(mut o, id, has_place, out, room, gone) }) {
+                match move open.with({ mut o => begin(mut o, id, has_place, out, gone) }) {
                     .Ok(line) => if has_place { start(client, name, input, confirm, askings, move line) } else { refuse(move line, too_many_calls()) }
                     .Err(why) => {
                         if has_place { Guests.give_back(client) }
@@ -109,22 +118,23 @@ priv fn listen(client: Client, open: std.sync.Mutex<Vec<Open>>, out: std.sync.Ch
                     }
                 }
             }
-            .Ok(.Cancel { id }) => open.with { mut o => if at_id(o, id) is .Some(i) { o[i].stop.cancel() } }
+            .Ok(.Cancel { id }) => open.with { mut o => if at_id(o, id) is .Some(i) { o[i].line.stop() } }
             .Err(_) => { let _ = out.send(.Failed { call: GOODBYE, error: unreadable("a message is not one of `call` and `cancel`") }); return }
         }
     }
 }
 
-priv fn begin(mut open: Vec<Open>, id: u64, has_place: bool, out: std.sync.Channel<action.Message>, room: std.sync.Shared<std.sync.Semaphore>, gone: std.tasks.CancelSource) -> Result<action.Line, action.Error> {
+priv fn begin(mut open: Vec<Open>, id: u64, has_place: bool, out: std.sync.Channel<action.Message>, gone: std.tasks.CancelSource) -> Result<action.Line, action.Error> {
     if id == GOODBYE || at_id(open, id) is .Some(_) { return .Err(unreadable("the number of a call is 0 or used by a call that still runs")) }
     if gone.is_cancelled() { return .Err(closing()) }
-    let stop = std.tasks.CancelSource.new()
-    open.push(Open { id, stop: stop.share(), has_place })
-    .Ok(action.Line.new(id, out.sink(), stop).within(room))
+    if open.len() >= MAX_OPEN { return .Err(reads_nothing()) }
+    let line = action.Line.new(id, out.sink(), std.tasks.CancelSource.new()).within(WAITING)
+    open.push(Open { line: line.share(), has_place })
+    .Ok(line)
 }
 
 priv fn at_id(open: Vec<Open>, id: u64) -> Option<u64> {
-    for i in 0..open.len() { if open[i].id == id { return .Some(i) } }
+    for i in 0..open.len() { if open[i].line.call() == id { return .Some(i) } }
     .None
 }
 
@@ -151,6 +161,7 @@ priv fn ask_in_turn(client: Client, askings: std.sync.Channel<Asking>, gone: std
             .Ok(a) => {
                 if gone.is_cancelled() { asking_drop(move a); continue }
                 let Asking { name, input, confirm, line } = move a
+                if line.is_stopped() { refuse(move line, cancelled()); continue }
                 run(client, name, input, confirm, move line)
             }
             .Err(_) => return
@@ -170,17 +181,27 @@ priv fn subject_of(about: action.About, input: str, by: action.Caller) -> str ne
     Crew.find_subject(about.name, input, by, action.Line.new(1, out.sink(), stop.share()))
     match out.recv_timeout(SUBJECT_NS) {
         .Ok(.Done { output, .. }) => {
-            let name = one_line(action.read_json<Option<str>>(output, "the subject")? ?? fail gone(about), MAX_SUBJECT)
+            let name = plain(action.read_json<Option<str>>(output, "the subject")? ?? fail gone(about), MAX_SUBJECT, false).text
             if name == "" { "?" } else { name }
         }
-        // The program's own reasons, such as a mini app that is off, are the better answer.
-        .Ok(.Failed { error, .. }) => fail if error.code.starts_with("app.") { error } else { gone(about) }
+        // Why it cannot be told is not known to be that the thing is gone.
+        .Ok(.Failed { error, .. }) => fail action.Error { message: "${error.message}. So nobody was asked, and nothing was done", ..error }
         .Ok(.Item { .. }) => fail gone(about)
         .Err(_) => {
             stop.cancel()
-            fail action.Error { reason: .Unavailable, message: "`${about.name}` did not say in time what it is about, so nobody was asked and nothing was done", next: "try again in a moment", code: "app.no_subject" }
+            fail no_subject(about.name)
         }
     }
+}
+
+priv fn no_subject(name: str) -> action.Error {
+    action.Error { reason: .Unavailable, message: "`$name` did not say in time what it is about, so nobody was asked and nothing was done", next: "try again in a moment", code: "app.no_subject" }
+}
+
+priv fn cancelled() -> action.Error { action.Error { reason: .Cancelled, message: "the call was cancelled, and nothing was done", next: "call again if it is still wanted" } }
+
+priv fn reads_nothing() -> action.Error {
+    action.Error { reason: .Unavailable, message: "$MAX_OPEN answers wait to be read", next: "connect again, and read the answers", code: "wire.unread" }
 }
 
 priv fn gone(about: action.About) -> action.Error {
@@ -189,33 +210,49 @@ priv fn gone(about: action.About) -> action.Error {
 
 /// Runs the action when this client may run it now, and ends `line` either way.
 priv fn run(client: Client, name: str, input: str, confirm: str, move line: action.Line) needs { Crew, Apps, Guard } {
-    match try admit(client, name, input, confirm) {
+    match try admit(client, name, input, confirm, line) {
         .Ok(by_permission) => {
+            if name == ANSWER {
+                line.finish(give_answer(input, client.kind))
+                line.close()
+                return
+            }
             Crew.call(name, input, client.kind, move line)
             // When it was taken back just now, there was no call to end yet.
-            if by_permission && !Guard.is_granted(app.Permission { action: name.clone(), caller: client.kind }) { Crew.end_calls(name, client.kind) }
+            if by_permission && Guard.was_revoked(app.Permission { action: name.clone(), caller: client.kind }) { Crew.end_calls(name, client.kind) }
         }
         .Err(why) => refuse(move line, why)
     }
 }
 
-/// What cannot work is found first, so that no person is asked about it.
-priv fn admit(client: Client, name: str, input: str, confirm: str) -> bool needs { Crew, Apps, Guard } fails { action.Error } {
+priv fn give_answer(input: str, by: action.Caller) -> Result<str, action.Error> needs { Guard } {
+    try { Guard.answer(action.read_json<app.Answer>(input, "the answer")?, by)?; .Ok("{}") } catch { e => .Err(e) }
+}
+
+/// What cannot work is found first, so that no person is asked about it. Nor is anybody asked for a call that was
+/// cancelled meanwhile.
+priv fn admit(client: Client, name: str, input: str, confirm: str, line: action.Line) -> bool needs { Crew, Apps, Guard } fails { action.Error } {
     Apps.check(name, input)?
     let about = Crew.about(name) ?? fail action.Error { reason: .NotFound, message: "there is no action `$name`", next: "look at the list of actions" }
     Crew.check_on(name)?
-    Guard.admit(about, input, confirm, client, || try subject_of(about, input, client.kind))?
+    Guard.admit(about, input, confirm, client, || {
+        let subject = try subject_of(about, input, client.kind)
+        if line.is_stopped() { .Err(cancelled()) } else { subject }
+    })?
 }
 
-/// Goes on when the client takes nothing more, so that every call finds its end.
-priv fn speak(client: Client, open: std.sync.Mutex<Vec<Open>>, out: std.sync.Channel<action.Message>, room: std.sync.Shared<std.sync.Semaphore>, gone: std.tasks.CancelSource, silent: std.tasks.CancelSource, send: |u64, str| -> bool)
+/// Says `first`, then what the calls say. Goes on when the client takes nothing more, so that every call finds
+/// its end.
+priv fn speak(client: Client, first: str, is_welcome: bool, open: std.sync.Mutex<Vec<Open>>, out: std.sync.Channel<action.Message>, gone: std.tasks.CancelSource, greeted: std.tasks.CancelSource, silent: std.tasks.CancelSource, send: |u64, str| -> bool)
     needs { Guests }
 {
     defer silent.cancel()
-    let is_there = true
+    let is_there = send(GOODBYE, first) && is_welcome
+    if !is_there { gone.cancel() }
+    greeted.cancel()
     while (try out.recv()) is .Ok(message) {
         let (id, is_end): (u64, bool) = match message { .Item { call, .. } => (call, false), .Done { call, .. } => (call, true), .Failed { call, .. } => (call, true) }
-        if !is_end { room.with { free => free.release(1) } }
+        if !is_end { open.with { mut o => if at_id(o, id) is .Some(i) { o[i].line.taken() } } }
         if message is .Failed { call: 0, error } {
             if is_there { let _ = send(GOODBYE, farewell(error)) }
             is_there = false
