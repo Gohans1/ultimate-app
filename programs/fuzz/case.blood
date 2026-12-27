@@ -1,0 +1,405 @@
+/// One key in one note, and what is wrong with what comes out.
+namespace fuzz
+
+pub enum Key {
+    Type(str)
+    Paste(str)
+    Return
+    Newline
+    Backspace
+    Delete
+    WordBack
+    WordAway
+    Tab
+    BackTab
+    /// The browser put `words` in the place of `back` units before and `ahead` units behind the caret. `mode` 1: caret at 0, 2: at the end.
+    Take { back: u64, ahead: u64, words: str, mode: u64 }
+    /// Someone else changed `len` units at `at`.
+    Outside { at: u64, len: u64, words: str }
+}
+
+pub struct Case { pub text: Vec<u16>, pub view: editor.View, pub anchor: u64, pub caret: u64, pub key: Key }
+
+pub fn Key.name(key: Key) -> str {
+    match key {
+        .Type(w) => "type:${line_of(w)}"
+        .Paste(w) => "paste:${line_of(w)}"
+        .Return => "ret"
+        .Newline => "newline"
+        .Backspace => "bs"
+        .Delete => "del"
+        .WordBack => "wbs"
+        .WordAway => "wdel"
+        .Tab => "tab"
+        .BackTab => "btab"
+        .Take { back, ahead, words, mode } => "take:$back:$ahead:$mode:${line_of(words)}"
+        .Outside { at, len, words } => "outside:$at:$len:${line_of(words)}"
+    }
+}
+
+pub fn line_of(w: str) -> str { w.replace("\n", "\\n") }
+
+pub fn is_word(u: u16) -> bool {
+    (u >= '0' && u <= '9') || (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z')
+        || (u >= 0xC0 && u != 0xD7 && u != 0xF7 && !(u >= 0x2000 && u < 0x2070) && !(u >= 0x3000 && u < 0x3020) && u != 0xFFFC && u != 0xFEFF)
+}
+
+/// Only letters and digits, without the tags that the editor may write.
+pub fn squeeze(text: [u16], digits: bool) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] == '<' {
+            let n = tag_len(text, i)
+            if n > 0 {
+                i += n
+                continue
+            }
+        }
+        if is_word(text[i]) && (digits || !(text[i] >= '0' && text[i] <= '9')) { out.push(text[i]) }
+        i += 1
+    }
+    out
+}
+
+priv const TAGS: [str; 11] = ["<br>", "<strong>", "</strong>", "<em>", "</em>", "<del>", "</del>", "<code>", "</code>", "<mark>", "</mark>"]
+
+priv fn tag_len(text: [u16], i: u64) -> u64 {
+    for tag in TAGS {
+        let u = js.units(tag)
+        if i + u.len() <= text.len() && text[i..i + u.len()] == u.view_of() { return u.len() }
+    }
+    0
+}
+
+/// What is read in all lines up to the place `limit`, letters and digits only.
+pub fn read_to(e: editor.Editor, text: [u16], limit: u64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for line in e.lines {
+        for field in line.fields {
+            for run in field.runs {
+                let a = line.from + run.from.to_u64()
+                let b = line.from + run.to.to_u64()
+                if a >= limit { return out }
+                match run.kind {
+                    .Text => js.push(mut out, squeeze_plain(text[a..std.num.min(b, limit)]))
+                    .Swapped(shown) => { if b <= limit { js.push(mut out, squeeze_plain(shown)) } }
+                    .Thing => { if b <= limit { js.push(mut out, squeeze_plain(text[a..b])) } }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn squeeze_plain(text: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for u in text { if is_word(u) { out.push(u) } }
+    out
+}
+
+pub fn put_of(e: editor.Editor, text: [u16], key: Key) -> editor.Put {
+    match key {
+        .Type(w) => e.type_text(text, js.units(w))
+        .Paste(w) => e.paste(text, js.units(w))
+        .Return => e.line_break(text, .Paragraph)
+        .Newline => e.line_break(text, .Line)
+        .Backspace => e.backspace(text)
+        .Delete => e.delete(text)
+        .WordBack => e.backspace(text, true)
+        .WordAway => e.delete(text, true)
+        .Tab => e.tab(text)
+        .BackTab => e.tab(text, true)
+        .Take { back, ahead, words, mode } => {
+            let at = e.line_at(e.ends().1)
+            let line = e.lines[at]
+            let field = line.field_at(e.ends().1)
+            let (now, place) = taken(e, text, back, ahead, js.units(words), mode)
+            e.take_words(text, at, field, now, place)
+        }
+        .Outside { at, len, words } => {
+            let from = std.num.min(at, text.len())
+            let to = std.num.min(from + len, text.len())
+            let put = js.units(words)
+            let caret = if e.ends().1 <= from { e.ends().1 } else if e.ends().1 >= to { e.ends().1 - (to - from) + put.len() } else { from + put.len() }
+            editor.Put { from, to, text: put, caret }
+        }
+    }
+}
+
+/// What the browser shows after its change, and its caret.
+pub fn taken(e: editor.Editor, text: [u16], back: u64, ahead: u64, words: [u16], mode: u64) -> (Vec<u16>, u64) {
+    let line = e.lines[e.line_at(e.ends().1)]
+    let i = line.field_at(e.ends().1)
+    let shown = line.shown(i, text)
+    let at = std.num.min(line.fields[i].to_shown((e.ends().1 - line.from).to_u32()), shown.len())
+    let from = at.saturating_sub(back)
+    let to = std.num.min(at + ahead, shown.len())
+    let now = edits.replace_range(shown, from, to, words)
+    let place = if mode == 1 { 0 } else if mode == 2 { now.len() } else { from + words.len() }
+    (now, place)
+}
+
+/// What a line is, without its words.
+pub fn shape_of(e: editor.Editor, i: u64) -> str {
+    let line = e.lines[i]
+    let out = "${line.kind}/"
+    for f in line.frames {
+        out.push(match f {
+            .Quote => "Q"
+            .Callout(_) => "C"
+            .Item(m) => if m.is_done is .Some(d) { if d { "X" } else { "B" } } else if m.number is .Some(_) { "N" } else { "I" }
+            .Details => "D"
+            .Footnote(_) => "F"
+        })
+    }
+    "$out/${line.opens}/${line.fields.len()}"
+}
+
+fn seen_line(e: editor.Editor, text: [u16], i: u64) -> str {
+    let out = shape_of(e, i)
+    for k in 0..e.lines[i].fields.len() {
+        out.push("|")
+        out.push(js.to_utf8(js.trim(e.lines[i].shown(k, text))))
+    }
+    out
+}
+
+/// The faults that hold for any text.
+pub fn body_fault(e: editor.Editor, text: [u16]) -> str {
+    let fresh = editor.Editor.new(text, e.shown_as())
+    if e.doc.parts != fresh.doc.parts { return "kept tree differs" }
+    if e.lines != fresh.lines { return "kept lines differ" }
+    for i in 0..e.lines.len() {
+        let line = e.lines[i]
+        if i > 0 && (line.start() <= e.lines[i - 1].start() || line.start() < e.lines[i - 1].end()) { return "lines overlap" }
+        if line.end() > text.len() { return "line ends behind the text" }
+        if line.opens > line.frames.len() { return "too many opens" }
+        for k in 0..line.fields.len() {
+            let field = line.fields[k]
+            if k > 0 && field.from < line.fields[k - 1].to { return "fields overlap" }
+            let at = field.from
+            for run in field.runs {
+                if run.from != at || run.to < at { return "runs have a gap" }
+                at = run.to
+            }
+            if at != field.to { return "runs stop early" }
+        }
+    }
+    caret_fault(e, text, e.ends().1)
+}
+
+pub fn caret_fault(e: editor.Editor, text: [u16], caret: u64) -> str {
+    let line = e.lines[e.line_at(caret)]
+    let field = line.fields[line.field_at(caret)]
+    if caret < line.from + field.from.to_u64() || caret > line.from + field.to.to_u64() { return "caret in no field" }
+    for run in field.runs {
+        if run.kind == .Text { continue }
+        if line.from + run.from.to_u64() < caret && caret < line.from + run.to.to_u64() { return "caret inside something hidden" }
+    }
+    if caret > 0 && caret < text.len() && text[caret] >= 0xDC00 && text[caret] < 0xE000 && text[caret - 1] >= 0xD800 && text[caret - 1] < 0xDC00 { return "caret inside a character" }
+    ""
+}
+
+fn glue(a: [u16], b: [u16], c: [u16]) -> Vec<u16> {
+    let out = a.to_vec()
+    js.push(mut out, b)
+    js.push(mut out, c)
+    out
+}
+
+fn count_of(text: [u16], word: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while js.index_of(text, js.units(word), at) is .Some(found) {
+        n += 1
+        at = found + 1
+    }
+    n
+}
+
+fn is_comment_gone(e: editor.Editor, text: [u16], next: [u16]) -> bool {
+    count_of(next, "<!--") < count_of(text, "<!--") && count_of(e.shown_text(text).text, "<!--") == 0
+}
+
+/// Without blanks at the ends, and with one for each row of them.
+fn even(text: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for u in js.trim(text) { if !(js.is_space(u) && !out.is_empty() && js.is_space(out[out.len() - 1])) { out.push(if js.is_space(u) { ' ' } else { u }) } }
+    out
+}
+
+fn how(kind: str, now: u64, want: u64) -> str { "$kind: words ${if now < want { "lost" } else if now > want { "appeared" } else { "changed" }}" }
+
+/// What is wrong with `key` here, or nothing.
+pub fn judge(c: Case) -> str {
+    let text = c.text.view_of()
+    let e = editor.Editor.new(text, c.view)
+    e.select(text, c.anchor, c.caret)
+    if caret_fault(e, text, e.ends().1) != "" { return caret_fault(e, text, e.ends().1) }
+    let (from, to) = e.selection()
+    let put = put_of(e, text, c.key)
+    if put.from > put.to || put.to > text.len() { return "put is out of the text" }
+    let next = edits.replace_range(text, put.from, put.to, put.text)
+    if put.caret > next.len() { return "put's caret is behind the text" }
+    let before = editor.Editor.new(text, c.view)
+    let _ = e.follow(next, put.from, put.to - put.from, put.text.len())
+    e.select(next, put.caret, put.caret)
+    let fault = body_fault(e, next)
+    if fault != "" { return fault }
+    if c.key is .Outside { .. } { return "" }
+    if c.view == .Source { return source_fault(c, mut before, e, put, next, from, to) }
+    let all = read_to(before, text, std.u64.MAX)
+    let now = read_to(e, next, std.u64.MAX)
+    let i = read_to(before, text, from).len()
+    let j = read_to(before, text, to).len()
+    let a = before.line_at(from)
+    let b = before.line_at(to)
+    let is_point = from == to
+    if c.key is .Take { back, ahead, words, mode } {
+        before.select(text, c.anchor, c.caret)
+        return take_fault(before, e, text, next, back, ahead, js.units(words), mode)
+    }
+    let is_thing = before.lines[a].kind.is_thing() || before.lines[b].kind.is_thing()
+        || (a > 0 && before.lines[a - 1].kind.is_thing()) || (b + 1 < before.lines.len() && before.lines[b + 1].kind.is_thing())
+    let name = c.key.name()
+    let kind = "${if name.starts_with("type:") { name.clone() } else if name.starts_with("paste:") { "paste" } else { name.clone() }}${if is_point { "" } else { " sel" }}"
+    let is_sign = false
+    let fresh: Vec<u16> = []
+    if c.key is .Type(w) {
+        fresh = squeeze_plain(js.units(w))
+        is_sign = js.units(w).any({ u => !is_word(u) && u != ' ' })
+    }
+    let old_source = squeeze(text, true)
+    let new_source = squeeze(next, true)
+    if !is_point {
+        if c.key is .Paste(_) | .Tab | .BackTab { } else if !is_sign && now != glue(all.view_of()[0..i], fresh, all.view_of()[j..all.len()]) { return how(kind, now.len(), all.len() - (j - i) + fresh.len()) }
+        if c.key is .Paste(_) && !(js.starts_with(now, all.view_of()[0..i]) && js.ends_with(now, all.view_of()[j..all.len()])) { return "$kind: words around changed" }
+        if c.key is .Tab | .BackTab && now != all { return how(kind, now.len(), all.len()) }
+    } else {
+        match c.key {
+            .Type(w) => {
+                let at = std.num.min(squeeze(text[0..from], true).len(), old_source.len())
+                if new_source != glue(old_source.view_of()[0..at], fresh, old_source.view_of()[at..old_source.len()]) { return how("$kind source", new_source.len(), old_source.len() + fresh.len()) }
+                if !is_sign && now != glue(all.view_of()[0..i], fresh, all.view_of()[i..all.len()]) { return how(kind, now.len(), all.len() + fresh.len()) }
+                if !fresh.is_empty() && !is_sign && (put.caret == 0 || next[put.caret - 1] != js.units(w)[js.units(w).len() - 1]) { return "$kind: caret is not behind the letter" }
+            }
+            .Paste(w) => {
+                let at = std.num.min(squeeze(text[0..from], true).len(), old_source.len())
+                let clean = squeeze(js.units(w), true)
+                if new_source != glue(old_source.view_of()[0..at], clean, old_source.view_of()[at..old_source.len()]) { return how("$kind source", new_source.len(), old_source.len() + clean.len()) }
+                if !(js.starts_with(now, all.view_of()[0..i]) && js.ends_with(now, all.view_of()[i..all.len()])) { return "$kind: words around changed" }
+            }
+            .Return | .Newline | .Tab | .BackTab => {
+                if squeeze(text, false) != squeeze(next, false) { return how("$kind source", squeeze(next, false).len(), squeeze(text, false).len()) }
+                if now != all { return how(kind, now.len(), all.len()) }
+            }
+            .Backspace | .WordBack => {
+                let gone = all.len() - std.num.min(now.len(), all.len())
+                let most: u64 = if c.key is .Backspace { 12 } else { 200 }
+                if !is_thing {
+                    if now.len() > all.len() { return "$kind: words appeared" }
+                    if gone > i || now != glue(all.view_of()[0..i - gone], [], all.view_of()[i..all.len()]) { return "$kind: other words gone" }
+                    if gone > most && count_of(text, "![") == count_of(next, "![") && count_of(text, "<img") == count_of(next, "<img") { return "$kind: too much gone" }
+                }
+                if is_comment_gone(before, text, next) && js.index_of(text[std.num.min(put.from, from)..from], js.units("<!--")) is .Some(_) { return "$kind: hidden comment gone" }
+            }
+            .Delete | .WordAway => {
+                let gone = all.len() - std.num.min(now.len(), all.len())
+                let most: u64 = if c.key is .Delete { 12 } else { 200 }
+                if !is_thing {
+                    if now.len() > all.len() { return "$kind: words appeared" }
+                    if gone + i > all.len() || now != glue(all.view_of()[0..i], [], all.view_of()[i + gone..all.len()]) { return "$kind: other words gone" }
+                    if gone > most && count_of(text, "![") == count_of(next, "![") && count_of(text, "<img") == count_of(next, "<img") { return "$kind: too much gone" }
+                }
+                if is_comment_gone(before, text, next) { return "$kind: hidden comment gone" }
+            }
+            _ => {}
+        }
+    }
+    if !is_sign {
+        let last_old = before.lines.len()
+        let last_new = e.lines.len()
+        let has_empty = false
+        for k in a.saturating_sub(1)..std.num.min(b + 3, last_old) { if before.lines[k].kind is .Empty { has_empty = true } }
+        for k in 0..a.saturating_sub(1) {
+            if k >= last_new || seen_line(before, text, k) != seen_line(e, next, k) { return "$kind: a line above changed" }
+        }
+        for k in (if has_empty { last_old } else { b + 2 })..last_old {
+            let there = k + last_new
+            if there < last_old || seen_line(before, text, k) != seen_line(e, next, there - last_old) { return "$kind: a line below changed" }
+        }
+        if a > 0 && a - 1 < last_new && is_point && c.key is .Type(_) && seen_line(before, text, a - 1) != seen_line(e, next, a - 1) { return "$kind: the line above changed" }
+        if c.key is .Type(_) && is_point && last_old == last_new && shape_of(before, a) != shape_of(e, a) && !(before.lines[a].kind is .Empty) { return "$kind: the line became something else" }
+        if c.key is .Type(_) && is_point && last_old != last_new { return "$kind: number of lines changed" }
+    }
+    if c.key is .Type(w) && is_point && w == "q" {
+        let back = e.backspace(next)
+        let again = edits.replace_range(next, back.from, back.to, back.text)
+        if again.view_of() != text {
+            let third = editor.Editor.new(again, .Visual)
+            let is_same = third.lines.len() == before.lines.len()
+            for k in 0..before.lines.len() { is_same = is_same && seen_line(before, text, k) == seen_line(third, again, k) }
+            return if is_same { "type and backspace: other text, same look" } else { "type and backspace: other look" }
+        }
+    }
+    ""
+}
+
+fn source_fault(c: Case, mut before: editor.Editor, e: editor.Editor, put: editor.Put, next: [u16], from: u64, to: u64) -> str {
+    let text = c.text.view_of()
+    let first = before.lines[before.line_at(from)].start()
+    let last = before.lines[before.line_at(to)].end()
+    let kind = "source ${c.key.name()}"
+    let is_del = c.key is .Backspace | .Delete | .WordBack | .WordAway
+    if !is_del && put.from < put.to && (put.from < first || put.to > last) { return "$kind: goes over its lines" }
+    if from < to && is_del && !(put.from == from && put.to == to && put.text.is_empty()) { return "$kind: not the selection" }
+    if from == to && is_del && !put.text.is_empty() { return "$kind: writes" }
+    if c.key is .Type(w) {
+        let plain = edits.replace_range(text, from, to, js.units(w))
+        if next != plain.view_of() && !(w == "`" || w == "~") { return "$kind: other text" }
+    }
+    if c.key is .Paste(w) && next != edits.replace_range(text, from, to, js.to_lf(js.units(w))).view_of() { return "$kind: other text" }
+    if c.key is .Tab | .BackTab && squeeze_plain(text) != squeeze_plain(next) { return "$kind: words changed" }
+    if c.key is .Return && from == to && squeeze(text, false) != squeeze(next, false) { return "$kind: words changed" }
+    if c.key is .Take { back, ahead, words, mode } {
+        before.select(text, c.anchor, c.caret)
+        return take_fault(before, e, text, next, back, ahead, js.units(words), mode)
+    }
+    ""
+}
+
+fn take_fault(before: editor.Editor, e: editor.Editor, text: [u16], next: [u16], back: u64, ahead: u64, words: [u16], mode: u64) -> str {
+    let a = before.line_at(before.ends().1)
+    let k = before.lines[a].field_at(before.ends().1)
+    let (want, _) = taken(before, text, back, ahead, words, mode)
+    let kind = if before.shown_as() == .Source { "source take" } else { "take" }
+    if before.lines[a].kind.is_thing() { return "" }
+    let whole: Vec<u16> = []
+    let now = read_to(e, next, std.u64.MAX)
+    for i in 0..before.lines.len() {
+        let line = before.lines[i]
+        for f in 0..line.fields.len() {
+            if i == a && f == k { js.push(mut whole, squeeze_plain(want)) } else {
+                for run in line.fields[f].runs {
+                    let x = line.from + run.from.to_u64()
+                    let y = line.from + run.to.to_u64()
+                    match run.kind {
+                        .Text | .Thing => js.push(mut whole, squeeze_plain(text[x..y]))
+                        .Swapped(shown) => js.push(mut whole, squeeze_plain(shown))
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    let has_thing = before.lines[a].fields[k].runs.any({ run => run.kind == .Thing })
+    if !has_thing && now != whole { return how(kind, now.len(), whole.len()) }
+    if js.trim(want).is_empty() { return "" }
+    if e.lines.len() != before.lines.len() { return "$kind: number of lines changed" }
+    if k >= e.lines[a].fields.len() { return "$kind: a field is gone" }
+    let got = e.lines[a].shown(k, next)
+    if even(got) != even(want) { return "$kind: reads otherwise" }
+    ""
+}
