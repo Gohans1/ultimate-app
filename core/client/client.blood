@@ -25,6 +25,8 @@ pub struct Client {
     priv link: wire.Link
     priv followed: Vec<Followed> = []
     priv pressed: Vec<Pressed> = []
+    /// The calls of [[Client.begin]], by their number.
+    priv begun: Vec<(u64, str)> = []
     priv before: Vec<str> = []
     priv after: Vec<str> = []
     /// The connection went then, and nobody was told yet.
@@ -67,6 +69,12 @@ pub enum News {
     Stranger,
     /// Another page is open.
     Moved,
+    /// A stream of [[Client.begin]] says this.
+    Item { tag: str, item: str },
+    /// A call of [[Client.begin]] is over.
+    Ended { tag: str, result: Result<str, action.Error> },
+    /// There is a connection again. Streams go on by themselves, with the input that they had.
+    Back,
     /// The program at the other end is another version than this client.
     Changed,
 }
@@ -194,6 +202,42 @@ priv fn Client.move_to(mut c: Client, move next: Vec<str>) {
     c.news.push(.Moved)
 }
 
+// Calls of a part of the page that lives by itself, such as an open note
+
+/// Begins a call whose answers come as [[News]] with this `tag`. One that has the same tag is given up.
+pub fn Client.begin(mut c: Client, tag: str, request: action.Request<action.Nothing>) {
+    c.end(tag)
+    match try c.link.call(request, "") {
+        .Ok((id, asks)) => {
+            c.send(id, asks)
+            c.begun.push((id, tag.clone()))
+        }
+        .Err(error) => c.news.push(.Ended { tag: tag.clone(), result: .Err(error) })
+    }
+}
+
+/// Gives it up. Nothing more is heard of it.
+pub fn Client.end(mut c: Client, tag: str) {
+    for i in 0..c.begun.len() {
+        if c.begun[i].1 != tag { continue }
+        let id = c.begun[i].0
+        let _ = c.begun.try_remove(i)
+        c.send(id, c.link.cancel(id))
+        return
+    }
+}
+
+/// The tag of a call, which is over when `is_last`.
+priv fn Client.tag_of(mut c: Client, id: u64, is_last: bool) -> Option<str> {
+    for i in 0..c.begun.len() {
+        if c.begun[i].0 != id { continue }
+        let tag = c.begun[i].1.clone()
+        if is_last { let _ = c.begun.try_remove(i) }
+        return .Some(tag)
+    }
+    .None
+}
+
 // The other end
 
 pub fn Client.receive(mut c: Client, text: str) {
@@ -291,12 +335,13 @@ priv fn Client.hear(mut c: Client, event: wire.Event) {
             c.gone_at = .None
             c.facts.lost = .None
             c.is_stale = true
+            c.news.push(.Back)
             if changed { c.news.push(.Changed) }
         }
-        .Item { id, item } => c.take_in(id, item)
-        .Done { id, output } => if c.pressed_at(id) is .Some(at) { c.finish(at, output) } else if output != "{}" { c.take_in(id, output) }
+        .Item { id, item } => if c.tag_of(id, false) is .Some(tag) { c.news.push(.Item { tag, item: item.clone() }) } else { c.take_in(id, item) }
+        .Done { id, output } => if c.tag_of(id, true) is .Some(tag) { c.news.push(.Ended { tag, result: .Ok(output.clone()) }) } else if c.pressed_at(id) is .Some(at) { c.finish(at, output) } else if output != "{}" { c.take_in(id, output) }
         .Failed { id, error } => {
-            if c.pressed_at(id) is .Some(at) { c.refused(at, error) } else if c.followed_at(id) is .Some(at) {
+            if c.tag_of(id, true) is .Some(tag) { c.news.push(.Ended { tag, result: .Err(error.clone()) }) } else if c.pressed_at(id) is .Some(at) { c.refused(at, error) } else if c.followed_at(id) is .Some(at) {
                 let key = face.key_of(c.followed[at].follow.request)
                 c.facts.failed.insert(key, error.clone())
                 c.is_stale = true
