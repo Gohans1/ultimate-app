@@ -1,0 +1,110 @@
+/// The command line.
+namespace ultimate
+
+pub fn command(order: Order, home: str) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+{
+    try {
+        run_order(order, home)?
+        0
+    } catch { e => { tell(e); exit_code(e.reason) } }
+}
+
+pub fn tell(error: action.Error) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: ${error.message}")
+    if error.next != "" { std.sys.Stdio.eprintln("next: ${error.next}") }
+}
+
+priv fn run_order(order: Order, home: str)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { action.Error }
+{
+    let apps = all_apps()
+    match order {
+        .Help { about: "" } => print(HELP)
+        .Help { about } => print(if about.contains(".") { action_text(find_action(about, apps)?) } else { app_text(about, apps)? })
+        .Version => print("$VERSION\n")
+        .List { app: name, json } => {
+            let shown: Vec<action.App> = [a.clone() for a in apps if name == "" || a.name == name]
+            if shown.len() == 0 {
+                fail action.Error { reason: .NotFound, message: "there is no mini app `$name`", next: "see all with `ultimate list`" }
+            }
+            print(if json { "${std.json.encode(shown)}\n" } else { list_text(shown) })
+        }
+        .Status { json } => show_status(home, json)?
+        .Open => { let _ = call_once(home, "app.open_window", "{}")? }
+        .Call { call } => run_call(home, call)?
+        .Host | .Mcp => {}
+    }
+}
+
+priv fn app_text(name: str, apps: Vec<action.App>) -> str fails { action.Error } {
+    for a in apps { if a.name == name { return list_text([a.clone()]) } }
+    fail action.Error { reason: .NotFound, message: "there is no mini app `$name`", next: "see all with `ultimate list`" }
+}
+
+/// False once nobody reads the output any more, as after `| head`.
+priv fn is_printed(text: str) -> bool needs { std.sys.Stdio } { (try std.sys.Stdio.write_out(text)) is .Ok(_) }
+
+priv fn print(text: str) needs { std.sys.Stdio } { let _ = is_printed(text) }
+
+priv fn call_once(home: str, name: str, input: str) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { action.Error }
+{
+    let about = find_action(name, all_apps())?
+    let line = connect(home, .CommandLine, own_contract(), true)? ?? return "{}"
+    defer line.close()
+    line.run(about, input) { _ => true }?
+}
+
+priv fn run_call(home: str, call: Typed)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { action.Error }
+{
+    let about = find_action(call.action, all_apps())?
+    check_input(call.action, call.input)?
+    if call.dry_run {
+        let who = agreement(about)
+        print("${std.json.encode(Trial { action: about.name.clone(), input: call.input.clone(), needs: who })}\n")
+        return
+    }
+    let line = connect(home, .CommandLine, own_contract(), true)? ?? return
+    defer line.close()
+    let count: u64 = 0
+    let output = line.run(about, call.input) { item =>
+        count += 1
+        is_printed("$item\n") && count != call.first
+    }?
+    if !about.streams { print("$output\n") }
+}
+
+/// What a dry run answers. `needs` is empty when nobody has to agree.
+@derive(Eq, Show, std.Json)
+pub struct Trial {
+    pub action: str,
+    @std.Json(raw)
+    pub input: str,
+    pub needs: str,
+}
+
+@derive(std.Json)
+priv struct State { priv running: bool, priv statuses: Vec<action.Status> }
+
+/// Looks only, so it starts nothing.
+priv fn show_status(home: str, json: bool)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { action.Error }
+{
+    let state = State { running: false, statuses: [] }
+    if move connect(home, .CommandLine, own_contract(), false)? is .Some(line) {
+        defer line.close()
+        state.running = true
+        let first = ""
+        let _ = line.run(find_action("app.statuses", all_apps())?, "{}") { item => first = item.clone(); false }?
+        state.statuses = action.read_json<Vec<action.Status>>(first, "the answer")?
+    }
+    if json { print("${std.json.encode(state)}\n"); return }
+    if !state.running { print("The program does not run.\n"); return }
+    if state.statuses.len() == 0 { print("The program runs. Nothing is going on.\n") }
+    for s in state.statuses {
+        print("${s.name}: ${s.text.en}\n")
+        for o in s.offers { print("    ${o.label.en}: ${o.action} ${o.input}\n") }
+    }
+}

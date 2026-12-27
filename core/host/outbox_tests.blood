@@ -1,0 +1,112 @@
+namespace host
+
+priv fn says(name: str, text: str) -> action.Status {
+    action.Status { name: name.clone(), text: action.Words { en: text.clone(), vi: text.clone() }, mood: .Alert, since: 0, alarm: .Some(.Once) }
+}
+
+priv fn box_for(devices: Vec<str>) -> Outbox {
+    let box = Outbox {}
+    box.set_devices(devices)
+    box
+}
+
+/// Each as `device: text`. All of them arrive at once.
+priv fn sent_at(mut box: Outbox, now: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in box.take(now) {
+        out.push("${p.device}: ${p.letter.text.en}")
+        let _ = box.sent(p, .Sent, now)
+    }
+    out
+}
+
+test "an alarm goes out at once, and what it says later at most every ten seconds" {
+    let box = box_for(["a", "b"])
+    box.see_statuses([says("power.countdown", "one")], [])
+    std.test.assert_eq("at once", sent_at(mut box, 1000), ["a: one", "b: one"])
+    std.test.assert_eq("nothing new", (sent_at(mut box, 1001), box.next(1001)), ([], .None))
+    for text in ["two", "three"] { box.see_statuses([says("power.countdown", text)], []) }
+    std.test.assert_eq("too early", (sent_at(mut box, 5000), box.next(5000)), ([], .Some(11_000)))
+    std.test.assert_eq("only the newest", sent_at(mut box, 11_000), ["a: three", "b: three"])
+    // It ends, and another one begins.
+    box.see_statuses([], [])
+    box.see_statuses([says("power.countdown", "again")], [])
+    std.test.assert_eq("a new one waits for nothing", sent_at(mut box, 11_500), ["a: again", "b: again"])
+}
+
+test "ten questions of an agent are one notification every ten seconds" {
+    let box = box_for(["a"])
+    box.see_statuses([says("app.ask.1", "1"), says("app.ask.2", "2")], [])
+    let first = box.take(0)
+    std.test.assert_eq("one", [(p.letter.tag.clone(), p.letter.text.en.clone()) for p in first], [("app.ask", "2")])
+    assert box.sent(first[0], .Sent, 0)
+    box.see_statuses([], [])
+    box.see_statuses([says("app.ask.3", "3")], [])
+    std.test.assert_eq("not yet", sent_at(mut box, 9_999), [])
+    std.test.assert_eq("then", sent_at(mut box, 10_000), ["a: 3"])
+    std.test.assert_eq("a clock that was set back holds nothing up", {
+        box.see_statuses([says("app.ask.4", "4")], [])
+        sent_at(mut box, 5)
+    }, ["a: 4"])
+}
+
+test "what is seen, over or switched off is not sent" {
+    let box = box_for(["a"])
+    let seen = says("egg.timer", "seen")
+    seen.is_seen = true
+    let plain = says("egg.plain", "no alarm")
+    plain.alarm = .None
+    box.see_statuses([seen, plain, says("league.watch", "quiet")], ["league"])
+    std.test.assert_eq("nothing", sent_at(mut box, 0), [])
+    // It waits, since something is on its way, and is seen meanwhile.
+    box.add_notice(action.Notice { app: "egg", text: action.Words { en: "n", vi: "n" } }, 0)
+    let way = box.take(0)
+    box.see_statuses([says("egg.timer", "now")], [])
+    std.test.assert_eq("busy", box.take(0).len(), 0)
+    box.see_statuses([], [])
+    assert box.sent(way[0], .Sent, 1)
+    std.test.assert_eq("seen", sent_at(mut box, 1), [])
+    box.add_notice(action.Notice { app: "egg", text: action.Words { en: "old", vi: "old" } }, 0)
+    std.test.assert_eq("an hour later", sent_at(mut box, NOTICE_MS), [])
+}
+
+test "a device that rests holds up no other, and what failed is tried three times" {
+    let box = box_for(["a", "b"])
+    box.see_statuses([says("egg.timer", "ready")], [])
+    let way = box.take(0)
+    assert box.sent(way[0], .Later { seconds: 7 }, 0)
+    assert box.sent(way[1], .Failed { error: closing() }, 0)
+    std.test.assert_eq("both rest", (sent_at(mut box, 4_999), box.next(4_999)), ([], .Some(5_000)))
+    let second = box.take(5_000)
+    std.test.assert_eq("b", [p.device.clone() for p in second], ["b"])
+    assert box.sent(second[0], .Failed { error: closing() }, 5_000)
+    std.test.assert_eq("a", sent_at(mut box, 7_000), ["a: ready"])
+    let third = box.take(15_000)
+    std.test.assert_eq("b again", [p.device.clone() for p in third], ["b"])
+    assert !box.sent(third[0], .Failed { error: closing() }, 15_000)
+    std.test.assert_eq("given up", (sent_at(mut box, 60_000), box.next(60_000)), ([], .None))
+}
+
+test "what comes back finds something newer and stays out" {
+    let box = box_for(["a"])
+    box.see_statuses([says("egg.timer", "old")], [])
+    let way = box.take(0)
+    box.see_statuses([says("egg.timer", "new")], [])
+    std.test.assert_eq("one at a time", box.take(10_000).len(), 0)
+    assert box.sent(way[0], .Later { seconds: 1 }, 10_000)
+    std.test.assert_eq("only the newer", sent_at(mut box, 11_000), ["a: new"])
+    std.test.assert_eq("nothing left", box.next(11_000), .None)
+}
+
+test "one device never holds more than twenty messages, and an alarm goes first" {
+    let box = box_for(["a"])
+    for i in 0..50 { box.add_notice(action.Notice { app: "egg", text: action.Words { en: "$i", vi: "" } }, 0) }
+    box.see_statuses([says("egg.timer", "alarm")], [])
+    let all: Vec<str> = []
+    loop {
+        let some = sent_at(mut box, 0)
+        if some.len() == 0 { break }
+        for s in some { all.push(s.clone()) }
+    }
+    std.test.assert_eq("all", (all.len(), all[0].clone(), all[1].clone()), (20, "a: alarm", "a: 31"))
+}

@@ -1,0 +1,81 @@
+/// What the host answers over HTTP on this computer, and through Tailscale to paired phones.
+namespace ultimate
+
+/// The keys of this start. The window's is written nowhere.
+@derive(Eq)
+pub struct Keys { pub window: str, pub command_line: str, pub mcp: str }
+
+priv const COOKIE: str = "__Host-ultimate"
+/// Browsers allow no more for a call that outlives its page.
+priv const MAX_CALL: u64 = 64 << 10
+/// 400 days, the longest that browsers keep one.
+priv const COOKIE_AGE: u64 = 34_560_000
+
+/// Areas of their own, so that pairing never waits for a call.
+priv const CALL: server.Route = server.Route { area: 0, number: 0 }
+priv const PAIR: server.Route = server.Route { area: 1, number: 0 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PairWith { priv code: str, priv name: str = "" }
+
+pub layer Site(move keys: Keys): server.Site needs { host.Crew, host.Apps, host.Guard, host.Notify, host.Guests, host.Devices, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn routes(mut b: server.Routes) {
+        server.add_socket(mut b, "/api/socket")
+        // Every call of a mini app that hangs may wait here, and those of the others still find a thread.
+        server.add_area(mut b, CALL.area, (all_apps().len() + 1) * host.MAX_CALLS_ALONE)
+        server.add_route(mut b, CALL, .Post, "/api/call", MAX_CALL)
+        server.add_route(mut b, PAIR, .Post, "/api/pair", 4096)
+    }
+    fn public_names() -> Vec<str> { host.Devices.addresses() }
+    fn refuse(_request: http.Request) -> Option<http.Response> { .None }
+    fn answer(route: server.Route, request: http.Request, body: [u8]) -> http.Response {
+        if !server.takes_json(request) { return failed(415, action.Error { reason: .Invalid, message: "send JSON, with the content type application/json" }) }
+        let text = std.text.from_utf8_lossy(body)
+        if route == PAIR { return pair(text) }
+        match client_of(keys, request) {
+            .Ok(client) => server.json(200, std.json.encode(host.answer_one(client, text)))
+            .Err(e) => failed(if e.reason is .Denied { 401 } else { 503 }, e)
+        }
+    }
+    fn talk(end: socket.Socket, request: http.Request) {
+        host.converse(VERSION, || client_of(keys, request), || end.receive(), { lane, text => end.send(lane, text) }, || end.end())
+    }
+}
+
+/// Known by the key that came with the connection, whatever else it says.
+priv fn client_of(keys: Keys, request: http.Request) -> Result<host.Client, action.Error> needs { host.Devices } { try find_client(keys, request) }
+
+priv fn find_client(keys: Keys, request: http.Request) -> host.Client needs { host.Devices } fails { action.Error } {
+    if request.header("Authorization") is .Some(value) {
+        let key = if value.starts_with("Bearer ") { value[7..].clone() } else { fail stranger() }
+        for (own, kind) in [(keys.window.clone(), action.Caller.Window), (keys.command_line.clone(), .CommandLine), (keys.mcp.clone(), .Mcp)] {
+            if std.crypto.ct_eq(own, key) { return host.Client { kind } }
+        }
+        fail stranger()
+    }
+    let key = cookie_of(request.header("Cookie") ?? "") ?? fail stranger()
+    host.Client { kind: .Phone, id: host.Devices.known(key)? ?? fail stranger() }
+}
+
+priv fn cookie_of(header: str) -> Option<str> {
+    for one in header.split(";") {
+        let part = one.trim()
+        if part.starts_with("$COOKIE=") { return .Some(part[COOKIE.len() + 1..].clone()) }
+    }
+    .None
+}
+
+priv fn pair(text: str) -> http.Response needs { host.Devices } {
+    try {
+        let wanted = action.read_json<PairWith>(text, "the request")?
+        let key = host.Devices.admit(wanted.code, wanted.name)?
+        server.json(200, "{}").with_header("Set-Cookie", "$COOKIE=$key; Path=/; Max-Age=$COOKIE_AGE; Secure; HttpOnly; SameSite=Strict")
+    } catch { e => failed(if e.reason is .Denied { 403 } else { 400 }, e) }
+}
+
+priv fn failed(status: u16, error: action.Error) -> http.Response { server.json(status, std.json.encode(error)) }
+
+priv fn stranger() -> action.Error {
+    action.Error { reason: .Denied, message: "this device is not paired", next: "make a code in the window on the computer and type it here", code: "app.not_paired" }
+}

@@ -1,0 +1,146 @@
+/// The host role: owns all data and runs every mini app, until it is told to quit.
+namespace ultimate
+
+/// The phone reaches the program through this one, so it stays the same.
+priv const PORT: u16 = 4827
+/// How long the answer to `app.quit` has to get out.
+priv const LAST_WORDS_MS: i64 = 100
+/// How long everything has to end before the process ends without it.
+priv const LAST_RESORT_NS: u64 = 8_000_000_000
+/// How long notifications on their way have.
+priv const LAST_SENDS_NS: u64 = 1_500_000_000
+/// So many tries before it is worth a line in the log.
+priv const QUIET_TRIES: u32 = 20
+
+priv layer ProgramLive(end: std.tasks.CancelSource): host.Program needs { action.Host } {
+    fn open_window() { app.WINDOW.publish(1) }
+    fn quit() { end.cancel() }
+}
+
+priv layer BellLive: host.Bell needs { win.desktop.Desktop, win.push.Push, win.secret.Secrets, std.Log } {
+    fn ring() {
+        win.desktop.Desktop.alert() catch { win.sys.OsError { message, .. } => std.Log.log(.Warn, "host", "an alarm made no sound", [.Str("why", message)]) }
+    }
+}
+
+pub fn serve(home: str) -> u8
+    needs { win.desktop.Desktop, win.push.Push, win.secret.Secrets, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+{
+    provide { LogFile(std.path.join(home, "log")) } {
+        let why = try {
+            let own = host.own_folder(home)? ?? {
+                std.sys.Stdio.eprintln("the program runs already")
+                return 0
+            }
+            defer own.release()
+            serve_alone(home)?
+            return 0
+        } catch {
+            std.sys.IoError { kind, path, .. } => "$kind: $path"
+            action.Error { message, .. } => message
+        }
+        // Whoever started it by hand reads the one, and everybody else the other.
+        std.sys.Stdio.eprintln("error: $why")
+        std.Log.log(.Error, "host", "cannot start", [.Str("why", why)])
+        1
+    }
+}
+
+priv fn serve_alone(home: str)
+    needs { win.desktop.Desktop, win.push.Push, win.secret.Secrets, std.Log, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError, action.Error }
+{
+    let keys = Keys { window: host.random_hex(32)?, command_line: host.random_hex(32)?, mcp: host.random_hex(32)? }
+    let handed = std.sync.Channel.new<http.BoundServer>(1)
+    defer std.sync.Channel.close_drain(move handed) { move b => b.close() }
+    let (bound, handle) = listen()?
+    defer handle.release()
+    let port = bound.port()
+    if move handed.try_send(move bound) is .Err(.Full { item } | .Closed { item }) { item.close() }
+    let card = Card { port, version: VERSION, contract: own_contract(), command_line: keys.command_line.clone(), mcp: keys.mcp.clone() }
+    std.Log.log(.Info, "host", "started", [.Uint("port", port.to_u64())])
+    let end = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move end)
+    let ended = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move ended)
+    provide {
+        store.disk.Live(std.path.join(home, "data"), [a.name.clone() for a in all_apps()]), action.Host.Live, ProgramLive(end), BellLive,
+        host.Guests.Live, host.Guard.Live, host.Devices.Live, PushLive, SecretsLive, host.Notify.Live, host.Crew.Live(all_apps()), host.Switches.Live(all_apps()),
+        Engines, AllApps, MiniApps, Site(keys),
+    } {
+        let _ = all { run_all(handed, end, handle, ended), last_resort(end, ended, home), show_card(card, home, end) }
+    }
+    std.Log.log(.Info, "host", "ended", [])
+}
+
+priv fn run_all(handed: std.sync.Channel<http.BoundServer>, end: std.tasks.CancelSource, handle: http.ServerHandle, ended: std.tasks.CancelSource)
+    needs { host.Crew, host.Apps, host.MiniApps, host.Switches, host.Guests, host.Program, action.Orders, server.Site, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+{
+    defer ended.cancel()
+    let _ = all { host.run_crew(), answer_all(handed), end_all(end, handle) }
+}
+
+/// The card is there while the program is reached through it. Another program may hold the file, such as a virus
+/// scanner: phones and mini apps do not wait for that, and the command line finds the program as soon as it can be written.
+priv fn show_card(card: Card, home: str, end: std.tasks.CancelSource) needs { std.Log, std.sys.Fs, std.tasks.Tasks } {
+    let tries: u32 = 0
+    while (try card.write(home)) is .Err(e) {
+        tries += 1
+        let why = "${e.kind}"
+        if tries == QUIET_TRIES { std.Log.log(.Error, "host", "the command line and agents cannot connect: `host.json` cannot be written", [.Str("why", why)]) }
+        if end.token().wait_timeout(if tries < QUIET_TRIES { 100_000_000 } else { 2_000_000_000 }) { remove_card(home); return }
+    }
+    if tries >= QUIET_TRIES { std.Log.log(.Info, "host", "`host.json` is written", []) }
+    end.token().wait()
+    remove_card(home)
+}
+
+/// A card that stays costs the next command half a second, and nothing else.
+priv fn remove_card(home: str) needs { std.sys.Fs } { let _: Option<()> = (try std.sys.Fs.remove(card_path(home))).ok() }
+
+/// A part that never stops must not keep the program, its port and its files. What was saved is safe on disk.
+priv fn last_resort(end: std.tasks.CancelSource, ended: std.tasks.CancelSource, home: str) needs { host.Crew, std.Log, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    end.token().wait()
+    if ended.token().wait_timeout(LAST_SENDS_NS) { return }
+    // A push service that does not answer is nothing to wait for, and nobody has to hear of it.
+    if host.Crew.running() == [app.Actions.Api.notify()] {
+        remove_card(home)
+        std.sys.Process.exit(0)
+    }
+    if ended.token().wait_timeout(LAST_RESORT_NS - LAST_SENDS_NS) { return }
+    std.Log.log(.Error, "host", "ended without waiting for what did not stop", [.Str("running", std.text.join(host.Crew.running(), ", "))])
+    remove_card(home)
+    std.sys.Process.exit(1)
+}
+
+/// Another program may have the port. Everything on this computer works on any other just as well.
+priv fn listen() -> (http.BoundServer, http.ServerHandle) needs { std.Log, std.sys.Net } fails { std.sys.IoError } {
+    server.bind(PORT) catch {
+        _ => {
+            std.Log.log(.Warn, "host", "the port is taken: phones cannot connect", [.Uint("port", PORT.to_u64())])
+            server.bind(0)?
+        }
+    }
+}
+
+priv fn answer_all(handed: std.sync.Channel<http.BoundServer>)
+    needs { server.Site, host.Program, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+{
+    // Without a server nobody can reach the program any more.
+    defer host.Program.quit()
+    match move try handed.recv() {
+        .Ok(bound) => try { server.run(move bound)? } catch {
+            std.sys.IoError { kind, .. } => std.Log.log(.Error, "host", "the server ended: $kind", [])
+            _ => std.Log.log(.Error, "host", "the server cannot start", [])
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn end_all(end: std.tasks.CancelSource, handle: http.ServerHandle) needs { host.Crew, host.Guests, std.sys.Clock, std.tasks.Tasks } {
+    end.token().wait()
+    std.time.sleep(std.time.millis(LAST_WORDS_MS))
+    host.Guests.dismiss("", host.closing())
+    host.Crew.close()
+    handle.shutdown()
+}

@@ -11,11 +11,10 @@ priv struct Door {
     /// Requests whose answer, the head that opens the WebSocket, is on its way out.
     priv expected: std.sync.Mutex<Vec<(u64, http.Request)>>,
     priv visits: std.sync.Channel<Visit>,
-    /// Rings once for each visit.
-    priv bell: std.sync.Channel<bool>,
+    /// One for each visit.
+    priv threads: hands.Hands,
     priv open: std.sync.Mutex<Vec<Guest>>,
-    /// Numbers of those who left, whose threads nobody has let go yet.
-    priv gone: std.sync.Mutex<Vec<u64>>,
+    priv last: std.sync.Atomic<u64>,
     /// Every connection that came through, until its thread is done with it.
     priv inside: std.sync.Atomic<u64>,
     priv is_closing: std.sync.Atomic<bool>,
@@ -28,21 +27,21 @@ priv fn new_door() -> Door {
     Door {
         expected: std.sync.Mutex.new<Vec<(u64, http.Request)>>([])
         visits: std.sync.Channel.unbounded<Visit>()
-        bell: std.sync.Channel.unbounded<bool>()
+        threads: hands.Hands.new(MAX_SOCKETS, 0)
         open: std.sync.Mutex.new(Vec.new_linear<Guest>())
-        gone: std.sync.Mutex.new<Vec<u64>>([])
+        last: std.sync.Atomic.new(0u64)
         inside: std.sync.Atomic.new(0u64)
         is_closing: std.sync.Atomic.new(false)
     }
 }
 
 priv fn drop_door(move door: Door) needs { std.sys.Net } {
-    let Door { expected, visits, bell, open, gone, inside, is_closing } = move door
+    let Door { expected, visits, threads, open, last, inside, is_closing } = move door
     let _ = std.sync.Mutex.into_inner(move expected)
     std.sync.Channel.close_drain(move visits) { move visit => turn_away(move visit) }
-    std.sync.Channel.release(move bell)
+    threads.release()
     Vec.drain_with(std.sync.Mutex.into_inner(move open)) { move guest => release_guest(move guest) }
-    let _ = std.sync.Mutex.into_inner(move gone)
+    let _ = std.sync.Atomic.into_inner(move last)
     let _ = std.sync.Atomic.into_inner(move inside)
     let _ = std.sync.Atomic.into_inner(move is_closing)
 }
@@ -79,9 +78,14 @@ priv fn let_in(door: Door, number: u64, move detached: http.DetachedConn) needs 
             // Several may have been told that there is room for them, so it is asked again. Only this thread lets in.
             if !has_room(door) { detached.close(); return }
             let _ = door.inside.fetch_add(1, .SeqCst)
+            door.threads.book()
             match move door.visits.try_send(Visit { detached, request }) {
-                .Ok(_) => { let _ = door.bell.try_send(true) }
-                .Err(.Full { item } | .Closed { item }) => turn_away(move item)
+                .Ok(_) => {}
+                .Err(.Full { item } | .Closed { item }) => {
+                    let _ = door.inside.fetch_sub(1, .SeqCst)
+                    door.threads.done()
+                    turn_away(move item)
+                }
             }
         }
         .None => detached.close()
@@ -91,41 +95,27 @@ priv fn let_in(door: Door, number: u64, move detached: http.DetachedConn) needs 
 /// Gives each WebSocket a thread, until the door closes and the last one is gone.
 priv fn receive_guests(door: Door) needs { Site, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     scope {
-        let talks = Vec.new_linear<Talk>()
-        defer Vec.drain_with(move talks) { move talk => end_talk(move talk) }
-        let last: u64 = 0
-        while (try door.bell.recv()) is .Ok(_) {
-            sweep_up(door, mut talks)
-            last += 1
-            let number = last
-            talks.push_linear(Talk { number, task: fork { host_guest(door, number) } })
+        let team = hands.Team.new()
+        defer team.join()
+        while door.threads.wanted() is .Some(number) {
+            team.let_go(door.threads.gone())
+            team.add(number, fork {
+                defer door.threads.leave(number)
+                while move door.threads.next(door.visits) is .Some(visit) {
+                    host_guest(door, move visit)
+                    door.threads.done()
+                }
+            })
         }
     }
 }
 
-priv linear struct Talk { priv number: u64, priv task: std.tasks.Task<(), std.tasks.NoError> }
-
-priv fn end_talk(move talk: Talk) needs { std.tasks.Tasks } {
-    let Talk { task, .. } = move talk
-    task.join_ok()
-}
-
-/// Lets go of the threads of those who left.
-priv fn sweep_up(door: Door, mut talks: Vec<Talk>) needs { std.tasks.Tasks } {
-    let gone = door.gone.with { mut gone => std.mem.take(mut gone) }
-    for number in gone {
-        let at = for i in 0..talks.len_linear() { if talks[i].number == number { break i } } else { continue }
-        match move talks.try_remove(at) { .Some(talk) => end_talk(move talk), .None => {} }
-    }
-}
-
-priv fn host_guest(door: Door, number: u64) needs { Site, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    defer door.gone.with { mut gone => gone.push(number) }
-    let .Ok(visit) = try door.visits.recv() else { return }
+priv fn host_guest(door: Door, move visit: Visit) needs { Site, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     defer { let _ = door.inside.fetch_sub(1, .SeqCst) }
     let Visit { detached, request } = move visit
     let .Ok(end) = try socket.Socket.from_server(move detached, MAX_BODY) else { return }
     defer end.close()
+    let number = door.last.fetch_add(1, .SeqCst)
     door.open.with { mut open => open.push_linear(Guest { number, closer: end.closer() }) }
     defer forget(door, number)
     // Whoever closes the door ends all who are in the list by then.
@@ -143,7 +133,7 @@ priv fn forget(door: Door, number: u64) {
 /// Ends every WebSocket and lets nobody in any more.
 priv fn close_door(door: Door) {
     door.is_closing.store(true, .SeqCst)
-    door.bell.close()
+    door.threads.close()
     door.visits.close()
     door.open.with { mut open => for i in 0..open.len_linear() { open[i].closer.end() } }
 }

@@ -1,30 +1,34 @@
 /// The store on disk: one readable file for each name, `<folder>/<name>.json`.
 namespace store.disk
 
-/// Mini apps wait for each other's disk only when they share one of these.
-priv const SHARDS: u64 = 16
-
 /// Every write goes to a new file that then takes the old one's place, so a power cut leaves the old
 /// text or the new one. A file that holds no JSON, which only a hand or a broken disk can bring about, stays
 /// until something new is saved, and is then kept as `<name>.json.damaged`.
 ///
 /// One program at a time may write to a folder, since between two of them the look at the version and the write
 /// are not one step. `host.own_folder` sees to that.
-pub layer Live(move folder: str): store.Store needs { std.sys.Fs, std.Log } {
-    let shards: Vec<std.sync.Mutex<()>> = new_shards()
+///
+/// `apps` are the names of the mini apps. Each has a lock of its own, so that none waits for the files of another.
+pub layer Live(move folder: str, move apps: Vec<str>): store.Store needs { std.sys.Fs, std.Log } {
+    /// The last one is for names of no mini app. Each holds what the log has said about its files.
+    let shards: Vec<std.sync.Mutex<Vec<Trouble>>> = new_shards(apps)
     defer close_shards(move shards)
 
     fn load(name: str) -> Option<store.Entry> fails { action.Error } {
         store.check_name(name)?
-        shards[shard_of(name)].with { _ => load_file(folder, name)? }
+        shards[shard_of(apps, name)].with { mut told =>
+            let found = load_file(folder, name) catch { e => { tell_trouble(mut told, name, e); fail e } }
+            told.retain { t => t.name != name }
+            found
+        }
     }
     fn save_then(name: str, text: str, seen: u64, then: || -> ()) -> bool fails { action.Error } {
         store.check_name(name)?
         store.check_text(name, text)?
-        shards[shard_of(name)].with { _ =>
+        shards[shard_of(apps, name)].with { mut told =>
             let is_damaged = false
             let found = load_file(folder, name) catch { e => {
-                if e.code != store.DAMAGED { fail e }
+                if e.code != store.DAMAGED { tell_trouble(mut told, name, e); fail e }
                 is_damaged = true
                 .None
             } }
@@ -32,13 +36,14 @@ pub layer Live(move folder: str): store.Store needs { std.sys.Fs, std.Log } {
             if now != seen { return false }
             if is_damaged { keep_copy(folder, name)? }
             write_file(folder, name, text)?
+            told.retain { t => t.name != name }
             then()
             true
         }
     }
     fn remove(name: str) fails { action.Error } {
         store.check_name(name)?
-        shards[shard_of(name)].with { _ =>
+        shards[shard_of(apps, name)].with { _ =>
             try { std.sys.Fs.remove(path_of(folder, name))? } catch {
                 std.sys.IoError { kind, .. } => if !(kind is .NotFound) { fail failed("remove", name, kind) }
             }
@@ -60,31 +65,36 @@ pub layer Live(move folder: str): store.Store needs { std.sys.Fs, std.Log } {
     }
 }
 
-priv fn new_shards() -> Vec<std.sync.Mutex<()>> { [std.sync.Mutex.new<()>(()) for _ in 0..SHARDS] }
+/// A file that could not be read, and why, as the log has it.
+priv struct Trouble { priv name: str, priv code: str }
 
-priv fn close_shards(move shards: Vec<std.sync.Mutex<()>>) {
-    std.Vec.drain_with(move shards) { move m => std.sync.Mutex.into_inner(move m) }
+priv fn new_shards(apps: Vec<str>) -> Vec<std.sync.Mutex<Vec<Trouble>>> { [std.sync.Mutex.new<Vec<Trouble>>([]) for _ in 0..apps.len() + 1] }
+
+priv fn close_shards(move shards: Vec<std.sync.Mutex<Vec<Trouble>>>) {
+    std.Vec.drain_with(move shards) { move m => { let _ = std.sync.Mutex.into_inner(move m) } }
 }
 
-/// By mini app, so that one never waits for another that shares no shard.
-priv fn shard_of(name: str) -> u64 {
-    let sum: u64 = 0
+priv fn shard_of(apps: Vec<str>, name: str) -> u64 {
     let app = action.app_of(name)
-    for i in 0..app.len() { sum = (sum * 31 + app.byte(i).to_u64()) % 65521 }
-    sum % SHARDS
+    for i in 0..apps.len() { if apps[i] == app { break i } } else { apps.len() }
+}
+
+/// Once, until the file can be read again: some are read ten times a second.
+priv fn tell_trouble(mut told: Vec<Trouble>, name: str, error: action.Error) needs { std.Log } {
+    for t in told { if t.name == name && t.code == error.code { return } }
+    told.retain { t => t.name != name }
+    told.push(Trouble { name: name.clone(), code: error.code.clone() })
+    std.Log.log(.Error, "store", if error.code == store.DAMAGED { "a file is damaged" } else { "a file cannot be read" }, [.Str("name", name)])
 }
 
 priv fn path_of(folder: str, name: str) -> str { std.path.join(folder, "$name.json") }
 
-priv fn load_file(folder: str, name: str) -> Option<store.Entry> needs { std.sys.Fs, std.Log } fails { action.Error } {
+priv fn load_file(folder: str, name: str) -> Option<store.Entry> needs { std.sys.Fs } fails { action.Error } {
     let path = path_of(folder, name)
     let read = try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { kind: .NotFound, .. } => return .None
         std.Malformed { .. } => fail damaged(name)
-        std.sys.IoError { kind, .. } => {
-            std.Log.log(.Error, "store", "a file cannot be read", [.Str("name", name)])
-            fail failed("read", name, kind)
-        }
+        std.sys.IoError { kind, .. } => fail failed("read", name, kind)
     }
     // Some editors of Windows put a mark in front.
     let text = if read.starts_with("\u{feff}") { read[3..].clone() } else { read }
@@ -93,7 +103,7 @@ priv fn load_file(folder: str, name: str) -> Option<store.Entry> needs { std.sys
 }
 
 priv fn damaged(name: str) -> action.Error {
-    action.Error { reason: .Broken, message: "`$name` is damaged and could not be read", next: "change or confirm it once in the settings of `${action.app_of(name)}`: then it begins anew, and the damaged file is kept beside it", code: store.DAMAGED }
+    action.Error { reason: .Broken, message: "`$name` is damaged and could not be read", next: "once something new is saved there it begins anew, and the damaged file is kept beside it", code: store.DAMAGED }
 }
 
 /// Copies the damaged file, never over an earlier copy. The file itself stays until the new one takes its place:

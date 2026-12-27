@@ -1,0 +1,191 @@
+/// Two mini apps that have nothing to do with each other: `egg` hangs, and `pan` is well. Nothing that egg does may
+/// make pan wait.
+namespace host
+
+/// Everything of the egg hangs until `over`.
+priv layer HangingEgg(over: std.tasks.CancelSource): Apps, MiniApps needs { std.sys.Clock } {
+    fn check(_name: str, _input: str) fails { action.Error } {}
+    fn run(name: str, _input: str, _line: action.Line) -> str fails { action.Error } {
+        if name.starts_with("egg.") { hang(over) }
+        "{}"
+    }
+    fn subject(name: str, _input: str) -> Option<str> fails { action.Error } {
+        if name.starts_with("egg.") { hang(over) }
+        .Some("x")
+    }
+    fn work(name: str, _stop: action.Stop) { if name.starts_with("egg.") { hang(over) } }
+    fn off(app: str) -> str fails { action.Error } { if app == "egg" { hang(over) }; "{}" }
+    fn restore(_app: str, _left: str) fails { action.Error } {}
+}
+
+priv fn hang(over: std.tasks.CancelSource) needs { std.sys.Clock } { while !over.is_cancelled() { pause(10) } }
+
+priv fn change_of(name: str) -> action.About { action.About { name: name.clone(), description: "", danger: .Change, streams: false, who: .Anyone, private: false, input: "{}", output: "{}" } }
+
+priv fn question_of(name: str) -> action.About {
+    let about = change_of(name)
+    about.danger = .Dangerous
+    about.question = .Some(action.Words { en: "Do {subject}?", vi: "{subject}?" })
+    about
+}
+
+priv fn hanging_and_well() -> Vec<action.App> {
+    [
+        action.App { name: "egg", description: "", actions: [change_of("egg.stir"), question_of("egg.drop")], works: ["egg.watch"] },
+        action.App { name: "pan", description: "", actions: [change_of("pan.look"), question_of("pan.drop")], works: ["pan.heat"] },
+    ]
+}
+
+/// Pan answers in a moment. The limit is far above what it takes, and far below what egg makes others wait.
+priv const AT_ONCE_MS: i64 = 1_000
+
+/// The code of the end of this call, or "done", or "late".
+priv fn end_of(w: Wire, id: u64) -> str needs { std.sys.Clock } {
+    let from = now_ms()
+    while now_ms() - from < AT_ONCE_MS {
+        let text = match w.heard.recv_timeout(100_000_000) { .Ok(text) => text, .Err(_) => continue }
+        let told: Option<wire.Tell> = try std.json.decode<wire.Tell>(text)
+        match told {
+            .Some(.Done { id: n, .. }) if n == id => return "done"
+            .Some(.Failed { id: n, error }) if n == id => return error.code.clone()
+            _ => {}
+        }
+    }
+    "late"
+}
+
+/// One phone asks egg for calls and questions that hang, and pan beside them.
+priv fn use_both(w: Wire, over: std.tasks.CancelSource) needs { std.test.Asserts, std.sys.Clock } {
+    let _ = hear(w)
+    // Ten calls leave six of the sixteen places of this phone for egg to questions that hang.
+    for i in 1..=(MAX_CALLS_EACH - 6) { say(w, call(i, "egg.stir", "{}")) }
+    pause(100)
+    say(w, call(100, "pan.look", "{}"))
+    std.test.assert_eq("a call beside calls that hang", end_of(w, 100), "done")
+    for i: u64 in 1..=3 { say(w, .Cancel { id: i }) }
+    for i: u64 in 200..206 { say(w, call(i, "egg.drop", "{\"n\":$i}")) }
+    say(w, call(300, "pan.drop", "{}"))
+    std.test.assert_eq("a question beside questions that hang", end_of(w, 300), "app.confirm")
+    over.cancel()
+}
+
+priv fn phone_uses_both(over: std.tasks.CancelSource, said: std.sync.Channel<str>, heard: std.sync.Channel<str>) needs { std.test.Asserts, std.sys.Clock } {
+    use_both(Wire { said, heard }, over)
+    said.close()
+}
+
+priv fn talk_beside(over: std.tasks.CancelSource) needs { std.test.Asserts, Crew, Apps, Guard, Notify, Guests, std.sys.Clock, std.tasks.Tasks } {
+    defer Crew.close()
+    let said = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move said)
+    let heard = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move heard)
+    let _ = all { talk(PHONE, said, heard), phone_uses_both(over, said, heard) }
+}
+
+test "calls and questions of a mini app that hangs make no other one wait" {
+    let over = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move over)
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, HangingEgg(over), Crew.Live(hanging_and_well()), Switches.Live(hanging_and_well()), Counting, Guard.Live, Push.Nowhere, Secrets.Plain, Notify.Live, Guests.Live } {
+        let _ = all { run_crew(), talk_beside(over) }
+    }
+}
+
+/// Many clients together, so that only the places of the mini app itself end it.
+priv fn fill_egg(over: std.tasks.CancelSource) needs { std.test.Asserts, Crew } {
+    defer Crew.close()
+    defer over.cancel()
+    let out = std.sync.Channel.unbounded<action.Message>()
+    defer std.sync.Channel.release(move out)
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    for i in 1..=200u64 { Crew.call("egg.stir", "{}", .Phone, action.Line.new(i, out.sink(), stop.share())) }
+    let refused: u64 = 0
+    while out.recv_timeout(200_000_000) is .Ok(.Failed { error, .. }) && error.code == "app.busy" { refused += 1 }
+    std.test.assert_eq("egg has its limit", refused, 200 - (MOST - FOR_WINDOW))
+    // Pan has as many as ever.
+    for i in 1..=(OWN - FOR_WINDOW) { Crew.call("pan.look", "{}", .Phone, action.Line.new(1000 + i, out.sink(), stop.share())) }
+    for _ in 1..=(OWN - FOR_WINDOW) { assert out.recv_timeout(1_000_000_000) is .Ok(.Done { .. }) }
+}
+
+test "a mini app that hangs fills its own places and no others" {
+    let over = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move over)
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, HangingEgg(over), Crew.Live(hanging_and_well()), Switches.Live(hanging_and_well()) } {
+        let _ = all { run_crew(), fill_egg(over) }
+    }
+}
+
+priv fn send_alone(n: u64) needs { Crew, Apps, Guard, Notify, Guests } { let _ = answer_one(PHONE, std.json.encode(call(n, "egg.stir", "{}"))) }
+
+priv fn alone_beside(over: std.tasks.CancelSource) needs { std.test.Asserts, Crew, Apps, Guard, Notify, Guests, std.sys.Clock } {
+    defer over.cancel()
+    pause(200)
+    assert answer_one(PHONE, std.json.encode(call(20, "egg.stir", "{}"))) is .Failed { error, .. } && error.code == TOO_MANY
+    assert answer_one(PHONE, std.json.encode(call(21, "pan.look", "{}"))) is .Done { .. }
+}
+
+priv fn alone_all(over: std.tasks.CancelSource) needs { std.test.Asserts, Crew, Apps, Guard, Notify, Guests, std.sys.Clock, std.tasks.Tasks } {
+    defer Crew.close()
+    let _ = all { send_alone(1), send_alone(2), send_alone(3), send_alone(4), send_alone(5), send_alone(6), alone_beside(over) }
+}
+
+test "calls without a connection are counted for each mini app" {
+    assert MAX_CALLS_ALONE == 6
+    let over = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move over)
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, HangingEgg(over), Crew.Live(hanging_and_well()), Switches.Live(hanging_and_well()), Counting, Guard.Live, Push.Nowhere, Secrets.Plain, Notify.Live, Guests.Live } {
+        let _ = all { run_crew(), alone_all(over) }
+    }
+}
+
+priv fn off_egg() needs { Switches } { let _ = try Switches.off("egg") }
+
+priv fn off_and_on_beside(over: std.tasks.CancelSource) needs { std.test.Asserts, Switches, std.sys.Clock } {
+    pause(100)
+    let from = now_ms()
+    let is_off = (try Switches.off("pan")) is .Ok(_)
+    let listed = Switches.list()
+    let is_on = (try Switches.on("pan", false)) is .Ok(_)
+    let took = now_ms() - from
+    over.cancel()
+    assert is_off && is_on && !listed[1].is_on
+    std.test.assert_eq("pan went off and on in $took ms", took < AT_ONCE_MS, true)
+}
+
+priv fn switch_both(over: std.tasks.CancelSource) needs { std.test.Asserts, Crew, Switches, std.sys.Clock, std.tasks.Tasks } {
+    defer Crew.close()
+    let _ = all { off_egg(), off_and_on_beside(over) }
+}
+
+test "switching off a mini app that hangs holds up no other switch" {
+    let over = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move over)
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, HangingEgg(over), Crew.Live(hanging_and_well()), Switches.Live(hanging_and_well()) } {
+        let _ = all { run_crew(), switch_both(over) }
+    }
+}
+
+priv layer QuickWorks(ran: std.sync.Channel<bool>): Apps, MiniApps {
+    fn check(_name: str, _input: str) fails { action.Error } {}
+    fn run(_name: str, _input: str, _line: action.Line) -> str fails { action.Error } { "{}" }
+    fn subject(_name: str, _input: str) -> Option<str> fails { action.Error } { .None }
+    fn work(_name: str, _stop: action.Stop) { let _ = ran.try_send(true) }
+    fn off(_app: str) -> str fails { action.Error } { "{}" }
+    fn restore(_app: str, _left: str) fails { action.Error } {}
+}
+
+priv fn wait_for_works(ran: std.sync.Channel<bool>, count: u64) needs { std.test.Asserts, Crew } {
+    defer Crew.close()
+    for _ in 0..count { assert ran.recv_timeout(A_WHILE) is .Ok(_) }
+    std.test.assert_eq("tasks made for $count works that had nothing to do", Crew.there(), 1u64)
+}
+
+test "mini apps with nothing to do share one task at the start" {
+    let ran = std.sync.Channel.unbounded<bool>()
+    defer std.sync.Channel.release(move ran)
+    let apps: Vec<action.App> = [action.App { name: "pan$i", description: "", actions: [], works: ["pan$i.heat"] } for i in 0..10]
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, QuickWorks(ran), Crew.Live(apps), Switches.Live(apps) } {
+        let _ = all { run_crew(), wait_for_works(ran, 10) }
+    }
+}
