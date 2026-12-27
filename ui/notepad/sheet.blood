@@ -1,0 +1,314 @@
+/// All lines of a note, one below the other, and the ways of the caret between them.
+namespace notepad
+
+/// Drawn beyond the edge, so that a little scrolling shows no gap.
+priv const OVER: f32 = 200.0
+/// The caret keeps so much away from the edge.
+priv const EDGE: f32 = 12.0
+
+struct Sheet {
+    lines: Vec<Laid> = []
+    rows: ui.VList
+    /// Of the text.
+    wide: f32
+    /// Where the caret wants to be on the way up and down, over shorter lines.
+    goal: Option<f32> = .None
+}
+
+fn Sheet.new(wide: f32, high: f32) -> Sheet { Sheet { rows: ui.VList.from(1, 0, [], [], high, OVER), wide } }
+
+/// Looks of the source: every line as it stands in the file, titles a little larger.
+priv fn source_look(kind: editor.Line.Kind) -> Look {
+    let row = theme.PC.note_source.line.to_f32()
+    match kind {
+        .Heading(level) => if level == 1 { Look { size: 22.0, row: 34.0, is_strong: true } } else if level == 2 { Look { size: 18.0, row: 30.0, is_strong: true } } else { Look { size: theme.PC.note_source.size.to_f32(), row, is_strong: true } }
+        .Code | .Row { .. } | .Properties | .Grid => Look { size: theme.CODE.size.to_f32(), row: 24.0, is_mono: true }
+        _ => Look { size: theme.PC.note_source.size.to_f32(), row }
+    }
+}
+
+const CARD_HEAD: f32 = 34.0
+const CARD_SIDE: f32 = 14.0
+const CALLOUT_LEFT: f32 = 46.0
+const CALLOUT_HEAD: f32 = 38.0
+const QUOTE_LEFT: f32 = 18.0
+const TASK_LEFT: f32 = 29.0
+const BULLET_LEFT: f32 = 20.0
+
+/// How far a frame moves what is in it to the right.
+fn left_of(frame: editor.Frame) -> f32 {
+    match frame {
+        .Quote => QUOTE_LEFT
+        .Callout(_) => CALLOUT_LEFT
+        .Details => BULLET_LEFT
+        .Footnote(_) => TASK_LEFT
+        .Item(marker) => if marker.is_done is .Some(_) { TASK_LEFT } else if marker.number is .Some(n) { if n > 99 { 38.0 } else if n > 9 { TASK_LEFT } else { 22.0 } } else { BULLET_LEFT }
+    }
+}
+
+/// How many of the outer frames go on from line `i - 1` into line `i`.
+fn shared(lines: [editor.Line], i: u64) -> u64 { if i == 0 || i >= lines.len() { 0 } else { lines[i].frames.len() - std.num.min(lines[i].opens, lines[i].frames.len()) } }
+
+priv fn page_look(lines: [editor.Line], i: u64) -> Look {
+    let line = lines[i]
+    let look = Look { size: theme.PC.note_page.size.to_f32(), row: theme.PC.note_page.line.to_f32() }
+    for frame in line.frames {
+        look.left += left_of(frame)
+        if frame is .Callout(_) { look.right += 16.0 }
+    }
+    let is_first = line.block_from is .Some(_)
+    let is_last = line.block_to is .Some(_)
+    match line.kind {
+        .Heading(level) => {
+            let size = theme.HEADINGS[std.num.min(level.to_u64(), 3) - 1]
+            look.size = size.size.to_f32()
+            look.row = size.line.to_f32()
+            look.is_strong = true
+            look.gap = 34.0
+        }
+        .Code => {
+            look.size = theme.CODE.size.to_f32()
+            look.row = theme.CODE.line.to_f32()
+            look.is_mono = true
+            look.left += CARD_SIDE
+            look.right += CARD_SIDE
+            look.gap = if is_first { 12.0 } else { 0.0 }
+            look.pad = if is_first { CARD_HEAD } else { 0.0 }
+            look.below = if is_last { 12.0 } else { 0.0 }
+        }
+        .Row { is_head } => {
+            look.size = 15.0
+            look.row = 22.0
+            look.is_strong = is_head
+            look.gap = if is_first { 12.0 } else { 0.0 }
+            look.pad = 7.0
+            look.below = 8.0
+        }
+        .Rule => { look.gap = 12.0 }
+        _ => { look.gap = 12.0 }
+    }
+    let common = shared(lines, i)
+    // Items of one list stand closer than paragraphs.
+    if common < line.frames.len() && line.frames[common] is .Item(marker) && !marker.is_first && marker.is_tight { look.gap = 3.0 }
+    if i > 0 && lines[i - 1].kind is .Heading(_) && !(line.kind is .Heading(_)) { look.gap = 8.0 }
+    for d in common..line.frames.len() { if line.frames[d] is .Callout(_) {
+        look.gap = std.num.max(look.gap, 12.0)
+        look.pad += CALLOUT_HEAD
+    } }
+    let goes_on = shared(lines, i + 1)
+    for d in goes_on..line.frames.len() { if line.frames[d] is .Callout(_) { look.below += 14.0 } }
+    if i == 0 { look.gap = 0.0 }
+    look
+}
+
+fn look_of(e: editor.Editor, i: u64) -> Look { if e.shown_as() == .Source { source_look(e.lines[i].kind) } else { page_look(e.lines, i) } }
+
+/// The first and the line behind the last of the table that line `i` is a row of.
+fn table_around(lines: [editor.Line], i: u64) -> (u64, u64) {
+    let first = i
+    while first > 0 && lines[first].block_from is .None { first -= 1 }
+    let end = i + 1
+    while end < lines.len() && lines[end - 1].block_to is .None && lines[end].kind is .Row { .. } { end += 1 }
+    (first, end)
+}
+
+/// Works the lines `from..to` out again, and with them the tables that they are in.
+fn Sheet.lay(mut s: Sheet, e: editor.Editor, text: [u16], from: u64, to: u64, ghosts: Vec<Ghost>, w: Widths) {
+    let i = from
+    while i < std.num.min(to, e.lines.len()) {
+        if e.shown_as() == .Visual && e.lines[i].kind is .Row { .. } {
+            let (first, end) = table_around(e.lines, i)
+            let looks: Vec<Look> = []
+            let theirs: Vec<Vec<Ghost>> = []
+            for k in first..end {
+                looks.push(look_of(e, k))
+                theirs.push(ghosts_in(e, k, ghosts))
+            }
+            let k = first
+            for laid in move lay_table(e.lines[first..end], text, looks, s.wide, theirs, s.lines[i].shift, w) {
+                s.lines[k] = move laid
+                k += 1
+            }
+            i = end
+        } else {
+            s.lines[i] = lay_line(e.lines[i], text, look_of(e, i), s.wide, ghosts_in(e, i, ghosts), w)
+            i += 1
+        }
+    }
+}
+
+/// The ghosts that stand in line `i`. What was taken away at the end of the note stands in the last one.
+priv fn ghosts_in(e: editor.Editor, i: u64, ghosts: Vec<Ghost>) -> Vec<Ghost> {
+    if ghosts.is_empty() { return [] }
+    let from = if i == 0 { 0 } else { e.lines[i].from }
+    let to = if i + 1 < e.lines.len() { e.lines[i + 1].from } else { std.u64.MAX }
+    [Ghost { at: one.at, text: one.text.clone() } for one in ghosts if one.at >= from && one.at < to]
+}
+
+/// All lines anew: another width, another view, or changes that are shown or no longer shown.
+fn Sheet.lay_all(mut s: Sheet, e: editor.Editor, text: [u16], ghosts: Vec<Ghost>, w: Widths) {
+    let shifts: Vec<f32> = if s.lines.len() == e.lines.len() { [one.shift for one in s.lines] } else { [] }
+    s.lines = [Laid { look: Look { size: 0.0, row: 0.0 }, shift: if i < shifts.len() { shifts[i] } else { 0.0 } } for i in 0..e.lines.len()]
+    s.lay(e, text, 0, e.lines.len(), ghosts, w)
+    s.stack()
+}
+
+/// The lines that an edit made new, and their neighbours, which may stand at another distance now.
+fn Sheet.lay_changed(mut s: Sheet, e: editor.Editor, text: [u16], changed: editor.Changed, ghosts: Vec<Ghost>, w: Widths) {
+    if s.lines.len() + changed.added != e.lines.len() + changed.removed { return s.lay_all(e, text, ghosts, w) }
+    if changed.added != changed.removed {
+        let old = std.mem.take(mut s.lines)
+        let i: u64 = 0
+        for line in move old {
+            if i == changed.at { for _ in 0..changed.added { s.lines.push(Laid { look: Look { size: 0.0, row: 0.0 } }) } }
+            if i < changed.at || i >= changed.at + changed.removed { s.lines.push(move line) }
+            i += 1
+        }
+        while s.lines.len() < e.lines.len() { s.lines.push(Laid { look: Look { size: 0.0, row: 0.0 } }) }
+    }
+    let from = changed.at.saturating_sub(1)
+    let to = std.num.min(changed.at + changed.added + 1, e.lines.len())
+    let is_table = e.shown_as() == .Visual && from < to && ({ let any = false; for i in from..to { if e.lines[i].kind is .Row { .. } { any = true } }; any })
+    s.lay(e, text, from, to, ghosts, w)
+    if changed.added != changed.removed || is_table { return s.stack() }
+    for i in from..to { let _ = s.rows.resize(i, s.lines[i].high()) }
+}
+
+/// `ui.VList` cannot insert a row in the middle, so it is made anew.
+priv fn Sheet.stack(mut s: Sheet) {
+    let heights: Vec<i64> = [ui.engine.height_units(line.high()) for line in s.lines]
+    let at = s.rows.offset()
+    s.rows = ui.VList.from(s.lines.len(), 0, heights, Vec.filled(s.lines.len(), false), s.high(), OVER)
+    let _ = s.rows.scroll_to(at)
+}
+
+/// Of what can be seen of it.
+fn Sheet.high(s: Sheet) -> f32 { ui.engine.points(s.rows.view) }
+
+fn Sheet.offset(s: Sheet) -> f32 { ui.engine.points(s.rows.offset()) }
+
+/// The upper edge of line `i`, from the start of the note.
+fn Sheet.top(s: Sheet, i: u64) -> f32 { ui.engine.points(s.rows.rows.top(i)) }
+
+fn Sheet.scroll_to(mut s: Sheet, y: f32) { let _ = s.rows.scroll_to(ui.engine.units(std.num.max(0.0f32, y))) }
+
+/// What stands at the upper edge: a place of the note, and how much of the height of its line is above the edge.
+fn Sheet.reading_place(s: Sheet, e: editor.Editor) -> editor.Place {
+    if s.lines.is_empty() { return editor.Place {} }
+    let hit = s.rows.rows.seek(s.rows.offset())
+    let line = std.num.min(hit.row, s.lines.len() - 1)
+    let high = s.lines[line].high()
+    editor.Place { at: e.lines[line].from, part: if high > 0.0 { std.num.min(1.0f32, ui.engine.points(s.rows.offset() - hit.top) / high) } else { 0.0 } }
+}
+
+fn Sheet.read_on(mut s: Sheet, e: editor.Editor, place: editor.Place) {
+    if s.lines.is_empty() { return }
+    let line = std.num.min(e.line_at(place.at), s.lines.len() - 1)
+    s.scroll_to(s.top(line) + s.lines[line].high() * place.part)
+}
+
+/// Where the caret stands at `at`: its line, its distance from the left, from the upper edge of the line, and the row's height.
+struct Spot { line: u64, x: f32, y: f32, high: f32, piece: u64 }
+
+fn Sheet.spot(s: Sheet, e: editor.Editor, text: [u16], at: u64, ghosts: Vec<Ghost>, w: Widths) -> Spot {
+    let i = std.num.min(e.line_at(at), s.lines.len() - 1)
+    let laid = s.lines[i]
+    let p = laid.piece_at(e.lines[i], at)
+    let piece = laid.pieces[p]
+    let place = if at > e.lines[i].from { (at - e.lines[i].from).to_u32() } else { 0 }
+    let x = laid.left_of(p)
+    let units = units_of(e.lines[i], piece.field.to_u64(), text, laid.look, ghosts_in(e, i, ghosts), w)
+    // Old text in front of the place stands at the left of the caret.
+    for k in piece.first.to_u64()..piece.end.to_u64() {
+        if !units[k].is_ghost() && units[k].from >= place { break }
+        x += units[k].wide
+    }
+    Spot { line: i, x, y: laid.look.top() + laid.look.row * piece.row.to_f32(), high: laid.look.row, piece: p }
+}
+
+/// The place in line `i` that is nearest to `x`, `y` from its upper edge.
+fn Sheet.place_in(s: Sheet, e: editor.Editor, text: [u16], i: u64, x: f32, y: f32, ghosts: Vec<Ghost>, w: Widths) -> u64 {
+    let laid = s.lines[i]
+    let row = std.num.max(0.0f32, (y - laid.look.top()) / laid.look.row).to_u32()
+    let best: Option<u64> = .None
+    for p in 0..laid.pieces.len() {
+        let piece = laid.pieces[p]
+        if piece.is_ghost { continue }
+        // In a table the cell under the pointer, and its last row when others have more.
+        let is_beside = p > 0 && piece.field != laid.pieces[0].field && laid.left_of(p) - CELL_SIDE > x && best is .Some(_)
+        if is_beside { continue }
+        if piece.row <= row || best is .None || laid.pieces[best ?? 0].field != piece.field { best = .Some(p) }
+    }
+    let p = best ?? return e.lines[i].from
+    let piece = laid.pieces[p]
+    let units = units_of(e.lines[i], piece.field.to_u64(), text, laid.look, ghosts_in(e, i, ghosts), w)
+    let left = laid.left_of(p)
+    let from = e.lines[i].from
+    let end = piece.end.to_u64()
+    for k in piece.first.to_u64()..end {
+        let unit = units[k]
+        if !unit.is_ghost() {
+            let is_last = k + 1 == end
+            if left + unit.wide / 2.0 > x || unit.kind == .Break || (is_last && piece.goes_on) { return from + unit.from.to_u64() }
+        }
+        left += unit.wide
+    }
+    from + piece.to.to_u64()
+}
+
+/// The place under a point; `y` counts from the start of the note.
+fn Sheet.place_at(s: Sheet, e: editor.Editor, text: [u16], x: f32, y: f32, ghosts: Vec<Ghost>, w: Widths) -> u64 {
+    let hit = s.rows.rows.seek(ui.engine.units(std.num.max(0.0f32, y)))
+    let i = std.num.min(hit.row, s.lines.len() - 1)
+    if e.lines[i].kind.is_thing() { return e.lines[i].start() }
+    s.place_in(e, text, i, x, y - s.top(i), ghosts, w)
+}
+
+/// The place one row above or below, as near to the same distance from the left as it goes. At the edge of the note it is
+/// its start or its end.
+fn Sheet.beside(mut s: Sheet, e: editor.Editor, text: [u16], at: u64, is_down: bool, ghosts: Vec<Ghost>, w: Widths) -> u64 {
+    let spot = s.spot(e, text, at, ghosts, w)
+    let x = s.goal ?? spot.x
+    s.goal = .Some(x)
+    let laid = s.lines[spot.line]
+    let field = laid.pieces[spot.piece].field
+    let next = if is_down { spot.piece + 1 } else { spot.piece.wrapping_sub(1) }
+    if next < laid.pieces.len() && laid.pieces[next].field == field && !laid.pieces[next].is_ghost {
+        return s.place_in(e, text, spot.line, x, laid.look.top() + laid.look.row * (laid.pieces[next].row.to_f32() + 0.5), ghosts, w)
+    }
+    if is_down {
+        if spot.line + 1 >= s.lines.len() { return e.lines[spot.line].end() }
+        return s.place_in(e, text, spot.line + 1, x, 0.0, ghosts, w)
+    }
+    if spot.line == 0 { return e.lines[0].start() }
+    s.place_in(e, text, spot.line - 1, x, s.lines[spot.line - 1].high(), ghosts, w)
+}
+
+/// The start or the end of the row that the caret is in.
+fn Sheet.row_edge(s: Sheet, e: editor.Editor, text: [u16], at: u64, is_end: bool, ghosts: Vec<Ghost>, w: Widths) -> u64 {
+    let spot = s.spot(e, text, at, ghosts, w)
+    let y = spot.y + spot.high / 2.0
+    let piece = s.lines[spot.line].pieces[spot.piece]
+    if e.lines[spot.line].fields.len() > 1 { return e.lines[spot.line].from + (if is_end { piece.to } else { piece.from }).to_u64() }
+    s.place_in(e, text, spot.line, if is_end { 1.0e6 } else { -1.0e6 }, y, ghosts, w)
+}
+
+/// Scrolls as little as needed to show the place.
+fn Sheet.show(mut s: Sheet, e: editor.Editor, text: [u16], at: u64, ghosts: Vec<Ghost>, w: Widths) {
+    let spot = s.spot(e, text, at, ghosts, w)
+    if !s.lines[spot.line].columns.is_empty() {
+        if spot.x < CELL_SIDE { s.shift_table(e, spot.line, spot.x - CELL_SIDE) } else if spot.x > s.wide - CELL_SIDE { s.shift_table(e, spot.line, spot.x - s.wide + CELL_SIDE) }
+    }
+    let top = s.top(spot.line) + spot.y
+    if top - EDGE < s.offset() { s.scroll_to(top - EDGE) } else if top + spot.high + EDGE > s.offset() + s.high() { s.scroll_to(top + spot.high + EDGE - s.high()) }
+}
+
+/// Scrolls the table that line `i` is in to the side.
+fn Sheet.shift_table(mut s: Sheet, e: editor.Editor, i: u64, by: f32) {
+    if s.lines[i].columns.is_empty() { return }
+    let whole = s.lines[i].look.left
+    for column in s.lines[i].columns { whole += column }
+    let shift = std.num.max(0.0f32, std.num.min(s.lines[i].shift + by, whole - s.wide))
+    let (first, end) = table_around(e.lines, i)
+    for k in first..end { s.lines[k].shift = shift }
+}
