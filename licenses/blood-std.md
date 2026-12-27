@@ -1,6 +1,6 @@
-# What Blood's standard library holds
+# What Blood's standard library and packages hold
 
-Every program made with Blood can have parts of its standard library in it. These are the sections for those parts from
+Every program made with Blood can have parts of its standard library in it, and this one uses its package `image`. These are the sections for those parts from
 the `THIRD-PARTY-NOTICES.md` of Blood 0.0.23, word for word, with the licence texts they name. Paths are those of Blood's
 repository, and its `UNICODE-LICENSE.txt` is our [unicode.txt](unicode.txt).
 
@@ -77,6 +77,16 @@ probe, scoring, and two-byte skip logic) is re-implemented in Blood from libdefl
 - Copyright 2024 Google LLC
 - Licensed under the MIT License (text below)
 - Source: <https://github.com/ebiggers/libdeflate>
+
+## image-rs — MIT License or Apache License 2.0
+
+The VP8 loop filters, YUV-to-RGB coefficients, and point upsampling in `pkg/image/` follow
+image-rs 0.24.8; `pkg/image/fixtures/` contains synthetic test images generated for this
+repository.
+
+- Copyright (c) PistonDevelopers and image-rs contributors
+- Licensed under the MIT License (text below) or the Apache License, Version 2.0 (text below)
+- Source: <https://github.com/image-rs/image>
 
 ## MIT License
 
