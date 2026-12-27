@@ -19,6 +19,7 @@ class Stage {
   // Takes many steps, so that the page stays alive.
   async load() {
     this.engine = await start(this.canvas, FILES[this.is])
+    if (this.closed) return this.close()
     const { wasm, files } = this.engine
     this.easel = wasm.painter_open(+(this.is === 'studio'))
     await new Promise(requestAnimationFrame)
@@ -267,6 +268,7 @@ export function mount(root, tell, sent) {
   if (matchMedia('(prefers-reduced-motion: reduce)').matches) tell('still')
 
   function show(next) {
+    if (stop.signal.aborted) return
     picture = next
     place()
     hint.textContent = picture.hint
