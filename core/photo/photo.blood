@@ -1,0 +1,164 @@
+namespace photo
+
+pub struct Photo {
+    /// How large the picture is meant to be shown, whatever number of pixels is here.
+    pub wide: f32
+    pub high: f32
+    pub w: u32
+    pub h: u32
+    /// Red, green, blue and what shows through, for each pixel.
+    pub pixels: Vec<u8>
+    /// To be written over it.
+    pub labels: Vec<Label> = []
+}
+
+/// Large photos of a phone have 48 million pixels, and a JPEG is made smaller while it is read.
+priv const JPEG_MOST: u64 = 110_000_000
+/// A drawing has no size that one could trust.
+priv const DRAWING_MOST: f32 = 4096.0
+
+/// `size` made small enough for the room, in the same shape.
+pub fn fitted(wide: f32, high: f32, room_wide: f32, room_high: f32) -> (f32, f32) {
+    let part = std.num.min(1.0f32, std.num.min(room_wide / std.num.max(wide, 1.0), room_high / std.num.max(high, 1.0)))
+    (std.num.max(1.0f32, wide * part), std.num.max(1.0f32, high * part))
+}
+
+/// PNG, JPEG, GIF, WebP, BMP and SVG, with no more pixels than the room needs at `scale` pixels for a point. None for any
+/// other file, a broken one, and a drawing with words that cannot be placed.
+pub fn develop(file: [u8], room_wide: f32, room_high: f32, scale: f32) -> Option<Photo> {
+    let first: u64 = 0
+    while first < file.len() && (file[first] <= ' ' || file[first] >= 0x80) { first += 1 }
+    if first < file.len() && first < 64 && file[first] == '<' { return drawing(file, room_wide, room_high, scale) }
+    let caps = image.Caps { max_pixels: JPEG_MOST }
+    let head = (try image.inspect(file, caps)).ok() ?? return .None
+    let turn = if head.format == .Jpeg { orientation(file) } else { 1 }
+    let (across, down) = (head.w.to_f32(), head.h.to_f32())
+    let (wide, high) = if turn > 4 { (down, across) } else { (across, down) }
+    let (fit_wide, fit_high) = fitted(wide, high, room_wide * scale, room_high * scale)
+    let (w, h) = if turn > 4 { (whole(fit_high), whole(fit_wide)) } else { (whole(fit_wide), whole(fit_high)) }
+    let source = if head.format == .Jpeg {
+        let eighths: u32 = 1
+        while eighths < 8 && head.w * eighths / 8 < w { eighths *= 2 }
+        (try image.jpeg_decode_with(file, caps, image.JpegOptions { scale: eighths })).ok() ?? return .None
+    } else { (try image.decode(file, image.Caps {})).ok() ?? return .None }
+    let small = (try image.resample(source, w, h, .Lanczos)).ok() ?? return .None
+    let (w, h, pixels) = turned(small, turn)
+    .Some(Photo { wide, high, w, h, pixels })
+}
+
+priv fn whole(side: f32) -> u32 { std.num.max(1.0f32, std.f32.round(side)).to_u32() }
+
+priv fn drawing(file: [u8], room_wide: f32, room_high: f32, scale: f32) -> Option<Photo> {
+    let view = (try svg.probe_svg_viewport(file, 0, 0)).ok() ?? return .None
+    let (wide, high) = (view.width.to_f32(), view.height.to_f32())
+    if wide < 1.0 || high < 1.0 || wide > DRAWING_MOST * 4.0 || high > DRAWING_MOST * 4.0 { return .None }
+    let labels = labels_of(file, view) ?? return .None
+    let (fit_wide, fit_high) = fitted(wide, high, room_wide, room_high)
+    let (w, h) = (whole(std.num.min(fit_wide * scale, DRAWING_MOST)), whole(std.num.min(fit_high * scale, DRAWING_MOST)))
+    let drawn = (try svg.render(file, w.to_u64(), h.to_u64())).ok() ?? return .None
+    .Some(Photo { wide, high, w, h, pixels: drawn.pixels.clone(), labels })
+}
+
+/// How a camera was held, 1 to 8 as Exif counts it. A browser turns the picture by it.
+priv fn orientation(file: [u8]) -> u32 {
+    let at: u64 = 2
+    while at + 4 <= file.len() && file[at] == 0xFF {
+        let long = file[at + 2].to_u64() << 8 | file[at + 3].to_u64()
+        let end = at + 2 + long
+        if file[at + 1] == 0xDA || long < 2 || end > file.len() { return 1 }
+        if file[at + 1] == 0xE1 && long > 16 && std.bytes.eq(file[at + 4..at + 10], b"Exif\0\0") { return from_exif(file[at + 10..end]) }
+        at = end
+    }
+    1
+}
+
+priv fn number(bytes: [u8], at: u64, count: u64, is_little: bool) -> u64 {
+    let sum: u64 = 0
+    if at + count > bytes.len() { return 0 }
+    for i in 0..count { sum = sum << 8 | bytes[if is_little { at + count - 1 - i } else { at + i }].to_u64() }
+    sum
+}
+
+priv fn from_exif(tiff: [u8]) -> u32 {
+    let is_little = tiff[0] == 'I'
+    let table = number(tiff, 4, 4, is_little)
+    for i in 0..number(tiff, table, 2, is_little) {
+        let entry = table + 2 + i * 12
+        if number(tiff, entry, 2, is_little) != 0x0112 { continue }
+        let turn = number(tiff, entry + 8, 2, is_little).to_u32()
+        return if turn >= 1 && turn <= 8 { turn } else { 1 }
+    }
+    1
+}
+
+/// The picture as it is to be seen when its camera was held in way `turn`.
+priv fn turned(source: view image.Image, turn: u32) -> (u32, u32, Vec<u8>) {
+    if turn == 1 { return (source.w, source.h, source.pixels.clone()) }
+    let (from_w, from_h) = (source.w.to_u64(), source.h.to_u64())
+    let (w, h) = if turn > 4 { (from_h, from_w) } else { (from_w, from_h) }
+    let pixels: Vec<u8> = Vec.with_capacity(source.pixels.len())
+    for y in 0..h {
+        for x in 0..w {
+            let (from_x, from_y) = match turn {
+                2 => (from_w - 1 - x, y)
+                3 => (from_w - 1 - x, from_h - 1 - y)
+                4 => (x, from_h - 1 - y)
+                5 => (y, x)
+                6 => (y, from_h - 1 - x)
+                7 => (from_w - 1 - y, from_h - 1 - x)
+                _ => (from_w - 1 - y, x)
+            }
+            let at = (from_y * from_w + from_x) * 4
+            for part in source.pixels[at..at + 4] { pixels.push(part) }
+        }
+    }
+    (w.to_u32(), h.to_u32(), pixels)
+}
+
+test "a picture is made to fit, never larger" {
+    std.test.assert_eq("wide", fitted(400.0, 200.0, 100.0, 100.0), (100.0, 50.0))
+    std.test.assert_eq("high", fitted(100.0, 400.0, 100.0, 100.0), (25.0, 100.0))
+    std.test.assert_eq("small", fitted(10.0, 20.0, 100.0, 100.0), (10.0, 20.0))
+}
+
+/// Two pixels side by side and one row below, each with its own first number.
+priv fn six() -> image.Image {
+    let pixels: Vec<u8> = []
+    for i in 1u8..7 { for part in [i, 0u8, 0, 255] { pixels.push(part) } }
+    image.Image { w: 2, h: 3, pixels }
+}
+
+priv fn seen(turn: u32) -> str {
+    let (w, _, pixels) = turned(six(), turn)
+    let out = ""
+    for i in 0..pixels.len() / 4 {
+        if i > 0 && i % w.to_u64() == 0 { out.push(" ") }
+        out.push("${pixels[i * 4]}")
+    }
+    out
+}
+
+test "a photo stands upright however the camera was held" {
+    for (turn, rows) in [(1u32, "12 34 56"), (2, "21 43 65"), (3, "65 43 21"), (4, "56 34 12"), (5, "135 246"), (6, "531 642"), (7, "642 531"), (8, "246 135")] {
+        std.test.assert_eq("way $turn", seen(turn), rows)
+    }
+}
+
+test "the way a camera was held is read in both orders of bytes" {
+    let little = b"\xFF\xD8\xFF\xE0\x00\x04ab\xFF\xE1\x00\x22Exif\x00\x00II*\x00\x08\x00\x00\x00\x01\x00\x12\x01\x03\x00\x01\x00\x00\x00\x06\x00\x00\x00\x00\x00\xFF\xDA"
+    std.test.assert_eq("little", orientation(little), 6)
+    let big = b"\xFF\xD8\xFF\xE1\x00\x22Exif\x00\x00MM\x00*\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x08\x00\x00\x00\x00\xFF\xDA"
+    std.test.assert_eq("big", orientation(big), 8)
+    std.test.assert_eq("none", orientation(b"\xFF\xD8\xFF\xDA"), 1)
+    std.test.assert_eq("cut", orientation(little[..20]), 1)
+}
+
+test "a drawing is as large as it says, with as many pixels as the screen needs" {
+    let file = std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><rect width=\"40\" height=\"20\" fill=\"#ff0000\"/></svg>")
+    let .Some(shown) = develop(file, 20.0, 100.0, 2.0) else { return std.test.fail_msg("not shown") }
+    std.test.assert_eq("size", (shown.wide, shown.high), (40.0, 20.0))
+    std.test.assert_eq("pixels", (shown.w, shown.h, shown.pixels.len()), (40, 20, 3200))
+    std.test.assert_eq("red", (shown.pixels[0], shown.pixels[1], shown.pixels[3]), (255, 0, 255))
+    assert develop(b"no picture", 20.0, 100.0, 1.0) is .None
+    assert develop(b"", 20.0, 100.0, 1.0) is .None
+}

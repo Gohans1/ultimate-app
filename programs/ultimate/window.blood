@@ -29,7 +29,7 @@ priv const WHEEL_EASE_MS: f64 = 45.0
 priv const MAX_ANSWER: u64 = 128 << 20
 
 pub bundle Around = {
-    Inbox, DeskApi, ui.WindowHost, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.tasks.Tasks,
+    Inbox, DeskApi, ui.WindowHost, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.TlsRoots, std.tasks.Tasks,
 }
 
 pub fn show_window(told: str, home: str) -> u8 needs { Around } {
@@ -41,15 +41,22 @@ pub fn show_window(told: str, home: str) -> u8 needs { Around } {
     }
     let out = std.sync.Channel.unbounded<(u64, str)>()
     defer out.release()
+    let errands = std.sync.Channel.unbounded<Errand>()
+    defer errands.release()
     let ended = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move ended)
     let code: u8 = 0
     scope {
         let line = fork { talk(key, out, ended) }
-        code = if key.is_aside { run_aside(out) } else { run_window(out, key.place, home) }
+        // Two, so that a slow place in the web does not keep the others waiting.
+        let first = fork { if !key.is_aside { fetch_pictures(key, errands) } }
+        let second = fork { if !key.is_aside { fetch_pictures(key, errands) } }
+        code = if key.is_aside { run_aside(out) } else { run_window(out, errands, key.place, home) }
         // Whatever the connection still waits for is worth nothing without a window.
         std.sys.Process.exit(code)
         line.join()
+        first.join()
+        second.join()
     }
     code
 }
@@ -92,7 +99,7 @@ priv struct Desk {
     caret: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
 }
 
-priv fn run_window(out: std.sync.Channel<(u64, str)>, place: str, home: str) -> u8 needs { Around } {
+priv fn run_window(out: std.sync.Channel<(u64, str)>, errands: std.sync.Channel<Errand>, place: str, home: str) -> u8 needs { Around } {
     let sh = ui.Window.open(WIDTH, HEIGHT, TITLE, .Dark, .Standard { min_w_pt: MIN_WIDTH, min_h_pt: MIN_HEIGHT })
     defer sh.close()
     if !sh.is_open() { return 1 }
@@ -119,6 +126,8 @@ priv fn run_window(out: std.sync.Channel<(u64, str)>, place: str, home: str) -> 
         let _ = desk.shell.client.tick(host.now_ms())
         for i in 0..many { if !take(mut scene, mut desk, mut sh, events[i]) { return 0 } }
         catch_up(mut scene, mut desk, mut sh)
+        for wanted in move desk.shell.pane.take_wanted() { let _ = errands.try_send(Errand { wanted: move wanted, scale: scale_of(window) }) }
+        for id in desk.shell.pane.take_gone() { sh.release_image(id) }
         memory.keep(window, desk.shell, now_ms())
         for (lane, text) in desk.shell.client.take_out() { let _ = out.try_send((lane, text.clone())) }
         for order in desk.shell.take_orders() {
@@ -216,8 +225,7 @@ priv fn take(mut scene: ui.Scene<shell.Msg>, mut desk: Desk, mut sh: ui.Window, 
 /// What happened besides the events: news of the program, the clock and the wheel's glide.
 priv fn catch_up(mut scene: ui.Scene<shell.Msg>, mut desk: Desk, mut sh: ui.Window) needs { Inbox, ui.WindowHost, std.sys.Clock } {
     while Inbox.take() is .Some(news) {
-        let msg: shell.Msg = match move news { .Heard(text) => .Heard(text), .Closed => .Closed }
-        ui.dispatch_with(mut scene, mut desk.shell, move msg, shell.draw, shell.on)
+        ui.dispatch_with(mut scene, mut desk.shell, msg_of(move news, mut sh), shell.draw, shell.on)
     }
     let now = host.now_ms()
     if desk.shell.client.tick(now) || desk.shell.wait(now) == .Some(0) { ui.dispatch_with(mut scene, mut desk.shell, .Tick(now), shell.draw, shell.on) }
@@ -226,6 +234,18 @@ priv fn catch_up(mut scene: ui.Scene<shell.Msg>, mut desk: Desk, mut sh: ui.Wind
         route(mut scene, mut desk, mut sh, ui.engine.EV_SCROLL, std.f64.round(-turned * 16.0).to_i32())
     }
     route(mut scene, mut desk, mut sh, ui.engine.EV_TICK, 0)
+}
+
+fn msg_of(move news: News, mut sh: ui.Window) -> shell.Msg needs { ui.WindowHost } {
+    match move news {
+        .Heard(text) => .Heard(text)
+        .Closed => .Closed
+        .Picture { key, is_large, made, why } => match move made {
+            .Some(one) => .Picture(notepad.Arrived { key, is_large, id: sh.upload_image(one.pixels, one.w.to_u64(), one.h.to_u64()), wide: one.wide, high: one.high, bytes: one.pixels.len(), labels: one.labels })
+            // The one in the note stays.
+            .None => if is_large { .Nothing } else { .NoPicture { key, why } }
+        }
+    }
 }
 
 priv fn route(mut scene: ui.Scene<shell.Msg>, mut desk: Desk, mut sh: ui.Window, kind: u32, b: i32) needs { ui.WindowHost } {

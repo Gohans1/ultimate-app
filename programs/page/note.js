@@ -59,8 +59,15 @@ function open(next) {
     deed('composed')
   })
   host.addEventListener('pointerdown', e => { wasWriting = document.activeElement === host; isTouch = e.pointerType === 'touch'; dragging = e.pointerType === 'mouse'; isFollowed = false })
-  host.addEventListener('mousedown', e => { if (e.target.closest('.shown img, .away')) e.preventDefault(); else come(e) })
-  host.addEventListener('error', e => e.target.closest?.('.shown')?.classList.add('broken'), true)
+  host.addEventListener('mousedown', e => { if (e.target.closest('.shown img, .away, .diagram')) e.preventDefault(); else come(e) })
+  host.addEventListener('error', e => {
+    e.target.closest?.('.shown')?.classList.add('broken')
+    if (e.target.closest?.('.diagram')) tellWhy(e.target)
+  }, true)
+  host.addEventListener('load', e => {
+    const old = e.target.closest?.('.renewed')
+    if (old && e.target === old.children[1]) { old.firstChild.remove(); old.classList.remove('renewed') }
+  }, true)
   host.addEventListener('keydown', key)
   host.addEventListener('copy', e => { e.preventDefault(); clip(e, 'copy') })
   host.addEventListener('cut', e => { e.preventDefault(); clip(e, 'cut') })
@@ -71,7 +78,7 @@ function open(next) {
     if (box) return deed('tick', { a: [...host.children].indexOf(box.closest('.l')) })
     const away = e.target.closest('.away')
     if (away) return deed('fetch', { a: [...host.children].indexOf(away.closest('.l')), b: away.from })
-    if (e.target.matches('.shown img')) return zoom(e.target)
+    if (e.target.matches('.shown img, .diagram img')) return zoom(e.target)
     const take = e.target.closest('.take')
     if (take) {
       deed('take', { a: [...host.children].indexOf(take.closest('.l')) })
@@ -98,18 +105,34 @@ function lay() {
   if (first === end && first === last) return false
   // A picture that is there is not loaded again.
   spare = new Map()
-  for (let i = first; i < end; i++) for (const one of shown[i].querySelectorAll('.shown')) if (one.firstChild.naturalWidth) spare.set(one.firstChild.src, one.firstChild)
+  const drawn = []
+  for (let i = first; i < end; i++) {
+    for (const one of shown[i].querySelectorAll('.shown, .diagram')) if (one.firstChild.naturalWidth) spare.set(one.firstChild.src, one.firstChild)
+    const old = shown[i].querySelector('.diagram > img')
+    if (old?.naturalWidth) drawn.push(old)
+  }
   const next = document.createDocumentFragment()
   for (let i = first; i < last; i++) {
     const made = grow(lines[i])
     made.spec = lines[i]
     next.append(made)
   }
+  // While its source is typed a diagram stays as it was until the next one is there.
+  if (drawn.length === 1) for (const one of next.querySelectorAll('.diagram')) if (one.firstChild !== drawn[0] && !one.firstChild.naturalWidth) {
+    one.prepend(drawn[0])
+    one.classList.add('renewed')
+  }
   const behind = shown[end] ?? null
   for (let i = end - 1; i >= first; i--) shown[i].remove()
   host.insertBefore(next, behind)
   spare = null
   return true
+}
+
+async function tellWhy(picture) {
+  const words = picture.closest('.diagram').querySelector('figcaption')
+  const answer = await fetch(picture.src).catch(() => null)
+  if (answer && !answer.ok) words.textContent = `${words.dataset.failed} ${await answer.text()}`
 }
 
 // Larger than in the text, until the next press.

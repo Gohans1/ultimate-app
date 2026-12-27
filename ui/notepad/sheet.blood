@@ -13,9 +13,14 @@ struct Sheet {
     wide: f32
     /// Where the caret wants to be on the way up and down, over shorter lines.
     goal: Option<f32> = .None
+    plates: Map<str, Plate>
+    /// Of the note, and what it may show from the web.
+    address: str = ""
+    fetched: Vec<str> = []
+    is_vietnamese: bool = false
 }
 
-fn Sheet.new(wide: f32, high: f32) -> Sheet { Sheet { rows: ui.VList.from(1, 0, [], [], high, OVER), wide } }
+fn Sheet.new(wide: f32, high: f32) -> Sheet { Sheet { rows: ui.VList.from(1, 0, [], [], high, OVER), wide, plates: Map.new() } }
 
 /// The first and the line behind the last of the table that line `i` is a row of.
 fn table_around(lines: [editor.Line], i: u64) -> (u64, u64) {
@@ -34,25 +39,30 @@ fn Sheet.lay(mut s: Sheet, e: editor.Editor, text: [u16], from: u64, to: u64, gh
             let (first, end) = table_around(e.lines, i)
             let rows: Vec<looks.Look> = []
             let theirs: Vec<Vec<Ghost>> = []
+            let things: Vec<Vec<Thing>> = []
             for k in first..end {
                 rows.push(looks.look_of(e, k, theme.PC))
                 theirs.push(ghosts_in(e, k, ghosts))
+                things.push(s.things_of(e, k, PICTURE_COLUMN, w))
             }
             let k = first
-            for laid in move lay_table(e.lines[first..end], text, rows, s.wide, theirs, s.lines[i].shift, w) {
+            for laid in move lay_table(e.lines[first..end], text, rows, s.wide, theirs, things, s.lines[i].shift, w) {
                 s.lines[k] = move laid
                 k += 1
             }
             i = end
         } else {
-            s.lines[i] = lay_line(e.lines[i], text, looks.look_of(e, i, theme.PC), s.wide, ghosts_in(e, i, ghosts), w)
+            let look = looks.look_of(e, i, theme.PC)
+            let under = s.under_of(e, text, i, room_of(look, s.wide))
+            s.lines[i] = lay_line(e.lines[i], text, look, s.wide, ghosts_in(e, i, ghosts), s.things_of(e, i, room_of(look, s.wide), w), w)
+            s.lines[i].under = under
             i += 1
         }
     }
 }
 
 /// The ghosts that stand in line `i`. What was taken away at the end of the note stands in the last one.
-priv fn ghosts_in(e: editor.Editor, i: u64, ghosts: Vec<Ghost>) -> Vec<Ghost> {
+fn ghosts_in(e: editor.Editor, i: u64, ghosts: Vec<Ghost>) -> Vec<Ghost> {
     if ghosts.is_empty() { return [] }
     let from = if i == 0 { 0 } else { e.lines[i].from }
     let to = if i + 1 < e.lines.len() { e.lines[i + 1].from } else { std.u64.MAX }
@@ -81,7 +91,7 @@ fn Sheet.lay_changed(mut s: Sheet, e: editor.Editor, text: [u16], changed: edito
         while s.lines.len() < e.lines.len() { s.lines.push(Laid { look: looks.Look { size: 0.0, row: 0.0 } }) }
     }
     let from = changed.at.saturating_sub(1)
-    let to = std.num.min(changed.at + changed.added + 1, e.lines.len())
+    let to = e.reach(std.num.min(changed.at + changed.added + 1, e.lines.len()))
     let is_table = e.shown_as() == .Visual && from < to && ({ let any = false; for i in from..to { if e.lines[i].kind is .Row { .. } { any = true } }; any })
     s.lay(e, text, from, to, ghosts, w)
     if changed.added != changed.removed || is_table { return s.stack() }
@@ -89,7 +99,7 @@ fn Sheet.lay_changed(mut s: Sheet, e: editor.Editor, text: [u16], changed: edito
 }
 
 /// `ui.VList` cannot insert a row in the middle, so it is made anew.
-priv fn Sheet.stack(mut s: Sheet) { s.see(s.high()) }
+fn Sheet.stack(mut s: Sheet) { s.see(s.high()) }
 
 /// `high` of it can be seen from now on.
 fn Sheet.see(mut s: Sheet, high: f32) {
@@ -135,19 +145,19 @@ fn Sheet.spot(s: Sheet, e: editor.Editor, text: [u16], at: u64, ghosts: Vec<Ghos
     let piece = laid.pieces[p]
     let place = if at > e.lines[i].from { (at - e.lines[i].from).to_u32() } else { 0 }
     let x = laid.left_of(p)
-    let units = units_of(e.lines[i], piece.field.to_u64(), text, laid.look, ghosts_in(e, i, ghosts), w)
+    let units = units_of(e.lines[i], piece.field.to_u64(), text, laid.look, ghosts_in(e, i, ghosts), laid.things, w)
     // Old text in front of the place stands at the left of the caret.
     for k in piece.first.to_u64()..piece.end.to_u64() {
         if !units[k].is_ghost() && units[k].from >= place { break }
         x += units[k].wide
     }
-    Spot { line: i, x, y: laid.look.top() + laid.look.row * piece.row.to_f32(), high: laid.look.row, piece: p }
+    Spot { line: i, x, y: laid.strip(piece.row), high: laid.look.row, piece: p }
 }
 
 /// The place in line `i` that is nearest to `x`, `y` from its upper edge.
 fn Sheet.place_in(s: Sheet, e: editor.Editor, text: [u16], i: u64, x: f32, y: f32, ghosts: Vec<Ghost>, w: Widths) -> u64 {
     let laid = s.lines[i]
-    let row = std.num.max(0.0f32, (y - laid.look.top()) / laid.look.row).to_u32()
+    let row = laid.row_at(y)
     let best: Option<u64> = .None
     for p in 0..laid.pieces.len() {
         let piece = laid.pieces[p]
@@ -159,7 +169,7 @@ fn Sheet.place_in(s: Sheet, e: editor.Editor, text: [u16], i: u64, x: f32, y: f3
     }
     let p = best ?? return e.lines[i].from
     let piece = laid.pieces[p]
-    let units = units_of(e.lines[i], piece.field.to_u64(), text, laid.look, ghosts_in(e, i, ghosts), w)
+    let units = units_of(e.lines[i], piece.field.to_u64(), text, laid.look, ghosts_in(e, i, ghosts), laid.things, w)
     let left = laid.left_of(p)
     let from = e.lines[i].from
     let end = piece.end.to_u64()
@@ -192,7 +202,7 @@ fn Sheet.beside(mut s: Sheet, e: editor.Editor, text: [u16], at: u64, is_down: b
     let field = laid.pieces[spot.piece].field
     let next = if is_down { spot.piece + 1 } else { spot.piece.wrapping_sub(1) }
     if next < laid.pieces.len() && laid.pieces[next].field == field && !laid.pieces[next].is_ghost {
-        return s.place_in(e, text, spot.line, x, laid.look.top() + laid.look.row * (laid.pieces[next].row.to_f32() + 0.5), ghosts, w)
+        return s.place_in(e, text, spot.line, x, laid.strip(laid.pieces[next].row) + laid.look.row / 2.0, ghosts, w)
     }
     if is_down {
         if spot.line + 1 >= s.lines.len() { return e.lines[spot.line].end() }
@@ -259,10 +269,10 @@ fn Sheet.ghost_extent(s: Sheet, e: editor.Editor, text: [u16], at: u64, ghosts: 
     let own = ghosts_in(e, spot.line, ghosts)
     let out: Option<(f32, f32)> = .None
     for piece in laid.pieces {
-        let units = units_of(e.lines[spot.line], piece.field.to_u64(), text, laid.look, own, w)
+        let units = units_of(e.lines[spot.line], piece.field.to_u64(), text, laid.look, own, laid.things, w)
         for k in piece.first.to_u64()..piece.end.to_u64() {
             if units[k].kind is .Ghost(i) && own[i.to_u64()].at == at {
-                let top = s.top(spot.line) + laid.look.top() + laid.look.row * piece.row.to_f32()
+                let top = s.top(spot.line) + laid.strip(piece.row)
                 out = .Some((if out is .Some((first, _)) { first } else { top }, top + laid.look.row))
                 break
             }

@@ -53,13 +53,49 @@ struct Laid {
     /// In the order of their places, never empty.
     pieces: Vec<Piece> = []
     rows: u32 = 1
+    /// The heights of rows that have a picture, and of those before them.
+    tall: Vec<f32> = []
+    things: Vec<Thing> = []
+    /// What stands below the last row.
+    under: Option<Under> = .None
     /// The widths of a table, on each of its lines.
     columns: Vec<f32> = []
     /// How far a table that is wider than the note is scrolled, on each of its lines.
     shift: f32 = 0.0
 }
 
-fn Laid.high(l: Laid) -> f32 { l.look.top() + l.look.row * l.rows.to_f32() + l.look.below }
+fn Laid.high(l: Laid) -> f32 { l.row_top(l.rows) + (if l.under is .Some(under) { under.high() } else { 0.0 }) + l.look.below }
+
+fn Laid.row_high(l: Laid, row: u32) -> f32 { if row.to_u64() < l.tall.len() { l.tall[row.to_u64()] } else { l.look.row } }
+
+/// The upper edge of a row, from that of the line.
+fn Laid.row_top(l: Laid, row: u32) -> f32 {
+    let tall = std.num.min(row.to_u64(), l.tall.len())
+    let sum = l.look.top() + l.look.row * (row - tall.to_u32()).to_f32()
+    for i in 0..tall { sum += l.tall[i] }
+    sum
+}
+
+/// Where the letters of a row begin: a picture stands on the same ground as they do.
+fn Laid.strip(l: Laid, row: u32) -> f32 { l.row_top(row) + l.row_high(row) - l.look.row }
+
+/// The row at `y`. Below the last one it goes on counting.
+fn Laid.row_at(l: Laid, y: f32) -> u32 {
+    for i in 0..l.tall.len() { if y < l.row_top(i.to_u32() + 1) { return i.to_u32() } }
+    let from = l.tall.len().to_u32()
+    from + std.num.max(0.0f32, (y - l.row_top(from)) / l.look.row).to_u32()
+}
+
+/// Makes room for the pictures of a piece.
+priv fn Laid.grow(mut l: Laid, units: Vec<Unit>, piece: Piece) {
+    for k in piece.first.to_u64()..piece.end.to_u64() {
+        if units[k].kind != .Thing { continue }
+        let high: f32 = if thing_at(l.things, units[k].from) is .Some(thing) && thing.is_picture { thing.high + 2.0 * PICTURE_ROOM } else { 0.0 }
+        if high <= l.look.row { continue }
+        while l.tall.len() <= piece.row.to_u64() { l.tall.push(l.look.row) }
+        l.tall[piece.row.to_u64()] = std.num.max(l.tall[piece.row.to_u64()], high)
+    }
+}
 
 fn wide_of(text: [u16], face: u64, size: f32, w: Widths) -> f32 {
     let sum: f32 = 0.0
@@ -73,7 +109,7 @@ fn wide_of(text: [u16], face: u64, size: f32, w: Widths) -> f32 {
 }
 
 /// The units of a field, with the ghosts that stand in front of its places.
-fn units_of(line: editor.Line, field: u64, text: [u16], look: looks.Look, ghosts: Vec<Ghost>, w: Widths) -> Vec<Unit> {
+fn units_of(line: editor.Line, field: u64, text: [u16], look: looks.Look, ghosts: Vec<Ghost>, things: Vec<Thing>, w: Widths) -> Vec<Unit> {
     let out: Vec<Unit> = []
     let next: u64 = 0
     let is_last = field + 1 == line.fields.len()
@@ -96,7 +132,7 @@ fn units_of(line: editor.Line, field: u64, text: [u16], look: looks.Look, ghosts
             }
             .Thing => {
                 next = push_ghosts(mut out, ghosts, next, from, look, w)
-                out.push(Unit { from: run.from, to: run.to, wide: look.size * 1.1, run: r.to_u32(), kind: .Thing })
+                out.push(Unit { from: run.from, to: run.to, wide: if thing_at(things, run.from) is .Some(thing) { thing.wide } else { look.size * 1.1 }, run: r.to_u32(), kind: .Thing })
             }
             .Swapped(shown) => {
                 next = push_ghosts(mut out, ghosts, next, from, look, w)
@@ -206,12 +242,17 @@ fn pieces_of(line: editor.Line, field: u64, units: Vec<Unit>, x: f32, room: f32)
     out
 }
 
-/// One line that is no row of a table.
-fn lay_line(line: editor.Line, text: [u16], look: looks.Look, wide: f32, ghosts: Vec<Ghost>, w: Widths) -> Laid {
-    let units = units_of(line, 0, text, look, ghosts, w)
-    let pieces = pieces_of(line, 0, units, look.left, std.num.max(48.0f32, wide - look.left - look.right))
+fn room_of(look: looks.Look, wide: f32) -> f32 { std.num.max(48.0f32, wide - look.left - look.right) }
+
+/// One line that is no row of a table. No thing is wider than its room.
+fn lay_line(line: editor.Line, text: [u16], look: looks.Look, wide: f32, ghosts: Vec<Ghost>, things: Vec<Thing>, w: Widths) -> Laid {
+    let units = units_of(line, 0, text, look, ghosts, things, w)
+    let pieces = pieces_of(line, 0, units, look.left, room_of(look, wide))
     let rows = pieces.len().to_u32()
-    Laid { look, pieces, rows }
+    let laid = Laid { look, rows, things: things.clone() }
+    for piece in pieces { laid.grow(units, piece) }
+    laid.pieces = pieces
+    laid
 }
 
 pub const CELL_SIDE: f32 = 12.0
@@ -221,13 +262,13 @@ priv const COLUMN_EMPTY: f32 = 72.0
 priv const COLUMN_LEAST: f32 = 96.0
 priv const COLUMN_MOST: f32 = 340.0
 
-/// Rows of one table, which share their columns. `ghosts` has those of each line.
-fn lay_table(lines: [editor.Line], text: [u16], looks: Vec<looks.Look>, wide: f32, ghosts: Vec<Vec<Ghost>>, shift: f32, w: Widths) -> Vec<Laid> {
+/// Rows of one table, which share their columns. `ghosts` and `things` have those of each line.
+fn lay_table(lines: [editor.Line], text: [u16], looks: Vec<looks.Look>, wide: f32, ghosts: Vec<Vec<Ghost>>, things: Vec<Vec<Thing>>, shift: f32, w: Widths) -> Vec<Laid> {
     let columns: Vec<f32> = []
     for i in 0..lines.len() {
         for f in 0..lines[i].fields.len() {
             let sum = CELL_SIDE * 2.0
-            for unit in units_of(lines[i], f, text, looks[i], ghosts[i], w) { sum += unit.wide }
+            for unit in units_of(lines[i], f, text, looks[i], ghosts[i], things[i], w) { sum += unit.wide }
             sum = std.num.max(std.f32.ceil(sum) + 1.0, COLUMN_EMPTY)
             if f < columns.len() { columns[f] = std.num.max(columns[f], sum) } else { columns.push(sum) }
         }
@@ -245,17 +286,22 @@ fn lay_table(lines: [editor.Line], text: [u16], looks: Vec<looks.Look>, wide: f3
     let out: Vec<Laid> = []
     let most_shift = std.num.max(0.0f32, whole - room)
     for i in 0..lines.len() {
-        let laid = Laid { look: looks[i], columns: columns.clone(), shift: std.num.min(shift, most_shift) }
+        let laid = Laid { look: looks[i], columns: columns.clone(), shift: std.num.min(shift, most_shift), things: things[i].clone() }
         let x = looks[i].left
         for f in 0..lines[i].fields.len() {
-            let units = units_of(lines[i], f, text, looks[i], ghosts[i], w)
             let inside = columns[f] - CELL_SIDE * 2.0
+            for k in 0..laid.things.len() {
+                let from = laid.things[k].from
+                if from >= lines[i].fields[f].from && from < lines[i].fields[f].to { laid.things[k].shrink(inside) }
+            }
+            let units = units_of(lines[i], f, text, looks[i], ghosts[i], laid.things, w)
             for piece in pieces_of(lines[i], f, units, x + CELL_SIDE, inside + 0.5) {
                 let sum: f32 = 0.0
                 for k in piece.first..piece.end { sum += units[k.to_u64()].wide }
                 let free = std.num.max(0.0f32, inside - sum)
                 let more = match lines[i].fields[f].align { .Right => free, .Center => free / 2.0, _ => 0.0 }
                 laid.rows = std.num.max(laid.rows, piece.row + 1)
+                laid.grow(units, piece)
                 laid.pieces.push(Piece { x: piece.x + more, ..piece })
             }
             x += columns[f]

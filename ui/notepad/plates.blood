@@ -1,0 +1,373 @@
+/// The pictures of the note that is open: what stands in their places, and when the window has to fetch one.
+namespace notepad
+
+const PICTURE_MOST: f32 = 640.0
+/// Free above and below a picture.
+const PICTURE_ROOM: f32 = 6.0
+/// No picture makes a column of a table wider than this.
+const PICTURE_COLUMN: f32 = 316.0
+const CHIP_SIZE: f32 = 14.0
+priv const CHIP_SIDE: f32 = 8.0
+const CHIP_WORDS: f32 = 30.0
+/// Of all pictures that are held at once, before those out of sight are let go.
+priv const PICTURES_HELD: u64 = 64_000_000
+
+@derive(Copy, Eq)
+enum PlateState { New, Asked, Here(ui.ImageId), Bad }
+
+/// Before the source of a diagram, in place of an address.
+pub const DIAGRAM: str = "diagram:"
+
+/// One picture, whose place in the text stays as large when it is let go for a while.
+struct Plate {
+    state: PlateState = .New
+    /// Without the limits of the note; 0 until it was there once.
+    wide: f32 = 0.0
+    high: f32 = 0.0
+    bytes: u64 = 0
+    labels: Vec<photo.Label> = []
+    /// What is wrong with a diagram.
+    why: str = ""
+}
+
+/// A picture that is to be fetched.
+pub struct Wanted {
+    /// What [[notes.Actions.picture]] takes as `source`, the picture itself as `data:`, or a diagram behind [[DIAGRAM]].
+    pub key: str
+    /// In points: more pixels than this needs are of no use.
+    pub wide: f32
+    pub high: f32
+    /// It is for [[Large]].
+    pub is_large: bool = false
+}
+
+/// A picture of the note that is looked at by itself.
+pub struct Large {
+    priv key: str
+    pub name: str
+    pub wide: f32
+    pub high: f32
+    pub labels: Vec<photo.Label>
+    /// The one in the note, and then one with more pixels.
+    pub image: ui.ImageId
+    priv small: ui.ImageId
+}
+
+/// A window on a usual screen has no more points.
+priv const LARGE_WIDE: f32 = 1920.0
+priv const LARGE_HIGH: f32 = 1200.0
+
+/// A picture that was wanted, as the window holds it.
+pub struct Arrived {
+    pub key: str
+    pub is_large: bool
+    pub id: ui.ImageId
+    /// Its own size, and what it takes in memory.
+    pub wide: f32
+    pub high: f32
+    pub bytes: u64
+    pub labels: Vec<photo.Label>
+}
+
+/// What stands in the text for a picture: itself, or its name in a small box.
+struct Thing {
+    from: u32
+    wide: f32
+    high: f32
+    is_picture: bool
+    /// What [[Wanted]] asks for, empty when there is nothing to fetch.
+    key: str = ""
+    words: str = ""
+    /// On the web: fetched once this is pressed.
+    url: str = ""
+}
+
+fn Thing.shrink(mut thing: Thing, room: f32) {
+    if thing.is_picture {
+        let (wide, high) = photo.fitted(thing.wide, thing.high, room, PICTURE_MOST)
+        thing.wide = wide
+        thing.high = high
+    } else { thing.wide = std.num.min(thing.wide, room) }
+}
+
+fn Sheet.plate(s: Sheet, key: str) -> Plate { s.plates.get(key) ?? Plate {} }
+
+/// The picture of a diagram below its source. While the source is typed the last one that could be drawn stays.
+struct Under {
+    /// Its key is empty until there was one.
+    picture: Thing
+    /// The key of the one that belongs there now.
+    wanted: str
+    why: str = ""
+}
+
+/// The reason stands in the free room below the picture, so that nothing moves while the source is typed.
+priv const UNDER_ROOM: f32 = 12.0
+const WHY_ROW: f32 = 28.0
+
+fn Under.high(u: Under) -> f32 { if u.picture.key != "" { u.picture.high + 2.0 * UNDER_ROOM } else if u.why != "" { WHY_ROW } else { 0.0 } }
+
+fn Sheet.under_of(s: Sheet, e: editor.Editor, text: [u16], i: u64, room: f32) -> Option<Under> {
+    let source = e.diagram_at(text, i) ?? return .None
+    let key = "$DIAGRAM${js.to_utf8(source)}"
+    let plate = s.plate(key)
+    if plate.wide > 0.0 {
+        let picture = Thing { from: std.u32.MAX, wide: plate.wide, high: plate.high, is_picture: true, key: key.clone() }
+        picture.shrink(room)
+        return .Some(Under { picture, wanted: key })
+    }
+    let why = if plate.state == .Bad { "${s.say("This cannot be drawn.", "Không vẽ được.")} ${plate.why}" } else { "" }
+    let picture = if s.lines[i].under is .Some(before) { before.picture.clone() } else { Thing { from: std.u32.MAX, wide: 0.0, high: 0.0, is_picture: true } }
+    .Some(Under { picture, wanted: key, why })
+}
+
+/// What a line shows and is still to be fetched, or was let go.
+priv fn Laid.keys(l: Laid) -> Vec<str> {
+    let out: Vec<str> = [thing.key.clone() for thing in l.things if thing.key != ""]
+    if l.under is .Some(under) {
+        out.push(under.wanted.clone())
+        if under.picture.key != "" && under.picture.key != under.wanted { out.push(under.picture.key.clone()) }
+    }
+    out
+}
+
+/// The pictures of line `i`, no wider than `room`.
+fn Sheet.things_of(s: Sheet, e: editor.Editor, i: u64, room: f32, w: Widths) -> Vec<Thing> {
+    let out: Vec<Thing> = []
+    let line = e.lines[i]
+    if e.shown_as() == .Source || line.kind.is_thing() { return out }
+    for field in line.fields {
+        for run in field.runs {
+            if !(run.kind is .Thing) { continue }
+            let image = e.picture_at(line.from + run.from.to_u64()) ?? continue
+            let thing = s.thing_of(image, run.from, w)
+            thing.shrink(room)
+            out.push(thing)
+        }
+    }
+    out
+}
+
+priv fn Sheet.thing_of(s: Sheet, image: markdown.Image, from: u32, w: Widths) -> Thing {
+    let name = js.to_utf8(image.alt)
+    match notes.desk.picture_of(s.address, s.fetched, image.source) {
+        .There(key) | .Inside(key) => {
+            let plate = s.plate(key)
+            if plate.wide > 0.0 {
+                let (wide, high) = match (image.width, image.height) {
+                    (.Some(wide), .Some(high)) => (wide.to_f32(), high.to_f32())
+                    (.Some(wide), .None) => (wide.to_f32(), plate.high * wide.to_f32() / plate.wide)
+                    (.None, .Some(high)) => (plate.wide * high.to_f32() / plate.high, high.to_f32())
+                    _ => (plate.wide, plate.high)
+                }
+                return Thing { from, wide, high, is_picture: true, key: key.clone(), words: name }
+            }
+            let words = if name != "" { name } else if plate.state == .Bad { s.say("This picture cannot be shown", "Không hiện được ảnh này") } else { s.say("Picture", "Ảnh") }
+            chip(from, words, key, "", w)
+        }
+        .Away { url, host } => {
+            let said = s.say("Show the picture from $host", "Hiện ảnh từ $host")
+            chip(from, if name == "" { said } else { "$name. $said" }, "", url, w)
+        }
+        .None => chip(from, if name == "" { s.say("This picture cannot be shown", "Không hiện được ảnh này") } else { name }, "", "", w)
+    }
+}
+
+priv fn Sheet.say(s: Sheet, en: str, vi: str) -> str { if s.is_vietnamese { vi.clone() } else { en.clone() } }
+
+priv fn chip(from: u32, words: str, key: str, url: str, w: Widths) -> Thing {
+    Thing { from, wide: std.f32.ceil(CHIP_WORDS + wide_of(js.units(words), 0, CHIP_SIZE, w) + CHIP_SIDE), high: 0.0, is_picture: false, key: key.clone(), words: words.clone(), url: url.clone() }
+}
+
+/// As much of `words` as fits into `room`.
+fn cut_to(words: str, room: f32, w: Widths) -> str {
+    let units = js.units(words)
+    if wide_of(units, 0, CHIP_SIZE, w) <= room + 1.0 { return words.clone() }
+    let end: u64 = 0
+    let used = w.of(0x2026, 0) * CHIP_SIZE
+    while end < units.len() {
+        let (c, len) = letter_at(units, end)
+        used += w.of(c, 0) * CHIP_SIZE
+        if used > room { break }
+        end += len
+    }
+    "${js.to_utf8(units[..end])}\u{2026}"
+}
+
+/// A thing of a line, and where its upper left corner is, from the left of the text and the upper edge of the line.
+struct Standing { thing: Thing, x: f32, y: f32, high: f32 }
+
+fn Sheet.standing(s: Sheet, e: editor.Editor, text: [u16], i: u64, ghosts: Vec<Ghost>, w: Widths) -> Vec<Standing> {
+    let out: Vec<Standing> = []
+    let laid = s.lines[i]
+    if laid.under is .Some(under) && under.picture.key != "" {
+        let free = room_of(laid.look, s.wide) - under.picture.wide
+        out.push(Standing { thing: under.picture.clone(), x: laid.look.left + std.num.max(0.0f32, free / 2.0), y: laid.row_top(laid.rows) + UNDER_ROOM, high: under.picture.high })
+    }
+    if laid.things.is_empty() { return out }
+    let own = ghosts_in(e, i, ghosts)
+    for p in 0..laid.pieces.len() {
+        let piece = laid.pieces[p]
+        let units = units_of(e.lines[i], piece.field.to_u64(), text, laid.look, own, laid.things, w)
+        let x = laid.left_of(p)
+        for k in piece.first.to_u64()..piece.end.to_u64() {
+            if units[k].kind == .Thing && thing_at(laid.things, units[k].from) is .Some(thing) {
+                let bottom = laid.strip(piece.row) + laid.look.row
+                let (y, high) = if thing.is_picture { (bottom - PICTURE_ROOM - thing.high, thing.high) } else { (bottom - laid.look.row, laid.look.row) }
+                out.push(Standing { thing: thing.to_owned(), x, y, high })
+            }
+            x += units[k].wide
+        }
+    }
+    out
+}
+
+fn thing_at(things: Vec<Thing>, from: u32) -> Option<view Thing> from { things } {
+    for i in 0..things.len() { if things[i].from == from { return .Some(things[i]) } }
+    .None
+}
+
+fn Pane.enlarge(mut p: Pane, thing: Thing) {
+    let plate = p.sheet.plate(thing.key)
+    let .Here(id) = plate.state else { return }
+    p.large = .Some(Large { key: thing.key.clone(), name: thing.words.clone(), wide: plate.wide, high: plate.high, labels: plate.labels.clone(), image: id, small: id })
+    // Else all its pixels are there already.
+    if plate.wide > p.sheet.wide || plate.high > PICTURE_MOST { p.wanted.push(Wanted { key: thing.key.clone(), wide: LARGE_WIDE, high: LARGE_HIGH, is_large: true }) }
+}
+
+/// Lets go of the large picture. Gives what may still be drawn while it leaves.
+pub fn Pane.shut_large(mut p: Pane) -> Option<ui.ImageId> {
+    let one = std.mem.take(mut p.large) ?? return .None
+    if one.image != one.small { p.gone.push(one.image) }
+    .Some(one.small)
+}
+
+priv fn Pane.lines_in_sight(p: Pane) -> (u64, u64) {
+    let seen = p.sheet.rows.shown()
+    (seen.first, std.num.min(seen.end, p.sheet.lines.len()))
+}
+
+/// What is in sight and not there yet. Each is given once.
+pub fn Pane.take_wanted(mut p: Pane) -> Vec<Wanted> {
+    let out = std.mem.take(mut p.wanted)
+    if !p.is_open() || !p.is_ready() { return out }
+    let (first, end) = p.lines_in_sight()
+    for line in first..end {
+        for key in p.sheet.lines[line].keys() {
+            let plate = p.sheet.plate(key)
+            if plate.state != .New { continue }
+            plate.state = .Asked
+            let _ = p.sheet.plates.insert(key.clone(), plate)
+            out.push(Wanted { key: key.clone(), wide: p.sheet.wide, high: PICTURE_MOST })
+        }
+    }
+    out
+}
+
+pub fn Pane.picture_came(mut p: Pane, one: Arrived) {
+    let (key, id, wide, high) = (one.key.clone(), one.id, one.wide, one.high)
+    if one.is_large {
+        if p.large is .Some(shown) && shown.key == key && shown.image == shown.small { p.large = .Some(Large { image: id, ..shown.clone() }) } else { p.gone.push(id) }
+        return
+    }
+    let before = p.sheet.plate(key)
+    // The note was closed meanwhile.
+    if before.state != .Asked { return p.gone.push(id) }
+    let _ = p.sheet.plates.insert(key.clone(), Plate { state: .Here(id), wide, high, bytes: one.bytes, labels: one.labels.clone() })
+    if before.wide != wide || before.high != high { p.lay_picture(key) }
+    if key.starts_with(DIAGRAM) { p.let_old_diagrams_go() }
+    p.let_far_ones_go()
+}
+
+/// `why` is only told for a diagram.
+pub fn Pane.picture_failed(mut p: Pane, key: str, why: str) {
+    if p.sheet.plate(key).state != .Asked { return }
+    let _ = p.sheet.plates.insert(key.clone(), Plate { state: .Bad, why: why.clone() })
+    p.lay_picture(key)
+}
+
+/// Pictures that nothing shows any more.
+pub fn Pane.take_gone(mut p: Pane) -> Vec<ui.ImageId> { std.mem.take(mut p.gone) }
+
+fn Pane.let_all_go(mut p: Pane) {
+    for (_, plate) in p.sheet.plates.entries() { if plate.state is .Here(id) { p.gone.push(id) } }
+    p.sheet.plates = Map.new()
+    p.wanted = []
+    let _ = p.shut_large()
+}
+
+/// Each letter that is typed into the source makes another one.
+priv fn Pane.let_old_diagrams_go(mut p: Pane) {
+    let near: Vec<str> = []
+    for laid in p.sheet.lines { if laid.under is .Some(_) { for key in laid.keys() { near.push(key.clone()) } } }
+    for (key, plate) in p.sheet.plates.entries() {
+        if !key.starts_with(DIAGRAM) || near.contains(key) || plate.state == .Asked { continue }
+        if plate.state is .Here(id) { p.gone.push(id) }
+        let _ = p.sheet.plates.remove(key)
+    }
+}
+
+priv fn Pane.let_far_ones_go(mut p: Pane) {
+    let held: u64 = 0
+    for (_, plate) in p.sheet.plates.entries() { held += plate.bytes }
+    if held <= PICTURES_HELD { return }
+    let near: Vec<str> = []
+    let (first, end) = p.lines_in_sight()
+    for line in first..end { for key in p.sheet.lines[line].keys() { near.push(key.clone()) } }
+    let far: Vec<(str, ui.ImageId)> = []
+    for (key, plate) in p.sheet.plates.entries() { if plate.state is .Here(id) && !near.contains(key) { far.push((key.clone(), id)) } }
+    for (key, id) in far {
+        p.gone.push(id)
+        let plate = p.sheet.plate(key)
+        let _ = p.sheet.plates.insert(key.clone(), Plate { state: .New, bytes: 0, ..plate })
+    }
+}
+
+/// The lines with this picture anew; what stands at the upper edge stays there.
+priv fn Pane.lay_picture(mut p: Pane, key: str) {
+    let i = p.at() ?? return
+    let w = p.widths.take() ?? return
+    for line in 0..p.sheet.lines.len() {
+        if p.sheet.lines[line].keys().contains(key) { p.sheet.lay(p.desk.notes[i].editor, p.desk.notes[i].note.text(), line, line + 1, p.ghosts, w) }
+    }
+    p.sheet.stack()
+    p.sheet.read_on(p.desk.notes[i].editor, p.desk.notes[i].editor.top)
+    p.widths = .Some(move w)
+}
+
+/// The picture or the name of one that is there.
+fn Pane.thing_under(p: Pane, i: u64, x: f32, y: f32) -> Option<Thing> {
+    let .Some(w) = p.widths else { return .None }
+    let high = std.num.max(0.0f32, y + p.sheet.offset())
+    let line = std.num.min(p.sheet.rows.rows.seek(ui.engine.units(high)).row, p.sheet.lines.len() - 1)
+    let (from_x, from_y) = (x - p.left(), high - p.sheet.top(line))
+    for one in p.sheet.standing(p.desk.notes[i].editor, p.desk.notes[i].note.text(), line, p.ghosts, w) {
+        if from_x >= one.x && from_x < one.x + one.thing.wide && from_y >= one.y && from_y < one.y + one.high { return .Some(one.thing.clone()) }
+    }
+    .None
+}
+
+/// The pictures that are there, as nodes above everything that is painted.
+fn draw_pictures<Msg>(p: Pane, mut v: ui.View<Msg>) {
+    let .Some(w) = p.widths else { return }
+    let i = p.at() ?? return
+    if !p.is_ready() { return }
+    let round = v.style(ui.Style { radius: 8.0, clip_children: true })
+    let (first, end) = p.lines_in_sight()
+    for line in first..end {
+        for one in p.sheet.standing(p.desk.notes[i].editor, p.desk.notes[i].note.text(), line, p.ghosts, w) {
+            let plate = p.sheet.plate(one.thing.key)
+            let .Here(id) = plate.state else { continue }
+            let top = p.sheet.top(line) + one.y - p.sheet.offset()
+            let (right, bottom) = (p.left() + one.x + one.thing.wide, top + one.thing.high)
+            if right <= 0.0 || bottom <= 0.0 || top >= p.sheet.high() { continue }
+            let (wide, high) = (one.thing.wide, one.thing.high)
+            // `ui` takes no place left of or above a node, but what is too large and stands at the end sticks out there.
+            v.row("picture $line ${one.thing.from}", ui.Box { h: .Fixed { pt: bottom }, align: .End }) { mut v =>
+                v.col("right", ui.Box { w: .Fixed { pt: right }, h: .Fixed { pt: high }, align: .End }) { mut v =>
+                    kit.picture(mut v, "frame", id, wide, high, plate.labels, wide / plate.wide, round)
+                }
+            }
+        }
+    }
+}
