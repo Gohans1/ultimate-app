@@ -15,10 +15,20 @@ priv const COOKIE_AGE: u64 = 34_560_000
 priv const CALL: server.Route = server.Route { area: 0, number: 0 }
 priv const PAGE: server.Route = server.Route { area: 2, number: 0 }
 priv const PAIR: server.Route = server.Route { area: 1, number: 0 }
+priv const PICTURE: server.Route = server.Route { area: 3, number: 0 }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct PairWith { priv code: str, priv name: str = "" }
+
+/// What the action `picture` of a mini app takes and answers, so that the page can show it as one of its own files.
+@derive(std.Json)
+priv struct PictureAt { priv source: str }
+@derive(std.Json)
+priv struct Picture { priv kind: str, priv data: str }
+
+/// An SVG that is opened by itself must not run anything here.
+priv const PICTURE_MAY: str = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
 
 /// The page may load nothing from elsewhere, and nobody may put it into a page of theirs.
 priv const MAY: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
@@ -31,6 +41,9 @@ pub layer Site(move keys: Keys, move web: str): server.Site needs { std.sys.Fs, 
         server.add_area(mut b, CALL.area, (all_apps().len() + 1) * host.MAX_CALLS_ALONE)
         server.add_route(mut b, CALL, .Post, "/api/call", MAX_CALL)
         server.add_route(mut b, PAIR, .Post, "/api/pair", 4096)
+        // A page asks for all its pictures at once. The third waits here, for a mini app refuses a seventh call.
+        server.add_area(mut b, PICTURE.area, 2)
+        server.add_route(mut b, PICTURE, .Get, "/api/picture")
         server.add_route(mut b, PAGE, .Get, "/")
         server.add_route(mut b, PAGE, .Get, "/*place")
     }
@@ -38,6 +51,9 @@ pub layer Site(move keys: Keys, move web: str): server.Site needs { std.sys.Fs, 
     fn refuse(_request: http.Request) -> Option<http.Response> { .None }
     fn answer(route: server.Route, request: http.Request, body: [u8]) -> http.Response {
         if route == PAGE { return page(web, std.text.from_utf8_lossy(request.path()), request) }
+        if route == PICTURE {
+            return match client_of(keys, request) { .Ok(client) => picture(client, std.text.from_utf8_lossy(request.query())), .Err(_) => http.Response.status(401) }
+        }
         if !server.takes_json(request) { return failed(415, action.Error { reason: .Invalid, message: "send JSON, with the content type application/json" }) }
         let text = std.text.from_utf8_lossy(body)
         if route == PAIR { return pair(text) }
@@ -56,6 +72,19 @@ priv fn page(web: str, path: str, request: http.Request) -> http.Response needs 
     let is_file = path.contains(".") && (!path[1..].contains("/") || path.starts_with("/fonts/") || path.starts_with("/games/"))
     let found = server.file(web, if is_file { path[1..].clone() } else { "index.html" }, request)
     found.with_header("Content-Security-Policy", MAY).with_header("X-Content-Type-Options", "nosniff")
+}
+
+/// `?app=notes&source=...`, for `<img>` and for the window.
+priv fn picture(client: host.Client, query: str) -> http.Response needs { host.Crew, host.Apps, host.Guard, host.Notify, host.Guests } {
+    let app = std.url.query_param(query, "app") catch { _ => return http.Response.status(400) }
+    let source = std.url.query_param(query, "source") catch { _ => return http.Response.status(400) }
+    let ask = wire.Ask.Call { id: 1, action: "$app.picture", input: std.json.encode(PictureAt { source }), confirm: "" }
+    let .Done { output, .. } = host.answer_one(client, std.json.encode(ask)) else { return http.Response.status(404) }
+    let .Ok(found) = try std.json.decode<Picture>(output) else { return http.Response.status(404) }
+    let .Ok(bytes) = try std.enc.base64_decode_vec(std.bytes.of_str(found.data), .Standard) else { return http.Response.status(404) }
+    if !found.kind.starts_with("image/") { return http.Response.status(404) }
+    let whole = http.Response.bytes(200, bytes).with_content_type(found.kind)
+    server.tagged(whole).with_header("Content-Security-Policy", PICTURE_MAY).with_header("X-Content-Type-Options", "nosniff").with_header("Cross-Origin-Resource-Policy", "same-origin")
 }
 
 /// Known by the key that came with the connection, whatever else it says.

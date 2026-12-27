@@ -56,7 +56,7 @@ priv struct Route {
 }
 
 priv struct Question { method: str, path: str, headers: str, body: Vec<u8> }
-priv struct Answer { status: u16, retry_after: Option<str>, body: Vec<u8> = [] }
+priv struct Answer { status: u16, retry_after: Option<str>, location: Option<str> = .None, body: Vec<u8> = [] }
 
 priv const READ_SIZE: u64 = 65536
 /// Far more than any answer of a local server that this program asks.
@@ -130,10 +130,10 @@ priv fn query_status(request: u64) -> u16 needs { HttpApi } {
     value[0].to_u16()
 }
 
-/// A header of the answer, if it is there and has at most 63 characters.
-priv fn query_header(request: u64, what: u32) -> Option<str> needs { HttpApi } {
-    let text: Vec<u16> = Vec.filled(64, 0u16)
-    let size = [128u32]
+/// A header of the answer, if it is there and has fewer than `room` characters.
+priv fn query_header(request: u64, what: u32, room: u64 = 64) -> Option<str> needs { HttpApi } {
+    let text: Vec<u16> = Vec.filled(room, 0u16)
+    let size = [(room * 2).to_u32()]
     if HttpApi.query_text(request, what, 0, mut text, mut size, 0) == 0 { return .None }
     .Some(win.sys.from_wide(text))
 }
@@ -250,6 +250,7 @@ priv fn exchange(session: u64, route: Route, question: Question) -> Answer needs
     let _ = finish_step(shared.address, HttpApi.receive(call, 0))?
     if route.is_secure && !is_from_server(call) { fail .Status { code: query_status(call) } }
     let answer = Answer { status: query_status(call), retry_after: query_header(call, 36) } // WINHTTP_QUERY_RETRY_AFTER
+    if answer.status >= 300 && answer.status <= 399 { answer.location = query_header(call, 33, 4096) } // WINHTTP_QUERY_LOCATION
     if route.has_body && is_fine(answer.status) { answer.body = read_body(call, shared.address)? }
     answer
 }
@@ -306,6 +307,38 @@ priv fn post(session: std.sync.Mutex<Option<u64>>, route: Route, request: WebPos
     WebReply { status: answer.status, retry_after: answer.retry_after }
 }
 
+/// Redirects that [[Web.get]] follows.
+pub const MOST_TURNS: u32 = 5
+
+/// The host and the path of an https address; None for any other, and for one with a name, a password or a port.
+priv fn parts_of(url: str) -> Option<(str, str)> {
+    if url.len() < 9 || url[..8].lower() != "https://" { return .None }
+    let rest = url[8..url.find("#") ?? url.len()].clone()
+    let end: u64 = 0
+    for byte in std.bytes.of_str(rest) {
+        if byte == '/' || byte == '?' { break }
+        end += 1
+    }
+    let host = rest[..end].clone()
+    if host == "" || host.contains("@") || host.contains(":") || host.contains("\\") { return .None }
+    let path = rest[end..].clone()
+    .Some((host, if path.starts_with("/") { path } else { "/$path" }))
+}
+
+/// `route_to` says how to reach a host.
+priv fn fetch(session: std.sync.Mutex<Option<u64>>, url: str, route_to: |str| -> Route) -> Vec<u8> needs { Windows } fails { HttpError } {
+    let at = url.clone()
+    for _ in 0..=MOST_TURNS {
+        let .Some((host, path)) = parts_of(at) else { fail .Failed { text: "this is no https address" } }
+        check_path(path)?
+        let answer = ask_server(session, Route { has_body: true, ..route_to(host) }, Question { method: "GET", path, headers: "Accept: image/*\r\n", body: [] })?
+        if is_fine(answer.status) { return answer.body }
+        let next = answer.location ?? fail .Status { code: answer.status }
+        at = if next.starts_with("//") { "https:$next" } else if next.starts_with("/") { "https://$host$next" } else { next }
+    }
+    fail .Failed { text: "the address leads on and on" }
+}
+
 priv fn web_route(host: str) -> Route {
     Route { host: host.clone(), port: 443, proxy: .OfWindows, is_secure: true, step_seconds: 10, whole_seconds: 20 }
 }
@@ -316,6 +349,7 @@ pub layer Web.Live: Web needs { Windows } {
     fn send(request: WebPost) -> WebReply fails { HttpError } {
         post(session, web_route(request.host), request)?
     }
+    fn get(url: str) -> Vec<u8> fails { HttpError } { fetch(session, url, { host => web_route(host) })? }
 }
 
 /// For tests of other packages: whatever the host of a request, it goes to `port` of this computer, without HTTPS.
@@ -326,6 +360,7 @@ pub layer Web.Loopback(port: u16): Web needs { Windows } {
     fn send(request: WebPost) -> WebReply fails { HttpError } {
         post(session, Route { host: "127.0.0.1", port, proxy: .None, is_secure: false, ..web_route("") }, request)?
     }
+    fn get(url: str) -> Vec<u8> fails { HttpError } { fetch(session, url, { _host => Route { host: "127.0.0.1", port, proxy: .None, is_secure: false, ..web_route("") } })? }
 }
 
 /// For tests of other packages: the way of [[win.http.Web.Live]], but through a proxy at `port` of this computer. That
@@ -336,4 +371,5 @@ pub layer Web.LoopbackProxy(port: u16): Web needs { Windows } {
     fn send(request: WebPost) -> WebReply fails { HttpError } {
         post(session, Route { proxy: .Local { port }, ..web_route(request.host) }, request)?
     }
+    fn get(url: str) -> Vec<u8> fails { HttpError } { fetch(session, url, { host => Route { proxy: .Local { port }, ..web_route(host) } })? }
 }

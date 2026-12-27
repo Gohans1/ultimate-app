@@ -59,7 +59,8 @@ function open(next) {
     deed('composed')
   })
   host.addEventListener('pointerdown', e => { wasWriting = document.activeElement === host; isTouch = e.pointerType === 'touch'; dragging = e.pointerType === 'mouse'; isFollowed = false })
-  host.addEventListener('mousedown', come)
+  host.addEventListener('mousedown', e => { if (e.target.closest('.shown img, .away')) e.preventDefault(); else come(e) })
+  host.addEventListener('error', e => e.target.closest?.('.shown')?.classList.add('broken'), true)
   host.addEventListener('keydown', key)
   host.addEventListener('copy', e => { e.preventDefault(); clip(e, 'copy') })
   host.addEventListener('cut', e => { e.preventDefault(); clip(e, 'cut') })
@@ -68,6 +69,9 @@ function open(next) {
   host.addEventListener('click', e => {
     const box = e.target.closest('.box')
     if (box) return deed('tick', { a: [...host.children].indexOf(box.closest('.l')) })
+    const away = e.target.closest('.away')
+    if (away) return deed('fetch', { a: [...host.children].indexOf(away.closest('.l')), b: away.from })
+    if (e.target.matches('.shown img')) return zoom(e.target)
     const take = e.target.closest('.take')
     if (take) {
       deed('take', { a: [...host.children].indexOf(take.closest('.l')) })
@@ -92,6 +96,9 @@ function lay() {
   while (first < end && first < last && shown[first].spec === lines[first]) first++
   while (end > first && last > first && shown[end - 1].spec === lines[last - 1]) { end--; last-- }
   if (first === end && first === last) return false
+  // A picture that is there is not loaded again.
+  spare = new Map()
+  for (let i = first; i < end; i++) for (const one of shown[i].querySelectorAll('.shown')) if (one.firstChild.naturalWidth) spare.set(one.firstChild.src, one.firstChild)
   const next = document.createDocumentFragment()
   for (let i = first; i < last; i++) {
     const made = grow(lines[i])
@@ -101,10 +108,30 @@ function lay() {
   const behind = shown[end] ?? null
   for (let i = end - 1; i >= first; i--) shown[i].remove()
   host.insertBefore(next, behind)
+  spare = null
   return true
 }
 
+// Larger than in the text, until the next press.
+function zoom(picture) {
+  const shown = document.createElement('dialog'), large = document.createElement('img')
+  shown.className = 'zoom'
+  large.src = picture.src
+  large.alt = picture.alt
+  shown.append(large)
+  shown.addEventListener('click', () => shown.close())
+  shown.addEventListener('close', () => shown.remove())
+  document.body.append(shown)
+  shown.showModal()
+}
+
+let spare = null
 function grow([tag, attributes, inside, from, to, isWhole]) {
+  const old = spare && tag === 'img' && spare.get(new URL(attributes.src, location).href)
+  if (old) {
+    spare.delete(old.src)
+    return old
+  }
   const made = document.createElement(tag)
   for (const name in attributes) made.setAttribute(name, attributes[name])
   if (typeof inside === 'string') { if (inside) made.textContent = inside } else made.append(...inside.map(grow))

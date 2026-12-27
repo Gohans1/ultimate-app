@@ -141,3 +141,38 @@ test "a post cannot smuggle in a header or a second request" {
         }
     }
 }
+
+test "only a plain https address is fetched" {
+    std.test.assert_eq("path", parts_of("https://a.test/b.png?c=d#e"), .Some(("a.test", "/b.png?c=d")))
+    std.test.assert_eq("query alone", parts_of("HTTPS://a.test?c"), .Some(("a.test", "/?c")))
+    for url in ["http://a.test/", "https://", "https:///b", "https://me@a.test/", "https://a.test:8443/", r"https://a.test\b/", "file:///c:/b", "/docs/b.png"] { std.test.assert_eq(url, parts_of(url), .None) }
+}
+
+/// Gets a file from a server that gives these replies, one for each request. Also what it was asked.
+priv fn get_from(replies: Vec<str>) -> (str, Vec<str>) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, HttpApi, win.sys.Kernel } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let session: std.sync.Mutex<Option<u64>> = std.sync.Mutex.new<Option<u64>>(.None)
+    defer std.sync.Mutex.into_inner(move session)
+    scope {
+        let server = fork {
+            let got: Vec<str> = []
+            for reply in replies { got.push(serve(listener, Reply { text: reply.clone() })?) }
+            got
+        }
+        let answer = words(try fetch(session, "https://a.test/one.png", { _host => here(port) }))
+        (answer, std.tasks.Task.join(move server)?)
+    }
+}
+
+@timeout(ms: 60000) test "a file is fetched over redirects, but never without https" {
+    provide { Real } {
+        let (answer, got) = get_from(["HTTP/1.1 302 X\r\nLocation: /two.png?${"x".repeat(200)}\r\nContent-Length: 0\r\n\r\n", ok("a picture").text])?
+        std.test.assert_eq("answer", answer, "a picture")
+        assert got[0].starts_with("GET /one.png HTTP/1.1\r\n") && got[1].starts_with("GET /two.png?xxx")
+        assert !got[0].contains("Referer") && !got[0].contains("Cookie")
+        std.test.assert_eq("down", get_from(["HTTP/1.1 302 X\r\nLocation: http://a.test/\r\nContent-Length: 0\r\n\r\n"])?.0, "failed: this is no https address")
+        std.test.assert_eq("missing", get_from(["HTTP/1.1 404 X\r\nContent-Length: 0\r\n\r\n"])?.0, "status 404")
+    }
+}
