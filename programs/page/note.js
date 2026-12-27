@@ -3,7 +3,7 @@
 // itself, and the line is made anew when the word is done. For the orders see `paper.Paper.take_orders`.
 
 let host, scroller, say
-let lines = [], known = '', caret = null, composing = false, seeing = 0, waiting = 0, reading = 0, glow = null, wasWriting = false, slash = false, dragging = false, pressed = null
+let lines = [], known = '', caret = null, composing = false, seeing = 0, waiting = 0, reading = 0, glow = null, wasWriting = false, slash = false, dragging = false, isTouch = false, isFollowed = false
 
 const plain = { what: '', a: 0, b: 0, c: 0, d: 0, words: '' }
 const deed = (what, more) => say(JSON.stringify({ ...plain, what, ...more }))
@@ -58,7 +58,7 @@ function open(next) {
     for (const one of lineOf(getSelection().focusNode) ? [lineOf(getSelection().focusNode)] : host.children) one.spec = null
     deed('composed')
   })
-  host.addEventListener('pointerdown', e => { wasWriting = document.activeElement === host; dragging = e.pointerType === 'mouse'; pressed = e.target.closest('.link') })
+  host.addEventListener('pointerdown', e => { wasWriting = document.activeElement === host; isTouch = e.pointerType === 'touch'; dragging = e.pointerType === 'mouse'; isFollowed = false })
   host.addEventListener('mousedown', come)
   host.addEventListener('keydown', key)
   host.addEventListener('copy', e => { e.preventDefault(); clip(e, 'copy') })
@@ -75,7 +75,7 @@ function open(next) {
       return setTimeout(() => take.classList.remove('done'), 1500)
     }
     // While somebody writes on a phone, a tap on a link only puts the caret there.
-    if ((pressed || e.target.closest('.link')) && (e.ctrlKey || e.metaKey || (e.pointerType === 'touch' && !wasWriting))) {
+    if (!isFollowed && e.target.closest('.link') && (e.ctrlKey || e.metaKey || (e.pointerType === 'touch' && !wasWriting))) {
       const now = getSelection(), place = now.focusNode && host.contains(now.focusNode) && placeOf(now.focusNode, now.focusOffset)
       if (e.pointerType === 'touch') host.blur()
       if (place) deed('follow', { a: place[0], b: place[1] })
@@ -173,10 +173,14 @@ function come(e) {
   const place = at && host.contains(at.offsetNode) && placeOf(at.offsetNode, at.offset)
   if (!place) return
   e.preventDefault()
+  const [a, b] = place
+  if (e.target.closest('.link') && (e.ctrlKey || e.metaKey || isTouch)) {
+    isFollowed = true
+    return deed('follow', { a, b })
+  }
   const top = () => { const range = new Range(); range.setStart(...spot(place)); return (range.getClientRects()[0] ?? host.children[place[0]].getBoundingClientRect()).top }
   const before = top()
   host.focus({ preventScroll: true })
-  const [a, b] = place
   deed('select', { a, b, c: a, d: b })
   put([place, place])
   scroller.scrollTop += top() - before
