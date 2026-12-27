@@ -85,9 +85,16 @@ function obey(orders) {
   if (orders.pair) pair(orders.pair)
   if (orders.notify !== null) notify(orders.notify)
   wait = orders.wait
+  if (orders.dress) wear(orders.dress)
   if (orders.language !== document.documentElement.lang) document.documentElement.lang = localStorage.language = orders.language
   // A page that is still another version right after that is what the computer has.
   if (orders.reload && Date.now() - (sessionStorage.reloaded ?? 0) > 60_000) { sessionStorage.reloaded = Date.now(); location.reload() }
+}
+
+// `dress.js` puts it on again before anything is drawn the next time.
+function wear(dress) {
+  document.documentElement.style.cssText = localStorage.dress = dress
+  document.querySelector('[name=theme-color]').content = getComputedStyle(document.documentElement).getPropertyValue('--ground')
 }
 
 // Text that is not on the computer yet stays in this browser.
@@ -266,6 +273,9 @@ page = call('page_open', Date.now(), -new Date().getTimezoneOffset(), location.p
 note.start(deed => deed ? tell('page_note', deed, Date.now()) : tell('page_tick', Date.now()))
 const phone = matchMedia('(max-width: 640.9px)')
 phone.onchange = () => tell('page_sized', phone.matches)
+const dark = matchMedia('(prefers-color-scheme: dark)')
+dark.onchange = () => tell('page_darkens', dark.matches)
+tell('page_darkens', dark.matches)
 tell('page_sized', phone.matches)
 tell('page_tick', Date.now())
 connect()
