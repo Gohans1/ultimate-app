@@ -97,7 +97,7 @@ test "a processor never runs at 0 MHz" {
 }
 
 test "a computer that answers nothing gives an overview without values" {
-    let state = std.sync.Mutex.new<State>(State { readers: watching(.Overview), found: Found { count: 1 } })
+    let state = std.sync.Mutex.new<State>(State { readers: watching(.Overview), found: Found { has_disks: true, count: 1 } })
     defer drop_state(move state)
     provide { action.Host.Live, win.sensors.Raw.Test, win.control.Power.Test, std.sys.Clock.Test } {
         turns(state, 10) // it waits two seconds for the programs
@@ -163,6 +163,7 @@ test "a list that Windows does not give stays missing" {
             s.readers[place_of(.Programs)] = 1
             s.readers[place_of(.Connections)] = 1
         }
+        win.sensors.Recorded.put("connections Tcp6", [0, 0, 0, 0]) // of the four tables only this one
         turns(state, 9)
         assert new_services(state, 0, system.ServiceListing {}) is .None && new_programs(state, 7, system.Listing {}) is .None
         assert new_connections(state, 0, system.ConnectionListing {}) is .None
@@ -218,7 +219,7 @@ priv fn look_past_a_drive(state: std.sync.Mutex<State>, source: std.tasks.Cancel
         if (state.with { mut s => !s.found.drives.is_empty() }) { break }
         let _ = try std.tasks.sleep(std.time.millis(1))
     }
-    turns(state, 3)
+    turns(state, 9) // the overview waits two seconds for it
     let parts = all_parts(state)
     let first = state.with { mut s => [d.letter.clone() for d in s.found.drives] }
     let has_overview = state.with { mut s => s.looks[place_of(.Overview)] > 0 }
@@ -252,6 +253,102 @@ test "a drive that never answers holds up nothing else" {
     }
     std.tasks.CancelSource.close(move source)
     std.test.assert_eq("seen", std.sync.Mutex.into_inner(move seen), "1 false true C CDE")
+}
+
+test "an answer from before is not shown to whoever opens a page again" {
+    let state = std.sync.Mutex.new<State>(State { readers: watching(.Programs), hosts: .Some(win.control.Hosts.new()), found: Found { has_disks: true, count: 3, ended: .Some(1) } })
+    defer drop_state(move state)
+    provide { action.Host.Live, win.sensors.Raw.Test } {
+        let books = Books.take(state, .Programs)
+        let _ = books.programs.ranked([system.Program { program: 1, name: "a", file: "a", kind: .Background, count: 1, load: system.Share { processor: .Some(90.0) }, status: .None, ending: .Allowed }])
+        books.programs.has_hosts = true
+        give_back(move books, state, .Programs)
+        let again = Books.take(state, .Programs)
+        let ranked = again.programs.ranked([system.Program { program: 1, name: "a", file: "a", kind: .Background, count: 1, load: system.Share { processor: .Some(0.0) }, status: .None, ending: .Allowed }])
+        assert ranked[0].steady.processor == 0.0 && !again.programs.has_hosts
+        assert is_wanted(state, .Services) && state.with({ mut s => s.hosts is .Some(_) })
+        leave(state, place_of(.Programs))
+        assert !is_wanted(state, .Services) && state.with({ mut s => s.hosts is .None && !s.found.has_disks && s.found.count == 3 && s.found.ended is .None })
+    }
+}
+
+test "work that the program told to stop can be woken again" {
+    let state = std.sync.Mutex.new<State>(State { readers: watching(.Memory) })
+    defer drop_state(move state)
+    let source = std.tasks.CancelSource.new()
+    source.cancel()
+    provide { action.Host.Live, win.sensors.Raw.Test, win.control.Power.Test, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        wake(state, .Memory)
+        sample(state, action.Stop.of(source), .Memory)
+        assert !any_runs(state)
+    }
+    std.tasks.CancelSource.close(move source)
+}
+
+test "what Windows refuses is asked at the usual pace" {
+    let state = std.sync.Mutex.new<State>(State { readers: watching(.Connections) })
+    defer drop_state(move state)
+    provide { action.Host.Live, win.sensors.Raw.Test, win.control.Power.Test, std.sys.Clock.Test } {
+        turns(state, 1)
+        let once = win.sensors.Recorded.asked()
+        turns(state, 12) // a new page reads at once and then waits three seconds
+        std.test.assert_eq("asked", (once > 0, win.sensors.Recorded.asked()), (true, 2 * once))
+    }
+}
+
+test "looking for the disks again does not interrupt their rates" {
+    provide { win.sensors.Raw.Test, std.sys.Clock.Test } {
+        win.sensors.Recorded.put("open \\\\.\\PhysicalDrive0", [1])
+        let m = Meters.new()
+        let read: Vec<Option<u64>> = []
+        for (count, total) in [(1u64, 1000u64), (1, 3000), (2, 6000), (2, 6000)] {
+            let at = std.sys.Clock.now() / 100
+            win.sensors.Recorded.put("ask \\\\.\\PhysicalDrive0 458784", words([total, 0, 0, 0, 0, 0, 0, at, 0, 0, 0]))
+            read.push(read_disks(mut m, Found { disks: [FoundDisk { number: 0, name: "a" }], has_disks: true, count })[0].read)
+            std.sys.Clock.TestControl.advance(std.time.seconds(1))
+        }
+        m.close()
+        std.test.assert_eq("read", read, [.None, .Some(2000), .Some(3000), .Some(0)])
+    }
+}
+
+test "a disk says that Windows and its page file lie there" {
+    provide { win.sensors.Raw.Test, std.sys.Clock.Test } {
+        for number in [0u32, 1] { win.sensors.Recorded.put("open \\\\.\\PhysicalDrive$number", [1]) }
+        let drives: Vec<win.sensors.Drive> = [win.sensors.Drive { letter: d.0.clone(), name: "", format: "", free: 1, total: 2, disk: .Some(d.1) } for d in [("C", 0u32), ("D", 1), ("E", 1)]]
+        let found = Found { disks: [FoundDisk { number: 0, name: "a" }, FoundDisk { number: 1, name: "b" }], drives, system: "C", page_files: ["E"], has_disks: true, count: 1 }
+        let m = Meters.new()
+        std.test.assert_eq("disks", [(d.is_system, d.has_page_file) for d in read_disks(mut m, found)], [(true, false), (false, true)])
+        m.close()
+    }
+}
+
+test "the signal is asked only for the page of the network" {
+    provide { win.sensors.Raw.Test, std.sys.Clock.Test } {
+        let row = Vec.filled<u8>(1352, 0)
+        row[1128] = 71
+        row[1152] = 1
+        row[1156] = 1
+        win.sensors.Recorded.put("interfaces", row)
+        win.sensors.Recorded.put_number("signal 0", 60)
+        let m = Meters.new()
+        let shown = m.network(true)[0].signal
+        std.sys.Clock.TestControl.advance(std.time.seconds(1))
+        assert shown == .Some(80) && m.network(false)[0].signal is .None
+        m.close()
+    }
+}
+
+test "the overview waits until the drives were looked through" {
+    for (ended, comes) in [(Option.Some(1u64), true), (.None, false)] {
+        let state = std.sync.Mutex.new<State>(State { readers: watching(.Overview), found: Found { has_disks: true, count: 1, ended } })
+        defer drop_state(move state)
+        provide { action.Host.Live, win.sensors.Raw.Test, win.control.Power.Test, std.sys.Clock.Test } {
+            win.sensors.Recorded.put_processes([process(10, "a.exe", 0, 1)])
+            turns(state, 5)
+            std.test.assert_eq("after a second", state.with { mut s => s.looks[place_of(.Overview)] > 0 }, comes)
+        }
+    }
 }
 
 test "without any answer from the disks the overview comes after two seconds" {

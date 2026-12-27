@@ -15,11 +15,12 @@ pub struct Book {
     pub hosts: win.control.Hosts
     /// Whether that was told since somebody watches.
     pub has_hosts: bool = false
-    /// The file of this program, and the process that draws the taskbar.
+    /// The file of this program, the folder of Windows, and the process that draws the taskbar.
     pub own_path: str = ""
+    pub windows_folder: str = ""
     pub shell: Option<u32> = .None
-    /// Processes that do not react.
-    pub hung: Vec<u32> = []
+    /// The processes that show a window.
+    pub windows: Vec<win.sensors.Window> = []
 }
 
 /// A process at the last look.
@@ -41,8 +42,8 @@ pub fn Book.update(mut b: Book, list: [win.sensors.Process], seconds: Option<f64
     let now: Map<u32, Seen> = Map.new()
     let programs: Vec<system.Program> = []
     let places: Map<u32, u64> = Map.new()
-    let held: Map<u32, u64> = Map.new()
-    for h in cards.memory { held.insert(h.process, h.own) }
+    let held: Map<u32, (u64, u64)> = Map.new()
+    for h in cards.memory { held.insert(h.process, (h.own, h.shared)) }
     b.looks = b.looks.wrapping_add(1)
     for p in list {
         let before = b.seen_before(p)
@@ -52,9 +53,13 @@ pub fn Book.update(mut b: Book, list: [win.sensors.Process], seconds: Option<f64
         let ending: system.Right = if b.shell == .Some(p.id) || !b.hosts.may_end(p.id, p.name) { .Never } else { lasting }
         // Changes now and then, and each question opens the process: a fifth of them at each look.
         let saves_power = match before { .Some(s) if (p.id / 4).wrapping_add(b.looks) % 5 != 0 => s.saves_power, _ => win.sensors.Raw.process_saves_power(p.id) ?? false }
-        let status: Option<system.Status> = if b.hung.contains(p.id) { .Some(.NotResponding) } else if p.is_suspended { .Some(.Suspended) } else { .None }
+        let status: Option<system.Status> = if b.windows.find_index({ w => w.process == p.id && w.is_hung }) is .Some(_) { .Some(.NotResponding) } else if p.is_suspended { .Some(.Suspended) } else { .None }
         let moved = win.sensors.plus(p.read, p.written)
-        let load = system.Share { memory: p.memory, graphics_memory: held.lookup(p.id) }
+        let load = system.Share { memory: p.memory }
+        if held.lookup(p.id) is .Some((own, shared)) {
+            load.graphics_memory = .Some(own)
+            load.graphics_shared = .Some(shared)
+        }
         if seconds is .Some(s) && before is .Some(old) {
             if win.sensors.growth(p.time, old.time) is .Some(time) { load.processor = .Some(std.num.min(time.to_f64() / (s * 1e5 * processors.to_f64()), 100.0)) }
             load.moving = rate(moved, old.moved, s)
@@ -63,12 +68,13 @@ pub fn Book.update(mut b: Book, list: [win.sensors.Process], seconds: Option<f64
         now.insert(p.id, Seen { started: p.started, time: p.time, moved, program, ending: lasting, saves_power })
         let i = places.lookup(program) ?? {
             let file = match b.known.lookup(program) { .Some(k) => k.file.clone(), .None => p.name.clone() }
-            programs.push(system.Program { program, name: file.clone(), file, count: 0, load: system.Share {}, status, ending: .Allowed })
+            programs.push(system.Program { program, name: file.clone(), file, kind: .Background, count: 0, load: system.Share {}, status, ending: .Allowed })
             places.insert(program, programs.len() - 1)
             programs.len() - 1
         }
         add(mut programs[i].load, load)
         programs[i].count += 1
+        if saves_power { programs[i].saving_power += 1 }
         if status == .Some(.NotResponding) || programs[i].status == .Some(.Suspended) && status is .None { programs[i].status = status }
         programs[i].ending = std.num.max(programs[i].ending, ending)
         programs[i].processes.push(system.Process {
@@ -82,8 +88,25 @@ pub fn Book.update(mut b: Book, list: [win.sensors.Process], seconds: Option<f64
         // Two processes on one engine share it, so the work of a program is added up engine by engine.
         if cards.is_known { programs[i].load.graphics = .Some(busiest(cards.work) { id => programs[i].processes.find_index({ p => p.target.id == id }) is .Some(_) }) }
         programs[i].load = shortened(programs[i].load)
+        programs[i].kind = b.kind_of(programs[i])
     }
     b.ranked(move programs)
+}
+
+/// Task Manager keeps its own rule to itself, so a few parts of Windows stand under another heading there.
+priv fn Book.kind_of(b: Book, p: system.Program) -> system.Kind {
+    for w in b.windows { if w.is_app && p.processes.find_index({ q => q.target.id == w.process }) is .Some(_) { return .App } }
+    let path = match b.known.lookup(p.program) { .Some(k) => std.text.lower(k.path), .None => "" }
+    let is_of_windows = path == "" || b.windows_folder != "" && path.starts_with("${std.text.lower(b.windows_folder)}\\")
+    if !is_of_windows || p.processes.find_index({ q => q.ending == .Allowed && q.services.is_empty() }) is .Some(_) { .Background } else { .Windows }
+}
+
+/// For somebody who opens the list again. Names and numbers last; the order, and who holds which services, are of
+/// a time that nobody asks about any more.
+pub fn Book.begin_anew(mut b: Book) {
+    b.steady = Map.new()
+    b.hosts = win.control.Hosts.new()
+    b.has_hosts = false
 }
 
 /// The number of the program that draws the taskbar.
@@ -136,10 +159,11 @@ priv fn add(mut sum: system.Share, more: system.Share) {
     if more.processor is .Some(x) { sum.processor = .Some(std.num.min((sum.processor ?? 0.0) + x, 100.0)) }
     if more.moving is .Some(x) { sum.moving = .Some(win.sensors.plus(sum.moving ?? 0, x)) }
     if more.graphics_memory is .Some(x) { sum.graphics_memory = .Some(win.sensors.plus(sum.graphics_memory ?? 0, x)) }
+    if more.graphics_shared is .Some(x) { sum.graphics_shared = .Some(win.sensors.plus(sum.graphics_shared ?? 0, x)) }
 }
 
 priv fn shortened(load: system.Share) -> system.Share {
-    system.Share { processor: short_or_none(load.processor), memory: load.memory, moving: load.moving, graphics: short_or_none(load.graphics), graphics_memory: load.graphics_memory }
+    system.Share { processor: short_or_none(load.processor), graphics: short_or_none(load.graphics), ..load }
 }
 
 priv fn ending_of(e: win.control.Ending) -> system.Right { match e { .Allowed => .Allowed, .Administrator => .Administrator, .Never => .Never } }
