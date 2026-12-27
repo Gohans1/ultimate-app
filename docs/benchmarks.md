@@ -307,6 +307,10 @@ The program that runs all the time, answers the window, phones, the command line
 | app.settings call, median | 0.188 ms | 0.086 ms | 0.261 ms | 0.274 ms | 30 |
 | app.settings call, 95 % | 0.305 ms | 0.154 ms | 0.431 ms | 0.583 ms | 30 |
 
+### Left alone for three minutes
+
+Five runs, each left alone for one minute and then watched for three more, with no client. Median: private working set 2.41 MB, working set 9.86 MB, committed 36.5 MB, 18 threads, 198,900 processor cycles a second, 1.08 context switches a second, 0 bytes written a second. The PC was 49–85 % busy with other sessions' agents during these runs; the host's own counters are what is shown.
+
 ## What happens when things go badly
 
 Each test starts and ends its own programs. Nothing here touches the real PC settings or anybody's files.
