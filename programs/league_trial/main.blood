@@ -1,0 +1,199 @@
+/// The engine against the stand-in League client in a folder. Prints `LOG level text` and `SEEN json`.
+/// Arguments: the folder, and seconds to run instead of waiting for the end of the play. Or one of `base`, `rest` and
+/// `match`, and then the seconds: the program without the engine, with it but nobody following, and with a follower of
+/// the match alone.
+namespace league_trial
+
+priv layer Printed: std.Log needs { std.sys.Stdio } {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        let name = match level { .Info => "INFO", .Warn => "WARNING", .Error => "ERROR", _ => "DEBUG" }
+        put("LOG $name - ${msg.replace("\n", " ")}")
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+priv fn put(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+/// Sees nothing outside `folder`: no real League client.
+priv layer Ours(folder: str): win.process.Processes needs { win.process.Processes } {
+    fn paths_of(name: str) -> Vec<str> {
+        [path.clone() for path in win.process.Processes.paths_of(name) if path.lower().starts_with(folder.lower())]
+    }
+}
+
+priv fn colour(mood: action.Mood) -> str {
+    match mood { .Quiet => "MUTED_FG", .Working => "BLUE", .Waiting => "ORANGE", .Good => "GREEN", .Alert => "RED" }
+}
+
+priv fn seen(kind: str, value: str) needs { std.sys.Stdio } { put("SEEN {\"$kind\": $value}") }
+
+priv fn pair(a: str, b: str) -> str { "[${std.json.encode(a)}, ${std.json.encode(b)}]" }
+
+/// Prints what clients of the program would get.
+priv fn show_news(items: std.sync.Channel<action.Message>) needs { std.sys.Stdio } {
+    let before = league.State {}
+    loop {
+        let message = items.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let .Item { call, item } = message else { continue }
+        if call == 1 {
+            for status in std.json.decode<Vec<action.Status>>(item) ?? [] { seen("status", pair(status.text.vi, colour(status.mood))) }
+        } else if call == 3 {
+            if (try std.json.decode<action.Notice>(item)) is .Ok(notice) {
+                if notice.reaches { seen("news", std.json.encode(notice.text.vi)) } else { seen("notice", pair(notice.text.vi, colour(notice.mood))) }
+            }
+        } else if call == 4 {
+            seen("match", item)
+        } else if (try std.json.decode<league.State>(item)) is .Ok(state) {
+            if state.is_connected != before.is_connected { seen("connection", "${state.is_connected}") }
+            if state.activity != before.activity && !state.activity.is_empty() {
+                seen("activity", pair(state.activity[0].topic.words().vi, state.activity[0].text.vi))
+            }
+            if state.stage != before.stage { seen("stage", std.json.encode(state.stage)) }
+            before = state
+        }
+    }
+}
+
+priv fn follow(topic: str, call: u64, items: std.sync.Channel<action.Message>) needs { action.Host } {
+    let line = action.Line.new(call, items.sink(), std.tasks.CancelSource.new())
+    action.Host.begin(action.Host.follow(topic, line))
+    line.close()
+}
+
+/// What the play has asked for so far: `START` and `STOP`, a change of the settings as JSON, and `end`.
+priv fn wishes(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let wishes: Vec<str> = []
+    for line in (std.sys.Fs.read_text("$folder\\league.jsonl") ?? "").lines() {
+        for (mark, wish) in [("\"press\": \"START\"", "START"), ("\"press\": \"STOP\"", "STOP"), ("\"step\": \"end\"", "end")] {
+            if line.contains(mark) { wishes.push(wish.clone()) }
+        }
+        let parts = line.split("\"change\": [\"")
+        if parts.len() == 2 {
+            let change = parts[1].replace("]}", "").split("\", ")
+            let name = match change[0] { "accept" => "auto_accept", "b1" => "backup1", "b2" => "backup2", "b3" => "backup3", other => other }
+            wishes.push("{\"$name\":${change[1]}}")
+        }
+    }
+    wishes
+}
+
+priv fn play(folder: str, seconds: u64, source: std.tasks.CancelSource, items: std.sync.Channel<action.Message>) needs {
+    league.Actions, std.sys.Fs, std.sys.Clock, std.sys.Stdio
+} {
+    std.sys.Clock.sleep(std.time.millis(900))
+    let more = if folder.contains("backups") { r#""backup2":3,"backup3":4,"# } else { "" }
+    let settings: action.Patch<league.Settings> = action.Patch {
+        fields: "{$more\"auto_ban\":true,\"auto_pick\":true,\"ban\":53,\"main\":1,\"backup1\":2}",
+    }
+    try {
+        let _ = league.Actions.set(settings)?
+        let _ = league.Actions.start()?
+    } catch { e => put("FAILED ${e.message}") }
+    if seconds > 0 {
+        std.sys.Clock.sleep(std.time.seconds(seconds.to_i64()))
+    } else {
+        let left: u64 = 1200
+        let done: u64 = 0
+        while left > 0 {
+            let wishes = wishes(folder)
+            if wishes.contains("end") { break }
+            for wish in wishes[done..] {
+                match wish {
+                    "STOP" => { let _ = league.Actions.stop() },
+                    "START" => { let _ = (try league.Actions.start()).is_ok() },
+                    _ => { let _ = (try league.Actions.set(action.Patch { fields: wish.clone() })).is_ok() },
+                }
+            }
+            done = wishes.len()
+            std.sys.Clock.sleep(std.time.millis(200))
+            left -= 1
+        }
+    }
+    let _ = league.Actions.stop()
+    std.sys.Clock.sleep(std.time.millis(1500))
+    put("ENGINE ENDS")
+    source.cancel()
+}
+
+/// Runs one work of the engine each time it is asked for.
+priv fn work_at(name: str, asked: std.sync.Channel<bool>, source: std.tasks.CancelSource) needs { league.Actions, std.tasks.Tasks } {
+    while asked.recv() ?? false { league.Actions.ByName.work(name, action.Stop.of(source)) }
+}
+
+/// The part of the host: a start that comes while the work runs lets it run once more.
+priv fn work_as_asked(source: std.tasks.CancelSource) needs { league.Actions, action.Orders, std.tasks.Tasks } {
+    let follow = std.sync.Channel.unbounded<bool>()
+    defer std.sync.Channel.release(move follow)
+    let accept = std.sync.Channel.unbounded<bool>()
+    defer std.sync.Channel.release(move accept)
+    scope {
+        let following = fork { work_at(league.Actions.Api.follow(), follow, source) }
+        let accepting = fork { work_at(league.Actions.Api.accept(), accept, source) }
+        let _ = follow.send(true)
+        while !source.is_cancelled() {
+            if action.Orders.next(std.time.seconds(1)) is .Some(.Start { work }) {
+                let _ = if work == league.Actions.Api.follow() { follow.send(true) } else { accept.send(true) }
+            }
+        }
+        follow.close()
+        accept.close()
+        following.join()
+        let _ = accepting.join()
+    }
+}
+
+/// Measured at rest: nothing is printed while it stays.
+priv fn stay(mode: str, seconds: u64, source: std.tasks.CancelSource, items: std.sync.Channel<action.Message>) needs {
+    league.Actions, action.Host, action.Orders, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks
+} {
+    let time = std.time.seconds(seconds.to_i64())
+    if mode == "match" {
+        follow(league.MATCH.name, 4, items)
+        put("STAYS")
+        scope {
+            let end = fork { std.sys.Clock.sleep(time); source.cancel() }
+            work_as_asked(source)
+            end.join()
+        }
+        return
+    }
+    if mode == "rest" {
+        for work in [league.Actions.Api.follow(), league.Actions.Api.accept()] { league.Actions.ByName.work(work, action.Stop.of(source)) }
+    }
+    put("STAYS")
+    std.sys.Clock.sleep(time)
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let folder = std.sys.Env.arg(0) ?? return 2
+    let mode = std.sys.Env.arg(1) ?? "0"
+    let is_still = mode == "base" || mode == "rest" || mode == "match"
+    let seconds = std.text.parse_u64(if is_still { std.sys.Env.arg(2) ?? "60" } else { mode }) ?? 0
+    let items = std.sync.Channel.unbounded<action.Message>()
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    provide { std.tasks.PoolTasks, Printed, store.Store.Memory, action.Host.Live, win.http.Live, win.sys.Kernel } {
+        provide { win.process.Live } { provide { Ours(folder), league.engine.Live } {
+            if is_still { stay(mode, seconds, source, items) } else {
+                follow(action.STATUSES.name, 1, items)
+                follow(league.STATE.name, 2, items)
+                follow(action.NOTICES.name, 3, items)
+                follow(league.MATCH.name, 4, items)
+                scope {
+                    let shown = fork { show_news(items) }
+                    let steered = fork { play(folder, seconds, source, items) }
+                    work_as_asked(source)
+                    steered.join()
+                    put("ENGINE ENDED")
+                    std.sys.Clock.sleep(std.time.millis(if seconds > 0 { 20_000 } else { 300 }))
+                    std.tasks.scope_token().cancel()
+                    let _ = shown.join()
+                }
+            }
+        } }
+    }
+    std.sync.Channel.release(move items)
+    0
+}
