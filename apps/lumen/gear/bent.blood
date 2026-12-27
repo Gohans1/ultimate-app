@@ -1,0 +1,179 @@
+/// Cables, bent and cut sheets, and cloth.
+namespace lumen.gear
+
+/// A cable through all the points, `steps` pieces long.
+pub fn Gear.cable(mut g: Gear, through: Vec<[f32; 3]>, radius: f32, steps: u64) {
+    g.begin()
+    let light = RUBBER.light()
+    let path = Path.new([vec(p) for p in through])
+    let (at, toward) = path.at_length(0.0)
+    // Any direction across will do to begin with; this is the one that keeps the edges as in the original
+    let least = toward.abs()
+    let aside = if least.z <= least.x && least.z <= least.y { math.Vec3.Z } else if least.y <= least.x { math.Vec3.Y } else { math.Vec3.X }
+    let across = toward.cross(toward.cross(aside).normalize_or_zero())
+    let last = toward
+    for i in 0..steps + 1 {
+        let (at, toward) = path.at_length(i.to_f32() / steps.to_f32())
+        across = math.Quat.from_rotation_arc(last, toward).mul_vec3(across)
+        last = toward
+        let up = toward.cross(across)
+        for k in 0..CABLE_SIDES + 1 {
+            let (sine, cosine) = std.f32.sin_cos(k.to_f32() * 2.0 * std.f32.PI / CABLE_SIDES.to_f32())
+            let normal = across.scale(-cosine).add(up.scale(sine)).normalize_or_zero()
+            let _ = g.point(at.add(normal.scale(radius)), normal, light, RUBBER)
+        }
+    }
+    for i in 0..steps.to_u32() {
+        let first = g.newest.to_u32() + i * (CABLE_SIDES + 1)
+        g.strip(first, first + CABLE_SIDES + 1, CABLE_SIDES)
+    }
+}
+
+priv const CABLE_SIDES: u32 = 6
+
+/// A smooth way through points: a centripetal Catmull-Rom curve, which makes no loops.
+priv struct Path { through: Vec<math.Vec3>, lengths: Vec<f32> }
+
+priv const PARTS: u64 = 200
+
+priv fn Path.new(move through: Vec<math.Vec3>) -> Path {
+    let path = Path { through, lengths: [0.0] }
+    let (last, _) = path.at(0.0)
+    let sum: f32 = 0.0
+    for i in 1..PARTS + 1 {
+        let (here, _) = path.at(i.to_f32() / PARTS.to_f32())
+        sum += here.distance(last)
+        path.lengths.push(sum)
+        last = here
+    }
+    path
+}
+
+/// The place and the direction after a part of the points, 0 to 1.
+priv fn Path.at(path: Path, part: f32) -> (math.Vec3, math.Vec3) {
+    let all = path.through
+    let last = all.len() - 1
+    let steps = part.clamp(0.0, 1.0) * last.to_f32()
+    let i = std.num.min(steps.to_u64(), last - 1)
+    let t = steps - i.to_f32()
+    let (b, c) = (all[i], all[i + 1])
+    let a = if i > 0 { all[i - 1] } else { b.scale(2.0).sub(c) }
+    let d = if i + 2 <= last { all[i + 2] } else { c.scale(2.0).sub(b) }
+    let (ab, bc, cd) = (a.distance(b).sqrt(), b.distance(c).sqrt(), c.distance(d).sqrt())
+    let from = b.sub(a).scale(1.0 / ab).sub(c.sub(a).scale(1.0 / (ab + bc))).add(c.sub(b).scale(1.0 / bc)).scale(bc)
+    let to = c.sub(b).scale(1.0 / bc).sub(d.sub(b).scale(1.0 / (bc + cd))).add(d.sub(c).scale(1.0 / cd)).scale(bc)
+    let square = c.sub(b).scale(3.0).sub(from.scale(2.0)).sub(to)
+    let cube = b.sub(c).scale(2.0).add(from).add(to)
+    (
+        b.add(from.scale(t)).add(square.scale(t * t)).add(cube.scale(t * t * t)),
+        from.add(square.scale(2.0 * t)).add(cube.scale(3.0 * t * t)).normalize_or_zero(),
+    )
+}
+
+/// The same after a part of the length.
+priv fn Path.at_length(path: Path, part: f32) -> (math.Vec3, math.Vec3) {
+    let wanted = part * path.lengths[PARTS]
+    let i: u64 = 0
+    while i < PARTS - 1 && path.lengths[i + 1] <= wanted { i += 1 }
+    let within = (wanted - path.lengths[i]) / (path.lengths[i + 1] - path.lengths[i])
+    path.at((i.to_f32() + within) / PARTS.to_f32())
+}
+
+/// Adds a curve from the last point, bent towards `bend`.
+pub fn curve(mut line: Vec<(f32, f32)>, bend: (f32, f32), to: (f32, f32), steps: u32) {
+    let from = line[line.len() - 1]
+    for i in 1..steps + 1 {
+        let t = i.to_f32() / steps.to_f32()
+        let (a, b, c) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t)
+        line.push((a * from.0 + b * bend.0 + c * to.0, a * from.1 + b * bend.1 + c * to.1))
+    }
+}
+
+priv fn turning(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
+    (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0)
+}
+
+/// Cuts a flat shape into triangles. Its outline goes round against the clock.
+priv fn cut(line: Vec<(f32, f32)>) -> Vec<[u64; 3]> {
+    let out: Vec<[u64; 3]> = []
+    let left: Vec<u64> = [i for i in 0..line.len()]
+    while left.len() > 2 {
+        let n = left.len()
+        // An ear is a corner that points outward with no other corner inside it
+        let ear = for i in 0..n {
+            let (a, b, c) = (line[left[(i + n - 1) % n]], line[left[i]], line[left[(i + 1) % n]])
+            if turning(a, b, c) <= 0.0 { continue }
+            let is_free = for j in 0..n - 3 {
+                let p = line[left[(i + 2 + j) % n]]
+                if turning(a, b, p) >= 0.0 && turning(b, c, p) >= 0.0 && turning(c, a, p) >= 0.0 { break false }
+            } else { true }
+            if is_free { break i }
+        } else { 0 }
+        out.push([left[(ear + n - 1) % n], left[ear], left[(ear + 1) % n]])
+        left = [left[i] for i in 0..n if i != ear]
+    }
+    out
+}
+
+/// A sheet cut to an outline that goes round against the clock, `depth` thick, its edges bevelled in `bevels` steps.
+pub fn Gear.sheet(mut g: Gear, line: Vec<(f32, f32)>, depth: f32, bevel: f32, bevels: u32, f: Finish) {
+    g.begin()
+    let light = f.light()
+    let n = line.len()
+    let outward: Vec<(f32, f32)> = []
+    for i in 0..n {
+        let (a, b) = (edge(line[(i + n - 1) % n], line[i]), edge(line[i], line[(i + 1) % n]))
+        let wide = 1.0 + a.0 * b.0 + a.1 * b.1
+        outward.push(((a.0 + b.0) / wide, (a.1 + b.1) / wide))
+    }
+    // From the back to the front: how far out the outline is, and its z
+    let layers: Vec<(f32, f32)> = []
+    for b in 0..bevels + 1 {
+        let (sine, cosine) = std.f32.sin_cos(b.to_f32() / bevels.to_f32() * std.f32.PI / 2.0)
+        layers.push((bevel * sine, -bevel * cosine))
+    }
+    for b in 0..bevels + 1 {
+        let (out, z) = layers[(bevels - b).to_u64()]
+        layers.push((out, depth - z))
+    }
+    let rows: Vec<Vec<math.Vec3>> = []
+    for (out, z) in layers {
+        rows.push([math.Vec3.new(line[i].0 + outward[i].0 * out, line[i].1 + outward[i].1 * out, z) for i in 0..n])
+    }
+    for (layer, up) in [(0u64, -1.0f32), (layers.len() - 1, 1.0)] {
+        let first = g.len().to_u32()
+        for i in 0..n { let _ = g.point(rows[layer][i], math.Vec3.new(0.0, 0.0, up), light, f) }
+        for t in cut(line) {
+            let (a, b, c) = (first + t[0].to_u32(), first + t[1].to_u32(), first + t[2].to_u32())
+            if up > 0.0 { g.triangle(a, b, c) } else { g.triangle(c, b, a) }
+        }
+    }
+    for i in 0..n {
+        for layer in 0..layers.len() - 1 {
+            let next = (i + 1) % n
+            let four = [rows[layer][i], rows[layer][next], rows[layer + 1][i], rows[layer + 1][next]]
+            let normal = four[1].sub(four[0]).cross(four[2].sub(four[0])).normalize_or_zero()
+            let first = g.len().to_u32()
+            for at in four { let _ = g.point(at, normal, light, f) }
+            g.triangle(first, first + 1, first + 2)
+            g.triangle(first + 1, first + 3, first + 2)
+        }
+    }
+}
+
+/// The direction out of an edge.
+priv fn edge(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
+    let long = (b.0 - a.0).hypot(b.1 - a.1)
+    ((b.1 - a.1) / long, (a.0 - b.0) / long)
+}
+
+/// For each point the direction of the surface around it, larger triangles counting more.
+pub fn smooth(at: Vec<math.Vec3>, corners: Vec<u32>) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = [math.Vec3.ZERO for _ in at]
+    for t in 0..corners.len() / 3 {
+        let (a, b, c) = (corners[t * 3].to_u64(), corners[t * 3 + 1].to_u64(), corners[t * 3 + 2].to_u64())
+        let normal = at[b].sub(at[a]).cross(at[c].sub(at[a]))
+        for i in [a, b, c] { out[i] = out[i].add(normal) }
+    }
+    [n.normalize_or_zero() for n in out]
+}

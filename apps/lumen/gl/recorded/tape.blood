@@ -1,0 +1,383 @@
+namespace lumen.gl.recorded
+
+/// What the card can do.
+pub struct Limits {
+    pub flat: u32 = 16_384,
+    pub cube: u32 = 2_048,
+    pub samples: u32 = 4,
+    /// Whether it draws into pictures of light.
+    pub has_light: bool = true,
+    /// So many pictures fit into its memory.
+    pub pictures: u64 = 1_000,
+    /// A program with this in its text does not work.
+    pub refused: Option<str> = .None,
+}
+
+/// Where a kind of number lies in every vertex.
+@derive(Copy)
+priv struct Part { place: u32, buffer: u32, bytes: u32, stride: u32, offset: u32 }
+
+/// Anything that was made. Each kind uses only some of the fields.
+priv struct Thing {
+    kind: str,
+    is_alive: bool = true,
+    /// Of a shader, and of a program both together.
+    text: str = "",
+    numbers: Map<str, Vec<f32>> = Map.new(),
+    shaders: Vec<u32> = [],
+    /// Of an array of vertices.
+    parts: Vec<Part> = [],
+    corners: u32 = 0,
+    /// Bytes of a buffer, and the greatest number in it.
+    bytes: u32 = 0,
+    most: u32 = 0,
+    /// Of a picture: width, height and depth.
+    size: [u32; 3] = [0; 3],
+    levels: u32 = 0,
+    format: u32 = 0,
+    samples: u32 = 0,
+    /// The pictures that a framebuffer draws into, each with its place.
+    pictures: Vec<(u32, u32)> = [],
+}
+
+/// One thing that was drawn, with everything that decides how.
+pub struct Drawn {
+    pub program: u32,
+    pub array: u32,
+    pub onto: u32,
+    pub mode: u32,
+    pub count: u32,
+    pub numbers: Map<str, Vec<f32>>,
+    /// What stays of the picture below, when colours are mixed.
+    pub kept: Option<u32>,
+    pub depth: Option<u32>,
+    pub is_depth_written: bool,
+    pub is_colour_written: bool,
+    /// The sides that are left out.
+    pub culled: Option<u32>,
+}
+
+pub struct Tape {
+    pub limits: Limits,
+    pub faults: Vec<str> = [],
+    pub drawn: Vec<Drawn> = [],
+    priv things: Vec<Thing> = [],
+    /// The program and the name of every place that was asked for.
+    priv places: Vec<(u32, str)> = [],
+    priv stored: u64 = 0,
+    priv error: u32 = 0,
+    priv program: u32 = 0,
+    priv array: u32 = 0,
+    priv buffer: u32 = 0,
+    priv onto: u32 = 0,
+    priv from: u32 = 0,
+    priv renderbuffer: u32 = 0,
+    priv unit: u32 = 0,
+    /// By unit and kind.
+    priv textures: Map<u64, u32> = Map.new(),
+    priv enabled: Vec<u32> = [],
+    priv kept: u32 = 0,
+    priv depth: u32 = 0,
+    priv is_depth_written: bool = true,
+    priv is_colour_written: bool = true,
+    priv culled: u32 = 0,
+}
+
+/// The tape that a card writes on and a test reads.
+pub fn tape(move limits: Limits) -> std.sync.Shared<std.sync.Mutex<Tape>> {
+    std.sync.Shared.new_mutex<Tape>(Tape { limits: move limits })
+}
+
+/// How many of a kind were not given back; of all kinds for "".
+pub fn Tape.alive(t: Tape, kind: str) -> u64 {
+    let count: u64 = 0
+    for one in t.things { if one.is_alive && (kind == "" || one.kind == kind) { count += 1 } }
+    count
+}
+
+/// What the driver was handed for both halves of a program.
+pub fn Tape.text(t: Tape, program: u32) -> str { t.things[program.to_u64() - 1].text.clone() }
+
+pub fn Tape.programs(t: Tape) -> Vec<u32> {
+    [i.to_u32() + 1 for i in 0..t.things.len() if t.things[i].kind == "program"]
+}
+
+/// From here on only what comes now counts.
+pub fn Tape.forget_drawn(mut t: Tape) { t.drawn = [] }
+
+priv fn Tape.fault(mut t: Tape, what: str) { t.faults.push(what.clone()) }
+
+/// Its number in the list of things, or a fault.
+priv fn Tape.find(mut t: Tape, kind: str, id: u32) -> Option<u64> {
+    if id > 0 && id.to_u64() <= t.things.len() {
+        let i = id.to_u64() - 1
+        if t.things[i].kind == kind && t.things[i].is_alive { return .Some(i) }
+    }
+    t.fault("$id is no $kind")
+    .None
+}
+
+pub fn Tape.make(mut t: Tape, kind: str) -> u32 {
+    t.things.push(Thing { kind: kind.clone() })
+    t.things.len().to_u32()
+}
+
+pub fn Tape.delete(mut t: Tape, kind: str, id: u32) {
+    if t.find(kind, id) is .Some(i) { t.things[i].is_alive = false }
+}
+
+/// 0 stands for none, everything else must be there.
+priv fn Tape.known(mut t: Tape, kind: str, id: u32) -> u32 { if id != 0 && t.find(kind, id) is .None { 0 } else { id } }
+
+pub fn Tape.set_text(mut t: Tape, shader: u32, text: str) {
+    if t.find("shader", shader) is .Some(i) { t.things[i].text = text.clone() }
+}
+
+pub fn Tape.attach(mut t: Tape, program: u32, shader: u32) {
+    let .Some(p) = t.find("program", program) else { return }
+    let .Some(s) = t.find("shader", shader) else { return }
+    let joined = "${t.things[p].text}${t.things[s].text}\n"
+    t.things[p].text = joined
+    t.things[p].shaders.push(shader)
+}
+
+pub fn Tape.works(mut t: Tape, program: u32) -> bool {
+    let .Some(p) = t.find("program", program) else { return false }
+    if t.limits.refused is .Some(bad) { !std.text.contains(t.things[p].text, bad) } else { true }
+}
+
+/// A place only for names in the text, counted from 1.
+pub fn Tape.place(mut t: Tape, program: u32, name: str) -> u32 {
+    let .Some(p) = t.find("program", program) else { return 0 }
+    let base = std.text.split(name, "[")[0]
+    if !std.text.contains(t.things[p].text, base) { return 0 }
+    t.places.push((program, name.clone()))
+    t.places.len().to_u32()
+}
+
+pub fn Tape.set_number(mut t: Tape, place: u32, numbers: [f32]) {
+    if place == 0 { return }
+    let (program, name) = t.places[place.to_u64() - 1].clone()
+    if program != t.program { t.fault("$name belongs to program $program, but ${t.program} is in use") }
+    if t.find("program", program) is .Some(p) { t.things[p].numbers.insert(name, std.slice.to_vec(numbers)) }
+}
+
+pub fn Tape.set_use(mut t: Tape, program: u32) { t.program = t.known("program", program) }
+
+pub fn Tape.bind_array(mut t: Tape, array: u32) { t.array = t.known("array", array) }
+
+pub fn Tape.bind_buffer(mut t: Tape, target: u32, buffer: u32) {
+    let id = t.known("buffer", buffer)
+    if target == lumen.gl.ARRAY_BUFFER {
+        t.buffer = id
+    } else if t.find("array", t.array) is .Some(a) {
+        t.things[a].corners = id
+    }
+}
+
+/// The buffer that is bound there.
+priv fn Tape.bound_buffer(mut t: Tape, target: u32) -> Option<u64> {
+    if target == lumen.gl.ARRAY_BUFFER { return t.find("buffer", t.buffer) }
+    let a = t.find("array", t.array)?
+    t.find("buffer", t.things[a].corners)
+}
+
+pub fn Tape.size_buffer(mut t: Tape, target: u32, bytes: u32) {
+    if t.bound_buffer(target) is .Some(b) { t.things[b].bytes = bytes }
+}
+
+pub fn Tape.fill_buffer(mut t: Tape, target: u32, offset: u32, bytes: u64, most: u32) {
+    let .Some(b) = t.bound_buffer(target) else { return }
+    if offset.to_u64() + bytes > t.things[b].bytes.to_u64() {
+        t.fault("$bytes bytes from $offset do not fit into a buffer of ${t.things[b].bytes}")
+    }
+    t.things[b].most = std.num.max(t.things[b].most, most)
+}
+
+pub fn Tape.add_part(mut t: Tape, place: u32, count: i32, kind: u32, stride: i32, offset: u32) {
+    let .Some(a) = t.find("array", t.array) else { return }
+    let one: u32 = if kind == lumen.gl.FLOAT { 4 } else { 1 }
+    let part = Part { place, buffer: t.buffer, bytes: count.to_u32() * one, stride: stride.to_u32(), offset }
+    t.things[a].parts.push(part)
+}
+
+pub fn Tape.bind_texture(mut t: Tape, target: u32, texture: u32) {
+    let id = t.known("texture", texture)
+    t.textures.insert(slot(t.unit, target), id)
+}
+
+priv fn slot(unit: u32, target: u32) -> u64 { unit.to_u64() * 0x1_0000 + target.to_u64() }
+
+priv fn cube_of(target: u32) -> u32 {
+    let first = lumen.gl.TEXTURE_CUBE_MAP_POSITIVE_X
+    if target >= first && target < first + 6 { lumen.gl.TEXTURE_CUBE_MAP } else { target }
+}
+
+priv fn Tape.bound_texture(mut t: Tape, target: u32) -> Option<u64> {
+    t.find("texture", t.textures.get_cloned(slot(t.unit, cube_of(target))) ?? 0)
+}
+
+pub fn Tape.store_picture(mut t: Tape, target: u32, levels: i32, format: u32, size: [u32; 3]) {
+    if t.bound_texture(target) is .Some(i) { t.store(i, levels.to_u32(), format, 0, size) }
+}
+
+pub fn Tape.store_layer(mut t: Tape, samples: i32, format: u32, width: i32, height: i32) {
+    let .Some(i) = t.find("renderbuffer", t.renderbuffer) else { return }
+    if samples.to_u32() > t.limits.samples { t.refuse("$samples samples") }
+    t.store(i, 1, format, samples.to_u32(), [width.to_u32(), height.to_u32(), 1])
+}
+
+priv fn Tape.refuse(mut t: Tape, what: str) {
+    t.fault("the card cannot do $what")
+    t.error = INVALID_VALUE
+}
+
+priv const INVALID_VALUE: u32 = 0x0501
+
+priv fn Tape.store(mut t: Tape, i: u64, levels: u32, format: u32, samples: u32, size: [u32; 3]) {
+    let side = std.num.max(size[0], std.num.max(size[1], size[2]))
+    if side > (if size[2] > 1 { t.limits.cube } else { t.limits.flat }) {
+        t.refuse("$side dots")
+        return
+    }
+    t.stored += 1
+    if t.stored > t.limits.pictures {
+        t.error = lumen.gl.OUT_OF_MEMORY
+        return
+    }
+    t.things[i].size = size
+    t.things[i].levels = levels
+    t.things[i].format = format
+    t.things[i].samples = samples
+}
+
+/// `at` and `size` in dots, of one level.
+pub fn Tape.fill_picture(
+    mut t: Tape, target: u32, level: i32, at: [i32; 3], size: [i32; 3], format: u32, kind: u32, bytes: u64,
+) {
+    let .Some(i) = t.bound_texture(target) else { return }
+    let whole = t.things[i].size
+    if whole[0] == 0 { return }
+    for k in 0u64..3 {
+        let side = if k == 2 && target != lumen.gl.TEXTURE_3D { 1 } else { std.num.max(whole[k] >> level.to_u32(), 1) }
+        if (at[k] + size[k]).to_u32() > side { t.fault("dots up to ${at[k] + size[k]} in a picture of $side") }
+    }
+    if level.to_u32() >= t.things[i].levels { t.fault("no level $level") }
+    let numbers: u64 = if format == lumen.gl.RED { 1 } else if format == lumen.gl.RG { 2 } else { 4 }
+    let each: u64 = if kind == lumen.gl.FLOAT { 4 } else { 1 }
+    let want = size[0].to_u64() * size[1].to_u64() * size[2].to_u64() * numbers * each
+    if bytes != want { t.fault("$bytes bytes for a picture of $want") }
+}
+
+pub fn Tape.shrink(mut t: Tape, target: u32) { let _ = t.bound_texture(target) }
+
+pub fn Tape.bind_framebuffer(mut t: Tape, target: u32, framebuffer: u32) {
+    let id = t.known("framebuffer", framebuffer)
+    if target != lumen.gl.READ_FRAMEBUFFER { t.onto = id }
+    if target != lumen.gl.DRAW_FRAMEBUFFER { t.from = id }
+}
+
+pub fn Tape.bind_renderbuffer(mut t: Tape, renderbuffer: u32) { t.renderbuffer = t.known("renderbuffer", renderbuffer) }
+
+pub fn Tape.attach_picture(mut t: Tape, attachment: u32, kind: str, picture: u32) {
+    let _ = t.find(kind, picture)
+    if t.find("framebuffer", t.onto) is .Some(f) { t.things[f].pictures.push((attachment, picture)) }
+}
+
+/// Its pictures have room, one size and the same number of samples.
+pub fn Tape.is_complete(t: Tape, framebuffer: u32) -> bool {
+    if framebuffer == 0 { return true }
+    let f = t.things[framebuffer.to_u64() - 1]
+    let first: Option<([u32; 3], u32)> = .None
+    for (_, picture) in f.pictures {
+        let p = t.things[picture.to_u64() - 1]
+        let this = (p.size, p.samples)
+        if !p.is_alive || p.size[0] == 0 { return false }
+        if first is .Some(other) && other != this { return false }
+        first = .Some(this)
+    }
+    first is .Some(_)
+}
+
+pub fn Tape.is_drawable(t: Tape) -> bool { t.is_complete(t.onto) }
+
+pub fn Tape.take_error(mut t: Tape) -> u32 { std.mem.replace(mut t.error, 0) }
+
+pub fn Tape.turn(mut t: Tape, what: u32, is_on: bool) {
+    t.enabled = [one for one in t.enabled if one != what]
+    if is_on { t.enabled.push(what) }
+}
+
+priv fn Tape.when(t: Tape, what: u32, value: u32) -> Option<u32> {
+    if t.enabled.contains(what) { .Some(value) } else { .None }
+}
+
+pub fn Tape.copy_picture(mut t: Tape, right: i32, top: i32) {
+    for id in [t.from, t.onto] {
+        if !t.is_complete(id) { t.fault("framebuffer $id is not complete") }
+        if id == 0 { continue }
+        let (_, picture) = t.things[id.to_u64() - 1].pictures[0]
+        let size = t.things[picture.to_u64() - 1].size
+        if right.to_u32() <= size[0] && top.to_u32() <= size[1] { continue }
+        t.fault("$right x $top dots of a picture of ${size[0]} x ${size[1]}")
+    }
+}
+
+pub fn Tape.draw(mut t: Tape, mode: u32, count: u32) {
+    let .Some(p) = t.find("program", t.program) else { return }
+    let .Some(a) = t.find("array", t.array) else { return }
+    let .Some(c) = t.find("buffer", t.things[a].corners) else { return }
+    if count == 0 || count * 4 > t.things[c].bytes { t.fault("$count corners of ${t.things[c].bytes / 4}") }
+    for part in t.things[a].parts.clone() {
+        let .Some(b) = t.find("buffer", part.buffer) else { continue }
+        let end = part.offset + t.things[c].most * part.stride + part.bytes
+        if end > t.things[b].bytes { t.fault("vertex ${t.things[c].most} ends at byte $end of ${t.things[b].bytes}") }
+    }
+    if !t.is_complete(t.onto) { t.fault("framebuffer ${t.onto} is not complete") }
+    t.check_pictures(p)
+    t.drawn.push(Drawn {
+        program: t.program, array: t.array, onto: t.onto, mode, count
+        numbers: t.things[p].numbers.clone()
+        kept: t.when(lumen.gl.BLEND, t.kept)
+        depth: t.when(lumen.gl.DEPTH_TEST, t.depth)
+        is_depth_written: t.is_depth_written
+        is_colour_written: t.is_colour_written
+        culled: t.when(lumen.gl.CULL_FACE, t.culled)
+    })
+}
+
+/// Every picture that the program reads is there, and is not the one it draws into.
+priv fn Tape.check_pictures(mut t: Tape, p: u64) {
+    let text = t.things[p].text.clone()
+    let onto: Vec<(u32, u32)> = if t.onto == 0 { [] } else { t.things[t.onto.to_u64() - 1].pictures.clone() }
+    for (kind, target) in [
+        ("sampler2D", lumen.gl.TEXTURE_2D), ("sampler2DShadow", lumen.gl.TEXTURE_2D), ("sampler3D", lumen.gl.TEXTURE_3D)
+        ("samplerCube", lumen.gl.TEXTURE_CUBE_MAP)
+    ] {
+        let pieces = std.text.split(text, "uniform $kind ")
+        for i in 1..pieces.len() {
+            for part in std.text.split(std.text.split(pieces[i], ";")[0], ",") {
+                let name = std.text.trim(part)
+                if t.things[p].numbers.get_cloned(name) is .Some(unit) {
+                    let id = t.textures.get_cloned(slot(unit[0].to_u32(), target)) ?? 0
+                    let _ = t.find("texture", id)
+                    if onto.any(|one: (u32, u32)| one.1 == id) { t.fault("$name is read while it is drawn") }
+                } else if std.text.count(text, name) > 1 {
+                    t.fault("$name was never told")
+                }
+            }
+        }
+    }
+}
+
+pub fn Tape.set_kept(mut t: Tape, to: u32) { t.kept = to }
+
+pub fn Tape.set_depth(mut t: Tape, how: u32) { t.depth = how }
+
+pub fn Tape.set_culled(mut t: Tape, face: u32) { t.culled = face }
+
+pub fn Tape.set_written(mut t: Tape, is_colour: bool, is_on: bool) {
+    if is_colour { t.is_colour_written = is_on } else { t.is_depth_written = is_on }
+}
+
+pub fn Tape.select_unit(mut t: Tape, unit: u32) { t.unit = unit - lumen.gl.TEXTURE0 }

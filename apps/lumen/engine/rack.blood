@@ -1,0 +1,105 @@
+/// The presets as they lie on the disk. Each stays the text it was, so that one which cannot be read, because of a
+/// damage or because a newer Lumen wrote it, takes no other with it and is never lost.
+namespace lumen.engine
+
+priv const NAME: str = "lumen.presets"
+priv const NEWS: action.Topic<lumen.Shelf> = action.Topic { name: NAME }
+
+priv struct Rack {
+    /// JSON, the newest first.
+    presets: Vec<str> = [],
+    /// Fields besides `presets`, as `"name":value`.
+    others: Vec<str> = [],
+    /// See [[store.Store.save_then]].
+    seen: u64 = 0,
+    /// The text was no list of presets.
+    is_damaged: bool = false,
+    /// That text, when the store does not keep a copy of it by itself.
+    broken: str = "",
+}
+
+priv fn Rack.load() -> Rack needs { store.Store } fails { action.Error } {
+    let found = store.Store.load(NAME) catch {
+        // The store keeps a copy of this one with the next save
+        e => if e.code == store.DAMAGED { return Rack { is_damaged: true } } else { fail e }
+    }
+    let .Some(entry) = found else { return Rack {} }
+    try {
+        let rack = Rack { seen: entry.version }
+        let c = std.json.Cursor.new(entry.text)
+        while c.next_field()? is .Some(f) {
+            let value = f.value
+            if f.key_str()? == "presets" {
+                while value.next_elem()? is .Some(one) { rack.presets.push(std.text.from_utf8_lossy(one.raw()?)) }
+            } else { rack.others.push("${std.json.encode(f.key_str()?)}:${std.text.from_utf8_lossy(value.raw()?)}") }
+        }
+        move rack
+    } catch { std.json.Bad { .. } => Rack { seen: entry.version, is_damaged: true, broken: entry.text } }
+}
+
+priv fn Rack.text(r: Rack) -> str {
+    let fields = r.others.clone()
+    fields.push("\"presets\":[${std.text.join(r.presets, ",")}]")
+    "{${std.text.join(fields, ",")}}"
+}
+
+priv fn preset_of(text: str) -> Option<lumen.Preset> {
+    try { .Some(std.json.decode<lumen.Preset>(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn shelf_of(r: Rack) -> lumen.Shelf {
+    let shelf = lumen.Shelf { is_damaged: r.is_damaged }
+    for text in r.presets {
+        if preset_of(text) is .Some(p) { shelf.presets.push(p) } else { shelf.unread += 1 }
+    }
+    shelf
+}
+
+/// What the person has, for whoever depends on it.
+priv fn shelf() -> lumen.Shelf needs { store.Store } fails { action.Error } { shelf_of(Rack.load()?) }
+
+/// What `edit` does to the list.
+priv enum Change {
+    Remove { id: str }
+    Add { new: lumen.Preset }
+}
+
+priv fn apply(change: Change, r: Rack) -> Rack fails { action.Error } {
+    match change {
+        .Remove { id } => {
+            let out = r.clone()
+            out.presets.retain { text => !(preset_of(text) is .Some(p) && p.id == id) }
+            out
+        }
+        .Add { new } => {
+            if shelf_of(r).presets.len() >= MOST_PRESETS {
+                fail action.Error { reason: .Conflict, message: "there are $MOST_PRESETS presets already", next: "remove some", code: "lumen.shelf_full" }
+            }
+            let out = r.clone()
+            let presets: Vec<str> = [std.json.encode(new)]
+            for text in r.presets { presets.push(text.clone()) }
+            out.presets = move presets
+            out
+        }
+    }
+}
+
+/// Changes the list and saves it. When somebody else was faster, the change runs again on theirs. A list
+/// that cannot be read is put beside the new one first.
+priv fn edit(change: Change) needs { action.Host, store.Store } fails { action.Error } {
+    loop {
+        let rack = apply(change, Rack.load()?)?
+        if rack.broken != "" {
+            let _ = store.Store.save("$NAME.damaged.${store.version_of(rack.broken)}", rack.broken, 0)?
+        }
+        let trouble = shelf_of(rack).trouble()
+        let was_damaged = rack.is_damaged
+        rack.is_damaged = false
+        let news = shelf_of(rack)
+        if !(store.Store.save_then(NAME, rack.text(), rack.seen) { NEWS.publish(news) }?) { continue }
+        if was_damaged && trouble is .Some(text) {
+            action.NOTICES.publish(action.Notice { app: "lumen", text: text.clone(), mood: .Alert })
+        }
+        return
+    }
+}

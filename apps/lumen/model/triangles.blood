@@ -1,0 +1,166 @@
+/// Decodes triangles of `EXT_meshopt_compression`, as many at a time as there is room for.
+namespace lumen.model
+
+/// Codes that pairs of new corners often have, at the end of every stream.
+priv const PAIRS: u64 = 16
+/// One triangle never needs more: a code and three numbers of 5 bytes.
+priv const MOST_CORNERS: u64 = 16
+
+pub struct Triangles {
+    /// One byte for each triangle.
+    priv codes: Reader,
+    /// Numbers for the triangles whose byte does not say all.
+    priv numbers: Reader,
+    priv pairs: [u8; 16],
+    priv left: u64,
+    priv vertices: u32,
+    priv edges: [u32; 32],
+    priv edge: u64,
+    priv corners: [u32; 16],
+    priv corner: u64,
+    priv next: u32,
+    priv last: u32,
+}
+
+pub fn Triangles.open(
+    file: u32, s: Stream, vertices: u64,
+) -> Triangles needs { lumen.model.Files } fails { Broken } {
+    let count = s.count / 3
+    if s.count % 3 != 0 || s.len < 1 + count + PAIRS { fail Broken { what: "a stream of triangles is too short" } }
+    let head = Reader.open(file, s.at, 1)?
+    head.fill(1)
+    if head.seen()[0] != 0xe1 { fail Broken { what: "triangles in an unknown format" } }
+    let tail = Reader.open(file, s.at + s.len - PAIRS, PAIRS)?
+    tail.fill(PAIRS)
+    let pairs: [u8; 16] = [0; 16]
+    for i in 0u64..16 { pairs[i] = tail.seen()[i] }
+    Triangles {
+        codes: Reader.open(file, s.at + 1, count)?
+        numbers: Reader.open(file, s.at + 1 + count, s.len - 1 - count)?
+        pairs
+        left: count
+        vertices: vertices.to_u32()
+        edges: [0; 32]
+        edge: 0
+        corners: [0; 16]
+        corner: 0
+        next: 0
+        last: 0
+    }
+}
+
+/// The next corners, three for each triangle. Returns how many there were, 0 at the end.
+pub fn Triangles.next(mut t: Triangles, mut out: [u32]) -> u64 needs { lumen.model.Files } fails { Broken } {
+    let count = std.num.min(t.left, out.len() / 3)
+    for i in 0..count {
+        t.codes.fill(1)
+        let code = t.codes.seen()[0]
+        t.codes.skip(1)
+        let (a, b, c) = if code < 0xf0 {
+            t.beside_an_edge((code >> 4).to_u64(), code & 15)?
+        } else {
+            t.on_its_own(code & 15)?
+        }
+        if a >= t.vertices || b >= t.vertices || c >= t.vertices { fail Broken { what: "a corner that does not exist" } }
+        out[i * 3] = a
+        out[i * 3 + 1] = b
+        out[i * 3 + 2] = c
+    }
+    t.left -= count
+    count * 3
+}
+
+priv fn Triangles.beside_an_edge(
+    mut t: Triangles, back: u64, code: u8,
+) -> (u32, u32, u32) needs { lumen.model.Files } fails { Broken } {
+    let a = t.edges[(t.edge + 31 - back * 2) % 32]
+    let b = t.edges[(t.edge + 30 - back * 2) % 32]
+    let c = match code {
+        0 => t.new_corner()
+        13 => t.told_corner(0u32.wrapping_sub(1))
+        14 => t.told_corner(1)
+        15 => { let step = t.number()?; t.told_corner(step) }
+        _ => t.corners[(t.corner + 15 - code.to_u64()) % 16]
+    }
+    t.keep_edge(c, b)
+    t.keep_edge(a, c)
+    (a, b, c)
+}
+
+priv fn Triangles.on_its_own(
+    mut t: Triangles, code: u8,
+) -> (u32, u32, u32) needs { lumen.model.Files } fails { Broken } {
+    let pair: u8 = 0
+    if code < 14 {
+        pair = t.pairs[code.to_u64()]
+    } else {
+        t.numbers.fill(MOST_CORNERS)
+        if t.numbers.seen().len() == 0 { fail Broken { what: "a stream of triangles ends early" } }
+        pair = t.numbers.seen()[0]
+        t.numbers.skip(1)
+        if pair == 0 { t.next = 0 }
+    }
+    let told = code >= 14
+    let a = if code == 15 { let step = t.number()?; t.told_corner(step) } else { t.new_corner() }
+    // The pair speaks of the corners before this triangle, and `a` is already kept.
+    let b = t.other_corner(pair >> 4, told, 1)?
+    let since: u64 = if pair >> 4 == 0 || (told && pair >> 4 == 15) { 2 } else { 1 }
+    let c = t.other_corner(pair & 15, told, since)?
+    t.keep_edge(b, a)
+    t.keep_edge(c, b)
+    t.keep_edge(a, c)
+    (a, b, c)
+}
+
+priv fn Triangles.other_corner(
+    mut t: Triangles, code: u8, told: bool, since: u64,
+) -> u32 needs { lumen.model.Files } fails { Broken } {
+    if code == 0 { return t.new_corner() }
+    if code == 15 && told {
+        let step = t.number()?
+        return t.told_corner(step)
+    }
+    t.corners[(t.corner + 32 - since - code.to_u64()) % 16]
+}
+
+priv fn Triangles.new_corner(mut t: Triangles) -> u32 {
+    let corner = t.next
+    t.next = t.next.wrapping_add(1)
+    t.keep_corner(corner)
+    corner
+}
+
+priv fn Triangles.told_corner(mut t: Triangles, step: u32) -> u32 {
+    t.last = t.last.wrapping_add(step)
+    let corner = t.last
+    t.keep_corner(corner)
+    corner
+}
+
+priv fn Triangles.keep_corner(mut t: Triangles, corner: u32) {
+    t.corners[t.corner] = corner
+    t.corner = (t.corner + 1) % 16
+}
+
+/// Its ends the way a neighbour walks along it.
+priv fn Triangles.keep_edge(mut t: Triangles, from: u32, to: u32) {
+    t.edges[t.edge] = to
+    t.edges[(t.edge + 1) % 32] = from
+    t.edge = (t.edge + 2) % 32
+}
+
+/// A signed number in as few bytes as it needs, the sign in the lowest bit.
+priv fn Triangles.number(mut t: Triangles) -> u32 needs { lumen.model.Files } fails { Broken } {
+    t.numbers.fill(MOST_CORNERS)
+    let raw: u32 = 0
+    for i in 0u64..5 {
+        if i >= t.numbers.seen().len() { fail Broken { what: "a stream of triangles ends early" } }
+        let byte = t.numbers.seen()[i]
+        raw |= (byte & 127).to_u32() << (i * 7).to_u32()
+        if byte < 128 {
+            t.numbers.skip(i + 1)
+            return (raw >> 1) ^ 0u32.wrapping_sub(raw & 1)
+        }
+    }
+    fail Broken { what: "a number in a stream of triangles is too long" }
+}
