@@ -23,6 +23,12 @@ pub struct Paper {
     /// Something that stands around the text may be another one now.
     is_new: bool = false
     pub around: Option<notes.desk.Around> = .None
+    /// It shows how the note of another one reads, see [[Paper.split]].
+    is_half: bool = false
+    /// It was scrolled as far as it goes.
+    is_at_end: bool = false
+    /// Where the text stood when the two halves were last at the same place.
+    in_step: Option<editor.Place> = .None
 }
 
 /// Text that stood in the note before, struck out in front of the place `at`.
@@ -50,6 +56,8 @@ pub struct Deed {
     pub c: u32
     pub d: u32
     pub words: str
+    /// In the other half of a split note.
+    pub half: bool
 }
 
 /// `kept` is what [[notes.desk.Outgoing.Keep]] said the last times.
@@ -80,6 +88,7 @@ pub fn Paper.open(mut p: Paper, address: str, now: i64) {
     let tab: Option<notes.desk.Tab> = if p.is_phone { .None } else { p.sitting.tab }
     p.sitting = notes.desk.Sitting.new(address)
     p.sitting.is_at_computer = false
+    p.sitting.is_phone = p.is_phone
     p.sitting.tab = tab
     p.sitting.taste = p.desk.taste
     p.draw_all()
@@ -95,6 +104,7 @@ pub fn Paper.set(mut p: Paper, is_phone: bool, is_vietnamese: bool, look: str, t
         p.sitting.taste = taste
     }
     if is_phone && !p.is_phone { p.sitting.tab = .None }
+    p.sitting.is_phone = is_phone
     p.is_phone = is_phone
     p.is_vietnamese = is_vietnamese
     p.look = look.clone()
@@ -112,6 +122,7 @@ pub fn Paper.shape(p: Paper) -> str {
         if taste.has_numbers { out.push(" numbers") }
         if !taste.wraps { out.push(" free") }
     }
+    if p.is_locked() { out.push(" read") }
     out
 }
 
@@ -182,9 +193,13 @@ priv fn Paper.tell_early(mut p: Paper, now: i64) {
     p.tell(word, now)
 }
 
+/// Nothing can be typed.
+pub fn Paper.is_locked(p: Paper) -> bool { p.note() is .Some(o) && o.layout == .Read }
+
 /// False when nothing came of it that can be seen.
 pub fn Paper.on(mut p: Paper, deed: Deed, now: i64) -> bool {
     let i = p.at() ?? return false
+    if p.is_locked() && match deed.what { "type" | "paste" | "break" | "back" | "delete" | "tab" | "cut" | "compose" => true, _ => false } { return false }
     let words = js.units(deed.words.replace("\r\n", "\n"))
     match deed.what {
         "select" => p.desk.notes[i].select(p.place(i, deed.a, deed.b), p.place(i, deed.c, deed.d))
@@ -234,6 +249,7 @@ pub fn Paper.on(mut p: Paper, deed: Deed, now: i64) -> bool {
         "word" => p.tell(deed.words, now)
         "focus" => p.desk.notes[i].write(deed.a == 1)
         "read" => {
+            p.is_at_end = deed.c == 1
             p.scrolled(i, deed.a.to_u64(), deed.b.to_f32() / 1000.0, now)
             return p.is_new
         }
@@ -316,7 +332,7 @@ priv fn Paper.look(mut p: Paper, i: u64, first: u32, last: u32, is_looking: bool
 // What the page has to draw
 
 /// `is_own`: the person typed, so what is on the screen stays where it is.
-priv fn Paper.settle(mut p: Paper, is_own: bool) {
+fn Paper.settle(mut p: Paper, is_own: bool) {
     for ask in p.sitting.take_asks() { p.asks.push(ask.clone()) }
     let i = p.at() ?? return
     p.sitting.look(p.desk.notes[i])
@@ -346,8 +362,11 @@ priv fn Paper.settle(mut p: Paper, is_own: bool) {
     if all { p.draw_all() } else if changed is .Some(lines) { p.draw_changed(lines) }
     let e = p.desk.notes[i].editor
     if read is .None && show is .None && is_text && !is_own { read = .Some((e.top.at, e.top.part)) }
-    if read is .Some((at, part)) { p.sheet.read = "[${e.line_at(at)},${(part * 1000.0).to_i32()}]" }
+    if read is .Some((at, part)) {
+        p.sheet.read = "[${e.line_at(at)},${(part * 1000.0).to_i32()}]"
+    }
     if show is .Some(at) { p.sheet.show = place_of(e, at) }
+    if read is .Some((at, part)) { p.desk.notes[i].editor.top = editor.Place { at, part } }
     p.say_caret(i)
     p.sheet.glow = p.glow(i)
 }
@@ -359,7 +378,7 @@ priv fn Paper.say_caret(mut p: Paper, i: u64) {
 }
 
 /// `[line, units]`.
-priv fn place_of(e: editor.Editor, at: u64) -> str {
+fn place_of(e: editor.Editor, at: u64) -> str {
     let line = e.line_at(at)
     "[$line,${at.saturating_sub(e.lines[line].from)}]"
 }
@@ -402,7 +421,7 @@ priv fn Paper.glow(p: Paper, i: u64) -> str {
 
 priv fn stretch(e: editor.Editor, from: u64, to: u64) -> str { "[${place_of(e, from)},${place_of(e, to)}]" }
 
-priv fn Paper.draw_all(mut p: Paper) {
+fn Paper.draw_all(mut p: Paper) {
     let i = p.at() ?? return
     let next: Vec<str> = [p.line_of(i, k) for k in 0..p.desk.notes[i].editor.lines.len()]
     let old = std.mem.replace(mut p.shown, move next)
@@ -450,12 +469,12 @@ priv fn or_null(json: str) -> str { if json == "" { "null" } else { json.clone()
 pub fn Paper.take_orders(mut p: Paper, now: i64) -> str {
     let sheet = std.mem.take(mut p.sheet)
     if !p.is_open() { return "null" }
-    "{\"lines\":[${std.text.join(sheet.lines, ",")}],\"caret\":${or_null(sheet.caret)},\"show\":${or_null(sheet.show)},\"read\":${or_null(sheet.read)},\"glow\":${or_null(sheet.glow)},\"slash\":${p.sitting.slash is .Some(_)},\"see\":${p.is_read()},\"wait\":${p.wait(now) ?? -1}}"
+    "{\"lines\":[${std.text.join(sheet.lines, ",")}],\"caret\":${or_null(sheet.caret)},\"show\":${or_null(sheet.show)},\"read\":${or_null(sheet.read)},\"glow\":${or_null(sheet.glow)},\"slash\":${p.sitting.slash is .Some(_)},\"split\":${p.is_split() || p.is_half},\"see\":${p.is_read()},\"wait\":${p.wait(now) ?? -1}}"
 }
 
 /// Makes [[Paper.around]] anew if something happened. True when it did.
 pub fn Paper.arrange(mut p: Paper) -> bool {
     if !std.mem.replace(mut p.is_new, false) { return false }
-    p.around = if p.note() is .Some(o) { .Some(p.sitting.around(o)) } else { .None }
+    p.around = if !p.is_half && p.note() is .Some(o) { .Some(p.sitting.around(o)) } else { .None }
     true
 }

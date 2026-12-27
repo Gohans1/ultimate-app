@@ -75,7 +75,7 @@ function obey(orders) {
     if (visiting) document.getElementById('scroll').scrollTop = scrolled.get(orders.go) ?? 0
   }
   for (const [key, value] of orders.keep) keep(`note:${key}`, value)
-  note.follow(orders.note)
+  note.follow(orders.note, orders.half)
   if (orders.studio) studio?.follow(orders)
   if (orders.focus === 'note') note.focus()
   else if (orders.focus === 'none') document.activeElement?.blur()

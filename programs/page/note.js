@@ -2,33 +2,39 @@
 // answers with the lines that are different now. Only while an input method puts a word together does the browser type
 // itself, and the line is made anew when the word is done. For the orders see `paper.Paper.take_orders`.
 
-let host, scroller, say
-let lines = [], known = '', caret = null, composing = false, seeing = 0, waiting = 0, reading = 0, glow = null, wasWriting = false, slash = false, dragging = false, isTouch = false, isFollowed = false
+let say
+// `main` is what is written in. Beside it `half` shows how a split note reads. `lines` is what each is to show. Until `led` a
+// scroll is not the person's.
+const main = { host: null, scroller: null, lines: [], led: 0 }, half = { ...main }
+let known = '', caret = null, composing = false, seeing = 0, waiting = 0, glow = null, wasWriting = false, slash = false, dragging = false, isTouch = false, isFollowed = false, isSplit = false
 
-const plain = { what: '', a: 0, b: 0, c: 0, d: 0, words: '' }
+const plain = { what: '', a: 0, b: 0, c: 0, d: 0, words: '', half: false }
 const deed = (what, more) => say(JSON.stringify({ ...plain, what, ...more }))
 
 // `tell` hands a deed over and does what the answer says.
 export function start(tell) { say = tell }
 
-export function follow(orders) {
-  const now = document.querySelector('[data-note]')
-  if (now !== host) {
-    open(now)
-    // Blood takes it for the page that was there before.
-    if (host && orders?.lines[0]?.slice(0, 2).join() !== '0,0') return deed('again')
+export function follow(orders, beside) {
+  const isMet = meet(main, '[data-note]', orders), isMetToo = meet(half, '[data-half]', beside)
+  if (!isMet) deed('again')
+  if (!isMetToo || (!isMet && half.host)) deed('again', { half: true })
+  if (!isMet || !isMetToo) return
+  if (half.host && beside) {
+    take(half, beside)
+    lay(half)
+    lead(half, beside)
   }
-  if (!orders || !host) return
+  if (!orders || !main.host) return
   slash = orders.slash
+  isSplit = orders.split
   caret = orders.caret ?? caret
-  for (const [from, gone, added] of orders.lines) lines.splice(from, gone, ...added)
+  take(main, orders)
   if (!composing) {
-    const isNew = lay()
+    const isNew = lay(main)
     if (orders.glow) glow = orders.glow
     if (isNew || orders.glow) shine()
-    if (orders.caret && document.activeElement === host) put(orders.caret)
-    if (orders.read) read(...orders.read)
-    if (orders.show) show(orders.show)
+    if (orders.caret && document.activeElement === main.host && !isLocked()) put(orders.caret)
+    lead(main, orders)
   }
   float()
   clearInterval(seeing)
@@ -37,9 +43,78 @@ export function follow(orders) {
   if (orders.wait >= 0) waiting = setTimeout(() => say(null), orders.wait)
 }
 
-function open(next) {
-  host = next
-  lines = []
+const isLocked = () => main.host.contentEditable !== 'true'
+
+// False when the page is another one than Blood takes it for, and it is asked for all of it.
+function meet(one, name, orders) {
+  const now = document.querySelector(name)
+  if (now === one.host) return true
+  Object.assign(one, { host: now, scroller: now?.closest('.text-of-note'), lines: [], led: 0 })
+  if (one === main) open()
+  if (now) listen(one)
+  return !now || orders?.lines[0]?.slice(0, 2).join() === '0,0'
+}
+
+function take(one, orders) { for (const [from, gone, added] of orders.lines) one.lines.splice(from, gone, ...added) }
+
+function lead(one, orders) {
+  if (orders.read) read(one, ...orders.read)
+  if (orders.show) show(one, orders.show)
+}
+
+// What both halves do.
+function listen(one) {
+  const { host, scroller } = one, is = { half: one === half }
+  const place = made => ({ ...is, a: [...host.children].indexOf(made.closest('.l')) })
+  let reading = false
+  const scrolled = () => {
+    reading = false
+    if (!host.children.length || !scroller.isConnected) return
+    const [first, , top] = onScreen(one), box = host.children[first].getBoundingClientRect()
+    deed('read', { ...is, a: first, b: Math.round(Math.min(1, Math.max(0, (top - box.top) / Math.max(1, box.height))) * 1000), c: scroller.scrollTop > 0 && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1 ? 1 : 0 })
+  }
+  scroller.addEventListener('scroll', () => {
+    if (one === main) float()
+    if (performance.now() < one.led || reading) return
+    reading = true
+    // The other half follows at once.
+    if (isSplit) requestAnimationFrame(scrolled); else setTimeout(scrolled, 150)
+  }, { passive: true })
+  host.addEventListener('error', e => {
+    e.target.closest?.('.shown')?.classList.add('broken')
+    if (!e.target.closest?.('.diagram')) return
+    tellWhy(e.target)
+    for (let line = lineOf(e.target); line?.classList.contains('drawn'); line = line.previousElementSibling) line.classList.remove('drawn')
+  }, true)
+  host.addEventListener('load', e => {
+    const old = e.target.closest?.('.renewed')
+    if (old && e.target === old.children[1]) { old.firstChild.remove(); old.classList.remove('renewed') }
+  }, true)
+  host.addEventListener('click', e => {
+    const box = e.target.closest('.box')
+    if (box) return deed('tick', place(box))
+    const away = e.target.closest('.away')
+    if (away) return deed('fetch', { ...place(away), b: away.from })
+    if (e.target.matches('.shown img, .diagram img')) return zoom(e.target)
+    const code = e.target.closest('.take')
+    if (code) {
+      deed('take', place(code))
+      code.classList.add('done')
+      return setTimeout(() => code.classList.remove('done'), 1500)
+    }
+    if (isFollowed || !e.target.closest('.link')) return
+    // While somebody writes on a phone, a tap on a link only puts the caret there.
+    const isRead = one === half || isLocked(), isTap = e.pointerType === 'touch' && !wasWriting
+    if (!(e.ctrlKey || e.metaKey || isTap || (isRead && getSelection().isCollapsed))) return
+    const at = document.caretPositionFromPoint(e.clientX, e.clientY)
+    const where = at && host.contains(at.offsetNode) && placeOf(at.offsetNode, at.offset)
+    if (isTap) host.blur()
+    if (where) deed('follow', { ...is, a: where[0], b: where[1] })
+  })
+}
+
+function open() {
+  const { host } = main
   known = ''
   caret = null
   composing = false
@@ -47,8 +122,6 @@ function open(next) {
   clearInterval(seeing)
   clearTimeout(waiting)
   if (!host) return
-  scroller = host.closest('.text-of-note')
-  scroller.addEventListener('scroll', () => { float(); reading ||= setTimeout(scrolled, 150) }, { passive: true })
   host.addEventListener('beforeinput', before)
   host.addEventListener('compositionstart', () => { composing = true })
   host.addEventListener('compositionend', e => {
@@ -60,44 +133,17 @@ function open(next) {
   })
   host.addEventListener('pointerdown', e => { wasWriting = document.activeElement === host; isTouch = e.pointerType === 'touch'; dragging = e.pointerType === 'mouse'; isFollowed = false })
   host.addEventListener('mousedown', e => { if (e.target.closest('.shown img, .away, .diagram')) e.preventDefault(); else come(e) })
-  host.addEventListener('error', e => {
-    e.target.closest?.('.shown')?.classList.add('broken')
-    if (e.target.closest?.('.diagram')) tellWhy(e.target)
-  }, true)
-  host.addEventListener('load', e => {
-    const old = e.target.closest?.('.renewed')
-    if (old && e.target === old.children[1]) { old.firstChild.remove(); old.classList.remove('renewed') }
-  }, true)
   host.addEventListener('keydown', key)
-  host.addEventListener('copy', e => { e.preventDefault(); clip(e, 'copy') })
+  host.addEventListener('copy', e => { if (isLocked()) return; e.preventDefault(); clip(e, 'copy') })
   host.addEventListener('cut', e => { e.preventDefault(); clip(e, 'cut') })
   host.addEventListener('focus', () => { deed('focus', { a: 1 }) })
   host.addEventListener('blur', () => { if (host?.isConnected) deed('focus') })
-  host.addEventListener('click', e => {
-    const box = e.target.closest('.box')
-    if (box) return deed('tick', { a: [...host.children].indexOf(box.closest('.l')) })
-    const away = e.target.closest('.away')
-    if (away) return deed('fetch', { a: [...host.children].indexOf(away.closest('.l')), b: away.from })
-    if (e.target.matches('.shown img, .diagram img')) return zoom(e.target)
-    const take = e.target.closest('.take')
-    if (take) {
-      deed('take', { a: [...host.children].indexOf(take.closest('.l')) })
-      take.classList.add('done')
-      return setTimeout(() => take.classList.remove('done'), 1500)
-    }
-    // While somebody writes on a phone, a tap on a link only puts the caret there.
-    if (!isFollowed && e.target.closest('.link') && (e.ctrlKey || e.metaKey || (e.pointerType === 'touch' && !wasWriting))) {
-      const now = getSelection(), place = now.focusNode && host.contains(now.focusNode) && placeOf(now.focusNode, now.focusOffset)
-      if (e.pointerType === 'touch') host.blur()
-      if (place) deed('follow', { a: place[0], b: place[1] })
-    }
-  })
 }
 
 // Building
 
-// Makes the page show `lines`. What did not change stays as it is.
-function lay() {
+// Makes the page show the lines. What did not change stays as it is.
+function lay({ host, lines }) {
   const shown = host.children
   let first = 0, end = shown.length, last = lines.length
   while (first < end && first < last && shown[first].spec === lines[first]) first++
@@ -164,17 +210,17 @@ function grow([tag, attributes, inside, from, to, isWhole]) {
 
 // Places. In Blood a place is a line and how many units behind its start; here it is a node and an offset.
 
-const lineOf = node => { while (node && node.parentNode !== host) node = node.parentNode; return node }
+const lineOf = node => (node?.closest ? node : node?.parentNode)?.closest('.l') ?? null
 
 function placeOf(node, offset) {
-  if (node === host) {
-    const line = host.children[Math.min(offset, host.children.length - 1)]
+  if (node.matches?.('.paper')) {
+    const host = node, line = host.children[Math.min(offset, host.children.length - 1)]
     const fields = line.querySelectorAll('.field')
     return [[...host.children].indexOf(line), offset < host.children.length ? fields[0].from : [...fields].at(-1).to]
   }
   const line = lineOf(node)
   if (!line) return null
-  const at = [...host.children].indexOf(line)
+  const at = [...line.parentNode.children].indexOf(line)
   // Inside something that is one place, all is its start or its end.
   let whole = node
   while (whole !== line && !whole.isWhole) whole = whole.parentNode
@@ -189,7 +235,7 @@ function placeOf(node, offset) {
   return [at, node.from ?? line.querySelector('.field').from]
 }
 
-function spot([line, at]) {
+function spot([line, at], host = main.host) {
   const all = host.children[line]?.querySelectorAll('.field')
   if (!all) return null
   const field = [...all].find(one => at <= one.to) ?? [...all].at(-1)
@@ -206,6 +252,7 @@ function spot([line, at]) {
 // The caret
 
 function put([anchor, caret]) {
+  const { host } = main
   const a = spot(anchor), b = spot(caret)
   if (!a || !b) return
   point(host.children[caret[0]])
@@ -218,7 +265,8 @@ function put([anchor, caret]) {
 // Shown changes go away when somebody comes to write, and the text moves under the pointer: the caret goes to what was
 // pressed, not to what is there then.
 function come(e) {
-  if (e.button || document.activeElement === host || !host.querySelector('del')) return
+  const { host, scroller } = main
+  if (e.button || isLocked() || document.activeElement === host || !host.querySelector('del')) return
   if (e.target.closest('.box, .take')) return e.preventDefault()
   const at = document.caretPositionFromPoint(e.clientX, e.clientY)
   const place = at && host.contains(at.offsetNode) && placeOf(at.offsetNode, at.offset)
@@ -246,8 +294,9 @@ function point(line) {
 }
 
 function moved() {
+  const { host } = main
   const now = getSelection()
-  if (composing || !host || document.activeElement !== host || !host.contains(now.anchorNode) || !host.contains(now.focusNode)) return
+  if (composing || !host || isLocked() || document.activeElement !== host || !host.contains(now.anchorNode) || !host.contains(now.focusNode)) return
   const places = [placeOf(now.anchorNode, now.anchorOffset), placeOf(now.focusNode, now.focusOffset)]
   if (!places[0] || !places[1] || JSON.stringify(places) === known) return
   known = JSON.stringify(places)
@@ -309,6 +358,11 @@ const shapes = { b: 'format bold', i: 'format italic', e: 'format code', k: 'lin
 
 function key(e) {
   if (e.isComposing || e.altKey) return
+  if (isLocked()) {
+    if (e.key === 'Escape') deed('word', { words: 'done' })
+    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') { e.preventDefault(); getSelection().selectAllChildren(main.host) }
+    return
+  }
   const step = slash && { ArrowUp: 'up', ArrowDown: 'down', Enter: 'take', Tab: 'take', Escape: 'shut' }[e.key]
   if (step) { e.preventDefault(); return deed('word', { words: `slash ${step}` }) }
   if (e.key === 'Escape') return deed('word', { words: 'done' })
@@ -321,12 +375,12 @@ function key(e) {
   if (letter === 'a') { e.preventDefault(); return deed('all') }
 }
 // What undo did stays lit until the next tap, wheel or key.
-for (const what of ['pointerdown', 'wheel', 'keydown']) addEventListener(what, () => { if (host && glow?.step) deed('unlight') }, { capture: true, passive: true })
+for (const what of ['pointerdown', 'wheel', 'keydown']) addEventListener(what, () => { if (main.host && glow?.step) deed('unlight') }, { capture: true, passive: true })
 
 // These work wherever the keys are on the page of a note.
 addEventListener('keydown', e => {
-  if (!host || !(e.ctrlKey || e.metaKey) || e.altKey) return
-  const words = { f: 'find', h: 'swap', 1: 'view page', 2: 'view source' }[e.key.toLowerCase()]
+  if (!main.host || !(e.ctrlKey || e.metaKey) || e.altKey) return
+  const words = { f: 'find', h: 'swap', 1: 'view visual', 2: 'view source', 3: 'view split', 4: 'view read' }[e.key.toLowerCase()]
   if (words) { e.preventDefault(); deed('word', { words }) }
 })
 
@@ -340,11 +394,12 @@ function clip(e, what) {
 
 // The bar stands above what is selected, and the menu below the caret: where there is no room, on the other side.
 function float() {
-  const all = scroller?.parentNode.querySelectorAll('[data-float]')
+  const { scroller } = main, box = scroller?.closest('.middle')
+  const all = box?.querySelectorAll('[data-float]')
   if (!all?.length || !(known || caret)) return
   const [a, b] = (known ? JSON.parse(known) : caret).map(spot)
   if (!a || !b) return
-  const range = new Range(), edge = scroller.getBoundingClientRect(), from = scroller.parentNode.getBoundingClientRect()
+  const range = new Range(), edge = scroller.getBoundingClientRect(), from = box.getBoundingClientRect()
   range.setStart(...a)
   range.setEnd(...b)
   // Set from its end it was empty: the caret stood before the other end.
@@ -367,7 +422,7 @@ function float() {
 
 // What is on the screen
 
-function onScreen() {
+function onScreen({ host, scroller }) {
   const edge = scroller.getBoundingClientRect()
   const all = host.children
   // The first line that ends below `y`.
@@ -379,36 +434,44 @@ function onScreen() {
   return [at(edge.top + 1), at(edge.bottom - 1), edge.top]
 }
 
-function scrolled() {
-  reading = 0
-  if (!host?.children.length || !scroller.isConnected) return
-  const [first, , top] = onScreen(), box = host.children[first].getBoundingClientRect()
-  deed('read', { a: first, b: Math.round(Math.min(1, Math.max(0, (top - box.top) / Math.max(1, box.height))) * 1000) })
-}
-
 function see() {
+  const { host } = main
   if (!host?.children.length || document.hidden) return
-  const [a, b] = onScreen()
+  const [a, b] = onScreen(main)
   deed('see', { a, b, c: document.hasFocus() ? 1 : 0 })
 }
 
-function read(line, part) {
+function read(one, line, part) {
+  one.led = performance.now() + 150
+  one.place = [line, part]
+  go(one, line, part)
+  // Lines that were never on the screen have no true height yet: once they have it, the place is another one.
+  const { place } = one
+  requestAnimationFrame(() => { if (one.place === place) { go(one, line, part); requestAnimationFrame(() => { if (one.place === place) go(one, line, part) }) } })
+}
+
+function go({ host, scroller }, line, part) {
+  if (line < 0) { scroller.scrollTop = scroller.scrollHeight; return }
   const box = host.children[line]
   if (!box) return
   scroller.scrollTop = line === 0 && part === 0 ? 0 : scroller.scrollTop + box.getBoundingClientRect().top - scroller.getBoundingClientRect().top + box.offsetHeight * part / 1000
 }
 
 // Only when it is out of sight, and then a third from the top.
-function show(place) {
-  const [node, offset] = spot(place) ?? []
+function show({ host, scroller }, place) {
+  const [node, offset] = spot(place, host) ?? []
   if (!node) return
   const line = lineOf(node)
   // A line that was never on the screen has no true height yet.
+  const aside = scroller.scrollLeft
   line.scrollIntoView({ block: 'nearest' })
+  scroller.scrollLeft = aside
   const range = document.createRange()
   range.setStart(node, offset)
   const own = range.getClientRects()[0] ?? line.getBoundingClientRect(), edge = scroller.getBoundingClientRect()
   if (own.top < edge.top + 12 || own.bottom > edge.bottom - 12) scroller.scrollTop += own.top - edge.top - edge.height / 3
+  if (own.left < edge.left + 12) scroller.scrollLeft += own.left - edge.left - 60
+  else if (own.right > edge.right - 12) scroller.scrollLeft += own.right - edge.right + 60
 }
 
 // Grounds behind letters, without a change of the page.
@@ -430,5 +493,5 @@ function shine() {
 }
 
 // The page may be gone a moment later.
-export function leave() { if (host) deed('leave') }
-export function focus() { host?.focus({ preventScroll: true }); if (host && caret) put(caret) }
+export function leave() { if (main.host) deed('leave') }
+export function focus() { main.host?.focus({ preventScroll: true }); if (main.host && caret && !isLocked()) put(caret) }
