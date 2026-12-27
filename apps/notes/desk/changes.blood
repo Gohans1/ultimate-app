@@ -1,0 +1,136 @@
+/// What somebody else changed and the person has not read, and the two texts of a conflict.
+namespace notes.desk
+
+/// The first place where something of a change can be seen.
+fn first_place(change: notes.rules.TextChange) -> u64 {
+    let at = std.u64.MAX
+    if !change.added.is_empty() { at = change.added[0].start }
+    if !change.removed.is_empty() { at = std.num.min(at, change.removed[0].at) }
+    at
+}
+
+/// Compares the text with what was read last. Not while somebody writes, nor in a conflict, nor while a step is lit.
+fn OpenNote.look_at_changes(mut o: OpenNote) {
+    if !o.is_here() || o.is_writing || o.note.in_conflict || o.step is .Some(_) || !o.note.has_changes() {
+        o.reading = .None
+        return
+    }
+    let lingering: Option<Vec<u16>> = if o.reading is .Some(old) { old.lingering() } else { .None }
+    o.reading = .Some(notes.rules.Reading.new(o.note.reviewed, o.note.text(), lingering))
+}
+
+/// A look at the screen, see [[notes.rules.Reading.look]]. What was on it long enough counts as read.
+pub fn OpenNote.look(mut o: OpenNote, places: Vec<Option<notes.rules.Extent>>, view: notes.rules.Extent, is_looking: bool, now: i64) {
+    let reading = std.mem.take(mut o.reading) ?? return
+    let news = reading.look(places, view, now.to_f64(), is_looking)
+    let is_over = reading.is_over()
+    if !news.read.is_empty() {
+        o.note.take_read(reading.reviewed.clone())
+        o.state_at = now + notes.rules.STATE_DELAY_MS
+    }
+    if !is_over { o.reading = .Some(reading) }
+    if !news.read.is_empty() || !news.gone.is_empty() { o.drawn.push(.Marks) }
+}
+
+/// All of it counts as read.
+pub fn OpenNote.mark_reviewed(mut o: OpenNote, now: i64) {
+    if !o.is_here() { return }
+    o.note.mark_reviewed()
+    o.reviewed(now)
+}
+
+/// Puts back what was read last. Undo brings the changes back.
+pub fn OpenNote.put_back_read(mut o: OpenNote, now: i64) {
+    if !o.is_here() { return }
+    let before = o.note.text().to_vec()
+    o.note.discard_changes(now)
+    o.follow(before)
+    o.typed_by_choice(now)
+    o.reviewed(now)
+}
+
+priv fn OpenNote.reviewed(mut o: OpenNote, now: i64) {
+    o.state_at = now
+    o.look_at_changes()
+    o.drawn.push(.All)
+}
+
+/// All changes, for the list of them.
+pub fn OpenNote.changes(o: OpenNote) -> notes.rules.ChangeList { notes.rules.ChangeList.new(o.note.reviewed, o.note.text()) }
+
+// Conflicts
+
+@derive(Copy, Eq, Show)
+pub enum Choice {
+    Mine
+    Pc
+    /// The answers of [[OpenNote.joining]].
+    Joined
+}
+
+/// Compares the two texts.
+pub fn OpenNote.show_conflict(mut o: OpenNote) {
+    if !o.note.in_conflict { return }
+    o.joining = .Some(o.note.join(o.text.text))
+    o.drawn.push(.All)
+}
+
+pub fn OpenNote.hide_conflict(mut o: OpenNote) {
+    o.joining = .None
+    o.drawn.push(.All)
+}
+
+pub fn OpenNote.answer(mut o: OpenNote, piece: u64, answer: notes.rules.Answer) {
+    let joining = std.mem.take(mut o.joining) ?? return
+    joining.answer(piece, answer)
+    o.joining = .Some(joining)
+    o.drawn.push(.All)
+}
+
+/// Ends the conflict. False when places still wait for an answer. Undo brings the conflict back.
+pub fn OpenNote.choose(mut o: OpenNote, choice: Choice, now: i64) -> bool {
+    if !o.note.in_conflict { return true }
+    let before = o.note.text().to_vec()
+    let pc = o.text.text.clone()
+    match choice {
+        .Mine => o.note.keep_mine(pc, now)
+        .Pc => {
+            o.note.use_pc(pc, o.remote(), now)
+            o.pulled = o.state.version.clone()
+        }
+        .Joined => {
+            let joining = std.mem.take(mut o.joining) ?? return false
+            match o.note.save_joined(joining, pc, now) {
+                .Done => {}
+                .HasOpenPlaces => { o.joining = .Some(joining); return false }
+                // The PC has another text again.
+                .IsOutdated => { o.show_conflict(); return false }
+            }
+        }
+    }
+    o.joining = .None
+    o.file = notes.rules.NoteFile.new(pc, o.text.version)
+    o.follow(before)
+    o.typed_by_choice(now)
+    if !o.is_dirty() {
+        o.status = .Saved
+        o.forget_draft()
+    }
+    o.state_at = now
+    o.drawn.push(.All)
+    true
+}
+
+/// It goes to the computer at once.
+priv fn OpenNote.typed_by_choice(mut o: OpenNote, now: i64) {
+    o.status = .Saving
+    o.save_at = now
+    o.draft_at = now + notes.rules.DRAFT_DELAY_MS
+}
+
+/// Undo took the answer back.
+fn OpenNote.conflict_again(mut o: OpenNote, now: i64) {
+    o.status = .Conflict { is_old: false }
+    o.save_at = 0
+    o.keep_draft(now)
+}

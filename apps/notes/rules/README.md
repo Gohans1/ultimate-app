@@ -69,8 +69,8 @@ them. A device sends a `PinChange`, never the whole list, so what two devices do
 - A new text from outside ends Redo, like typing does.
 - Undo right after an answer to a conflict brings the conflict back, as long as the note stays open, and the PC's text stays
   in a step. Later the ordinary steps lead back through both texts. A note in conflict needs its `Draft` even when its text
-  is the one last saved. Closed and opened again, a conflict that came back has no common text any more, so every
-  difference waits for an answer.
+  is the one last saved: the draft also has the common text, by which the two are joined after it was closed and opened
+  again. The state of the PC does not tell it, for a state may arrive there without the text it was made for.
 - The review and the steps go to the PC before the text. A device that has not seen the PC's newest text keeps its own
   ones until it has, or until `Note.text_saved` says that the PC took its text.
 - A note has one history on the PC. Where the histories of two devices parted, the one that is sent last stays there; the

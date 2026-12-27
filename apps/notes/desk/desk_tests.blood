@@ -1,0 +1,253 @@
+/// Devices with a note open, and a computer that keeps one file and its state as the engine does.
+namespace notes.desk
+
+priv const NOTE: str = "/docs/a.md"
+
+priv struct Pc {
+    text: Vec<u16>
+    state: Vec<u16> = []
+    version: u64 = 1
+    state_version: u64 = 0
+    at: u64 = 0
+    is_away: bool = false
+}
+
+priv fn away() -> action.Error { action.Error { reason: .Unknown, message: "no answer", code: "wire.lost" } }
+
+priv fn changed() -> action.Error { action.Error { reason: .Conflict, message: "changed", code: "notes.changed" } }
+
+priv fn Pc.name(pc: Pc) -> str { "v${pc.version}" }
+
+priv fn Pc.state_name(pc: Pc) -> str { if pc.state_version == 0 { "" } else { "s${pc.state_version}" } }
+
+/// Another program writes the file.
+priv fn Pc.write(mut pc: Pc, text: str) {
+    pc.text = js.units(text)
+    pc.version += 1
+}
+
+priv fn Pc.news(pc: Pc, position: Option<notes.Position> = .None) -> notes.News {
+    let state: Option<notes.Newer> = if pc.state_version == 0 { .None } else { .Some(notes.Newer { change: notes.Change.between("", [], pc.state), version: pc.state_name() }) }
+    notes.News { at: pc.at, text: .Some(notes.Newer { change: notes.Change.between("", [], pc.text), version: pc.name() }), state, position, trouble: .None }
+}
+
+priv fn Pc.save(mut pc: Pc, save: notes.Save) -> Result<notes.Saved, action.Error> {
+    if pc.is_away { return .Err(away()) }
+    if save.change.from != pc.name() { return .Err(changed()) }
+    let .Some(text) = save.change.apply_to(pc.text) else { return .Err(action.Error { reason: .Conflict, message: "unfit", code: "notes.unfit" }) }
+    pc.text = text
+    pc.version += 1
+    pc.at += 1
+    .Ok(notes.Saved { version: pc.name(), at: pc.at })
+}
+
+priv fn Pc.save_state(mut pc: Pc, save: notes.Save) -> Result<notes.Saved, action.Error> {
+    if pc.is_away { return .Err(away()) }
+    if save.change.from != pc.state_name() { return .Err(changed()) }
+    let .Some(state) = save.change.apply_to(pc.state) else { return .Err(action.Error { reason: .Conflict, message: "unfit", code: "notes.unfit" }) }
+    pc.state = state
+    pc.state_version += 1
+    pc.at += 1
+    .Ok(notes.Saved { version: pc.state_name(), at: pc.at })
+}
+
+/// What a device keeps, as its browser would.
+priv struct Device { note: OpenNote, kept: KeptHere, saves: u64 = 0 }
+
+priv fn device(kept: KeptHere) -> Device { Device { note: OpenNote.new(NOTE, kept, .Source), kept: KeptHere { draft: kept.draft.clone(), pending: kept.pending.clone(), seen: kept.seen.clone() } } }
+
+/// Does all orders, until there are none.
+priv fn Device.work(mut d: Device, mut pc: Pc, now: i64) {
+    for _ in 0..20 {
+        let orders = d.note.take_orders()
+        if orders.is_empty() { return }
+        for order in orders {
+            match order {
+                .Watch(_) => if !pc.is_away { d.note.hear(pc.news(), now) }
+                .Save(save) => { d.saves += 1; d.note.text_answer(pc.save(save), now) }
+                .SaveState(save) => d.note.state_answer(pc.save_state(save), now)
+                .SavePosition(_) => {}
+                .Keep { what, value } => match what { .Draft => d.kept.draft = value.clone(), .Pending => d.kept.pending = value.clone(), .Seen => d.kept.seen = value.clone() }
+            }
+        }
+    }
+}
+
+/// Lets time pass in steps of 100 ms.
+priv fn Device.wait(mut d: Device, mut pc: Pc, from: i64, to: i64) {
+    let now = from
+    while now <= to {
+        d.note.tick(now)
+        d.work(mut pc, now)
+        now += 100
+    }
+}
+
+priv fn Device.type_text(mut d: Device, words: str, now: i64) {
+    let put = d.note.editor.type_text(d.note.note.text(), js.units(words))
+    assert d.note.put(put, now)
+}
+
+priv fn Device.text(d: Device) -> str { js.to_utf8(d.note.note.text()) }
+
+priv fn opened(mut pc: Pc, now: i64) -> Device {
+    let d = device(KeptHere {})
+    d.work(mut pc, now)
+    d
+}
+
+test "typing is saved by itself after a pause, once, and kept on the device meanwhile" {
+    let pc = Pc { text: js.units("one\n") }
+    let d = opened(mut pc, 1000)
+    assert d.note.is_here() && d.note.status is .Saved
+    d.type_text("a", 1000)
+    d.type_text("b", 1300)
+    assert d.note.status is .Saving && !d.note.is_settled()
+    d.wait(mut pc, 1400, 2000)
+    std.test.assert_eq("not yet", js.to_utf8(pc.text), "one\n")
+    d.wait(mut pc, 2100, 4000)
+    std.test.assert_eq("saved", js.to_utf8(pc.text), "abone\n")
+    std.test.assert_eq("once", d.saves, 1)
+    assert d.note.status is .Saved && d.note.is_settled() && d.kept.draft == "" && pc.state_version > 0
+    // Another device finds the text and the step.
+    let other = opened(mut pc, 5000)
+    assert other.note.undo(5000)
+    std.test.assert_eq("undone there", other.text(), "one\n")
+}
+
+test "what somebody else writes comes in with a step of its own and is unread until it was read" {
+    let pc = Pc { text: js.units("one\ntwo\n") }
+    let d = opened(mut pc, 1000)
+    pc.write("one\n2\n")
+    d.note.hear(pc.news(), 2000)
+    std.test.assert_eq("text", d.text(), "one\n2\n")
+    assert d.note.status is .Updated && d.note.reading is .Some(reading) && reading.shown.changes.len() == 1
+    let place: Vec<Option<notes.rules.Extent>> = [.Some(notes.rules.Extent { top: 20.0, bottom: 40.0 })]
+    let view = notes.rules.Extent { top: 0.0, bottom: 500.0 }
+    let now: i64 = 2000
+    while now < 5000 {
+        d.note.look(place, view, true, now)
+        now += 200
+    }
+    assert !d.note.note.has_changes()
+    d.wait(mut pc, 5000, 6000)
+    let again = opened(mut pc, 7000)
+    assert !again.note.note.has_changes() && again.note.undo(7000)
+    std.test.assert_eq("undone", again.text(), "one\ntwo\n")
+}
+
+test "two texts at once are a conflict, nothing is lost, and undo brings it back" {
+    let pc = Pc { text: js.units("one\ntwo\n") }
+    let d = opened(mut pc, 1000)
+    d.type_text("my ", 1000)
+    pc.write("one\n2\n")
+    d.wait(mut pc, 1100, 3000)
+    d.note.hear(pc.news(), 3000)
+    d.work(mut pc, 3000)
+    assert d.note.note.in_conflict && d.note.status is .Conflict { is_old } && !is_old
+    std.test.assert_eq("not overwritten", js.to_utf8(pc.text), "one\n2\n")
+    assert d.kept.draft != ""
+
+    // The page is closed and opened again.
+    let d = device(d.kept)
+    d.work(mut pc, 4000)
+    assert d.note.note.in_conflict
+    std.test.assert_eq("mine is here", d.text(), "my one\ntwo\n")
+    d.note.show_conflict()
+    assert d.note.choose(.Joined, 4000)
+    d.wait(mut pc, 4000, 6000)
+    std.test.assert_eq("joined", js.to_utf8(pc.text), "my one\n2\n")
+    assert d.kept.draft == "" && d.note.status is .Saved
+
+    assert d.note.undo(7000) && d.note.note.in_conflict
+    assert d.note.choose(.Pc, 7000)
+    d.wait(mut pc, 7000, 9000)
+    std.test.assert_eq("theirs", js.to_utf8(pc.text), "one\n2\n")
+}
+
+test "without an answer the text stays here, and goes when the computer is back" {
+    let pc = Pc { text: js.units("one") }
+    let d = opened(mut pc, 1000)
+    pc.is_away = true
+    d.type_text("x", 1000)
+    d.wait(mut pc, 1000, 6000)
+    assert d.note.status is .Failed(_) && d.kept.draft != "" && d.note.is_settled()
+    d.note.leave(6000)
+    d.work(mut pc, 6000)
+    // The page is closed. Next time, still without an answer, the text seen last is shown and cannot be changed.
+    let later = device(d.kept)
+    std.test.assert_eq("seen", later.text(), "one")
+    let put = later.note.editor.type_text(later.note.note.text(), js.units("y"))
+    assert !later.note.put(put, 7000) && is_waiting(d.kept)
+    pc.is_away = false
+    later.note.back(8000)
+    later.work(mut pc, 8000)
+    later.wait(mut pc, 8000, 9500)
+    std.test.assert_eq("saved", js.to_utf8(pc.text), "xone")
+    assert !is_waiting(later.kept)
+}
+
+test "a save whose answer was lost is no conflict" {
+    let pc = Pc { text: js.units("one") }
+    let d = opened(mut pc, 1000)
+    d.type_text("x", 1000)
+    d.note.tick(1900)
+    for order in d.note.take_orders() { if order is .SaveState(save) { d.note.state_answer(pc.save_state(save), 1900) } }
+    d.note.tick(2000)
+    for order in d.note.take_orders() { if order is .Save(save) { assert pc.save(save).is_ok(); d.note.text_answer(.Err(away()), 2000) } }
+    std.test.assert_eq("there", js.to_utf8(pc.text), "xone")
+    d.type_text("y", 2500)
+    d.note.back(3000)
+    d.work(mut pc, 3000)
+    d.wait(mut pc, 3000, 5000)
+    assert !d.note.note.in_conflict && d.note.status is .Saved
+    std.test.assert_eq("both", js.to_utf8(pc.text), "xyone")
+}
+
+test "two devices change marks and text of one note, and both have all of it" {
+    let pc = Pc { text: js.units("one\ntwo\n") }
+    let a = opened(mut pc, 1000)
+    let b = opened(mut pc, 1000)
+    a.note.select(4, 4)
+    assert a.note.toggle_mark("a1", 1100)
+    a.wait(mut pc, 1100, 2000)
+    assert b.note.toggle_mark("b1", 2100)
+    // Its first try is refused, for the state is another one by now.
+    b.note.tick(2700)
+    b.work(mut pc, 2700)
+    b.note.hear(pc.news(), 2800)
+    b.wait(mut pc, 2800, 4000)
+    a.note.hear(pc.news(), 4100)
+    std.test.assert_eq("marks", (a.note.note.marks.len(), b.note.note.marks.len()), (2, 2))
+    a.type_text("x", 4200)
+    a.wait(mut pc, 4200, 6000)
+    b.note.hear(pc.news(), 6100)
+    std.test.assert_eq("text", b.text(), a.text())
+    assert !b.note.note.has_changes()
+}
+
+test "while a word is put together nothing from elsewhere goes in" {
+    let pc = Pc { text: js.units("one\ntwo\n") }
+    let d = opened(mut pc, 1000)
+    d.note.compose(true, 1000)
+    pc.write("1\ntwo\n")
+    d.note.hear(pc.news(), 1100)
+    std.test.assert_eq("as it was", d.text(), "one\ntwo\n")
+    d.note.compose(false, 1200)
+    std.test.assert_eq("now", d.text(), "1\ntwo\n")
+}
+
+test "a file that is gone leaves the unsent text to be read" {
+    let pc = Pc { text: js.units("one") }
+    let d = opened(mut pc, 1000)
+    pc.is_away = true
+    d.type_text("x", 1000)
+    d.wait(mut pc, 1000, 3000)
+    let gone = device(d.kept)
+    let _ = gone.note.take_orders()
+    gone.note.ended(action.Error { reason: .NotFound, message: "gone", code: "notes.missing" }, 4000)
+    std.test.assert_eq("text", gone.text(), "xone")
+    assert gone.note.phase is .Shut(e) && e.code == "notes.missing"
+    gone.note.tick(7100)
+    assert gone.note.take_orders().any { order => order is .Watch(_) }
+}
