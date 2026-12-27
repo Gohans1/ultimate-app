@@ -379,13 +379,38 @@ static UiWinShared *shared_create_new(bool prefer_warp, uint64_t generation) {
     return s;
 }
 
-static UiWinShared *shared_acquire(bool prefer_warp) {
+// The driver of a graphics card takes 150 ms and more to load, WARP 15. So the first pictures are drawn by WARP, and the
+// card takes over as another generation once it is there. `g_card` ends when it is, or when there is none.
+static HANDLE        g_card = NULL;
+
+static DWORD WINAPI load_card(void *hwnd) {
+    AcquireSRWLockExclusive(&g_dev_lock);
+    uint64_t gen = g_next_gen[0]++;
+    ReleaseSRWLockExclusive(&g_dev_lock);
+    UiWinShared *s = shared_create_new(false, gen);
+    if (!s) return 0u;
+    s->ref_count = 0u;
+    AcquireSRWLockExclusive(&g_dev_lock);
+    bool is_wanted = !s->is_warp && g_current[0] && g_current[0]->is_warp;
+    if (is_wanted) g_current[0] = s;
+    ReleaseSRWLockExclusive(&g_dev_lock);
+    if (is_wanted) (void)PostMessageW((HWND)hwnd, WM_APP_WAKE, 0u, 0); else shared_destroy(s);
+    return 0u;
+}
+
+static UiWinShared *shared_acquire(bool prefer_warp, HWND shown_in) {
     uint32_t idx = prefer_warp ? 1u : 0u;
     AcquireSRWLockExclusive(&g_dev_lock);
     UiWinShared *s = g_current[idx];
     if (!s) {
         uint64_t gen = g_next_gen[idx]++;
-        s = shared_create_new(prefer_warp, gen);
+        bool is_quick = shown_in && !prefer_warp && !g_card;
+        s = shared_create_new(prefer_warp || is_quick, gen);
+        if (is_quick && s) g_card = CreateThread(NULL, 0u, load_card, (void *)shown_in, 0u, NULL);
+        if (is_quick && !g_card) {
+            shared_destroy(s);
+            s = shared_create_new(false, gen);
+        }
         if (!s) {
             ReleaseSRWLockExclusive(&g_dev_lock);
             return NULL;
@@ -1037,7 +1062,7 @@ UiGpu *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t heigh
     g->clips    = calloc(MAX_CLIPS, sizeof(ClipRect));
     g->imgs     = calloc(MAX_IMAGE_INSTS, sizeof(ImageInst));
     g->text     = ui_text_create(g->scale);
-    g->shared   = shared_acquire(g->surf.prefer_warp);
+    g->shared   = shared_acquire(g->surf.prefer_warp, g->headless ? NULL : (HWND)g->surf.hwnd);
 
     if (!g->fence_ev || !g->quads || !g->tris || !g->glyphs || !g->clips || !g->imgs || !g->text || !g->shared) {
         ui_gpu_destroy(g);
@@ -1052,6 +1077,8 @@ UiGpu *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t heigh
 
 void ui_gpu_destroy(UiGpu *g) {
     if (!g) return;
+    // A process that ends while a driver loads can hang.
+    if (g_card) (void)WaitForSingleObject(g_card, INFINITE);
     release_gpu_objects(g, false);
     if (g->shared) {
         shared_release(g->shared, g->surf.prefer_warp);
@@ -1174,6 +1201,14 @@ static bool check_device_ok(UiGpu *g) {
         return false;
     }
     return ui_gpu_recover_device_removed(g);
+}
+
+bool ui_gpu_card_came(const UiGpu *g) { return g && !g->device_lost && shared_has_newer_gen(g->dev_gen, g->surf.prefer_warp); }
+
+// An image lives on one device. What is uploaded before the card is there would be lost with WARP.
+static bool settle(UiGpu *g) {
+    if (g_card && g->shared && g->shared->is_warp) (void)WaitForSingleObject(g_card, INFINITE);
+    return check_device_ok(g);
 }
 
 // -----------------------------------------------------------------------------
@@ -1758,6 +1793,7 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
     }
 
     ID3D12Resource *tex = NULL;
+    if (!settle(g)) return 0u;
     if (!upload_rgba_to_tex(g, rgba, w, h, w * 4u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, &tex)) return 0u;
     // upload_rgba_to_tex already synchronized the queue before returning.
     COM_RELEASE(g->images[slot - 1u].tex);
@@ -1785,6 +1821,7 @@ bool ui_gpu_upload_external_pixels(
     if ((uint64_t)rb * (uint64_t)h > pixels_len) return false;
     DXGI_FORMAT fmt = (order == PixelOrder_Bgra8) ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     ID3D12Resource *tex = NULL;
+    if (!settle(g)) return false;
     if (!upload_rgba_to_tex(g, pixels, w, h, rb, fmt, &tex)) return false;
     // upload_rgba_to_tex already synchronized the queue before returning.
     COM_RELEASE(g->externals[slot - 1u].tex);

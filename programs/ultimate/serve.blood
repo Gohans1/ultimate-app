@@ -16,7 +16,8 @@ priv const QUIET_TRIES: u32 = 20
 priv const WINDOW_NS: u64 = 5_000_000_000
 
 priv layer ProgramLive(end: std.tasks.CancelSource, key: WindowKey): host.Program needs { action.Host, win.shell.Front, win.startup.Startup, std.Log, std.sys.Clock, std.sys.Process } {
-    let started: std.sync.Mutex<Option<u64>> = std.sync.Mutex.new(.None)
+    /// When the last window was started, and its process.
+    let started: std.sync.Mutex<Option<(u64, u32)>> = std.sync.Mutex.new(.None)
 
     fn open_window(place: app.OpenAt) {
         if action.Host.is_followed(app.WINDOW.name) {
@@ -27,14 +28,15 @@ priv layer ProgramLive(end: std.tasks.CancelSource, key: WindowKey): host.Progra
         started.with { mut at =>
             let now = std.sys.Clock.now()
             // It is on its way and has not connected yet.
-            if at is .Some(before) && now - before < WINDOW_NS { return }
-            at = .Some(now)
-            start_window(WindowKey { place: place.place.clone(), ..key.clone() }) catch {
+            if at is .Some((before, process)) && now - before < WINDOW_NS && (try std.sys.Process.kill(process.to_u64(), 0)) is .Ok(_) { return }
+            let process = start_window(WindowKey { place: place.place.clone(), ..key.clone() }) catch {
                 std.sys.IoError { kind, .. } => {
                     at = .None
                     std.Log.log(.Error, "host", "the window cannot be opened: $kind", [])
+                    return
                 }
             }
+            at = .Some((now, process))
         }
     }
     fn quit() { end.cancel() }
@@ -53,11 +55,12 @@ priv const STARTUP_NAME: str = "Ultimate"
 
 priv fn no_startup(e: win.sys.OsError) -> action.Error { action.Error { reason: .Unavailable, message: "Windows does not let the program into its startup: ${e.message}", next: "look at Startup apps in Task Manager" } }
 
-priv fn start_window(key: WindowKey) needs { win.shell.Front, std.sys.Process } fails { std.sys.IoError } {
+priv fn start_window(key: WindowKey) -> u32 needs { win.shell.Front, std.sys.Process } fails { std.sys.IoError } {
     let command = std.sys.command(std.sys.Process.self_path()?)
     std.sys.arg(mut command, WINDOW_ROLE)
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false, detached: true })?
-    win.shell.Front.hand_to(child.pid())
+    let process = child.pid()
+    win.shell.Front.hand_to(process)
     let told = try child.write_all(std.json.encode(key))
     child.close_stdin()
     // A window that hears nothing ends by itself.
@@ -69,6 +72,7 @@ priv fn start_window(key: WindowKey) needs { win.shell.Front, std.sys.Process } 
         }
     }
     told?
+    process
 }
 
 priv layer BellLive: host.Bell needs { win.desktop.Desktop, win.push.Push, win.secret.Secrets, std.Log } {

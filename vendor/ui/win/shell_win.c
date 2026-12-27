@@ -71,7 +71,6 @@ _Static_assert(EV_QUIT == UI_INBOX_EV_QUIT, "EV_QUIT must match UI_INBOX_EV_QUIT
 #define BENCH_MAX         4096u
 #define TICK_NS                   8333333uLL // ~120 Hz fallback pacing while animating
 #define FRAME_LATENCY_POLL_CAP_MS 50u        // Bounds waitable-swapchain poll sleep if occluded
-#define WM_APP_WAKE       (WM_APP + 1u)
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
@@ -1217,6 +1216,12 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     switch (msg) {
         case WM_APP_WAKE:
             ui_shell_wake_clear(&s->core.wake);
+            // The same size again asks for a picture.
+            if (ui_gpu_card_came(s->gpu)) {
+                (void)push_event_shell(s, (HostEvent){
+                    .kind = EV_RESIZE, .a = (int32_t)(s->w_pt * 16u), .b = (int32_t)(s->h_pt * 16u), .t_ns = mono_ns(),
+                });
+            }
             return 0;
 
         case WM_CLOSE:
