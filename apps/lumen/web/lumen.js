@@ -3,7 +3,7 @@
 import { start } from './bridge.js'
 
 // By the numbers of `lumen.paint.FILES`.
-const FILES = { portrait: { 0: './assets/models/david-hd.glb', 1: './assets/models/david.sdf', 6: './assets/agx.bin' }, studio: { 2: './assets/studio/stand-in.glb', 3: './assets/studio/reflections.rgb9e5', 4: './assets/studio/split-sum.f32', 5: './assets/studio/prints.rgba', 6: './assets/agx.bin' } }
+const FILES = { portrait: { 0: './assets/models/david-hd.glb', 1: './assets/models/david.sdf' }, studio: { 2: './assets/studio/stand-in.glb', 3: './assets/studio/reflections.rgb9e5', 4: './assets/studio/split-sum.f32', 5: './assets/studio/prints.rgba' } }
 
 const element = (tag, name, parent) => { const made = document.createElement(tag); made.className = name; parent?.append(made); return made }
 

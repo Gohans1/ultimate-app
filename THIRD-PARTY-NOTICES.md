@@ -52,6 +52,10 @@ Its plaster is shaded after the EON model: Jamie Portsmouth, Peter Kutz and Step
 [EON: A Practical Energy-Preserving Rough Diffuse BRDF](https://jcgt.org/published/0014/01/06/), Journal of Computer
 Graphics Techniques 14 (1), 2025. The formula came with Lumen's shader; nothing of the paper's text or pictures is here.
 
+The bust in `apps/lumen/web/assets/models` and its smaller copy in `apps/lumen/web/assets/studio` were made by Lumen's author
+from a scan of a plaster cast after Michelangelo's David, [KAS2232](https://open.smk.dk/en/artwork/image/KAS2232) of the
+National Gallery of Denmark (SMK), which gives it to the public domain (CC0).
+
 ## three.js
 
 The shaders for materials, lights, shadows, reflections and colour in `apps/lumen/scene/glsl`, and the way the shapes in
