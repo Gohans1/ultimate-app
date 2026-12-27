@@ -1,0 +1,95 @@
+namespace win.http
+
+priv shareable extern service CountApi {
+    fn this() -> u64 = "GetCurrentProcess";
+    fn handles(process: u64, @ptr mut count: [u32]) -> i32 = "GetProcessHandleCount";
+    fn cycles(process: u64, @ptr mut count: [u64]) -> i32 = "QueryProcessCycleTime";
+}
+
+priv fn handles() -> u32 needs { CountApi } { let n = [0u32]; let _ = CountApi.handles(CountApi.this(), mut n); n[0] }
+priv fn cycles() -> u64 needs { CountApi } { let n = [0u64]; let _ = CountApi.cycles(CountApi.this(), mut n); n[0] }
+
+priv fn plain(port: u16) needs { std.sys.Net } {
+    let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { std.sys.IoError { .. } => return }
+    defer std.sys.Net.close_quiet(move c)
+    let _ = std.sys.Net.send(c, std.bytes.of_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n")) ?? ()
+    let data = std.bytes.Bytes.new()
+    while (std.sys.Net.recv(c, mut data) ?? 0) > 0 {}
+}
+
+priv fn half(port: u16, how: u64) needs { Windows } {
+    let session = HttpApi.open(win.sys.wide("ultimate"), 1, 0, 0, 0x10000000)
+    if how > 0 {
+        let connection = HttpApi.connect(session, win.sys.wide("127.0.0.1"), port, 0)
+        if how > 1 { let _ = HttpApi.close(HttpApi.open_request(connection, win.sys.wide("GET"), win.sys.wide("/"), 0, 0, 0, 0x40)) }
+        let _ = HttpApi.close(connection)
+    }
+    let _ = HttpApi.close(session)
+}
+
+priv fn exchange_in(session: u64, features: u32, request: HttpRequest) -> Vec<u8> needs { Windows } fails { win.sys.OsError, HttpError } {
+    win.sys.check(HttpApi.set_timeouts(session, 0, 0, 0, 0))? // none: `finish_step` has the limit
+    let connection = win.sys.check_handle(HttpApi.connect(session, win.sys.wide("127.0.0.1"), request.port, 0))?
+    defer HttpApi.close(connection)
+
+    let body = win.sys.Block.of_bytes(std.bytes.of_str(request.json ?? ""))
+    defer win.sys.Block.free(move body)
+    let shared = win.sys.Block.new(BUFFER + READ_SIZE)
+    defer win.sys.Block.free(move shared)
+    let step_event = win.sys.check_handle(HttpApi.create_event(0, 0, 0, 0))?
+    defer win.sys.Kernel.close_handle(step_event)
+    let closed_event = win.sys.check_handle(HttpApi.create_event(0, 0, 0, 0))?
+    defer win.sys.Kernel.close_handle(closed_event)
+    win.sys.store_u64(shared.address + STEP_EVENT, step_event)
+    win.sys.store_u64(shared.address + CLOSED_EVENT, closed_event)
+
+    // WINHTTP_FLAG_ESCAPE_DISABLE, WINHTTP_FLAG_SECURE
+    let flags: u32 = if request.secure { 0x800040 } else { 0x40 }
+    let call = win.sys.check_handle(HttpApi.open_request(connection, win.sys.wide(request.method), win.sys.wide(request.path), 0, 0, 0, flags))?
+    let is_listening = HttpApi.set_context(call, 45, [shared.address], 8) != 0 && HttpApi.set_callback(call, HttpApi.progress(), NOTIFICATIONS, 0) != 0xFFFFFFFFFFFFFFFF
+    if !is_listening {
+        let error = win.sys.OsError.of(win.sys.Kernel.last_error())
+        let _ = HttpApi.close(call)
+        fail error
+    }
+    // WinHTTP may write to `shared` and read `body` until it says that the request is closed.
+    defer HttpApi.wait(closed_event, 0xFFFFFFFF)
+    defer HttpApi.close(call)
+    win.sys.check(HttpApi.set_number(call, 63, [features], 4))? // WINHTTP_OPTION_DISABLE_FEATURE: cookies, redirects, authentication, keep-alive
+    // Any certificate will do, which is safe only because the host above is this computer.
+    if request.secure { win.sys.check(HttpApi.set_number(call, 31, [0x3300], 4))? } // WINHTTP_OPTION_SECURITY_FLAGS
+
+    let headers = "Authorization: ${request.authorization}"
+    if request.json.is_some() { headers.push("\r\nContent-Type: application/json") }
+    let size = body.size.to_u32()
+    let _ = finish_step(shared.address, HttpApi.send(call, win.sys.wide(headers), 0xFFFFFFFF, body.address, size, size, shared.address))?
+    let _ = finish_step(shared.address, HttpApi.receive(call, 0))?
+    let status = query_status(call)
+    if status < 200 || status > 299 { fail .Status { code: status } }
+    read_body(call, shared.address)?
+}
+
+
+@timeout(ms: 300000) test "REVIEW whose handles" {
+    provide { Real, CountApi } {
+        let out = "start ${handles()}"
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        for round in 0u64..10 {
+            scope {
+                let served = fork { for _ in 0..200 { let _ = serve(listener, ok("{}")) ?? "" } }
+                for _ in 0..200 { let _ = words(try LocalHttp.send(HttpRequest { port, ..get("/") })) }
+                std.tasks.Task.join_ok(move served)
+            }
+            out.push("\nafter ${(round + 1) * 200} requests ${handles()}")
+            std.sys.Fs.write("C:/Users/PC/AppData/Local/ultimate-work/scratch/review-win-a/handles.txt", std.bytes.of_str(out))?
+        }
+        for i in 0u64..9 {
+            std.sys.Clock.sleep(std.time.seconds(20))
+            out.push("\nquiet for ${(i + 1) * 20} s: ${handles()}")
+            std.sys.Fs.write("C:/Users/PC/AppData/Local/ultimate-work/scratch/review-win-a/handles.txt", std.bytes.of_str(out))?
+        }
+        std.test.assert_eq(out, 1u64, 2u64)
+    }
+}
