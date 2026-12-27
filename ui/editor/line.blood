@@ -1,0 +1,264 @@
+/// What both screens draw: lines, each with its fields, each field with its runs.
+/// Places inside a line are UTF-16 units of the note, counted from `Line.from`, so an edit elsewhere moves only that.
+namespace editor
+
+@derive(Copy, Eq, Show)
+pub enum View {
+    /// The Markdown text, one line for each of its lines.
+    Source
+    /// The page, and one types into it. One line for each paragraph, line of code or row of a table.
+    Visual
+}
+
+@derive(Eq)
+pub struct Line {
+    /// Where it starts in the note, with the markers, signs or fence before its words.
+    pub from: u64
+    pub kind: Line.Kind
+    /// The blocks around it, the outermost first.
+    pub frames: Vec<Frame>
+    /// How many of the innermost frames start with this line. Those show their marker here.
+    pub opens: u64
+    /// One, and in a table one for each cell. A caret is always in a field.
+    pub fields: Vec<Field>
+    /// Where its block starts, on the first line of that: a code block or table has several.
+    pub block_from: Option<u32>
+    /// Where its block ends, on the last line of that.
+    pub block_to: Option<u32>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Line.Kind {
+    Paragraph
+    Heading(u8)
+    /// A line of a code block.
+    Code
+    /// A row of a table.
+    Row { is_head: bool }
+    /// The line that is always seen of a `<details>`.
+    Summary
+    /// A paragraph with nothing in it yet. Markdown has none, so it stands on a blank line of its own.
+    Empty
+    /// Shown as one thing that cannot be typed into. Its only run is a `Thing`.
+    Rule
+    Formula
+    Properties
+    /// An HTML table, which may have merged cells.
+    Grid
+}
+
+pub fn Line.Kind.is_thing(kind: Line.Kind) -> bool { kind is .Rule | .Formula | .Properties | .Grid }
+
+/// Text that flows, so that the end of one line can be joined to the start of another.
+pub fn Line.Kind.is_prose(kind: Line.Kind) -> bool { kind is .Paragraph | .Heading(_) | .Empty }
+
+@derive(Eq)
+pub enum Frame {
+    Quote
+    Callout(markdown.CalloutKind)
+    Item(Marker)
+    Details
+    Footnote(Vec<u16>)
+}
+
+/// What stands before an item of a list, such as `- `, `10. ` or `- [ ] `.
+@derive(Copy, Eq, Show)
+pub struct Marker {
+    /// Where it starts, in the line that the item starts with, and 0 in its other lines.
+    pub from: u32
+    /// It is the first item of its list.
+    pub is_first: bool
+    /// How many columns the item's other lines are indented by.
+    pub width: u32
+    pub number: Option<u32>
+    pub is_done: Option<bool>
+    pub is_tight: bool
+}
+
+@derive(Eq)
+pub struct Field {
+    pub from: u32
+    pub to: u32
+    /// They follow each other without gaps from `from` to `to`.
+    pub runs: Vec<Run>
+    pub align: markdown.Align = .Unset
+    pub room: Option<std.Box<Room>> = .None
+}
+
+/// What has to come before and behind the first words typed in a field, when the text has no room for them yet.
+@derive(Eq)
+pub struct Room { pub lead: str, pub tail: str }
+
+fn Field.lead(field: Field) -> str { if field.room is .Some(room) { room.view().lead.clone() } else { "" } }
+
+fn Field.tail(field: Field) -> str { if field.room is .Some(room) { room.view().tail.clone() } else { "" } }
+
+fn room_of(lead: str, tail: str) -> Option<std.Box<Room>> {
+    if lead == "" && tail == "" { .None } else { .Some(std.Box.new(Room { lead: lead.clone(), tail: tail.clone() })) }
+}
+
+@derive(Eq)
+pub struct Run {
+    pub from: u32
+    pub to: u32
+    pub kind: Run.Kind
+    pub style: Style
+    /// As CSS writes it; `.None` for the colour of the text.
+    pub colour: Option<std.Box<str>> = .None
+}
+
+@derive(Eq)
+pub enum Run.Kind {
+    Text
+    /// Shown as other text, and the caret does not go inside.
+    Swapped(std.Box<Vec<u16>>)
+    /// Not shown.
+    Sign
+    Open(markdown.MarkKind)
+    Close(markdown.MarkKind)
+    /// A line break of the source that shows as a space.
+    SoftBreak
+    HardBreak
+    /// A picture, a footnote's number or a line that is one thing: one place wide. The Markdown tree knows what it is.
+    Thing
+}
+
+/// Which marks a run has.
+@derive(Copy, Eq, Show)
+pub struct Style { pub bits: u16 = 0 }
+
+pub const BOLD: u16 = 1
+pub const ITALIC: u16 = 2
+pub const STRIKE: u16 = 4
+pub const CODE: u16 = 8
+pub const LINK: u16 = 16
+pub const HIGHLIGHT: u16 = 32
+pub const KEY: u16 = 64
+pub const MATH: u16 = 128
+/// A sign of Markdown, which only the Source view shows.
+pub const SIGN: u16 = 256
+
+pub fn Style.has(style: Style, bit: u16) -> bool { style.bits & bit != 0 }
+
+fn Style.with(style: Style, bit: u16) -> Style { Style { bits: style.bits | bit } }
+
+fn bit_of(kind: markdown.MarkKind) -> u16 {
+    match kind {
+        .Strong => BOLD
+        .Emphasis => ITALIC
+        .Strike => STRIKE
+        .Code => CODE
+        .Link => LINK
+        .Highlight => HIGHLIGHT
+        .Key => KEY
+        .Math => MATH
+        .Colour => 0
+    }
+}
+
+pub fn Line.start(line: Line) -> u64 { line.from + line.fields[0].from.to_u64() }
+
+pub fn Line.end(line: Line) -> u64 { line.from + line.fields[line.fields.len() - 1].to.to_u64() }
+
+/// The last place for a caret, which is in the last cell that the text has.
+fn Line.last_place(line: Line) -> u64 { line.from + line.fields[line.field_at(std.u64.MAX)].to.to_u64() }
+
+/// The field for a caret at `at` in the note: the last one that starts at or before it. A cell that the text does not
+/// have yet stands where the last one ends, and the caret there is in the last one.
+pub fn Line.field_at(line: Line, at: u64) -> u64 {
+    let i = line.fields.len() - 1
+    while i > 0 && (line.from + line.fields[i].from.to_u64() > at || line.is_missing(i)) { i -= 1 }
+    i
+}
+
+/// Whether the text has no such cell yet, as its row is shorter than the head of the table.
+fn Line.is_missing(line: Line, field: u64) -> bool { line.kind is .Row { .. } && line.fields[field].tail() != "" }
+
+pub fn Field.is_empty(field: Field) -> bool { field.from == field.to }
+
+/// The unit that stands for one thing in shown text.
+pub const THING: u16 = 0xFFFC
+
+fn Run.shown_len(run: Run) -> u64 {
+    match run.kind {
+        .Text => (run.to - run.from).to_u64()
+        .Swapped(shown) => shown.view().len()
+        .Sign | .Open(_) | .Close(_) => 0
+        .SoftBreak | .HardBreak | .Thing => 1
+    }
+}
+
+pub fn Field.shown_len(field: Field) -> u64 {
+    let len: u64 = 0
+    for run in field.runs { len += run.shown_len() }
+    len
+}
+
+/// The words as they are read, of a field of `line` in the note `text`.
+pub fn Line.shown(line: Line, field: u64, text: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for run in line.fields[field].runs {
+        match run.kind {
+            .Text => js.push(mut out, text[line.from + run.from.to_u64()..line.from + run.to.to_u64()])
+            .Swapped(shown) => js.push(mut out, shown.view().view_of())
+            .Sign | .Open(_) | .Close(_) => {}
+            .SoftBreak => out.push(' ')
+            .HardBreak => out.push('\n')
+            .Thing => out.push(THING)
+        }
+    }
+    out
+}
+
+/// How many shown units stand before `at`, a place counted from `Line.from`. Inside a swapped text that is its start.
+pub fn Field.to_shown(field: Field, at: u32) -> u64 {
+    let shown: u64 = 0
+    for run in field.runs {
+        if at <= run.from { break }
+        if at < run.to {
+            if run.kind == .Text { shown += (at - run.from).to_u64() }
+            break
+        }
+        shown += run.shown_len()
+    }
+    shown
+}
+
+/// The place of a caret with `shown` units before it. Where signs stand there, it is right behind the last letter, so
+/// typing goes on in bold; but behind a link or code, which end with their last letter.
+pub fn Field.to_source(field: Field, shown: u64) -> u32 {
+    let left = shown
+    for i in 0..field.runs.len() {
+        let len = field.runs[i].shown_len()
+        if left > len || (left == 0 && i == 0 && len == 0) || (left > 0 && len == 0) {
+            left -= std.num.min(len, left)
+            continue
+        }
+        if left == 0 { return field.behind_closed(i, field.runs[i].from) }
+        if left < len { return if field.runs[i].kind == .Text { field.runs[i].from + left.to_u32() } else { field.runs[i].from } }
+        return field.behind_closed(i + 1, field.runs[i].to)
+    }
+    field.to
+}
+
+priv fn Field.behind_closed(field: Field, first: u64, at: u32) -> u32 {
+    let out = at
+    for i in first..field.runs.len() {
+        match field.runs[i].kind {
+            .Close(kind) => { if kind is .Link | .Code | .Key | .Math { out = field.runs[i].to } }
+            _ => { break }
+        }
+    }
+    out
+}
+
+/// The place in front of the letter behind the caret, inside marks that open there.
+fn Field.before_next(field: Field, at: u32) -> u32 {
+    let out = at
+    for run in field.runs {
+        if run.from < out { continue }
+        if run.from > out || !(run.kind is .Sign | .Open(_) | .Close(_)) { break }
+        out = run.to
+    }
+    out
+}
