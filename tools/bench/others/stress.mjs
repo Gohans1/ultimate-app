@@ -120,5 +120,5 @@ if (test === "killed") {
       writeFileSync(note, write(number));
     } else if (found < promised) counts.older_than_promised++;
   }
-  console.log(JSON.stringify({ test, times, ...counts }));
+  console.log(JSON.stringify({ test, times, program: command[0].split(/[\\/]/).pop(), ...counts }));
 }
