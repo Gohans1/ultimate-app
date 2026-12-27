@@ -97,11 +97,19 @@ priv fn page_look(lines: [editor.Line], i: u64) -> Look {
     } }
     let goes_on = shared(lines, i + 1)
     for d in goes_on..line.frames.len() { if line.frames[d] is .Callout(_) { look.below += 14.0 } }
-    if i == 0 { look.gap = 0.0 }
     look
 }
 
-fn look_of(e: editor.Editor, i: u64) -> Look { if e.shown_as() == .Source { source_look(e.lines[i].kind) } else { page_look(e.lines, i) } }
+/// Free room above the first line and below the last one, so that the end of a note can be read in the middle of the screen.
+priv const ABOVE_ALL: f32 = 36.0
+priv const BELOW_ALL: f32 = 240.0
+
+fn look_of(e: editor.Editor, i: u64) -> Look {
+    let look = if e.shown_as() == .Source { source_look(e.lines[i].kind) } else { page_look(e.lines, i) }
+    if i == 0 { look.gap = ABOVE_ALL }
+    if i + 1 == e.lines.len() { look.below += BELOW_ALL }
+    look
+}
 
 /// The first and the line behind the last of the table that line `i` is a row of.
 fn table_around(lines: [editor.Line], i: u64) -> (u64, u64) {
@@ -142,7 +150,7 @@ priv fn ghosts_in(e: editor.Editor, i: u64, ghosts: Vec<Ghost>) -> Vec<Ghost> {
     if ghosts.is_empty() { return [] }
     let from = if i == 0 { 0 } else { e.lines[i].from }
     let to = if i + 1 < e.lines.len() { e.lines[i + 1].from } else { std.u64.MAX }
-    [Ghost { at: one.at, text: one.text.clone() } for one in ghosts if one.at >= from && one.at < to]
+    [one.clone() for one in ghosts if one.at >= from && one.at < to]
 }
 
 /// All lines anew: another width, another view, or changes that are shown or no longer shown.
@@ -175,10 +183,13 @@ fn Sheet.lay_changed(mut s: Sheet, e: editor.Editor, text: [u16], changed: edito
 }
 
 /// `ui.VList` cannot insert a row in the middle, so it is made anew.
-priv fn Sheet.stack(mut s: Sheet) {
+priv fn Sheet.stack(mut s: Sheet) { s.see(s.high()) }
+
+/// `high` of it can be seen from now on.
+fn Sheet.see(mut s: Sheet, high: f32) {
     let heights: Vec<i64> = [ui.engine.height_units(line.high()) for line in s.lines]
     let at = s.rows.offset()
-    s.rows = ui.VList.from(s.lines.len(), 0, heights, Vec.filled(s.lines.len(), false), s.high(), OVER)
+    s.rows = ui.VList.from(s.lines.len(), 0, heights, Vec.filled(s.lines.len(), false), high, OVER)
     let _ = s.rows.scroll_to(at)
 }
 
@@ -284,6 +295,16 @@ fn Sheet.beside(mut s: Sheet, e: editor.Editor, text: [u16], at: u64, is_down: b
     s.place_in(e, text, spot.line - 1, x, s.lines[spot.line - 1].high(), ghosts, w)
 }
 
+/// The place one screen further, which moves by as much.
+fn Sheet.page_on(mut s: Sheet, e: editor.Editor, text: [u16], at: u64, is_down: bool, ghosts: Vec<Ghost>, w: Widths) -> u64 {
+    let spot = s.spot(e, text, at, ghosts, w)
+    let x = s.goal ?? spot.x
+    s.goal = .Some(x)
+    let by = std.num.max(spot.high, s.high() - spot.high * 2.0) * if is_down { 1.0 } else { -1.0 }
+    s.scroll_to(s.offset() + by)
+    s.place_at(e, text, x, s.top(spot.line) + spot.y + spot.high / 2.0 + by, ghosts, w)
+}
+
 /// The start or the end of the row that the caret is in.
 fn Sheet.row_edge(s: Sheet, e: editor.Editor, text: [u16], at: u64, is_end: bool, ghosts: Vec<Ghost>, w: Widths) -> u64 {
     let spot = s.spot(e, text, at, ghosts, w)
@@ -311,4 +332,34 @@ fn Sheet.shift_table(mut s: Sheet, e: editor.Editor, i: u64, by: f32) {
     let shift = std.num.max(0.0f32, std.num.min(s.lines[i].shift + by, whole - s.wide))
     let (first, end) = table_around(e.lines, i)
     for k in first..end { s.lines[k].shift = shift }
+}
+
+/// How high all of it is.
+fn Sheet.whole(s: Sheet) -> f32 { ui.engine.points(s.rows.rows.top(s.lines.len())) }
+
+/// Whether a place can be seen, and if not, brings it to a third of the height, where one looks first.
+fn Sheet.show_far(mut s: Sheet, e: editor.Editor, text: [u16], at: u64, ghosts: Vec<Ghost>, w: Widths) {
+    let spot = s.spot(e, text, at, ghosts, w)
+    let top = s.top(spot.line) + spot.y
+    if top < s.offset() || top + spot.high > s.offset() + s.high() { s.scroll_to(top - s.high() / 3.0) }
+    s.show(e, text, at, ghosts, w)
+}
+
+/// From where to where the ghosts that stand at `at` go, measured from the start of the note.
+fn Sheet.ghost_extent(s: Sheet, e: editor.Editor, text: [u16], at: u64, ghosts: Vec<Ghost>, w: Widths) -> (f32, f32) {
+    let spot = s.spot(e, text, at, ghosts, w)
+    let laid = s.lines[spot.line]
+    let own = ghosts_in(e, spot.line, ghosts)
+    let out: Option<(f32, f32)> = .None
+    for piece in laid.pieces {
+        let units = units_of(e.lines[spot.line], piece.field.to_u64(), text, laid.look, own, w)
+        for k in piece.first.to_u64()..piece.end.to_u64() {
+            if units[k].kind is .Ghost(i) && own[i.to_u64()].at == at {
+                let top = s.top(spot.line) + laid.look.top() + laid.look.row * piece.row.to_f32()
+                out = .Some((if out is .Some((first, _)) { first } else { top }, top + laid.look.row))
+                break
+            }
+        }
+    }
+    out ?? (s.top(spot.line) + spot.y, s.top(spot.line) + spot.y + spot.high)
 }

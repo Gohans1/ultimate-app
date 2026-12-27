@@ -1,0 +1,410 @@
+/// The pages of the notes. Below `/notes` the address of a page is that of the folder or note in it, and [[RAW]] behind it
+/// means a file that is no note.
+namespace notes.face
+
+pub fn own(about: face.About) -> face.Face {
+    face.Face {
+        about: about.clone(), app: notes.Actions.ByName.app,
+        follows, page, branches: .Some(branches), done: .Some(done), wrong: .Some(wrong), finds: .Some(finds), shows_failure: ["notes.create", "notes.rename", "notes.add_place"],
+    }
+}
+
+priv fn wrong(move error: action.Error) -> Option<action.Words> { notes.wrong(error) }
+
+/// No name in an address has a colon, because it is encoded there.
+priv const RAW: str = ":text"
+
+priv enum At { Home, Folder(str), Note(str), Raw(str) }
+
+priv fn at(facts: face.Facts) -> At {
+    if facts.place.len() < 2 { return .Home }
+    let address = "/${std.text.join(facts.place[1..].to_vec(), "/")}"
+    if (try address.strip_suffix(RAW)) is .Ok(file) { return .Raw(file.clone()) }
+    if notes.rules.is_note(address) { .Note(address) } else { .Folder(address) }
+}
+
+/// The folder that something is in, or "" for what is not in any.
+fn folder_of(address: str) -> str {
+    let names: Vec<str> = [part.clone() for part in address.split("/") if part != ""]
+    if names.len() < 2 { return "" }
+    "/${std.text.join(names[..names.len() - 1].to_vec(), "/")}"
+}
+
+fn place_of(address: str) -> str { "/notes$address" }
+
+priv fn watch(address: str) -> action.Request<notes.Folder> { notes.Actions.Api.watch_folder(notes.At { address: address.clone() }) }
+
+priv fn look(address: str) -> action.Request<notes.Looked> { notes.Actions.Api.look(notes.At { address: address.clone() }) }
+
+priv fn search(facts: face.Facts) -> Option<action.Request<notes.Found>> {
+    let words = facts.kept(FIND).trim().clone()
+    if words.len() < 2 { .None } else { .Some(notes.Actions.Api.find(notes.Search { words })) }
+}
+
+priv fn follows(move facts: face.Facts) -> Vec<face.Follow> {
+    let all = [face.follow(notes.Actions.Api.watch_shelf())].to_vec()
+    match at(facts) {
+        .Home => if search(facts) is .Some(request) { all.push(face.follow(request)) }
+        .Folder(address) => all.push(face.follow(watch(address)))
+        .Note(address) => all.push(face.follow(watch(folder_of(address))))
+        .Raw(address) => all.push(face.follow(look(address)))
+    }
+    all
+}
+
+/// What is typed in the search field, whether files that are no notes are shown, and what the open form is about.
+priv const FIND: str = "notes.find"
+priv const ALL: str = "notes.all"
+/// "new", "rename /docs/Plan.md", "rename the open /docs/Plan.md", "add", or "".
+priv const FORM: str = "notes.form"
+priv const TYPED: str = "notes.typed"
+/// The folder of a new note that is made on the first page.
+priv const WHERE: str = "notes.where"
+
+priv fn form(what: str, typed: str) -> face.Does { .Several([face.keep(FORM, what), face.keep(TYPED, typed), .Focus { key: "form" }]) }
+
+priv fn closed() -> face.Does { .Several([face.keep(FORM, ""), face.keep(TYPED, "")]) }
+
+priv fn page(move facts: face.Facts) -> face.Page {
+    let page = match at(facts) {
+        .Home => home(facts)
+        .Folder(address) => folder(facts, address)
+        .Note(address) => note(facts, address)
+        .Raw(address) => raw(facts, address)
+    }
+    if facts.kept(FORM) != "" { page.escape = closed() }
+    page
+}
+
+/// The names on the way to a folder or note, each with its page.
+priv fn way(address: str) -> Vec<(action.Words, str)> {
+    let out: Vec<(action.Words, str)> = []
+    let names = notes.rules.split_href(address)
+    let place = ""
+    let parts: Vec<str> = [part.clone() for part in address.split("/") if part != ""]
+    for i in 0..parts.len() {
+        place.push("/${parts[i]}")
+        let is_last = i + 1 == parts.len()
+        out.push((face.same(if is_last { notes.rules.without_md(names[i]) } else { names[i].clone() }), if is_last { "" } else { place_of(place) }))
+    }
+    out
+}
+
+// The first page
+
+priv fn home(facts: face.Facts) -> face.Page {
+    let body: Vec<face.Piece> = []
+    let .Some(shelf) = facts.heard(notes.Actions.Api.watch_shelf()) else {
+        body.push(.Text { words: face.words("Opening…", "Đang mở…"), tone: .Plain })
+        return face.Page { body, width: .Whole }
+    }
+    let page = face.Page { width: .Whole }
+    if !shelf.places.is_empty() {
+        page.tools = [new_note("")]
+        for piece in naming(facts, "") { body.push(piece.clone()) }
+        body.push(.Field {
+            key: "find", name: face.words("Find in all notes", "Tìm trong mọi ghi chú"), example: face.words("Words in any order", "Các từ, thứ tự nào cũng được"), value: facts.kept(FIND), icon: .Some(.Search), typed: .Keep { key: FIND }, wrong: face.same(""), enter: .Nothing, using: .Ready,
+        })
+        if search(facts) is .Some(request) {
+            for piece in found(facts, request) { body.push(piece.clone()) }
+            page.body = body
+            return page
+        }
+    }
+    body.push(.Heading { words: face.words("Folders", "Thư mục"), note: face.same("") })
+    if shelf.places.is_empty() {
+        body.push(.Text { words: face.words("No folder yet. Choose one with Markdown files, or an empty one. The files stay where they are.", "Chưa có thư mục nào. Hãy chọn một thư mục có file Markdown, hoặc một thư mục trống. Các file vẫn nằm nguyên chỗ cũ."), tone: .Plain })
+    } else {
+        body.push(.Rows([face.Row {
+            key: one.address.clone(), words: face.same(one.name), below: face.same(one.path), icon: .Some(.Notebook), does: face.go(place_of(one.address)), menu: place_menu(facts, one),
+        } for one in shelf.places]))
+    }
+    if facts.kept(FORM) == "add" { for piece in adding(facts) { body.push(piece.clone()) } } else {
+        let using: face.Use = if facts.is_here { .Ready } else { .Off(face.words("Add folders at the computer itself. Whoever may use one can change every note in it.", "Hãy thêm thư mục ngay trên máy tính. Ai dùng được nó thì sửa được mọi ghi chú trong đó.")) }
+        body.push(.Buttons([face.Button { words: face.words("Add a folder", "Thêm thư mục"), does: form("add", ""), icon: .Some(.FolderPlus), look: if shelf.places.is_empty() { .Main } else { .Plain }, using }]))
+    }
+    if !shelf.pins.is_empty() {
+        body.push(.Heading { words: face.words("Pinned", "Đã ghim"), note: face.same("") })
+        let rows: Vec<face.Row> = []
+        for i in 0..shelf.pins.len() {
+            let one = shelf.pins[i]
+            let words = face.same(notes.rules.without_md(one.name))
+            rows.push(face.Row {
+                key: "pin ${one.address}", words, below: face.same(one.path), icon: .Some(if one.is_note { .FileText } else { .Folder }), is_changed: one.is_changed, does: face.go(place_of(one.address)),
+                buttons: [unpin(one.address)], menu: pin_menu(facts, shelf.pins, i),
+            })
+        }
+        body.push(.Rows(rows))
+    }
+    page.body = body
+    page
+}
+
+priv fn found(facts: face.Facts, request: action.Request<notes.Found>) -> Vec<face.Piece> {
+    let .Some(all) = facts.heard_like(request) else { return [.Text { words: face.words("Looking…", "Đang tìm…"), tone: .Plain }] }
+    if all.hits.is_empty() {
+        return [.Text { words: face.words("Nothing in ${all.searched} notes has all these words. Try one shorter word.", "Không có ghi chú nào trong ${all.searched} cái có đủ các từ này. Hãy thử một từ ngắn hơn."), tone: .Plain }]
+    }
+    let out: Vec<face.Piece> = [.Rows([hit_row(one) for one in all.hits])]
+    if all.is_cut { out.push(.Text { words: face.words("There are more notes than are looked through at once. Type more words to find the right one.", "Có nhiều ghi chú hơn mức tìm một lần. Hãy gõ thêm từ để tìm đúng cái cần."), tone: .Plain }) }
+    out
+}
+
+/// It leads to the line, which a reader finds more easily than the word in it.
+priv fn hit_row(one: notes.Hit) -> face.Row {
+    let opens = face.go(place_of(one.address))
+    let more = if one.lines > 1 { face.words("${one.lines} lines", "${one.lines} dòng") } else { face.same("") }
+    face.Row {
+        key: one.address.clone(), words: face.same(notes.rules.without_md(one.name)), below: face.same(if one.line == 0 { one.path } else { one.text }), note: more, icon: .Some(.FileText),
+        does: if one.line == 0 { opens } else { .Several([opens, face.tell_at(one.address, "line ${one.line}")]) },
+    }
+}
+
+// The forms
+
+/// `folder` is where the note is made, or "" on the first page, where one chooses.
+priv fn new_note(folder: str) -> face.Button { face.Button { words: face.words("New note", "Ghi chú mới"), does: form("new $folder", ""), icon: .Some(.Plus) } }
+
+/// The field with the name of a new note or the new name of one that is there, when it is open for this page.
+priv fn naming(facts: face.Facts, folder: str) -> Vec<face.Piece> {
+    let what = facts.kept(FORM)
+    if what == "new $folder" { return making(facts, folder) }
+    if (try what.strip_prefix("rename /")) is .Ok(rest) && (folder == "" || folder_of("/$rest") == folder) { return renaming(facts, "/$rest", false) }
+    []
+}
+
+priv fn making(facts: face.Facts, folder: str) -> Vec<face.Piece> {
+    let out: Vec<face.Piece> = []
+    let is_home = folder == ""
+    let within = folder.clone()
+    if is_home && facts.heard(notes.Actions.Api.watch_shelf()) is .Some(shelf) {
+        let at = 0u64
+        for i in 0..shelf.places.len() { if shelf.places[i].address == facts.kept(WHERE) { at = i } }
+        within = shelf.places[at].address.clone()
+        if shelf.places.len() > 1 {
+            out.push(.Setting { name: face.words("Folder", "Thư mục"), says: face.same(shelf.places[at].path), control: .Choice { options: [face.Pick { words: face.same(one.name), does: face.keep(WHERE, one.address) } for one in shelf.places], chosen: at }, using: .Ready })
+        }
+    }
+    let name = facts.kept(TYPED).trim().clone()
+    // From the first page nobody would know where it is, so it is pinned.
+    let request = notes.Actions.Api.create(notes.Create { folder: within.clone(), name: name.clone(), pin: is_home })
+    let opens = face.go(place_of("$within/${js.encode_uri_component(full(name))}"))
+    for piece in form_of(facts, face.words("Name of the new note", "Tên ghi chú mới"), face.words("Shopping", "Đi chợ"), request, [opens], face.words("Create", "Tạo"), name == "") { out.push(piece.clone()) }
+    out
+}
+
+/// `is_open`: the note itself is on the page.
+priv fn renaming(facts: face.Facts, address: str, is_open: bool) -> Vec<face.Piece> {
+    let name = facts.kept(TYPED).trim().clone()
+    let request = notes.Actions.Api.rename(notes.Rename { address: address.clone(), name: name.clone() })
+    let then: Vec<face.Does> = if is_open { [face.go(place_of("${folder_of(address)}/${js.encode_uri_component(full(name))}"))] } else { [] }
+    let old = notes.rules.without_md(last_name(address))
+    form_of(facts, face.words("New name of $old", "Tên mới của $old"), face.same(old), request, then, face.words("Rename", "Đổi tên"), name == "" || name == old)
+}
+
+priv fn full(name: str) -> str { if notes.rules.is_note(name) { name.clone() } else { "$name.md" } }
+
+priv fn last_name(address: str) -> str {
+    let names = notes.rules.split_href(address)
+    if names.is_empty() { "" } else { names[names.len() - 1].clone() }
+}
+
+priv fn adding(facts: face.Facts) -> Vec<face.Piece> {
+    let path = facts.kept(TYPED).trim().clone()
+    let request = notes.Actions.Api.add_place(notes.AddPlace { path: path.clone() })
+    form_of(facts, face.words("Folder on this computer", "Thư mục trên máy này"), face.same("D:\\Notes"), request, [], face.words("Add", "Thêm"), path == "")
+}
+
+/// A field, and below it what does it and what gives up. `then` comes once it is done.
+priv fn form_of<T>(facts: face.Facts, name: action.Words, example: action.Words, request: action.Request<T>, then: Vec<face.Does>, deed: action.Words, is_empty: bool) -> Vec<face.Piece> {
+    let does: Vec<face.Does> = [face.call(request), closed()]
+    for one in then { does.push(one.clone()) }
+    let said = if facts.failure(request) is .Some(error) { notes.wrong(error) ?? face.same(error.message) } else { face.same("") }
+    let using: face.Use = if is_empty { .Off(face.words("Type it first", "Hãy gõ trước")) } else if facts.is_sent(request.action) { .Waiting(face.words("One moment…", "Chờ chút…")) } else { .Ready }
+    [
+        .Field { key: "form", name: name.clone(), example: example.clone(), value: facts.kept(TYPED), icon: .None, typed: .Keep { key: TYPED }, wrong: said, enter: if is_empty { .Nothing } else { .Several(does.clone()) }, using: .Ready }
+        .Buttons([face.Button { words: deed.clone(), does: .Several(does), look: .Main, using }, face.Button { words: face.words("Cancel", "Huỷ"), does: closed(), look: .Quiet }])
+    ]
+}
+
+// What can be done with a row
+
+priv fn unpin(address: str) -> face.Button { face.Button { words: face.words("Unpin", "Bỏ ghim"), does: face.call(notes.Actions.Api.unpin(notes.At { address: address.clone() })), icon: .Some(.Pin), look: .Quiet, is_bare: true } }
+
+priv fn show(facts: face.Facts, address: str, mut out: Vec<face.Entry>) {
+    if facts.is_here { out.push(face.Entry { words: face.words("Show in Explorer", "Mở trong Explorer"), does: face.call(notes.Actions.Api.show(notes.At { address: address.clone() })), icon: .Some(.FolderOpen) }) }
+}
+
+priv fn copy_path(path: str) -> face.Entry { face.Entry { words: face.words("Copy path", "Sao chép đường dẫn"), does: .Copy { text: path.clone() }, icon: .Some(.Copy) } }
+
+priv fn rename_entry(address: str) -> face.Entry { face.Entry { words: face.words("Rename", "Đổi tên"), does: form("rename $address", notes.rules.without_md(last_name(address))), icon: .Some(.Pencil) } }
+
+priv fn place_menu(facts: face.Facts, one: notes.Place) -> Vec<face.Entry> {
+    let out: Vec<face.Entry> = []
+    show(facts, one.address, mut out)
+    out.push(copy_path(one.path))
+    out.push(face.Entry { words: face.words("Take it out of the app…", "Bỏ khỏi ứng dụng…"), does: face.call(notes.Actions.Api.remove_place(notes.At { address: one.address.clone() })), icon: .Some(.X), is_danger: true, is_parted: true })
+    out
+}
+
+priv fn pin_menu(facts: face.Facts, pins: Vec<notes.Pinned>, i: u64) -> Vec<face.Entry> {
+    let address = pins[i].address.clone()
+    let out: Vec<face.Entry> = []
+    if i > 0 {
+        let behind: Option<str> = if i > 1 { .Some(pins[i - 2].address.clone()) } else { .None }
+        out.push(face.Entry { words: face.words("Move up", "Đưa lên"), does: face.call(notes.Actions.Api.move_pin(notes.MovePin { address: address.clone(), behind })), icon: .Some(.ArrowUp) })
+    }
+    if i + 1 < pins.len() { out.push(face.Entry { words: face.words("Move down", "Đưa xuống"), does: face.call(notes.Actions.Api.move_pin(notes.MovePin { address: address.clone(), behind: .Some(pins[i + 1].address.clone()) })), icon: .Some(.ArrowDown) }) }
+    if pins[i].is_note { out.push(rename_entry(address)) }
+    out.push(copy_path(pins[i].path))
+    show(facts, address, mut out)
+    out
+}
+
+priv fn entry_menu(facts: face.Facts, one: notes.Entry, folder: str, is_note: bool) -> Vec<face.Entry> {
+    let at = notes.At { address: one.address.clone() }
+    let out: Vec<face.Entry> = [if one.is_pinned { face.Entry { words: face.words("Unpin", "Bỏ ghim"), does: face.call(notes.Actions.Api.unpin(at)), icon: .Some(.PinOff) } } else { face.Entry { words: face.words("Pin", "Ghim"), does: face.call(notes.Actions.Api.pin(at)), icon: .Some(.Pin) } }]
+    if is_note { out.push(rename_entry(one.address)) }
+    out.push(copy_path("$folder\\${one.name}"))
+    show(facts, one.address, mut out)
+    out
+}
+
+// A folder
+
+priv fn folder(facts: face.Facts, address: str) -> face.Page {
+    let page = face.Page { deeper: way(address), width: .Whole, tools: [new_note(address)] }
+    let .Some(seen) = facts.heard(watch(address)) else {
+        page.body = [.Text { words: face.words("Opening…", "Đang mở…"), tone: .Plain }]
+        return page
+    }
+    let is_all = facts.kept(ALL) != ""
+    if !seen.others.is_empty() {
+        let (words, icon): (action.Words, icons.Icon) = if is_all { (face.words("Show only notes", "Chỉ hiện ghi chú"), .Eye) } else { (face.words("Show all files (${seen.others.len()} more)", "Hiện mọi file (thêm ${seen.others.len()})"), .EyeOff) }
+        page.tools = [face.Button { words, does: face.keep(ALL, if is_all { "" } else { "yes" }), icon: .Some(icon), look: .Quiet, is_bare: true }, new_note(address)]
+    }
+    let body = naming(facts, address)
+    body.push(.Text { words: face.same(seen.path), tone: .Plain })
+    let rows = rows_of(facts, seen, "", is_all)
+    if rows.is_empty() { body.push(.Text { words: face.words("No notes here yet. New note makes the first one.", "Ở đây chưa có ghi chú nào. Bấm Ghi chú mới để tạo cái đầu tiên."), tone: .Plain }) } else { body.push(.Rows(rows)) }
+    page.body = body
+    page
+}
+
+/// Pinned notes, pinned folders, folders, notes, and the other files when they are wanted. `open` is the note on the page.
+priv fn rows_of(facts: face.Facts, seen: notes.Folder, open: str, is_all: bool) -> Vec<face.Row> {
+    let out: Vec<face.Row> = []
+    for wants_pinned in [true, false] {
+        // The pinned notes stand above the pinned folders, and the others below the other folders.
+        let kinds: Vec<bool> = if wants_pinned { [true, false] } else { [false, true] }
+        for is_note in kinds {
+            for one in if is_note { seen.notes } else { seen.folders } {
+                if one.is_pinned != wants_pinned { continue }
+                out.push(face.Row {
+                    key: one.address.clone(), words: face.same(if is_note { notes.rules.without_md(one.name) } else { one.name }), icon: .Some(if is_note { .FileText } else { .Folder }), is_chosen: one.address == open, is_changed: one.is_changed,
+                    does: face.go(place_of(one.address)), buttons: if one.is_pinned && open == "" { [unpin(one.address)] } else { [] }, menu: entry_menu(facts, one, seen.path, is_note),
+                })
+            }
+        }
+    }
+    if is_all {
+        for one in seen.others {
+            let menu = [copy_path("${seen.path}\\${one.name}")].to_vec()
+            show(facts, one.address, mut menu)
+            out.push(face.Row { key: one.address.clone(), words: face.same(one.name), icon: .Some(.Files), does: face.go("${place_of(one.address)}$RAW"), menu })
+        }
+    }
+    out
+}
+
+// A note, and a file that is none
+
+priv fn note(facts: face.Facts, address: str) -> face.Page {
+    let page = face.Page { deeper: way(address), width: .Whole }
+    // Without the note on the page its last words are saved under the old name.
+    if facts.kept(FORM) == "rename the open $address" {
+        page.body = renaming(facts, address, true)
+        return page
+    }
+    let files: Vec<face.Row> = if facts.heard(watch(folder_of(address))) is .Some(seen) { rows_of(facts, seen, address, facts.kept(ALL) != "") } else { [] }
+    page.body = [.Writing { address: address.clone(), files }]
+    page.tools = [face.Button { words: face.words("Rename", "Đổi tên"), does: form("rename the open $address", notes.rules.without_md(last_name(address))), icon: .Some(.Pencil), look: .Quiet, is_bare: true }]
+    page
+}
+
+/// So many letters of a file are shown at the most, because all of them are drawn.
+priv const RAW_MOST: u64 = 200_000
+
+priv fn raw(facts: face.Facts, address: str) -> face.Page {
+    let page = face.Page { deeper: way(address), width: .Whole }
+    let .Some(seen) = facts.heard(look(address)) else {
+        page.body = [.Text { words: face.words("Opening…", "Đang mở…"), tone: .Plain }]
+        return page
+    }
+    page.tools = [face.Button { words: face.words("Copy all", "Sao chép hết"), does: .Copy { text: seen.text.clone() }, icon: .Some(.Copy), look: .Quiet }]
+    let body: Vec<face.Piece> = [.Text { words: face.words("${seen.path}. Only to look at, because it is not a note.", "${seen.path}. Chỉ để xem, vì đây không phải ghi chú."), tone: .Plain }]
+    let text = seen.text.clone()
+    if text.len() > RAW_MOST {
+        // Whole lines, so that no letter is cut.
+        let end = text.floor_char_boundary(RAW_MOST)
+        text = text[..end].clone()
+        body.push(.Note { tone: .Plain, words: face.words("This is only its beginning. Copy all takes the whole file.", "Đây chỉ là phần đầu. Sao chép hết sẽ lấy cả file."), buttons: [] })
+    }
+    body.push(.Raw { key: "text", text })
+    page.body = body
+    page
+}
+
+// The sidebar, the command field, and what is said
+
+priv fn branches(move facts: face.Facts) -> Vec<face.Branch> {
+    let .Some(shelf) = facts.heard(notes.Actions.Api.watch_shelf()) else { return [] }
+    let out: Vec<face.Branch> = []
+    for one in shelf.pins {
+        out.push(face.Branch { place: place_of(one.address), title: face.same(notes.rules.without_md(one.name)), icon: .Some(if one.is_note { .FileText } else { .Folder }), is_changed: one.is_changed })
+    }
+    let here: str = match at(facts) { .Home => "", .Folder(address) => address, .Note(address) | .Raw(address) => folder_of(address) }
+    for place in shelf.places {
+        out.push(face.Branch { place: place_of(place.address), title: face.same(place.name), icon: .Some(.Notebook) })
+        if !here.starts_with("${place.address}/") { continue }
+        // The folders on the way to the open one.
+        let on_way = place.address.clone()
+        let rest = here[place.address.len() + 1..].clone()
+        for part in rest.split("/") {
+            on_way.push("/$part")
+            let is_there = for one in shelf.pins { if one.address == on_way { break true } } else { false }
+            if !is_there { out.push(face.Branch { place: place_of(on_way), title: face.same(last_name(on_way)), depth: 2 }) }
+        }
+    }
+    out
+}
+
+/// Notes by their name, of those that are known here, and the search in all of them.
+priv fn finds(move facts: face.Facts, move typed: str) -> Vec<face.Row> {
+    let out: Vec<face.Row> = []
+    let wanted = fold.plain(typed).trim().clone()
+    if wanted.len() < 2 { return out }
+    let known: Vec<(str, str, str)> = []
+    if facts.heard(notes.Actions.Api.watch_shelf()) is .Some(shelf) { for one in shelf.pins { known.push((one.address.clone(), one.name.clone(), one.path.clone())) } }
+    let near: str = match at(facts) { .Folder(address) => address, .Note(address) => folder_of(address), .Home | .Raw(_) => "" }
+    if near != "" && facts.heard(watch(near)) is .Some(seen) { for one in seen.notes { if !one.is_pinned { known.push((one.address.clone(), one.name.clone(), "${seen.path}\\${one.name}")) } } }
+    for (address, name, path) in known {
+        if out.len() == 5 { break }
+        if !fold.plain(name).contains(wanted) { continue }
+        out.push(face.Row { key: address.clone(), words: face.same(notes.rules.without_md(name)), below: face.same(path), icon: .Some(.FileText), does: face.go(place_of(address)) })
+    }
+    out.push(face.Row { key: "notes.find", words: face.words("Find “${typed.trim()}” in all notes", "Tìm “${typed.trim()}” trong mọi ghi chú"), icon: .Some(.Search), does: .Several([face.keep(FIND, typed.trim()), face.go("/notes")]) })
+    out
+}
+
+priv fn done(move _facts: face.Facts, move done: face.Done) -> Option<face.Said> {
+    if done.action == "notes.add_place" {
+        let place = std.json.decode<notes.Place>(done.output) catch { _ => return .None }
+        return .Some(face.Said { words: face.words("${place.name} is added", "Đã thêm ${place.name}"), button: .Some((face.words("Open", "Mở"), face.go(place_of(place.address)))) })
+    }
+    if done.action == "notes.copy_as_utf8" {
+        let copy = std.json.decode<notes.At>(done.output) catch { _ => return .None }
+        return .Some(face.Said { words: face.words("The copy is beside it", "Bản sao nằm ngay bên cạnh"), button: .Some((face.words("Open", "Mở"), face.go(place_of(copy.address)))) })
+    }
+    .None
+}

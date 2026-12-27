@@ -10,6 +10,8 @@ pub enum Tab { Contents, Marks }
 @derive(Eq)
 pub enum Ask {
     Copy(str)
+    /// The text of the clipboard is to be put in where the caret is.
+    Paste
     /// Puts the keys into the text, or into the find field.
     ToText
     ToFind
@@ -26,12 +28,16 @@ pub struct Sitting {
     /// The list of changes, or in a conflict that of the differences, stands in the place of the text.
     pub has_list: bool = false
     pub find: Option<Find> = .None
+    /// The words that were looked for last.
+    looked: str = ""
     asks: Vec<Ask> = []
 }
 
 /// The words that are looked for in the note, and where they are.
 pub struct Find {
     pub typed: str = ""
+    /// The search begins here: at the top of what was on the screen.
+    from: u64 = 0
     pub places: Vec<(u64, u64)> = []
     /// The one that is shown.
     pub at: Option<u64> = .None
@@ -79,6 +85,12 @@ pub fn Sitting.tell(mut s: Sitting, mut o: OpenNote, word: str, id: str, now: i6
             o.show_at(at)
             s.asks.push(.ToText)
         }
+        "line" => if number(more) is .Some(line) {
+            let at = notes.rules.Lines.new(o.note.text()).start_of(line - 1)
+            o.select(at, at)
+            o.show_at(at)
+            s.asks.push(.ToText)
+        }
         "mark" => {
             let is_set = o.toggle_mark(id, now)
             s.asks.push(.Say(if is_set { face.words("Mark added", "Đã đánh dấu") } else { face.words("Mark removed", "Đã bỏ dấu") }))
@@ -86,14 +98,22 @@ pub fn Sitting.tell(mut s: Sitting, mut o: OpenNote, word: str, id: str, now: i6
         "unmark" => if number(more) is .Some(at) { o.remove_mark(at, now) }
         "view" => o.show_as(if more == "page" { .Visual } else { .Source })
         "find" => {
-            if s.find is .None { s.find = .Some(Find {}) }
+            if s.find is .None {
+                s.has_list = false
+                s.find = .Some(Find { from: o.editor.top.at })
+                let (from, to) = o.editor.selection()
+                let words = js.to_utf8(o.note.text()[from..to])
+                let typed = if words != "" && !words.contains("\n") { words } else { s.looked.clone() }
+                if typed != "" { s.look_for(mut o, typed) }
+            }
             s.asks.push(.ToFind)
         }
         "for" => s.look_for(mut o, more)
         "next" => s.step(mut o, false)
         "previous" => s.step(mut o, true)
         "done" => {
-            s.find = .None
+            let find = std.mem.take(mut s.find) ?? return
+            if find.at is .Some(at) { o.select(find.places[at].1, find.places[at].1) }
             s.asks.push(.ToText)
             o.redraw()
         }
@@ -118,19 +138,22 @@ priv fn parted(text: str) -> (str, str) {
 // Finding
 
 priv fn Sitting.look_for(mut s: Sitting, mut o: OpenNote, typed: str) {
-    let find = Find { typed: typed.clone() }
-    let from = o.editor.selection().0
-    if typed != "" {
-        let shown = o.editor.shown_text(o.note.text())
-        for one in notes.rules.Folded.new(shown.text).find(js.units(typed)) { find.places.push(o.editor.place_of(shown, one.start, one.end)) }
-        for i in 0..find.places.len() { if find.places[i].0 >= from {
-            find.at = .Some(i)
-            break
-        } }
-        if find.at is .None && !find.places.is_empty() { find.at = .Some(0) }
-    }
+    let from = if s.find is .Some(old) { old.from } else { o.editor.top.at }
+    s.looked = typed.clone()
+    let find = Find { typed: typed.clone(), from, places: places_of(o, typed) }
+    for i in 0..find.places.len() { if find.places[i].0 >= from {
+        find.at = .Some(i)
+        break
+    } }
+    if find.at is .None && !find.places.is_empty() { find.at = .Some(0) }
     s.find = .Some(find)
     s.show_found(mut o)
+}
+
+priv fn places_of(o: OpenNote, typed: str) -> Vec<(u64, u64)> {
+    if typed == "" { return [] }
+    let shown = o.editor.shown_text(o.note.text())
+    [o.editor.place_of(shown, one.start, one.end) for one in notes.rules.Folded.new(shown.text).find(js.units(typed))]
 }
 
 priv fn Sitting.step(mut s: Sitting, mut o: OpenNote, is_back: bool) {
@@ -155,19 +178,39 @@ priv fn Sitting.show_found(s: Sitting, mut o: OpenNote) {
 /// The text is another one now, so what was found stands elsewhere.
 pub fn Sitting.follow(mut s: Sitting, o: OpenNote) {
     let old = std.mem.take(mut s.find) ?? return
-    let find = Find { typed: old.typed.clone(), at: .None }
-    if old.typed != "" {
-        let shown = o.editor.shown_text(o.note.text())
-        for one in notes.rules.Folded.new(shown.text).find(js.units(old.typed)) { find.places.push(o.editor.place_of(shown, one.start, one.end)) }
-        if old.at is .Some(at) && !find.places.is_empty() { find.at = .Some(std.num.min(at, find.places.len() - 1)) }
-    }
+    let find = Find { typed: old.typed.clone(), from: old.from, places: places_of(o, old.typed) }
+    if old.at is .Some(at) && !find.places.is_empty() { find.at = .Some(std.num.min(at, find.places.len() - 1)) }
     s.find = .Some(find)
 }
 
-// The words around it
+// What stands around it
+
+/// All of it. Making it compares texts, so whoever draws keeps it until something happens.
+pub struct Around {
+    pub says: action.Words
+    pub tone: face.Tone
+    /// At the right of the head line.
+    pub tools: Vec<face.Button>
+    /// Above the text.
+    pub above: Vec<face.Piece>
+    /// In the place of the text, unless it is empty.
+    pub list: Vec<face.Piece>
+    /// Beside it.
+    pub beside: Vec<face.Piece>
+    pub views: face.Control
+    /// "196 words, 2 min" and "Line 12, column 14".
+    pub counts: action.Words
+    pub place: action.Words
+}
+
+pub fn Sitting.around(s: Sitting, o: OpenNote) -> Around {
+    let (says, tone) = o.says()
+    let (counts, place) = foot(o)
+    Around { says, tone, tools: s.tools(o), above: s.above(o), list: if s.shows_list(o) { s.list(o) } else { [] }, beside: s.beside(o), views: views(o), counts, place }
+}
 
 /// How it is saved.
-pub fn OpenNote.says(o: OpenNote) -> (action.Words, face.Tone) {
+fn OpenNote.says(o: OpenNote) -> (action.Words, face.Tone) {
     match o.phase {
         .Opening => return (face.words("Opening…", "Đang mở…"), .Plain)
         .Shut(_) => return (face.words("Not opened", "Chưa mở được"), .Warn)
@@ -183,15 +226,15 @@ pub fn OpenNote.says(o: OpenNote) -> (action.Words, face.Tone) {
 }
 
 /// The buttons at the right of the head line.
-pub fn Sitting.tools(s: Sitting, o: OpenNote) -> Vec<face.Button> {
+fn Sitting.tools(s: Sitting, o: OpenNote) -> Vec<face.Button> {
     let out: Vec<face.Button> = []
     if !o.is_here() { return out }
     if !o.note.in_conflict && o.note.has_changes() {
         let count = o.changes().hunks.len()
         out.push(face.Button { words: if count == 1 { face.words("1 change", "1 thay đổi") } else { face.words("$count changes", "$count thay đổi") }, does: face.tell("list"), icon: .Some(.GitCompare), look: if s.has_list { .Main } else { .Plain } })
     }
-    if o.can_undo() { out.push(face.Button { words: face.words("Undo", "Hoàn tác"), does: face.tell("undo"), icon: .Some(.RotateCcw), look: .Quiet, is_bare: true }) }
-    if o.can_redo() { out.push(face.Button { words: face.words("Redo", "Làm lại"), does: face.tell("redo"), icon: .Some(.RotateCw), look: .Quiet, is_bare: true }) }
+    if o.can_undo() { out.push(face.Button { words: face.words("Undo", "Hoàn tác"), does: face.tell("undo"), icon: .Some(.Undo2), look: .Quiet, is_bare: true }) }
+    if o.can_redo() { out.push(face.Button { words: face.words("Redo", "Làm lại"), does: face.tell("redo"), icon: .Some(.Redo2), look: .Quiet, is_bare: true }) }
     out.push(face.Button { words: face.words("Contents and marks", "Mục lục và dấu"), does: face.tell("side"), icon: .Some(.PanelRight), look: if s.tab is .Some(_) { .Plain } else { .Quiet }, is_bare: true })
     out.push(face.Button { words: face.words("More", "Thêm"), does: .Nothing, icon: .Some(.Ellipsis), look: .Quiet, is_bare: true, menu: s.menu(o) })
     out
@@ -209,7 +252,7 @@ priv fn Sitting.menu(_s: Sitting, o: OpenNote) -> Vec<face.Entry> {
 }
 
 /// The views to choose from, at the foot of the note.
-pub fn views(o: OpenNote) -> face.Control {
+fn views(o: OpenNote) -> face.Control {
     face.Control.Choice { options: [
         face.Pick { words: face.words("Visual", "Trực quan"), does: face.tell("view page") },
         face.Pick { words: face.words("Source", "Nguồn"), does: face.tell("view source") },
@@ -217,7 +260,7 @@ pub fn views(o: OpenNote) -> face.Control {
 }
 
 /// "196 words, 2 min" and "Line 12, column 14".
-pub fn foot(o: OpenNote) -> (action.Words, action.Words) {
+fn foot(o: OpenNote) -> (action.Words, action.Words) {
     let count: u64 = 0
     let is_inside = false
     let text = o.note.text()
@@ -238,12 +281,15 @@ pub fn foot(o: OpenNote) -> (action.Words, action.Words) {
 }
 
 /// What the person has to know before the text.
-pub fn Sitting.above(s: Sitting, o: OpenNote) -> Vec<face.Piece> {
+fn Sitting.above(s: Sitting, o: OpenNote) -> Vec<face.Piece> {
     let out: Vec<face.Piece> = []
     if o.phase is .Shut(error) {
         let words = notes.wrong(error) ?? action.Words { en: error.message.clone(), vi: error.message.clone() }
         if !o.note.text().is_empty() { words = action.Words { en: "${words.en} Your unsaved text is below, so copy it before you leave.", vi: "${words.vi} Chữ chưa lưu của bạn ở bên dưới, hãy chép lại trước khi rời đi." } }
-        out.push(.Note { tone: .Warn, words, buttons: if o.note.text().is_empty() { [] } else { [face.Button { words: face.words("Copy it", "Sao chép"), does: face.tell("copy") }] } })
+        let buttons: Vec<face.Button> = []
+        if !o.note.text().is_empty() { buttons.push(face.Button { words: face.words("Copy it", "Sao chép"), does: face.tell("copy") }) }
+        if error.code == "notes.utf16" { buttons.push(face.Button { words: face.words("Make a copy in UTF-8", "Tạo bản sao UTF-8"), does: face.call(notes.Actions.Api.copy_as_utf8(notes.At { address: o.address.clone() })) }) }
+        out.push(.Note { tone: .Warn, words, buttons })
         return out
     }
     if !o.is_here() { return out }
@@ -277,7 +323,7 @@ priv fn lines(count: u64) -> action.Words { if count == 1 { face.words("1 line",
 pub fn Sitting.shows_list(s: Sitting, o: OpenNote) -> bool { s.has_list && o.is_here() && (o.note.in_conflict || o.note.has_changes()) }
 
 /// The changes or the differences, line by line.
-pub fn Sitting.list(_s: Sitting, o: OpenNote) -> Vec<face.Piece> {
+fn Sitting.list(_s: Sitting, o: OpenNote) -> Vec<face.Piece> {
     if o.joining is .Some(joining) { return differences(joining) }
     let out: Vec<face.Piece> = []
     let after = o.note.text()

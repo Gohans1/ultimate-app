@@ -1,0 +1,242 @@
+/// The picture of the note. On one node `ui` draws all shapes below all letters, and shapes in the order they come.
+namespace notepad
+
+/// What everything here is painted with.
+struct Brush { look: kit.Look, left: f32, is_vietnamese: bool }
+
+fn Brush.of(b: Brush, token: theme.Token) -> ui.Color { b.look.of(token) }
+
+fn Brush.say(b: Brush, en: str, vi: str) -> str { if b.is_vietnamese { vi.clone() } else { en.clone() } }
+
+fn rect<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, wide: f32, high: f32, colour: ui.Color, radius: f32 = 0.0) {
+    if wide > 0.0 && high > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, wide, high), fill: colour, radius }) }
+}
+
+/// Letters in the middle of a row that is `row` high.
+fn letters<Msg>(mut v: ui.View<Msg>, words: str, x: f32, y: f32, row: f32, colour: ui.Color, face: icons.Face, size: f32) {
+    let high = size * 1.4
+    let font = ui.Font { line_height: high, trim_line_height: false, ..ui.Font.sized(size, kit.slot(face)) }
+    let _ = v.paint_text(words, ui.PaintText { at: ui.Rect.new(x, y + (row - high) / 2.0, 4000.0, high), color: colour, font })
+}
+
+fn sign<Msg>(mut v: ui.View<Msg>, icon: icons.Icon, size: icons.Size, x: f32, y: f32, colour: ui.Color, stroke: icons.Stroke = .Regular) {
+    let side = size.px().to_f32()
+    let _ = v.paint_text(icon.sign(size, stroke), ui.PaintText { at: ui.Rect.new(x, y, side, side), color: colour, font: kit.icon_font(size) })
+}
+
+fn paint<Msg>(p: Pane, mut v: ui.View<Msg>, look: kit.Look, is_vietnamese: bool) {
+    let .Some(w) = p.widths else { return }
+    let i = p.at() ?? return
+    if !p.is_ready() { return }
+    let b = Brush { look: look.clone(), left: p.left(), is_vietnamese }
+    let o = p.desk.notes[i]
+    let e = o.editor
+    let text = o.note.text()
+    let seen = p.sheet.rows.shown()
+    for line in seen.first..std.num.min(seen.end, e.lines.len()) {
+        let y = p.sheet.top(line) - p.sheet.offset()
+        let laid = p.sheet.lines[line]
+        if y > p.sheet.high() || y + laid.high() < 0.0 { continue }
+        if e.shown_as() == .Visual { paint_block(p, mut v, b, o, line, y, line == seen.first) }
+        let own = ghosts_in(e, line, p.ghosts)
+        let field = std.u32.MAX
+        let units: Vec<Unit> = []
+        for k in 0..laid.pieces.len() {
+            let piece = laid.pieces[k]
+            if piece.field != field {
+                field = piece.field
+                units = units_of(e.lines[line], field.to_u64(), text, laid.look, own, w)
+            }
+            let top = y + laid.look.top() + laid.look.row * piece.row.to_f32()
+            if top + laid.look.row > 0.0 && top < p.sheet.high() { paint_piece(p, mut v, b, o, line, k, units, own, top, w) }
+        }
+    }
+    paint_marks(p, mut v, b, o, w)
+    if p.thumb() is .Some((top, high)) {
+        let is_held = p.drag is .Thumb(_)
+        rect(mut v, p.across - THUMB_WIDE - 3.0, top, THUMB_WIDE, high, b.of(if is_held { .Faint } else { .Edge }), THUMB_WIDE / 2.0)
+    }
+}
+
+/// Which of the places, that are in their order, touch `from..to`: the first and the one behind the last.
+fn touching(count: u64, end_of: |u64| -> u64, start_of: |u64| -> u64, from: u64, to: u64) -> (u64, u64) {
+    let low: u64 = 0
+    let high = count
+    while low < high {
+        let middle = (low + high) / 2
+        if end_of(middle) <= from { low = middle + 1 } else { high = middle }
+    }
+    let end = low
+    while end < count && start_of(end) < to { end += 1 }
+    (low, end)
+}
+
+/// Calls `draw` with the left edge and the width of each stretch of units that `is_in` takes.
+priv fn stretches(units: Vec<Unit>, piece: Piece, x: f32, is_in: |Unit| -> bool, draw: |f32, f32| -> ()) {
+    let at = x
+    let from: Option<f32> = .None
+    for k in piece.first.to_u64()..piece.end.to_u64() {
+        let unit = units[k]
+        if is_in(unit) { if from is .None { from = .Some(at) } } else if from is .Some(start) {
+            draw(start, at - start)
+            from = .None
+        }
+        at += unit.wide
+    }
+    if from is .Some(start) { draw(start, at - start) }
+}
+
+priv fn paint_piece<Msg>(p: Pane, mut v: ui.View<Msg>, b: Brush, o: notes.desk.OpenNote, line: u64, k: u64, units: Vec<Unit>, own: Vec<Ghost>, y: f32, w: Widths) {
+    let of = o.editor.lines[line]
+    let text = o.note.text()
+    let laid = p.sheet.lines[line]
+    let look = laid.look
+    let piece = laid.pieces[k]
+    let x = b.left + laid.left_of(k)
+    let runs = of.fields[piece.field.to_u64()].runs
+    let is_source = o.editor.shown_as() == .Source
+    let (ground, high) = (y + 2.0, look.row - 4.0)
+    let start = of.from + piece.from.to_u64()
+    let end = of.from + piece.to.to_u64()
+
+    if !is_source { stretches(units, piece, x, { unit => !look.is_mono && style_of(runs, unit).has(editor.CODE) }, { at, wide => rect(mut v, at - 2.0, ground, wide + 4.0, high, b.of(.Raised), 4.0) }) }
+    stretches(units, piece, x, { unit => style_of(runs, unit).has(editor.HIGHLIGHT) && !style_of(runs, unit).has(editor.SIGN) }, { at, wide => rect(mut v, at - 1.0, ground, wide + 2.0, high, b.of(.WarnBg), 3.0) })
+    stretches(units, piece, x, { unit => style_of(runs, unit).has(editor.KEY) }, { at, wide => { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at - 2.0, ground, wide + 4.0, high), fill: b.of(.Raised), radius: 4.0, border_w: 1.0, border_color: b.of(.Edge) }) } })
+    let (first, last) = touching(p.lit.len(), { n => p.lit[n].to }, { n => p.lit[n].from }, start, end + 1)
+    for n in first..last {
+        let one = p.lit[n]
+        let colour = if one.is_read { faded(b, .AddBg) } else { b.of(.AddBg) }
+        stretches(units, piece, x, { unit => !unit.is_ghost() && of.from + unit.from.to_u64() >= one.from && of.from + unit.to.to_u64() <= one.to }, { at, wide => rect(mut v, at, ground, wide, high, colour, 3.0) })
+    }
+    stretches(units, piece, x, { unit => unit.kind is .Ghost(_) }, { at, wide => rect(mut v, at, ground, wide, high, if own[0].is_read { faded(b, .BadBg) } else { b.of(.BadBg) }, 3.0) })
+    if p.sitting.find is .Some(find) {
+        let (first, last) = touching(find.places.len(), { n => find.places[n].1 }, { n => find.places[n].0 }, start, end + 1)
+        for n in first..last {
+            let (from, to) = find.places[n]
+            stretches(units, piece, x, { unit => !unit.is_ghost() && of.from + unit.from.to_u64() < to && of.from + unit.to.to_u64() > from }, { at, wide =>
+                rect(mut v, at, ground, wide, high, b.of(.WarnBg), 3.0)
+                if find.at == .Some(n) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at - 1.0, ground - 1.0, wide + 2.0, high + 2.0), fill: ui.Color.clear(), radius: 4.0, border_w: 1.5, border_color: b.of(.WarnMark) }) }
+            })
+        }
+    }
+    let (from, to) = o.editor.selection()
+    if from < to && from <= end && to >= start && p.sitting.find is .None {
+        stretches(units, piece, x, { unit => !unit.is_ghost() && of.from + unit.from.to_u64() >= from && of.from + unit.to.to_u64() <= to }, { at, wide => rect(mut v, at, y, wide, look.row, b.of(.SelBg)) })
+        // The end of a line that is selected with it.
+        if to > end && from <= end && !piece.goes_on && !piece.is_ghost { rect(mut v, x + wide_of_piece(units, piece), y, 6.0, look.row, b.of(.SelBg)) }
+    }
+
+    let (_, caret) = o.editor.ends()
+    let is_here = o.editor.line_at(caret) == line && laid.piece_at(of, caret) == k
+    let ink = ink_of(of, is_source)
+    let at = x
+    let put_caret = false
+    let n = piece.first.to_u64()
+    let last_unit = piece.end.to_u64()
+    while n <= last_unit {
+        if is_here && !put_caret && (n == last_unit || (!units[n].is_ghost() && of.from + units[n].from.to_u64() >= caret)) {
+            put_caret = true
+            at += paint_caret(p, mut v, b, look, at, y, w)
+        }
+        if n == last_unit { break }
+        let first = units[n]
+        // A word is painted at once: its own widths move the next one, whatever `ui` does between two letters.
+        let end = n + 1
+        let wide = first.wide
+        while first.kind is .Letter | .Ghost(_) && end < last_unit && units[end].kind == first.kind && units[end].run == first.run && !(is_here && !put_caret && of.from + units[end].from.to_u64() == caret) {
+            wide += units[end].wide
+            end += 1
+        }
+        if at + wide > b.left - 40.0 && at < b.left + p.sheet.wide + 40.0 { paint_word(p, mut v, b, o, of, units, n, end, own, at, wide, y, look, ink) }
+        at += wide
+        n = end
+    }
+}
+
+/// None for old text.
+priv fn style_of(runs: Vec<editor.Run>, unit: Unit) -> editor.Style { if unit.is_ghost() || runs.is_empty() { editor.Style {} } else { runs[unit.run.to_u64()].style } }
+
+priv fn wide_of_piece(units: Vec<Unit>, piece: Piece) -> f32 {
+    let sum: f32 = 0.0
+    for k in piece.first.to_u64()..piece.end.to_u64() { sum += units[k].wide }
+    sum
+}
+
+/// Half as strong on the page.
+priv fn faded(b: Brush, token: theme.Token) -> ui.Color { ui.Color.over_srgb(b.of(.Sheet), b.of(token), 0.45) }
+
+/// The colour of plain letters in a line.
+priv fn ink_of(line: editor.Line, is_source: bool) -> theme.Token {
+    if is_source || line.frames.is_empty() { return .Text }
+    // A task that is done steps back.
+    if line.frames[line.frames.len() - 1] is .Item(marker) && marker.is_done == .Some(true) { return .Faint }
+    for frame in line.frames { if frame is .Quote { return .Soft } }
+    .Text
+}
+
+priv fn paint_word<Msg>(p: Pane, mut v: ui.View<Msg>, b: Brush, o: notes.desk.OpenNote, line: editor.Line, units: Vec<Unit>, from: u64, end: u64, own: Vec<Ghost>, x: f32, wide: f32, y: f32, look: Look, ink: theme.Token) {
+    let unit = units[from]
+    let text = o.note.text()
+    if unit.kind is .Ghost(i) {
+        let ghost = own[i.to_u64()]
+        let words = js.to_utf8(ghost.text[unit.from.to_u64()..units[end - 1].to.to_u64()])
+        letters(mut v, words, x, y, look.row, b.of(if ghost.is_read { .Faint } else { .Soft }), FACES[face_of(look, editor.Style {})], look.size)
+        rect(mut v, x, y + look.row * 0.54, wide, 1.0, b.of(.Bad))
+        return
+    }
+    if unit.kind is .Break | .GhostBreak { return }
+    let runs = line.fields[line.field_at(line.from + unit.from.to_u64())].runs
+    if runs.is_empty() { return }
+    let run = runs[unit.run.to_u64()]
+    let style = run.style
+    let is_link = style.has(editor.LINK) && !style.has(editor.SIGN)
+    let colour: theme.Token = if style.has(editor.SIGN) { .Faint } else if is_link { .Link } else { ink }
+    let words = match unit.kind {
+        .Space => ""
+        .Swapped => if run.kind is .Swapped(shown) { js.to_utf8(shown.view().view_of()) } else { "" }
+        .Thing => {
+            if o.editor.footnote_at(line.from + unit.from.to_u64()) is .Some(label) {
+                letters(mut v, js.to_utf8(label), x, y - look.size * 0.35, look.row, b.of(.Link), .Text, look.size * 0.72)
+            } else if !line.kind.is_thing() { sign(mut v, .Image, .Window, x, y + (look.row - 16.0) / 2.0, b.of(.Soft)) }
+            ""
+        }
+        _ => js.to_utf8(text[line.from + unit.from.to_u64()..line.from + units[end - 1].to.to_u64()])
+    }
+    if words != "" { letters(mut v, words, x, y, look.row, b.of(colour), FACES[face_of(look, style)], size_of(look, style)) }
+    if is_link { rect(mut v, x, y + look.row * 0.5 + look.size * 0.5, wide, 1.0, b.of(.Edge)) }
+    let is_done = ink == .Faint && !look.is_mono
+    if style.has(editor.STRIKE) && !style.has(editor.SIGN) || is_done { rect(mut v, x, y + look.row * 0.54, wide, 1.0, b.of(.Soft)) }
+}
+
+/// The caret, and before it what an input method is putting together. Gives how much room that takes.
+priv fn paint_caret<Msg>(p: Pane, mut v: ui.View<Msg>, b: Brush, look: Look, x: f32, y: f32, w: Widths) -> f32 {
+    let wide: f32 = 0.0
+    if p.composing != "" {
+        let face = face_of(look, editor.Style {})
+        wide = wide_of(js.units(p.composing), face, look.size, w)
+        letters(mut v, p.composing, x, y, look.row, b.of(.Text), FACES[face], look.size)
+        rect(mut v, x, y + look.row - 4.0, wide, 1.0, b.of(.Text))
+    }
+    if p.has_focus { rect(mut v, x + wide - 0.75, y + 3.0, 1.5, look.row - 6.0, b.of(.Focus)) }
+    wide
+}
+
+/// A small bookmark in the margin of the row that a mark stands in.
+priv fn paint_marks<Msg>(p: Pane, mut v: ui.View<Msg>, b: Brush, o: notes.desk.OpenNote, w: Widths) {
+    for mark in o.note.marks {
+        let spot = p.sheet.spot(o.editor, o.note.text(), mark.offset, p.ghosts, w)
+        let y = p.sheet.top(spot.line) + spot.y - p.sheet.offset()
+        if y + spot.high < 0.0 || y > p.sheet.high() { continue }
+        sign(mut v, .Bookmark, .Small, b.left - 28.0, y + (spot.high - 14.0) / 2.0, b.of(.Soft), .Chosen)
+    }
+}
+
+/// Where the caret stands in the pane, for the window of an input method.
+pub fn Pane.caret(p: Pane) -> Option<ui.Rect> {
+    let i = p.at() ?? return .None
+    if !p.has_focus || !p.is_ready() { return .None }
+    let .Some(w) = p.widths else { return .None }
+    let (_, caret) = p.desk.notes[i].editor.ends()
+    let spot = p.sheet.spot(p.desk.notes[i].editor, p.desk.notes[i].note.text(), caret, p.ghosts, w)
+    .Some(ui.Rect.new(p.left() + spot.x, p.sheet.top(spot.line) + spot.y - p.sheet.offset(), 1.5, spot.high))
+}

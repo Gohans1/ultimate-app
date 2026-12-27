@@ -69,6 +69,7 @@ function obey(orders) {
     document.getElementById('title')?.focus({ preventScroll: true })
     if (visiting) document.getElementById('scroll').scrollTop = scrolled.get(orders.go) ?? 0
   }
+  if (orders.focus) document.getElementById(orders.focus)?.focus()
   if (orders.copy) navigator.clipboard.writeText(orders.copy)
   if (orders.pair) pair(orders.pair)
   if (orders.notify !== null) notify(orders.notify)

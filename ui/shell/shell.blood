@@ -23,6 +23,10 @@ pub struct Shell {
     opened: Vec<str> = []
     /// The groups of the sidebar whose mini apps are hidden.
     folded: Vec<face.Group> = []
+    /// The note that is open on the page.
+    pub pane: notepad.Pane
+    /// The window is in front, so what is on the screen is being read.
+    pub is_front: bool = true
     /// What only the program around it can do.
     priv orders: Vec<Order> = []
 }
@@ -34,6 +38,10 @@ priv const SLIDER_RESTS: i64 = 250
 
 pub enum Order {
     Copy(str),
+    /// The text of the clipboard goes to [[Msg.Note]].
+    Paste,
+    /// To be given to [[Shell.new]] the next time. An empty value is to be forgotten.
+    Keep { key: str, value: str },
     ToFront,
     /// The program behind it ended, or is another version: both have to be started anew.
     Restart,
@@ -62,6 +70,10 @@ pub enum Msg {
     InCommand(kit.AtCommand)
     Back
     Forward
+    /// In the open note.
+    Note(notepad.At)
+    /// The room that the open note has.
+    NoteSized { wide: f32, high: f32 }
     // From the program at the other end.
     Heard(str)
     Closed
@@ -70,8 +82,10 @@ pub enum Msg {
     StartAnew
 }
 
-pub fn Shell.new(move client: client.Client, move look: kit.Look) -> Shell {
+/// `kept` is what this window kept of its notes.
+pub fn Shell.new(move client: client.Client, move look: kit.Look, move kept: Map<str, str>) -> Shell {
     Shell {
+        pane: notepad.Pane.new(move kept)
         client: move client, look: move look, menu: kit.Shown<kit.Menu> {}, question: kit.Shown<kit.Question> {}, notices: kit.Notices.new(), command: kit.Shown<kit.Command> {},
     }
 }
@@ -151,10 +165,15 @@ pub fn on(mut s: Shell, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .InCommand(at) => s.in_command(move at)
         .Back => s.client.back()
         .Forward => s.client.forward()
+        .Note(at) => notepad.on(mut s.pane, move at, s.client.facts.now)
+        .NoteSized { wide, high } => s.pane.sized(wide, high)
         .Heard(text) => s.client.receive(text)
         .Closed => s.client.closed()
         .StartAnew => s.orders.push(.Restart)
-        .Tick(now) => { let _ = s.client.tick(now) }
+        .Tick(now) => {
+            let _ = s.client.tick(now)
+            s.pane.tick(s.is_front, now)
+        }
     }
     s.settle(mut cmds)
     if s.notices.clock() is .Some(round) && round != s.timed {
@@ -164,15 +183,39 @@ pub fn on(mut s: Shell, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
     move cmds
 }
 
+/// Where the piece with this key stands, see [[pieces]].
+priv fn place_id(s: Shell, key: str) -> ui.Id { page_id(s.client.facts.place).child("$key place") }
+
 /// Takes over what the client has for the window.
 fn Shell.settle(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
+    s.take_news(mut cmds)
+    let _ = s.client.refresh()
+    s.write(mut cmds)
+    s.let_go()
+    s.alarms.stand(s.standing())
+    if s.client.question is .Some(asked) {
+        if !s.question.there {
+            let question = kit.Question {
+                title: s.say(asked.title), says: s.say(asked.says), deed: s.say(asked.deed), cancel: s.own("Cancel", "Huỷ"), danger: asked.is_danger, from: window().child("frame"),
+            }
+            cmds.focus(question.first(window().child("question")))
+            s.question.show(move question)
+        }
+    } else { s.question.hide() }
+}
+
+priv fn Shell.take_news(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
     for news in s.client.take_news() {
         match news {
             .Said(said) => {
                 s.undo = said.button.clone()
                 s.notices.say(kit.Notice { says: s.say(said.words), button: if said.button is .Some((words, _)) { s.say(words) } else { "" } })
             }
-            .Item { .. } | .Ended { .. } | .Back => {}
+            .Item { tag, item } => s.pane.hear(tag, item, s.client.facts.now)
+            .Ended { tag, result } => s.pane.ended(tag, result, s.client.facts.now)
+            .Back => s.pane.back(s.client.facts.now)
+            .Focus(key) => cmds.focus(kit.field_text(place_id(s, key).child(key).child("field")))
+            .Tell(word) => s.pane.tell(word, s.client.facts.now)
             .Failed(words) => s.notices.fail(kit.Notice { says: s.say(words) })
             .Copy(text) => s.orders.push(.Copy(text.clone()))
             .Notify(_) => {}
@@ -187,18 +230,6 @@ fn Shell.settle(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
             .Changed | .Stranger => s.orders.push(.Restart)
         }
     }
-    let _ = s.client.refresh()
-    s.let_go()
-    s.alarms.stand(s.standing())
-    if s.client.question is .Some(asked) {
-        if !s.question.there {
-            let question = kit.Question {
-                title: s.say(asked.title), says: s.say(asked.says), deed: s.say(asked.deed), cancel: s.own("Cancel", "Huỷ"), danger: asked.is_danger, from: window().child("frame"),
-            }
-            cmds.focus(question.first(window().child("question")))
-            s.question.show(move question)
-        }
-    } else { s.question.hide() }
 }
 
 fn Shell.menu_entries(s: Shell) -> Vec<kit.Entry> {
@@ -233,7 +264,7 @@ priv fn Shell.name(mut s: Shell, key: str, chosen: str, takes: face.Takes, from:
     let before = combo.chosen.clone()
     let opens = choosing is .Open | .Pick(_)
     combo.update(move choosing, names_of(from))
-    if opens { cmds.focus(kit.combo_text(page_id(s.client.facts.place).child(key))) }
+    if opens { cmds.focus(kit.combo_text(place_id(s, key).child("$key box").child("$key place").child(key))) }
     if combo.chosen != before { s.client.act(takes.json(from.json_of(combo.chosen)), face.same("")) }
     s.combos.insert(key.clone(), move combo)
 }
