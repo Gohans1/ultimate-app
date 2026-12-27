@@ -1,0 +1,128 @@
+/// A second process that gives the screen back when the program dies without doing so itself. It lives only
+/// while the screen is darkened, and sleeps in reading its input: that ends whichever way the program ends.
+namespace screen.engine
+
+/// The first argument with which the program becomes the guard.
+pub const GUARD_ROLE: str = "guard-screen"
+
+pub shareable service Guard {
+    /// From now on the screen goes back to `originals` if this program dies. A guard that is gone is replaced.
+    fn hold(originals: Vec<win.screen.Original>);
+    /// The work is over. The guard tries once more to give back what is `left`, and ends.
+    fn leave(left: Vec<win.screen.Original>);
+}
+
+priv fn drop_child(move child: std.sync.Mutex<Option<std.sys.IoChild>>) needs { std.sys.Process } {
+    match move std.sync.Mutex.into_inner(move child) { .Some(guard) => let_go(move guard), .None => {} }
+}
+
+priv fn start_guard(command: std.sys.Command) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    // Detached, or Windows would end it together with this program.
+    std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false, detached: true })?
+}
+
+/// The end of its input makes the guard give back what it knows of, and end.
+priv fn let_go(move guard: std.sys.IoChild) needs { std.sys.Process } {
+    guard.close_stdin()
+    match move guard.detach() { .Ok(_) => {}, .Err(std.sys.IoDetachError { child, error: _ }) => child.abort() }
+}
+
+/// `role` is the first argument of this program. One that does not call [[screen.engine.guard_screen]] for
+/// [[screen.engine.GUARD_ROLE]] would otherwise start itself without end.
+pub layer Guard.Live(role: Option<str>): Guard needs { std.sys.Process, std.Log } {
+    let child: std.sync.Mutex<Option<std.sys.IoChild>> = std.sync.Mutex.new<Option<std.sys.IoChild>>(.None)
+    defer drop_child(move child)
+
+    fn hold(originals: Vec<win.screen.Original>) {
+        if role == .Some(GUARD_ROLE) {
+            std.Log.log(.Error, "screen", "the program runs as the guard and does not know that role", [])
+            return
+        }
+        child.with { mut c =>
+            try { tell_guard(mut c, std.sys.argv_command([std.sys.Process.self_path()?, GUARD_ROLE]), originals)? } catch {
+                e => {
+                    let error = "$e"
+                    std.Log.log(.Warn, "screen", "no guard: after a crash the screen stays dark until the next start", [.Str("error", error)])
+                },
+            }
+        }
+    }
+    fn leave(left: Vec<win.screen.Original>) {
+        child.with { mut c =>
+            match move std.mem.take(mut c) {
+                .Some(guard) => {
+                    // When this fails the guard gives back what is there already.
+                    let _ = try guard.write_all(std.bytes.of_str(line_of(left)))
+                    let_go(move guard)
+                },
+                .None => {},
+            }
+        }
+    }
+}
+
+priv fn line_of(originals: Vec<win.screen.Original>) -> str { "${std.json.encode(originals)}\n" }
+
+/// Starts the guard by `command` with the first line, and another when somebody has ended it, which shows only at the next word.
+priv fn tell_guard(mut child: Option<std.sys.IoChild>, command: std.sys.Command, originals: Vec<win.screen.Original>) needs { std.sys.Process } fails { std.sys.IoError } {
+    let line = line_of(originals)
+    match move std.mem.take(mut child) {
+        .Some(guard) => {
+            if (try guard.write_all(std.bytes.of_str(line))) is .Ok(_) {
+                keep_child(mut child, move guard)
+                return
+            }
+            guard.abort()
+        },
+        .None => {},
+    }
+    let guard = start_guard(command)?
+    guard.write_all(std.bytes.of_str(line)) catch { e => {
+        guard.abort()
+        fail e
+    } }
+    keep_child(mut child, move guard)
+}
+
+priv fn keep_child(mut child: Option<std.sys.IoChild>, move guard: std.sys.IoChild) needs { std.sys.Process } {
+    match move std.mem.replace(mut child, .Some(guard)) { .Some(old) => old.abort(), .None => {} }
+}
+
+/// Reads back what a [[screen.engine.Guard.Test]] was told.
+pub shareable service Guard.TestControl {
+    /// What the guard would give the screen back to now. Empty when there is no guard.
+    fn held() -> Vec<win.screen.Original>;
+    /// What was left when the last guard ended.
+    fn left() -> Vec<win.screen.Original>;
+}
+
+/// Starts nothing.
+pub layer Guard.Test: Guard, Guard.TestControl {
+    let state: std.sync.Mutex<Vec<win.screen.Original>> = std.sync.Mutex.new<Vec<win.screen.Original>>([])
+    let rest: std.sync.Mutex<Vec<win.screen.Original>> = std.sync.Mutex.new<Vec<win.screen.Original>>([])
+
+    fn hold(originals: Vec<win.screen.Original>) { state.with { mut s => s = originals.clone() } }
+    fn leave(left: Vec<win.screen.Original>) {
+        rest.with { mut r => r = left.clone() }
+        state.with { mut s => s = [] }
+    }
+    fn held() -> Vec<win.screen.Original> { state.with { mut s => s.clone() } }
+    fn left() -> Vec<win.screen.Original> { rest.with { mut r => r.clone() } }
+}
+
+/// What the screen is to go back to: the last whole line.
+priv fn last_word(told: str) -> Vec<win.screen.Original> {
+    let lines = std.text.split(told, "\n")
+    if lines.len() < 2 { return [] }
+    (try std.json.decode<Vec<win.screen.Original>>(lines[lines.len() - 2])).ok() ?? []
+}
+
+/// The whole life of the guard, for the argument [[screen.engine.GUARD_ROLE]]. The answer is the exit code: 1 when something
+/// could not be given back. The program still has it in its file then.
+pub fn guard_screen() -> u8 needs { std.sys.Stdio, win.screen.Display, std.sys.Clock, win.sys.Kernel } {
+    // At sign-out after the program, which may still say what is left.
+    win.sys.end_late(.Last)
+    let told = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut told) ?? 0) > 0 {}
+    if win.screen.give_back(last_word(std.text.from_utf8_lossy(told.view_of()))).is_empty() { 0 } else { 1 }
+}

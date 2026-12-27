@@ -1,0 +1,174 @@
+/// How the dimmer follows League, which is looked at only while somebody needs it.
+namespace screen.engine
+
+/// As League says it when its work ends.
+priv fn not_known(joined: u64) needs { action.Host } { league.MATCH.publish(league.Match { joined }) }
+
+/// Runs both kinds of work, and leaves the orders to the test.
+@inline priv fn while_both_run(body: || -> ()) needs { screen.Actions, std.tasks.Tasks } {
+    let source = std.tasks.CancelSource.new()
+    scope {
+        let work = fork { screen.Actions.dim(action.Stop.of(source)) }
+        let following = fork { screen.Actions.follow(action.Stop.of(source)) }
+        body()
+        source.cancel()
+        std.tasks.Task.join(move work)
+        std.tasks.Task.join(move following)
+    }
+    std.tasks.CancelSource.close(move source)
+}
+
+/// Waits until League was asked to start.
+priv fn await_waking() needs { action.Orders, std.sys.Clock, std.test.Asserts } {
+    for _ in 0..500 {
+        if orders().contains("start league.follow") { return }
+        rest_ms(10)
+    }
+    std.test.assert_eq("woken", false, true)
+}
+
+priv fn has_been_full() -> bool needs { win.screen.Display.TestControl } { win.screen.Display.TestControl.calls().contains("backlight 7 = 100") }
+
+@timeout(ms: 30000) test "League is woken when nothing is known of a match, and by somebody who follows already" {
+    provide { Fakes } {
+        plug()
+        not_known(0)
+        let _ = change("{\"is_on\":true,\"follows_matches\":true,\"browsing\":60,\"gaming\":85}")?
+        while_both_run() {
+            await_light(7, 60)
+            await_waking()
+            assert action.Host.is_followed(league.MATCH.name)
+            news(true, 1)
+            await_light(7, 85)
+            assert !orders().contains("start league.follow")
+            not_known(1)
+            await_waking()
+        }
+        assert !action.Host.is_followed(league.MATCH.name)
+    }
+}
+
+@timeout(ms: 30000) test "nobody listens to League unless the dimmer is on and follows matches" {
+    for (fields, last) in [("{\"is_on\":true,\"follows_matches\":false}", "stop screen.follow"), ("{\"is_on\":false,\"follows_matches\":true}", "stop screen.follow"), ("{\"is_on\":true,\"follows_matches\":true}", "start screen.follow")] {
+        provide { Fakes } {
+            plug()
+            not_known(0)
+            let _ = change(fields)?
+            let all = orders()
+            std.test.assert_eq("the last order", all[all.len() - 1], last)
+            while_both_run() {
+                rest_ms(300)
+                std.test.assert_eq("followed", action.Host.is_followed(league.MATCH.name), last == "start screen.follow")
+            }
+        }
+    }
+}
+
+test "after a gap the first news is how things stand, and a champion select after it is an event" {
+    provide { Fakes } {
+        plug()
+        let wanted = std.sync.Mutex.new(Wanted { settings: change("{\"is_on\":true,\"follows_matches\":true,\"browsing\":60,\"gaming\":85}")? })
+        let dimmer = win.screen.Dimmer.open([])
+        let (told, followed, shown): (Vec<win.screen.Original>, Followed, Option<u32>) = ([], Followed {}, .None)
+        let steps: Vec<(Option<bool>, u64, screen.Mode, bool)> = [
+            (.Some(false), 0, .Browsing, false),
+            (.None, 0, .Browsing, false),
+            (.Some(true), 3, .Gaming, false),
+            (.None, 3, .Gaming, false),
+            (.Some(false), 3, .Browsing, false),
+            (.Some(true), 4, .Gaming, true),
+        ]
+        for (is_on, joined, mode, is_flash) in steps {
+            follow_match(wanted, league.Match { is_on, joined }, mut followed, mut dimmer, mut told, mut shown)
+            std.test.assert_eq("$is_on, $joined", (wanted.with { mut w => w.settings.mode }, has_been_full()), (mode, is_flash))
+        }
+        let _ = dimmer.close()
+        let _ = std.sync.Mutex.into_inner(move wanted)
+    }
+}
+
+test "a gap leaves the mode that the person chose" {
+    provide { Fakes } {
+        plug()
+        let wanted = std.sync.Mutex.new(Wanted { settings: change("{\"is_on\":true,\"follows_matches\":true}")? })
+        let dimmer = win.screen.Dimmer.open([])
+        let (told, followed, shown): (Vec<win.screen.Original>, Followed, Option<u32>) = ([], Followed {}, .None)
+        follow_match(wanted, league.Match { is_on: .Some(false) }, mut followed, mut dimmer, mut told, mut shown)
+        wanted.with { mut w => w.settings.mode = .Gaming }
+        for is_on in [Option<bool>.None, .Some(false)] { follow_match(wanted, league.Match { is_on }, mut followed, mut dimmer, mut told, mut shown) }
+        std.test.assert_eq("theirs", wanted.with { mut w => w.settings.mode }, screen.Mode.Gaming)
+        let _ = dimmer.close()
+        let _ = std.sync.Mutex.into_inner(move wanted)
+    }
+}
+
+@timeout(ms: 30000) test "a program that starts in a match, or after one, takes the mode without a flash" {
+    for (is_match, before, level) in [(true, screen.Mode.Browsing, 85u32), (false, screen.Mode.Gaming, 60u32)] {
+        provide { Fakes } {
+            plug()
+            news(is_match, 3)
+            // Only the file knows them, as after a restart.
+            let _ = SETTINGS.edit { mut s => s = screen.Settings { is_on: true, mode: before, gaming: 85, browsing: 60, follows_matches: true } }?
+            while_dimming() {
+                await_light(7, level)
+                rest_ms(300)
+                std.test.assert_eq("stays", (shown(7), has_been_full()), (level, false))
+            }
+        }
+    }
+}
+
+@timeout(ms: 30000) test "a mode that a person chose while nothing was known of League stays at the first news" {
+    provide { Fakes } {
+        plug()
+        not_known(0)
+        let _ = change("{\"is_on\":true,\"follows_matches\":true,\"browsing\":60,\"gaming\":85}")?
+        while_both_run() {
+            await_light(7, 60)
+            let _ = change("{\"mode\":\"gaming\"}") ?? screen.Settings {}
+            // Another change after it takes nothing back.
+            let _ = change("{\"gaming\":80}") ?? screen.Settings {}
+            await_light(7, 80)
+            news(false, 0)
+            rest_ms(300)
+            std.test.assert_eq("theirs", ((SETTINGS.get() ?? screen.Settings {}).mode, shown(7)), (screen.Mode.Gaming, 80u32))
+            news(true, 1)
+            await_light(7, 80)
+            news(false, 1)
+            await_light(7, 60)
+        }
+    }
+}
+
+@timeout(ms: 30000) test "an old match is forgotten when following stops" {
+    provide { Fakes } {
+        plug()
+        not_known(0)
+        let _ = change("{\"is_on\":true,\"follows_matches\":true,\"browsing\":60,\"gaming\":85}")?
+        while_both_run() {
+            await_light(7, 60)
+            news(true, 1)
+            await_light(7, 85)
+            let _ = change("{\"follows_matches\":false}") ?? screen.Settings {}
+            rest_ms(300)
+            let _ = change("{\"mode\":\"browsing\"}") ?? screen.Settings {}
+            await_light(7, 60)
+            not_known(1)
+            let _ = change("{\"follows_matches\":true}") ?? screen.Settings {}
+            rest_ms(300)
+            std.test.assert_eq("not overruled by an old match", (SETTINGS.get() ?? screen.Settings {}).mode, screen.Mode.Browsing)
+            await_light(7, 60)
+        }
+    }
+}
+
+test "only a choice made while matches are followed counts" {
+    provide { Fakes } {
+        // Chosen while the dimmer was off: at its start the first news is how things stand.
+        plug()
+        news(false, 3)
+        let _ = change("{\"mode\":\"gaming\",\"follows_matches\":true,\"browsing\":60,\"gaming\":85}")?
+        let _ = change("{\"is_on\":true}")?
+        while_both_run() { await_light(7, 60) }
+    }
+}
