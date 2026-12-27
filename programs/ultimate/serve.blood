@@ -12,9 +12,46 @@ priv const LAST_SENDS_NS: u64 = 1_500_000_000
 /// So many tries before it is worth a line in the log.
 priv const QUIET_TRIES: u32 = 20
 
-priv layer ProgramLive(end: std.tasks.CancelSource): host.Program needs { action.Host } {
-    fn open_window() { app.WINDOW.publish(1) }
+/// How long a window that was started has before another one is started.
+priv const WINDOW_NS: u64 = 5_000_000_000
+
+priv layer ProgramLive(end: std.tasks.CancelSource, key: WindowKey): host.Program needs { action.Host, win.shell.Front, std.Log, std.sys.Clock, std.sys.Process } {
+    let started: std.sync.Mutex<Option<u64>> = std.sync.Mutex.new(.None)
+
+    fn open_window() {
+        if action.Host.is_followed(app.WINDOW.name) { app.WINDOW.publish(1); return }
+        started.with { mut at =>
+            let now = std.sys.Clock.now()
+            // It is on its way and has not connected yet.
+            if at is .Some(before) && now - before < WINDOW_NS { return }
+            at = .Some(now)
+            start_window(key) catch {
+                std.sys.IoError { kind, .. } => {
+                    at = .None
+                    std.Log.log(.Error, "host", "the window cannot be opened: $kind", [])
+                }
+            }
+        }
+    }
     fn quit() { end.cancel() }
+}
+
+priv fn start_window(key: WindowKey) needs { win.shell.Front, std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(std.sys.Process.self_path()?)
+    std.sys.arg(mut command, WINDOW_ROLE)
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false, detached: true })?
+    win.shell.Front.hand_to(child.pid())
+    let told = try child.write_all(std.json.encode(key))
+    child.close_stdin()
+    // A window that hears nothing ends by itself.
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child: left, error }) => {
+            std.sys.IoChild.abort(move left)
+            fail error
+        }
+    }
+    told?
 }
 
 priv layer BellLive: host.Bell needs { win.desktop.Desktop, win.push.Push, win.secret.Secrets, std.Log } {
@@ -64,7 +101,7 @@ priv fn serve_alone(home: str, role: Option<str>)
     let ended = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move ended)
     provide {
-        store.disk.Live(std.path.join(home, "data"), [a.name.clone() for a in all_apps()]), action.Host.Live, ProgramLive(end), BellLive,
+        store.disk.Live(std.path.join(home, "data"), [a.name.clone() for a in all_apps()]), action.Host.Live, ProgramLive(end, WindowKey { port, key: keys.window.clone() }), BellLive,
         host.Guests.Live, host.Guard.Live, host.Devices.Live, PushLive, SecretsLive, host.Notify.Live, host.Crew.Live(all_apps()), host.Switches.Live(all_apps()),
         http.LiteralLookup, http.ClientFetch(system.engine.THIS_COMPUTER), Engines,
         // Each refuses to start this program again when it runs in such a role itself.

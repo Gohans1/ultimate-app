@@ -1,0 +1,63 @@
+/// What the window asks of Windows beside what `ui` does.
+namespace ultimate
+
+/// `shareable` holds because Windows lets any thread make these calls.
+pub shareable extern service DeskApi {
+    priv fn post(window: u64, message: u32, w: u64, l: u64) -> i32 = "PostMessageW";
+    priv fn find(within: u64, after: u64, class: u64, @ptr title: [u16]) -> u64 = "FindWindowExW";
+    priv fn owner(window: u64, @ptr mut process: [u32]) -> u32 = "GetWindowThreadProcessId";
+    priv fn own_id() -> u32 = "GetCurrentProcessId";
+    priv fn is_small(window: u64) -> i32 = "IsIconic";
+    priv fn set_shown(window: u64, how: i32) -> i32 = "ShowWindow";
+    priv fn to_front(window: u64) -> i32 = "SetForegroundWindow";
+}
+
+priv const SW_RESTORE: i32 = 9
+/// Minutes to add to UTC to get the time on the clock here.
+fn utc_offset() -> i32 needs { std.sys.Clock } { ((std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0) / 60).to_i32() }
+
+/// The window of this process with this title. `ui` does not tell which one it is, and others may have the same title.
+fn window_titled(title: str) -> u64 needs { DeskApi } {
+    let words = std.sys.utf8_to_utf16_nul(title)
+    let own = DeskApi.own_id()
+    let window = DeskApi.find(0, 0, 0, words)
+    while window != 0 {
+        let process: [u32; 1] = [0]
+        let _ = DeskApi.owner(window, mut process)
+        if process[0] == own { break }
+        window = DeskApi.find(0, window, 0, words)
+    }
+    window
+}
+
+fn bring_to_front(window: u64) needs { DeskApi } {
+    if DeskApi.is_small(window) != 0 { let _ = DeskApi.set_shown(window, SW_RESTORE) }
+    let _ = DeskApi.to_front(window)
+}
+
+enum News { Heard(str), Closed }
+
+/// What the task at the connection has for the window.
+pub shareable service Inbox {
+    fn put(move news: News);
+    fn take() -> Option<News>;
+    /// The window to wake when something arrives, 0 for none.
+    fn wake(window: u64);
+}
+
+pub layer InboxLive: Inbox needs { DeskApi } {
+    let waiting: std.sync.Channel<News> = std.sync.Channel.unbounded<News>()
+    defer drop_news(move waiting)
+    let window: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn put(move news: News) {
+        let _ = waiting.try_send(move news)
+        let sleeper = window.load(.Acquire)
+        // `Window.post_event` is for this, but no other task may call it. An empty message ends the sleep too.
+        if sleeper != 0 { let _ = DeskApi.post(sleeper, 0, 0, 0) }
+    }
+    fn take() -> Option<News> { waiting.try_recv().ok() }
+    fn wake(sleeper: u64) { window.store(sleeper, .Release) }
+}
+
+priv fn drop_news(move waiting: std.sync.Channel<News>) { waiting.release() }
