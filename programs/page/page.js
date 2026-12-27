@@ -69,7 +69,9 @@ function obey(orders) {
   }
   if (orders.copy) navigator.clipboard.writeText(orders.copy)
   if (orders.pair) pair(orders.pair)
+  if (orders.notify !== null) notify(orders.notify)
   wait = orders.wait
+  if (orders.language !== document.documentElement.lang) document.documentElement.lang = localStorage.language = orders.language
   // Once: a page that is still another version after that is what the computer has.
   if (orders.reload && sessionStorage.reloaded !== '1') { sessionStorage.reloaded = '1'; location.reload() }
 }
@@ -172,16 +174,44 @@ async function pair(code) {
   if (!wrong) connect()
 }
 
+// Notifications while no page is in sight. `tell` hears how it stands, see `page_push`.
+
+async function push() {
+  if (location.hostname === 'localhost') return tell('page_push', 'here', '')
+  if (!isSecureContext) return tell('page_push', 'insecure', '')
+  if (!('PushManager' in globalThis)) return tell('page_push', 'missing', '')
+  if (Notification.permission === 'denied') return tell('page_push', 'blocked', '')
+  const worker = await navigator.serviceWorker.register('/worker.js')
+  tell('page_push', await worker.pushManager.getSubscription() ? 'on' : 'off', '')
+}
+
+// Begins to take what is sent with this key; "" ends it.
+async function notify(key) {
+  const worker = await navigator.serviceWorker.ready
+  await (await worker.pushManager.getSubscription())?.unsubscribe()
+  if (!key) return push()
+  try {
+    const { endpoint: address, keys: { p256dh, auth } } = (await worker.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key })).toJSON()
+    tell('page_push', 'on', JSON.stringify({ address, key: p256dh, auth }))
+  } catch { push() }
+}
+
 const program = await WebAssembly.instantiateStreaming(fetch(document.getElementById('program').href), {})
 blood = program.instance.exports
 blood.__wasm_call_ctors?.()
-page = call('page_open', Date.now(), -new Date().getTimezoneOffset(), location.pathname)
+page = call('page_open', Date.now(), -new Date().getTimezoneOffset(), location.pathname, localStorage.language ?? navigator.language)
 tell('page_tick', Date.now())
 connect()
+push()
+navigator.serviceWorker?.addEventListener('message', e => { visiting = false; tell('page_visit', e.data) })
 setInterval(() => { if (!document.hidden) tell('page_tick', Date.now()) }, 1000)
 // A page that nobody sees costs the computer nothing after a while. Alarms still come, as notifications.
 addEventListener('visibilitychange', () => {
   clearTimeout(asleep)
   if (document.hidden) asleep = setTimeout(() => socket?.close(), 60_000)
-  else { tell('page_tick', Date.now()); connect() }
+  else connect()
 })
+// A page that the browser keeps for the way back, or freezes, would hold its connection open for nothing.
+addEventListener('pagehide', () => socket?.close())
+document.addEventListener('freeze', () => socket?.close())
+addEventListener('pageshow', e => { if (e.persisted) connect() })

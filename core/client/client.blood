@@ -34,7 +34,8 @@ pub struct Client {
     priv news: Vec<News> = []
 }
 
-priv struct Followed { priv id: u64, priv follow: face.Follow }
+/// `is_own`: the client needs it for every page. `confirm`: the yes it was asked with.
+priv struct Followed { priv id: u64, priv follow: face.Follow, priv is_own: bool, priv confirm: str }
 
 /// `words` are those of the button.
 priv struct Pressed { priv id: u64, priv request: action.Request<action.Nothing>, priv words: action.Words, priv then: Vec<face.Does> }
@@ -54,6 +55,8 @@ pub enum News {
     Said(face.Said),
     Failed(action.Words),
     Copy(str),
+    /// The browser has to take notifications that come with this key, or none for "".
+    Notify(str),
     /// Somebody asked for the window.
     ToFront,
     /// The program does not know this device: it has to be paired first.
@@ -74,6 +77,13 @@ pub fn Client.face(c: Client) -> Option<view face.Face> from { c } { c.find(c.fa
 
 pub fn Client.find(c: Client, name: str) -> Option<view face.Face> from { c } {
     for i in 0..c.faces.len() { if c.faces[i].about.name == name { return .Some(c.faces[i]) } }
+    .None
+}
+
+/// The face that knows this action. The program itself has its words in Settings.
+fn Client.face_of(c: Client, name: str) -> Option<view face.Face> from { c } {
+    let app = action.app_of(name)
+    for i in 0..c.faces.len() { if c.faces[i].about.name == app || (app == "app" && c.faces[i].about.name == "settings") { return .Some(c.faces[i]) } }
     .None
 }
 
@@ -100,6 +110,7 @@ pub fn Client.act(mut c: Client, does: face.Does, words: action.Words) {
         }
         .Go { place } => c.go(place)
         .Copy { text } => c.news.push(.Copy(text.clone()))
+        .Notify { on } => c.news.push(.Notify(if on && c.facts.heard(app.Actions.Api.prepare_notifications()) is .Some(now) { now.key.clone() } else { "" }))
         .Several(all) => {
             let steps = all.clone()
             c.several(steps, words)
@@ -216,11 +227,11 @@ priv fn Client.counts_down(c: Client) -> bool {
 pub fn Client.refresh(mut c: Client) -> bool {
     if !c.is_stale { return false }
     c.is_stale = false
-    c.page = if c.face() is .Some(shown) { shown.page_of(c.facts) } else { face.Page {} }
+    c.follow_all()
+    c.page = c.with_unheard(if c.face() is .Some(shown) { shown.page_of(c.facts) } else { face.Page {} })
     if c.facts.place[0] == HOME {
         for i in 0..c.faces.len() { if c.is_on(c.faces[i].about.name) { for piece in c.faces[i].glance_of(c.facts) { c.page.side.push(piece.clone()) } } }
     }
-    c.follow_all()
     true
 }
 
@@ -230,6 +241,7 @@ priv fn Client.follow_all(mut c: Client) {
         face.follow(app.Actions.Api.asks()),
     ]
     if c.facts.is_here { wanted.push(face.follow(app.Actions.Api.window_calls())) }
+    let own = wanted.len()
     if c.facts.place[0] == HOME {
         for i in 0..c.faces.len() { if c.is_on(c.faces[i].about.name) {
             for one in c.faces[i].glance_follows_of(c.facts) { wanted.push(one.clone()) }
@@ -238,6 +250,7 @@ priv fn Client.follow_all(mut c: Client) {
         for one in shown.follows_of(c.facts) { wanted.push(one.clone()) }
     }
 
+    let own_keys: Vec<str> = [face.key_of(wanted[i].request) for i in 0..own]
     // What stands still is not read either.
     if c.facts.paused() is .Some(_) && c.page.is_live {
         let left: Vec<face.Follow> = [one.clone() for one in wanted if !one.request.streams || one.request.action.starts_with("app.") || !c.facts.heard.contains_str(face.key_of(one.request))]
@@ -246,15 +259,18 @@ priv fn Client.follow_all(mut c: Client) {
     let kept: Vec<Followed> = []
     for old in std.mem.take(mut c.followed) {
         let still = for one in wanted { if one.request == old.follow.request { break true } } else { false }
-        if still { kept.push(Followed { id: old.id, follow: old.follow.clone() }) } else { c.send(old.id, c.link.cancel(old.id)) }
+        if !still { c.send(old.id, c.link.cancel(old.id)) } else if !c.asks_again(old) { kept.push(old.clone()) }
     }
     for one in wanted {
         let there = for old in kept { if one.request == old.follow.request { break true } } else { false }
         if there { continue }
+        let key = face.key_of(one.request)
+        let _ = c.facts.failed.remove(key)
+        let confirm = c.facts.kept("$YES$key")
         // It is a look, which waits for the connection and never fails here.
-        if (try c.link.call(one.request)) is .Ok((id, asks)) {
+        if (try c.link.call(one.request, confirm)) is .Ok((id, asks)) {
             c.send(id, asks)
-            kept.push(Followed { id, follow: one.clone() })
+            kept.push(Followed { id, follow: one.clone(), is_own: own_keys.contains(key), confirm })
         }
     }
     c.followed = kept
@@ -279,7 +295,13 @@ priv fn Client.hear(mut c: Client, event: wire.Event) {
                 c.is_stale = true
             }
         }
-        .Refused { error } => if error.code == "app.not_paired" { c.news.push(.Stranger) } else { c.fail_with(error) }
+        .Refused { error } => if error.code == "app.not_paired" {
+            // Every call ended with the refusal. The page asks anew, for the time when it is paired.
+            c.followed = []
+            c.facts.failed = Map.new()
+            c.is_stale = true
+            c.news.push(.Stranger)
+        } else { c.fail_with(error) }
     }
 }
 
@@ -343,8 +365,7 @@ priv fn Client.take_pressed(mut c: Client, at: u64) -> Option<Pressed> {
 priv fn Client.finish(mut c: Client, at: u64, output: str) {
     let one = c.take_pressed(at) ?? return
     c.facts.take_in(one.request, output, 1)
-    let name = action.app_of(one.request.action)
-    if c.find(name) is .Some(shown) {
+    if c.face_of(one.request.action) is .Some(shown) {
         if shown.said_of(c.facts, face.Done { action: one.request.action.clone(), input: one.request.input.clone(), output: output.clone() }) is .Some(said) { c.news.push(.Said(said)) }
     }
     c.several(one.then, one.words)
@@ -357,12 +378,12 @@ priv fn Client.refused(mut c: Client, at: u64, error: action.Error) {
         return
     }
     if error.reason == .Cancelled { return }
-    let own: Option<action.Words> = if c.find(action.app_of(one.request.action)) is .Some(shown) { shown.wrong_of(error) } else { .None }
+    let own: Option<action.Words> = if c.face_of(one.request.action) is .Some(shown) { shown.wrong_of(error) } else { .None }
     c.news.push(.Failed(own ?? wrong_words(error)))
 }
 
 priv fn Client.question_about(c: Client, one: view Pressed, error: action.Error) -> Question {
-    let own: Option<action.Words> = if c.find(action.app_of(one.request.action)) is .Some(shown) && shown.actions().find(one.request.action) is .Some(about) {
+    let own: Option<action.Words> = if c.face_of(one.request.action) is .Some(shown) && shown.actions().find(one.request.action) is .Some(about) {
         about.question.clone()
     } else { .None }
     let asked = own ?? one.words.clone()
