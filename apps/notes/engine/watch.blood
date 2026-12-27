@@ -10,21 +10,20 @@ priv struct Look {
 }
 
 priv fn watch(desk: Desk, input: notes.Open, out: action.Stream<notes.News>)
-    needs { Home, notes.files.Disk, std.tasks.Tasks } fails { action.Error }
+    needs { notes.files.Disk, std.tasks.Tasks } fails { action.Error }
 {
-    let place = place_of(input.note)?
-    let files = files_of(desk)?
-    defer std.sync.Shared.release(move files)
-    let last = look(desk, files, input.note, place) catch { error => fail error_of(error) }
+    let place = note_at(input.note)?
+    let last = look(desk, input.note, place) catch { error => fail error_of(error) }
     let is_open = out.send(notes.News {
         at: last.at
         text: if last.text.version == input.text { Option.None } else { Option.Some(newer("", [], text_in(last.text), last.text.version)) }
         state: if last.state.version == input.state { Option.None } else { Option.Some(newer("", [], state_in(last.state), last.state.version)) }
+        position: position_of(desk.files, input.note)
         trouble: .None
     })
     let trouble: Option<notes.files.NoteError> = .None
     while is_open && out.wait(std.time.seconds(1)) {
-        match try look(desk, files, input.note, place) {
+        match try look(desk, input.note, place) {
             .Ok(now) => {
                 let is_same = now.text.version == last.text.version && now.state.version == last.state.version
                 if is_same && trouble is .None { continue }
@@ -39,6 +38,13 @@ priv fn watch(desk: Desk, input: notes.Open, out: action.Stream<notes.News>)
             }
         }
     }
+}
+
+/// Without one, or with one that cannot be read, a note opens at its start.
+priv fn position_of(files: notes.files.NoteFiles, note: str) -> Option<notes.Position> needs { notes.files.Disk } {
+    let .Ok(.Some(kept)) = try files.open_state(note, .Scroll) else { return .None }
+    let place = notes.rules.ReadingPosition.from_json(js.Json.parse(js.from_utf8(kept.bytes)) ?? js.Json.Null) ?? return .None
+    .Some(notes.Position { line: place.line.to_u32(), within: place.within })
 }
 
 priv fn news_between(before: Look, now: Look) -> notes.News {
@@ -63,13 +69,13 @@ priv fn text_in(file: notes.files.Opened) -> Vec<u16> { js.to_lf(js.from_utf8(fi
 priv fn state_in(file: notes.files.Opened) -> Vec<u16> { js.from_utf8(file.bytes) }
 
 /// Reads again when the engine saved this note meanwhile: a device could not tell then whether its own save is in it.
-priv fn look(desk: Desk, files: std.sync.Shared<notes.files.NoteFiles>, note: str, place: Place) -> Look
+priv fn look(desk: Desk, note: str, place: Spot) -> Look
     needs { notes.files.Disk } fails { notes.files.NoteError }
 {
     loop {
         if quiet_since(desk, note) is .Some(at) {
-            let text = files.with { f => try f.open_note(place.root, place.path) }?
-            let state = files.with { f => try f.open_state(note, .Note) }? ?? no_state()
+            let text = desk.files.open_note(place.root, place.path())?
+            let state = desk.files.open_state(note, .Note)? ?? no_state()
             if quiet_since(desk, note) == .Some(at) { return Look { at, text, state } }
         }
         std.time.sleep(std.time.millis(5))

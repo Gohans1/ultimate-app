@@ -3,7 +3,8 @@ addEventListener('install', () => skipWaiting())
 
 addEventListener('push', event => event.waitUntil((async () => {
   const pages = await clients.matchAll({ type: 'window' })
-  const { tag, app, text, is_alarm: isAlarm, until } = event.data.json()
+  const { tag, app, text: en, vi, is_alarm: isAlarm, until } = event.data.json()
+  const text = vi && navigator.language.startsWith('vi') ? vi : en
   if (tag !== 'app.test' && pages.some(page => page.visibilityState === 'visible')) return
   if (until && until < Date.now()) return
   const end = text.indexOf('. '), title = end < 0 ? text : text.slice(0, end), body = end < 0 ? '' : text.slice(end + 2)

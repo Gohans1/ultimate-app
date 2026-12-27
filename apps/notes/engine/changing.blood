@@ -1,0 +1,107 @@
+/// What agents and the lists do with a note that no device has to have open.
+namespace notes.engine
+
+priv fn read(files: notes.files.NoteFiles, address: str) -> notes.Read needs { notes.files.Disk } fails { action.Error } {
+    let spot = note_at(address)?
+    let (note, version, _) = open_whole(files, spot)?
+    let text = note.text().to_vec()
+    let lines = notes.rules.Lines.new(text)
+    let marks: Vec<notes.MarkedLine> = []
+    for mark in note.marks {
+        let line = lines.place_of(mark.offset).line
+        marks.push(notes.MarkedLine { line: line.to_u32() + 1, text: js.to_utf8(text.view_of()[lines.start_of(line)..lines.end_of(line)]) })
+    }
+    notes.Read { address: spot.address(), path: spot.full(files.roots()), text: js.to_utf8(text), version, is_changed: note.has_changes(), marks }
+}
+
+/// The note with the rules, as a device would have it, its version and that of its state.
+priv fn open_whole(files: notes.files.NoteFiles, spot: Spot) -> (notes.rules.Note, str, str) needs { notes.files.Disk } fails { action.Error } {
+    let opened = files.open_note(spot.root, spot.path()) catch { error => fail error_of(error) }
+    let kept = files.open_state(spot.address(), .Note) catch { error => fail error_of(error) } ?? no_state()
+    let text = js.to_lf(js.from_utf8(opened.bytes))
+    let state = notes.rules.NoteState.from_json(js.Json.parse(js.from_utf8(kept.bytes)) ?? js.Json.Null)
+    (notes.rules.Note.open(text, text, state, .None, false, now_ms()), opened.version, kept.version)
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// Changes a note as the person does it: with its undo steps, marks and what was read. `change` fails when it cannot.
+priv fn with_note(desk: Desk, address: str, change: |mut notes.rules.Note| -> Result<(), action.Error>) -> notes.Written
+    needs { notes.files.Disk } fails { action.Error }
+{
+    let spot = note_at(address)?
+    let own = spot.address()
+    begin_save(desk, own)
+    let written = try change_whole(desk.files, spot, change)
+    let _ = end_save(desk, own)
+    touch(desk)
+    notes.Written { version: written? }
+}
+
+priv fn change_whole(files: notes.files.NoteFiles, spot: Spot, change: |mut notes.rules.Note| -> Result<(), action.Error>) -> str
+    needs { notes.files.Disk } fails { action.Error }
+{
+    let (note, version, state_version) = open_whole(files, spot)?
+    let before = note.text().to_vec()
+    change(mut note)?
+    // The state goes first, as from a device, so that no steps ever belong to a text that nobody can find.
+    let bytes = js.to_utf8(js.Json.stringify(note.make_upload().to_json()))
+    let seen: notes.files.Seen = if state_version == "" { .NoneYet } else { .Version(state_version) }
+    let _ = files.save_state(spot.address(), .Note, seen, bytes) catch { error => fail error_of(error) }
+    if note.text() == before.view_of() { return version }
+    let next = note.text().to_vec()
+    write_new(files, spot, .Some(version), { _text => .Ok(js.to_utf8(next)) })?
+}
+
+/// Writes only the file, as any other program does: every device then shows it as a change to read, with a step of its own.
+priv fn rewrite(desk: Desk, address: str, version: Option<str>, make: |str| -> Result<str, action.Error>) -> notes.Written
+    needs { notes.files.Disk } fails { action.Error }
+{
+    let spot = note_at(address)?
+    let own = spot.address()
+    begin_save(desk, own)
+    let written: Result<str, action.Error> = try write_new(desk.files, spot, version, make)
+    let _ = end_save(desk, own)
+    touch(desk)
+    notes.Written { version: written? }
+}
+
+/// With the line ends of the file. `version` is the one it has to have, if that matters.
+priv fn write_new(files: notes.files.NoteFiles, spot: Spot, version: Option<str>, make: |str| -> Result<str, action.Error>) -> str
+    needs { notes.files.Disk } fails { action.Error }
+{
+    let now = files.open_note(spot.root, spot.path()) catch { error => fail error_of(error) }
+    if version is .Some(seen) && seen != now.version { fail error_of(.Changed { now: .Some(now.version.clone()) }) }
+    let file = notes.rules.NoteFile.new(js.from_utf8(now.bytes), now.version)
+    let next = js.to_lf(js.units(make(js.to_utf8(file.saved))?))
+    if next == file.saved { return now.version }
+    files.save_note(spot.root, spot.path(), .Some(now.version.clone()), js.to_utf8(file.with_line_ends(next))) catch { error => fail error_of(error) }
+}
+
+priv fn replaced(text: str, old: str, new: str) -> str fails { action.Error } {
+    let wanted = js.to_utf8(js.to_lf(js.units(old)))
+    if wanted == "" { fail wrong_passage("The passage to replace is empty.", "name the text to replace", "notes.empty_passage") }
+    let places = text.split(wanted)
+    if places.len() < 2 { fail wrong_passage("The passage is not in the note.", "read the note again and name the passage exactly as it stands there", "notes.no_passage") }
+    if places.len() > 2 { fail wrong_passage("The passage is in the note more than once.", "name more of the text around it", "notes.many_passages") }
+    "${places[0]}$new${places[1]}"
+}
+
+priv fn wrong_passage(message: str, next: str, code: str) -> action.Error { action.Error { reason: .Invalid, message: message.clone(), next: next.clone(), code: code.clone() } }
+
+/// `more` on lines of its own at the end.
+priv fn appended(text: str, more: str) -> str { if text == "" || text.ends_with("\n") { "$text$more" } else { "$text\n$more" } }
+
+/// Marks the start of the line, or takes all marks of the line away.
+priv fn mark(mut note: notes.rules.Note, line: u32, on: bool) needs { std.sys.Random } fails { action.Error } {
+    let lines = notes.rules.Lines.new(note.text())
+    if line == 0 || line.to_u64() > lines.count() { fail wrong_passage("The note has no line $line.", "name a line from 1 to ${lines.count()}", "notes.no_line") }
+    let (start, end) = (lines.start_of(line.to_u64() - 1), lines.end_of(line.to_u64() - 1))
+    let there: Vec<u64> = [one.offset for one in note.marks if one.offset >= start && one.offset <= end]
+    if on && there.is_empty() { let _ = note.toggle_mark(start, new_id()) }
+    if !on { for at in there { let _ = note.remove_mark(at) } }
+}
+
+priv fn new_id() -> Vec<u16> needs { std.sys.Random } {
+    match try std.sys.Random.bytes(16) { .Ok(bytes) => js.units(std.enc.hex_str(bytes)), .Err(_) => [] }
+}

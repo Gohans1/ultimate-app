@@ -1,0 +1,123 @@
+/// What agents, the command line and the lists do, one call at a time.
+namespace notes.engine
+
+priv fn at(address: str) -> notes.At { notes.At { address: address.clone() } }
+
+/// The code of the error, or "" when it worked.
+priv fn code<T>(result: Result<T, action.Error>) -> str { if result is .Err(e) { e.code.clone() } else { "" } }
+
+test "an agent replaces, adds and writes, the person finds that unread, and each step can be taken back" {
+    provide { std.sys.Host, notes.files.Calls, win.desktop.Pictures.Test("", START), std.tasks.PoolTasks } {
+        let folder = new_folder()?
+        std.sys.Fs.write("$folder/docs/a.md", std.bytes.of_str("one\r\ntwo\r\ntwo again\r\n"))?
+        provide { Home.At(folder) } {
+            provide { Live } {
+                let note = at("/docs/a.md")
+                // Reading all of it once is what "unread" is told from.
+                let _ = notes.Actions.mark_reviewed(note)?
+                assert !notes.Actions.read(note)?.is_changed
+
+                std.test.assert_eq("twice", code(try notes.Actions.replace(notes.Replace { address: note.address.clone(), old: "two", new: "2" })), "notes.many_passages")
+                std.test.assert_eq("never", code(try notes.Actions.replace(notes.Replace { address: note.address.clone(), old: "three", new: "3" })), "notes.no_passage")
+                let first = notes.Actions.replace(notes.Replace { address: note.address.clone(), old: "one\ntwo\n", new: "1\n" })?
+                std.test.assert_eq("line ends", std.sys.Fs.read_text("$folder/docs/a.md")?, "1\r\ntwo again\r\n")
+                let _ = notes.Actions.append(notes.Append { address: note.address.clone(), text: "end" })?
+                let now = notes.Actions.read(note)?
+                std.test.assert_eq("text", now.text, "1\ntwo again\nend")
+                assert now.is_changed && now.version != first.version
+                std.test.assert_eq("old version", code(try notes.Actions.write(notes.Write { address: note.address.clone(), text: "x", version: first.version })), "notes.changed")
+                let _ = notes.Actions.write(notes.Write { address: note.address.clone(), text: "x", version: now.version })?
+
+                let _ = notes.Actions.undo(note)?
+                std.test.assert_eq("undone", notes.Actions.read(note)?.text, "one\ntwo\ntwo again\n")
+                std.test.assert_eq("no further", code(try notes.Actions.undo(note)), "notes.nothing_to_undo")
+                let _ = notes.Actions.redo(note)?
+                std.test.assert_eq("again", notes.Actions.read(note)?.text, "x")
+            }
+        }
+    }
+}
+
+test "marks stand at the start of their line, and what was read last can be put back" {
+    provide { std.sys.Host, notes.files.Calls, win.desktop.Pictures.Test("", START), std.tasks.PoolTasks } {
+        let folder = new_folder()?
+        std.sys.Fs.write("$folder/docs/a.md", std.bytes.of_str("one\ntwo\nthree"))?
+        provide { Home.At(folder) } {
+            provide { Live } {
+                let note = at("/docs/a.md")
+                let _ = notes.Actions.mark(notes.MarkLine { address: note.address.clone(), line: 2 })?
+                let _ = notes.Actions.mark(notes.MarkLine { address: note.address.clone(), line: 2 })?
+                std.test.assert_eq("marks", notes.Actions.read(note)?.marks, [notes.MarkedLine { line: 2, text: "two" }])
+                std.test.assert_eq("no such line", code(try notes.Actions.mark(notes.MarkLine { address: note.address.clone(), line: 4 })), "notes.no_line")
+                let _ = notes.Actions.append(notes.Append { address: note.address.clone(), text: "four" })?
+                assert notes.Actions.read(note)?.is_changed
+                let _ = notes.Actions.put_back_read(note)?
+                let back = notes.Actions.read(note)?
+                std.test.assert_eq("text", back.text, "one\ntwo\nthree")
+                assert !back.is_changed
+                let _ = notes.Actions.mark(notes.MarkLine { address: note.address.clone(), line: 2, on: false })?
+                assert notes.Actions.read(note)?.marks.is_empty()
+            }
+        }
+    }
+}
+
+test "folders, pins, places and new notes" {
+    provide { std.sys.Host, notes.files.Calls, win.desktop.Pictures.Test("", START), std.tasks.PoolTasks } {
+        let folder = new_folder()?
+        std.sys.Fs.make_dir_all("$folder/docs/sub")?
+        std.sys.Fs.make_dir_all("$folder/more")?
+        for name in ["b.md", "a.md", "sub/c.md", "x.txt"] { std.sys.Fs.write("$folder/docs/$name", std.bytes.of_str("words of $name"))? }
+        provide { Home.At(folder) } {
+            provide { Live } {
+                notes.Actions.pin(at("/docs/b.md"))?
+                notes.Actions.pin(at("/docs/sub"))?
+                let docs = notes.Actions.list(at("/docs"))?
+                std.test.assert_eq("notes, the pinned first", [one.name.clone() for one in docs.notes], ["b.md", "a.md"])
+                std.test.assert_eq("folders", [one.address.clone() for one in docs.folders], ["/docs/sub"])
+                std.test.assert_eq("others", [one.name.clone() for one in docs.others], ["x.txt"])
+
+                let made = notes.Actions.create(notes.Create { folder: "/docs/sub", name: "Vườn", text: "hoa\n", pin: true })?
+                std.test.assert_eq("made", notes.Actions.read(made)?.text, "hoa\n")
+                assert !notes.Actions.read(made)?.is_changed
+                std.test.assert_eq("taken", code(try notes.Actions.create(notes.Create { folder: "/docs/sub", name: "Vườn" })), "notes.name_taken")
+                let renamed = notes.Actions.rename(notes.Rename { address: made.address.clone(), name: "Nhà" })?
+                std.test.assert_eq("pins", [one.name.clone() for one in notes.Actions.places()?.pins], ["b.md", "sub", "Nhà.md"])
+                notes.Actions.move_pin(notes.MovePin { address: renamed.address.clone(), behind: .None })?
+                notes.Actions.unpin(at("/docs/sub"))?
+                std.test.assert_eq("moved", [one.name.clone() for one in notes.Actions.places()?.pins], ["Nhà.md", "b.md"])
+
+                let place = notes.Actions.add_place(notes.AddPlace { path: "$folder/more" })?
+                std.test.assert_eq("places", [one.name.clone() for one in notes.Actions.places()?.places], ["docs", "more"])
+                std.test.assert_eq("no drive", code(try notes.Actions.add_place(notes.AddPlace { path: "more" })), "notes.no_drive")
+                std.test.assert_eq("not there", code(try notes.Actions.add_place(notes.AddPlace { path: "$folder/none" })), "notes.no_folder")
+                notes.Actions.remove_place(at(place.address))?
+                std.test.assert_eq("places", notes.Actions.places()?.places.len(), 1)
+
+                notes.Actions.show(at("/docs/x.txt"))?
+                assert win.desktop.Pictures.TestControl.shown()[0].ends_with("docs\\x.txt")
+            }
+        }
+    }
+}
+
+test "search finds words without their accents, names first, and says the line" {
+    provide { std.sys.Host, notes.files.Calls, win.desktop.Pictures.Test("", START), std.tasks.PoolTasks } {
+        let folder = new_folder()?
+        std.sys.Fs.make_dir_all("$folder/docs/sub")?
+        std.sys.Fs.write("$folder/docs/a.md", std.bytes.of_str("one\nđặt thêm đất\nđất"))?
+        std.sys.Fs.write("$folder/docs/sub/Đất.md", std.bytes.of_str("nothing"))?
+        std.sys.Fs.write("$folder/docs/none.md", std.bytes.of_str("nothing"))?
+        provide { Home.At(folder) } {
+            provide { Live } {
+                let found = notes.Actions.search(notes.Search { words: "dat" })?
+                std.test.assert_eq("names", [one.name.clone() for one in found.hits], ["Đất.md", "a.md"])
+                std.test.assert_eq("line", found.hits[1].line, 2)
+                std.test.assert_eq("text", found.hits[1].text, "đặt thêm đất")
+                assert found.searched == 3 && !found.is_cut
+                assert notes.Actions.search(notes.Search { words: "dat", within: "/docs/sub" })?.hits.len() == 1
+                assert notes.Actions.search(notes.Search { words: " " })?.hits.is_empty()
+            }
+        }
+    }
+}

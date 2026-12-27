@@ -211,7 +211,7 @@ async function notify(key) {
 const program = await WebAssembly.instantiateStreaming(fetch(document.getElementById('program').href), {})
 blood = program.instance.exports
 blood.__wasm_call_ctors?.()
-page = call('page_open', Date.now(), -new Date().getTimezoneOffset(), location.pathname, localStorage.language ?? navigator.language)
+page = call('page_open', Date.now(), -new Date().getTimezoneOffset(), location.pathname, localStorage.language ?? 'en', navigator.language)
 tell('page_tick', Date.now())
 connect()
 push()
