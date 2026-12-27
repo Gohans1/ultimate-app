@@ -198,7 +198,7 @@ export function mount(root, tell, sent) {
       e.preventDefault()
       const unit = [1, 16, paint.clientHeight][e.deltaMode]
       x += (e.shiftKey ? e.deltaX || e.deltaY : e.deltaX) * unit
-      y -= (e.shiftKey && !e.deltaX ? 0 : e.deltaY) * unit
+      y += (e.shiftKey && !e.deltaX ? 0 : e.deltaY) * unit
       later(`wheel ${is}`, () => { deed({ do: 'wheel', on: is, x, y }); x = y = 0 })
     }, { passive: false })
   }
@@ -210,6 +210,16 @@ export function mount(root, tell, sent) {
     else if (e.detail === 0) tell(named.get(+pin).classList.contains('open') ? 'shut' : `choose ${pin}`)
   })
   listen(window, 'blur', () => { if (down.size) { down.clear(); deed({ do: 'cancel' }) } })
+
+  // A mouse has only one wheel, and the chosen look stays in sight.
+  const rail = root.querySelector('.rail')
+  listen(rail, 'wheel', e => { if (!e.deltaX) { e.preventDefault(); rail.scrollLeft += e.deltaY * [1, 16, 100][e.deltaMode] } }, { passive: false })
+  let chosen
+  function reveal() {
+    const next = rail.querySelector('[aria-pressed=true]')
+    if (next && next !== chosen) rail.scrollTo({ left: next.parentNode.offsetLeft - (rail.clientWidth - next.clientWidth) / 2, behavior: chosen ? 'smooth' : 'instant' })
+    chosen = next
+  }
 
   // Keys
 
@@ -260,6 +270,7 @@ export function mount(root, tell, sent) {
     place()
     hint.textContent = picture.hint
     studio.paint.style.cursor = picture.cursor
+    reveal()
     compare(picture.order)
     portrait.show(picture.order)
     studio.show(picture.order)
