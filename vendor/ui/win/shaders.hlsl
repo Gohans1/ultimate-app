@@ -154,35 +154,42 @@ float poly_erf(float x) {
     return s * y;
 }
 
-// Analytical Gaussian-convolved rounded box shadow. Straight edges stay flush with the box
-// (half-plane erf at signed distance d); rounded corners add a 3-point tangential Gauss-Hermite
-// curvature correction for the corner arc, smoothed into the straight-edge segments.
+// How much of the row a box of this half width covers after the blur, at x from its middle.
+float shadow_row(float x, float half_width, float inv_s) {
+    return 0.5 * (poly_erf((half_width - x) * inv_s) + poly_erf((half_width + x) * inv_s));
+}
+
+// Gaussian-blurred rounded box: the exact shadow of the square box, less what its corners leave out. That part is summed
+// over the rows of the corners within 3 sigma, by Gauss-Legendre with 6 points, so no place has a seam at any blur.
 float shadow_rounded_box(float2 p, float2 half_size, float r, float sigma, bool sharp) {
     float s = max(sigma * 0.5, 0.5);
     float inv_s = 1.0 / (1.41421356 * s);
     float2 qa = abs(p);
-    // Sharp rectangle: exact separable Wallace convolution across the entire quad.
-    if (sharp) {
-        float gx = 0.5 * (poly_erf((half_size.x - qa.x) * inv_s) + poly_erf((half_size.x + qa.x) * inv_s));
-        float gy = 0.5 * (poly_erf((half_size.y - qa.y) * inv_s) + poly_erf((half_size.y + qa.y) * inv_s));
-        return saturate(gx * gy);
-    }
+    float full_row = shadow_row(qa.x, half_size.x, inv_s);
+    float cover = full_row * shadow_row(qa.y, half_size.y, inv_s);
+    if (sharp) { return saturate(cover); }
     float rad = clamp(r, 0.0, min(half_size.x, half_size.y));
-    float2 q = qa - (half_size - float2(rad, rad));
-    float2 qp = max(q, float2(0.0, 0.0));
-    float d = length(qp) + min(max(q.x, q.y), 0.0) - rad;
-    float base = 0.5 * (1.0 - poly_erf(d * inv_s));
-    float delta = 3.0 * s * s / (2.0 * max(rad, 1e-3));
-    float arc = 0.6666667 * base + 0.3333333 * (0.5 * (1.0 - poly_erf((d + delta) * inv_s)));
-    float corner_w = 0.0;
-    if (q.x > 0.0 && q.y > 0.0) {
-        corner_w = 1.0;
-    } else if (q.y > 0.0) {
-        corner_w = saturate(0.5 + q.x * (0.5 / s));
-    } else if (q.x > 0.0) {
-        corner_w = saturate(0.5 + q.y * (0.5 / s));
+    float corner = half_size.y - rad;
+    // The two corners on this side, then those on the far one, which count when the blur is wider than the box.
+    [unroll] for (int side = 0; side < 2; side++) {
+        float row = side == 0 ? qa.y : -qa.y;
+        float from = max(corner, row - 3.0 * s);
+        float to = min(half_size.y, row + 3.0 * s);
+        [branch] if (to > from) {
+            float mid = 0.5 * (from + to);
+            float reach = 0.5 * (to - from);
+            const float2 points[3] = { float2(0.2386191861, 0.4679139346), float2(0.6612093865, 0.3607615730), float2(0.9324695142, 0.1713244924) };
+            [unroll] for (int i = 0; i < 6; i++) {
+                float2 at = points[i / 2];
+                float y = mid + ((i % 2) == 0 ? reach : -reach) * at.x;
+                float up = max(y - corner, 0.0);
+                float inset = rad - sqrt(max(rad * rad - up * up, 0.0));
+                float z = (y - row) * inv_s;
+                cover -= reach * at.y * exp(-z * z) * inv_s * 0.5641895835 * (full_row - shadow_row(qa.x, half_size.x - inset, inv_s));
+            }
+        }
     }
-    return saturate(lerp(base, arc, corner_w));
+    return saturate(cover);
 }
 
 // Continuous Apple-style squircle SDF: gentle p=2.7 superellipse for cards/panes, blending
