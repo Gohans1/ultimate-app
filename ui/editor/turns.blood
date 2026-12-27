@@ -1,0 +1,268 @@
+/// Turns the selected lines into headings, lists or quotes and back, and puts new blocks into the note.
+namespace editor
+
+/// What a line of words can be.
+@derive(Copy, Eq, Show)
+pub enum Turn { Text, Heading(u8), Bullets, Numbers, Tasks, Quote }
+
+/// A block that comes in the place of what was typed to find it.
+@derive(Copy, Eq, Show)
+pub enum Block { Turned(Turn), Callout(markdown.CalloutKind), Code, Table, Rule, Details }
+
+/// What the line of the caret is, or `.None` for one that cannot be turned, such as code.
+pub fn Editor.turned(e: Editor, text: [u16]) -> Option<Turn> {
+    if e.as_page(text) is .Some(page) { return page.turned(text) }
+    turn_of(e.lines[e.line_at(e.caret)])
+}
+
+priv fn turn_of(line: Line) -> Option<Turn> {
+    if line.kind is .Heading(level) { return .Some(.Heading(level)) }
+    if !line.kind.is_prose() { return .None }
+    for i in 0..line.frames.len() {
+        match line.frames[line.frames.len() - 1 - i] {
+            // More words of an item that starts above.
+            .Item(_) if i >= line.opens => return .Some(.Text)
+            .Item(marker) => return .Some(if marker.is_done.is_some() { .Tasks } else if marker.number.is_some() { .Numbers } else { .Bullets })
+            .Quote | .Callout(_) => return .Some(.Quote)
+            .Details | .Footnote(_) => {}
+        }
+    }
+    .Some(.Text)
+}
+
+/// Turns the lines of the selection, or of the caret. Numbers and bullets go through the whole list.
+pub fn Editor.turn(e: Editor, text: [u16], turn: Turn) -> Put {
+    let page = Editor.new(text, .Visual)
+    page.anchor = e.anchor
+    page.caret = e.caret
+    let words = page.said(text)
+    let now = text.to_vec()
+    // A list in a list takes a step for each, as its rows move with those around it.
+    for _ in 0..100 {
+        let swaps = page.steps(now, turn)
+        if swaps.is_empty() { break }
+        let put = page.change(now, swaps)
+        now = put.on(now)
+        page = Editor.new(now, .Visual)
+        page.select(now, put.anchor ?? put.caret, put.caret)
+    }
+    if now == text { return if page.steps(now, turn).is_empty() && page.are_all(turn) { e.stay() } else { e.refuse() } }
+    if page.said(now) != words || !page.are_all(turn) { return e.refuse() }
+    both(text, now, Put { from: 0, to: 0, text: [], caret: page.caret, anchor: .Some(page.anchor) })
+}
+
+/// All that there is to read, with a row for each line.
+priv fn Editor.said(e: Editor, text: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for line in e.lines {
+        let start = out.len()
+        for i in 0..line.fields.len() { js.push(mut out, plain(line.shown(i, text))) }
+        if out.len() > start { out.push('\n') }
+    }
+    out
+}
+
+priv fn Editor.are_all(e: Editor, turn: Turn) -> bool {
+    let (from, to) = e.selection()
+    let count: u64 = 0
+    for line in e.lines[e.line_at(from)..e.line_at(to) + 1] {
+        if !line.kind.is_prose() || (is_gap(line) && from < to) { continue }
+        count += 1
+        let is_right = match turn {
+            .Text => !(line.kind is .Heading(_)) && !line.is_item()
+            .Quote => line.frames.any({ frame => frame is .Quote | .Callout(_) })
+            _ => turn_of(line) == .Some(turn)
+        }
+        if !is_right { return false }
+    }
+    count > 0
+}
+
+/// The next changes on the way, none of which touches the rows of another.
+priv fn Editor.steps(e: Editor, text: [u16], turn: Turn) -> Vec<Swap> {
+    let (from, to) = e.selection()
+    let (first, last) = (e.line_at(from), e.line_at(to))
+    let swaps: Vec<Swap> = []
+    if turn is .Quote { return e.quoted(text, first, last) }
+    let level: u8 = if turn is .Heading(level) { level } else { 0 }
+    // A heading cannot have a box.
+    if !(turn is .Tasks) { e.boxes(mut swaps, text, first, last, false) }
+    if !swaps.is_empty() { return swaps }
+    for line in e.lines[first..last + 1] { if (line.kind.is_prose() && !is_gap(line)) || first == last { line.make_heading(mut swaps, text, level) } }
+    if level > 0 || !swaps.is_empty() { return swaps }
+    if turn is .Text { return e.lifted(text, first, last).swaps }
+    if turn is .Tasks { e.boxes(mut swaps, text, first, last, true) }
+    if !swaps.is_empty() { return swaps }
+    let at = first
+    let number: u32 = 0
+    let above: Option<u64> = .None
+    while at <= last {
+        let line = e.lines[at]
+        if line.is_item() {
+            above = .None
+            let depth = line.frames.len()
+            if !(turn is .Tasks) && line.frames[depth - 1] is .Item(marker) && marker.number.is_some() != (turn is .Numbers) {
+                at = e.sign_list(mut swaps, text, at, turn is .Numbers) + 1
+                continue
+            }
+        } else if line.kind.is_prose() && (!is_gap(line) || first == last) {
+            number = if above.is_some() { number + 1 } else { 1 }
+            let sign = match turn { .Numbers => "$number. ", .Tasks => "- [ ] ", _ => "- " }
+            // Items stand right below each other.
+            if above is .Some(end) && js.trim(text[end..line.from]).is_empty() { swaps.push(Swap { from: end, to: line.from, text: js.units("\n${prefix_of(line.frames)}") }) }
+            swaps.push(Swap { from: line.start(), to: line.start(), text: js.units(sign) })
+            let (stop, end) = (line_end(text, line.start()), line.whole_end())
+            if stop < end { swaps.append_move(e.move_rows(text, line.frames, stop + 1, end, 0, if turn is .Numbers { sign.len() } else { 2 })) }
+            above = if line.frames.is_empty() { .Some(end) } else { .None }
+        } else if !is_gap(line) { above = .None }
+        at += 1
+    }
+    swaps
+}
+
+/// Gives the items a box, or takes it away.
+priv fn Editor.boxes(e: Editor, mut swaps: Vec<Swap>, text: [u16], first: u64, last: u64, has_box: bool) {
+    for line in e.lines[first..last + 1] {
+        if !line.is_item() { continue }
+        let .Item(marker) = line.frames[line.frames.len() - 1] else { continue }
+        let .Some(sign) = marker_at(text, line.from + marker.from.to_u64()) else { continue }
+        if has_box && !sign.is_task { swaps.push(Swap { from: sign.text_from, to: sign.text_from, text: js.units("[ ] ") }) }
+        if !has_box && sign.is_task { swaps.push(Swap { from: js.index_of_unit(text, '[', sign.number_to) ?? sign.text_from, to: sign.text_from, text: [] }) }
+    }
+}
+
+/// Makes it a heading of this level, or words for 0.
+priv fn Line.make_heading(line: Line, mut swaps: Vec<Swap>, text: [u16], level: u8) {
+    let start = line.start()
+    let sign = if level > 0 { "${"#".repeat(level.to_u64())} " } else { "" }
+    if line.kind is .Heading(old) {
+        if old == level { return }
+        let from = start
+        while from > line.from && is_blank(text[from - 1]) { from -= 1 }
+        let is_sharp = from > 0 && text[from - 1] == '#'
+        while from > line.from && text[from - 1] == '#' { from -= 1 }
+        swaps.push(Swap { from: if is_sharp { from } else { start }, to: start, text: js.units(sign) })
+        // Signs below or behind it.
+        if line.whole_end() > line.end() { swaps.push(Swap { from: line.end(), to: line.whole_end(), text: [] }) }
+        return
+    }
+    if level == 0 { return }
+    swaps.push(Swap { from: start, to: start, text: js.units(sign) })
+    for run in line.fields[0].runs {
+        let words = match run.kind { .SoftBreak => " ", .HardBreak => "<br>", _ => continue }
+        swaps.push(Swap { from: line.from + run.from.to_u64(), to: line.from + run.to.to_u64(), text: js.units(words) })
+    }
+}
+
+/// Numbers or bullets for the whole list around the item at `at`. Gives its last line.
+priv fn Editor.sign_list(e: Editor, mut swaps: Vec<Swap>, text: [u16], at: u64, has_numbers: bool) -> u64 {
+    let depth = e.lines[at].frames.len()
+    let outer = e.lines[at].frames.view_of()[0..depth - 1]
+    let first = at
+    while first > 0 && !(starts_item(e.lines[first], depth) is .Some(marker) && marker.is_first) { first -= 1 }
+    let next = first
+    let last = first
+    let number: u64 = 0
+    while next < e.lines.len() && starts_item(e.lines[next], depth) is .Some(marker) && (next == first || !marker.is_first) {
+        let line = e.lines[next]
+        let from = line.from + marker.from.to_u64()
+        let .Some(sign) = marker_at(text, from) else { break }
+        let words = sign.number_to + 1
+        while words < sign.text_from && is_blank(text[words]) { words += 1 }
+        number += 1
+        let new = if has_numbers { "$number. " } else { "- " }
+        swaps.push(Swap { from, to: words, text: js.units(new) })
+        last = next
+        // The rows of the item, with the items in it.
+        while last + 1 < e.lines.len() && e.lines[last + 1].frames.len() - e.lines[last + 1].opens >= depth { last += 1 }
+        let (stop, end) = (line_end(text, from), e.lines[last].whole_end())
+        if stop < end { swaps.append_move(e.move_rows(text, outer, stop + 1, end, marker.width.to_u64(), new.len())) }
+        next = last + 1
+        while next < e.lines.len() && is_gap(e.lines[next]) && e.lines[next].frames.len() < depth { next += 1 }
+    }
+    last
+}
+
+/// The marker of the item of this depth that starts with the line.
+priv fn starts_item(line: Line, depth: u64) -> Option<Marker> {
+    if line.frames.len() < depth || line.frames.len() - line.opens >= depth { return .None }
+    if line.frames[depth - 1] is .Item(marker) { .Some(marker) } else { .None }
+}
+
+/// Puts the blocks from the line `first` to `last` into one quote, with all that they stand in.
+priv fn Editor.quoted(e: Editor, text: [u16], first: u64, last: u64) -> Vec<Swap> {
+    let swaps: Vec<Swap> = []
+    let (from, to) = (first, last)
+    // Inside of details, which have no signs on their rows.
+    let depth: u64 = 0
+    while depth < e.lines[first].frames.len() && e.lines[first].frames[depth] is .Details { depth += 1 }
+    if !e.lines[from..to + 1].any({ line => !line.frames.any({ frame => frame is .Quote | .Callout(_) }) }) { return swaps }
+    while from > 0 && e.lines[from].goes_on(depth) { from -= 1 }
+    while to + 1 < e.lines.len() && e.lines[to + 1].goes_on(depth) { to += 1 }
+    let end = e.lines[to].whole_end()
+    let row = line_start(text, e.lines[from].from)
+    loop {
+        let stop = line_end(text, row)
+        swaps.push(Swap { from: row, to: row, text: if stop > row || first == last { js.units("> ") } else { ['>'] } })
+        if stop >= end { break }
+        row = stop + 1
+    }
+    let below = blank_below(text, end, [])
+    if below != "" { swaps.push(Swap { from: end, to: end, text: js.units(below) }) }
+    swaps
+}
+
+/// It belongs to a list or another block of this depth that started above.
+priv fn Line.goes_on(line: Line, depth: u64) -> bool {
+    line.frames.len() > depth && (line.frames.len() - line.opens > depth || (line.frames[depth] is .Item(marker) && !marker.is_first))
+}
+
+/// Puts a block below the line of the caret, or on it if that has no words.
+pub fn Editor.insert_below(e: Editor, text: [u16], block: Block) -> Put {
+    let line = e.line_at(e.caret)
+    if e.lines[line].kind is .Empty { return e.insert(text, block) }
+    e.and_then(text, e.paragraph_below(text, line), { e, text => e.insert(text, block) })
+}
+
+/// Puts a block in the place of the words of the line of the caret, which were typed to find it.
+pub fn Editor.insert(e: Editor, text: [u16], block: Block) -> Put {
+    let page = Editor.new(text, .Visual)
+    page.select(text, e.anchor, e.caret)
+    let at = page.line_at(page.caret)
+    let line = page.lines[at]
+    if !line.kind.is_prose() { return e.refuse() }
+    let (from, to) = (line.start(), line.end())
+    if block is .Turned(turn) {
+        let bare = edits.replace_range(text, from, to, [])
+        let next = Editor.new(bare, .Visual)
+        next.select(bare, from, from)
+        return both(text, bare, if turn == .Text { next.stay() } else { next.turn(bare, turn) })
+    }
+    let rows: Vec<str> = match block {
+        .Callout(kind) => ["> [!${match kind { .Note => "NOTE", .Tip => "TIP", .Important => "IMPORTANT", .Warning => "WARNING", .Caution => "CAUTION" }}]", "> ‸"]
+        .Code => ["```", "‸", "```"]
+        .Table => ["| ‸ |  |", "| --- | --- |", "|  |  |"]
+        .Rule => ["---", "", "‸"]
+        .Details => ["<details>", "<summary>Details‸</summary>", "", "</details>"]
+        .Turned(_) => []
+    }
+    let gap = prefix_of(line.frames)
+    let words = js.units(std.text.join(rows, "\n$gap"))
+    let caret = js.index_of_unit(words, CARET_SIGN) ?? 0
+    words = edits.replace_range(words, caret, caret + 1, [])
+    // All else ends where another block starts, and those of a list stay close together.
+    if block == .Details { js.push_str(mut words, blank_below(text, to, line.frames)) }
+    let put = Put { from, to, text: words, caret: from + caret }
+    // The next letter goes in the place of the word.
+    if block == .Details { put.anchor = .Some(put.caret - 7) }
+    let next = Editor.new(put.on(text), .Visual)
+    // What stands above and below stays as it is.
+    let rest = page.lines.len() - at - 1
+    if next.lines.len() < page.lines.len() { return e.refuse() }
+    let now = put.on(text)
+    for i in 0..at { if !same_line(page.lines[i], text, next.lines[i], now, false) { return e.refuse() } }
+    for i in 0..rest { if !same_line(page.lines[at + 1 + i], text, next.lines[next.lines.len() - rest + i], now, false) { return e.refuse() } }
+    put
+}
+
+priv const CARET_SIGN: u16 = 0x2038

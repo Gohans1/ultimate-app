@@ -1,5 +1,7 @@
 // The hands of the page. What it shows and what a press means is decided in Blood, in `ui/web`; this does what the answer
 // says, see `web.Site.answer` and `dom.Tree.change`, and tells what the person does.
+import * as note from './note.js'
+
 const SVG = 'http://www.w3.org/2000/svg'
 const nodes = new Map([[0, document.body]])
 const encoder = new TextEncoder(), decoder = new TextDecoder()
@@ -69,14 +71,31 @@ function obey(orders) {
     document.getElementById('title')?.focus({ preventScroll: true })
     if (visiting) document.getElementById('scroll').scrollTop = scrolled.get(orders.go) ?? 0
   }
-  if (orders.focus) document.getElementById(orders.focus)?.focus()
-  if (orders.copy) navigator.clipboard.writeText(orders.copy)
+  for (const [key, value] of orders.keep) keep(`note:${key}`, value)
+  note.follow(orders.note)
+  if (orders.focus === 'note') note.focus()
+  else if (orders.focus) { const field = document.getElementById(orders.focus); field?.focus(); field?.select?.() }
+  if (orders.copy) copy(orders.copy)
+  if (orders.open) window.open(orders.open, '_blank', 'noopener,noreferrer')
   if (orders.pair) pair(orders.pair)
   if (orders.notify !== null) notify(orders.notify)
   wait = orders.wait
   if (orders.language !== document.documentElement.lang) document.documentElement.lang = localStorage.language = orders.language
   // Once: a page that is still another version after that is what the computer has.
   if (orders.reload && sessionStorage.reloaded !== '1') { sessionStorage.reloaded = '1'; location.reload() }
+}
+
+// Text that is not on the computer yet stays in this browser.
+function keep(key, value) {
+  try { if (value) localStorage[key] = value; else delete localStorage[key] } catch { /* No room: the note is still open. */ }
+}
+
+function copy(text) {
+  if (note.clipboard) return note.clipboard.setData('text/plain', text)
+  if (navigator.clipboard) return navigator.clipboard.writeText(text)
+  // A page without a certificate has no other way.
+  addEventListener('copy', e => { e.preventDefault(); e.stopPropagation(); e.clipboardData.setData('text/plain', text) }, { once: true, capture: true })
+  document.execCommand('copy')
 }
 
 function make([id, tag, attributes, inside], parent) {
@@ -143,7 +162,7 @@ addEventListener('toggle', e => { if (e.newState === 'closed' && e.target.isConn
 addEventListener('keydown', e => {
   if (e.isComposing) return
   const node = numbered(e, 'key')
-  if (node?.dataset.keys.split(' ').includes(e.key)) { e.preventDefault(); return event(node, 'key', e.key) }
+  if (node?.dataset.keys.split(' ').includes(e.key)) { e.preventDefault(); return event(node, 'key', e.shiftKey && e.key === 'Enter' ? 'Shift Enter' : e.key) }
   if ((e.ctrlKey || e.metaKey) && e.key === 'k') { e.preventDefault(); return document.getElementById('find')?.click() }
   if (e.altKey && e.key >= '1' && e.key <= '9') {
     const place = document.querySelectorAll('.places .branch .place')[+e.key + 1]
@@ -212,7 +231,11 @@ async function notify(key) {
 const program = await WebAssembly.instantiateStreaming(fetch(document.getElementById('program').href), {})
 blood = program.instance.exports
 blood.__wasm_call_ctors?.()
-page = call('page_open', Date.now(), -new Date().getTimezoneOffset(), location.pathname, localStorage.language ?? 'en', navigator.language)
+page = call('page_open', Date.now(), -new Date().getTimezoneOffset(), location.pathname, localStorage.language ?? 'en', navigator.language, JSON.stringify(Object.entries(localStorage).filter(([key]) => key.startsWith('note:')).map(([key, value]) => [key.slice(5), value])))
+note.start(deed => deed ? tell('page_note', deed, Date.now()) : tell('page_tick', Date.now()))
+const phone = matchMedia('(max-width: 640.9px)')
+phone.onchange = () => tell('page_sized', phone.matches)
+tell('page_sized', phone.matches)
 tell('page_tick', Date.now())
 connect()
 push()
@@ -221,10 +244,11 @@ setInterval(() => { if (!document.hidden) tell('page_tick', Date.now()) }, 1000)
 // A page that nobody sees costs the computer nothing after a while. Alarms still come, as notifications.
 addEventListener('visibilitychange', () => {
   clearTimeout(asleep)
+  if (document.hidden) note.leave()
   if (document.hidden) asleep = setTimeout(() => socket?.close(), 60_000)
   else connect()
 })
 // A page that the browser keeps for the way back, or freezes, would hold its connection open for nothing.
-addEventListener('pagehide', () => { socket?.close(); for (const root of games.keys()) shut(root) })
+addEventListener('pagehide', () => { note.leave(); socket?.close(); for (const root of games.keys()) shut(root) })
 document.addEventListener('freeze', () => socket?.close())
 addEventListener('pageshow', e => { if (e.persisted) { connect(); document.querySelectorAll('[data-game]').forEach(open) } })

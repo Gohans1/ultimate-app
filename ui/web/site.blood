@@ -1,27 +1,31 @@
 /// The state of the page and what changes it. What the program knows is in `client`, what only this browser has is here.
 namespace web
 
+/// None of its parts has a value of its own, so that [[Asleep.wake]] cannot forget one.
 pub struct Site {
     pub client: client.Client
-    priv tree: dom.Tree = dom.Tree.new()
+    priv tree: dom.Tree
     /// What each number means that the page gave to a thing that can be pressed, typed in or closed.
-    priv deeds: Vec<Msg> = []
-    menu: Option<Menu> = .None
-    search: Option<Search> = .None
+    priv deeds: Vec<Msg>
+    menu: Option<Menu>
+    search: Option<Search>
     /// The state of the fields that choose a name, by their key.
-    combos: Map<str, choose.Combo> = Map.new()
+    combos: Map<str, choose.Combo>
     /// The slider that is dragged, or whose value has no answer yet.
-    slid: Option<Slid> = .None
-    said: Option<Notice> = .None
-    failed: str = ""
+    slid: Option<Slid>
+    said: Option<Notice>
+    failed: str
     /// The mini apps whose pages the sidebar shows, and the groups whose mini apps it hides.
-    opened: Vec<str> = []
-    folded: Vec<face.Group> = []
+    opened: Vec<str>
+    folded: Vec<face.Group>
     /// This device is not paired yet.
-    door: Option<Door> = .None
-    priv orders: Orders = Orders {}
+    door: Option<Door>
+    /// The note of the page, and those with text that is not on the computer yet.
+    paper: paper.Paper
+    priv orders: Orders
     /// Nothing happened but a second that no part of the page shows.
-    priv is_same: bool = false
+    priv is_same: bool
+    is_phone: bool
 }
 
 struct Menu {
@@ -48,6 +52,8 @@ priv struct Orders {
     /// Of the texts on the page, as in `<html lang>`.
     priv language: str = ""
     priv copy: str = ""
+    /// A page of the web, for a tab of its own.
+    priv open: str = ""
     /// The `id` of what gets the keys.
     priv focus: str = ""
     priv pair: str = ""
@@ -57,6 +63,8 @@ priv struct Orders {
     priv reload: bool = false
     /// How long to wait before the next try to connect, in milliseconds. -1: until the device is paired.
     priv wait: i64 = 0
+    /// To be there the next time this page is opened; an empty value is to be forgotten.
+    priv keep: Vec<Vec<str>> = []
 }
 
 /// What a press, a typed word or a closed menu means.
@@ -69,7 +77,7 @@ enum Msg {
     Slides { name: str, moving: Option<face.Takes> },
     Rests(face.Takes),
     /// A key in a field.
-    Keys { enter: face.Does, escape: face.Does, words: action.Words },
+    Keys { enter: face.Does, back: face.Does, escape: face.Does, words: action.Words },
     Chooses { key: str, chosen: str, takes: face.Takes, from: face.Names, part: ChoosePart },
     Menu { at: str, title: str, entries: Vec<face.Entry> },
     Entry(u64),
@@ -91,8 +99,13 @@ enum Msg {
 
 enum ChoosePart { Text, Key, Open, Pick(str), Leave }
 
-pub fn Site.new(move faces: Vec<face.Face>, now: i64, offset: i32, address: str, language: app.Language, system: app.Language) -> Site {
-    let site = Site { client: client.Client.new(move faces, now, offset, false, system) }
+/// `kept` has the pairs that `keep` of [[Orders]] said, as a JSON list.
+pub fn Site.new(move faces: Vec<face.Face>, now: i64, offset: i32, address: str, language: app.Language, system: app.Language, kept: str) -> Site {
+    let drafts: Map<str, str> = Map.new()
+    if (try std.json.decode<Vec<Vec<str>>>(kept)) is .Ok(all) { for one in all { drafts.insert(one[0].clone(), one[1].clone()) } }
+    let site = Site { client: client.Client.new(move faces, now, offset, false, system), paper: paper.Paper.new(move drafts),
+        tree: dom.Tree.new(), deeds: [], menu: .None, search: .None, combos: Map.new(), slid: .None, said: .None, failed: "", opened: [], folded: [], door: .None, orders: Orders {}, is_same: false, is_phone: false,
+    }
     site.client.facts.language = language
     site.client.go(address)
     site
@@ -125,10 +138,20 @@ pub fn Site.visit(mut s: Site, address: str) { s.client.go(address) }
 
 pub fn Site.tick(mut s: Site, now: i64) {
     s.is_same = !s.client.tick(now)
+    if s.paper.tick(now) { s.is_same = false }
     if s.said is .Some(said) && said.until <= now {
         s.said = .None
         s.is_same = false
     }
+}
+
+/// What the person did in the open note, see [[paper.Deed]].
+pub fn Site.write(mut s: Site, deed: str) { if (try std.json.decode<paper.Deed>(deed)) is .Ok(one) { s.is_same = !s.paper.on(one, s.client.facts.now) } }
+
+/// Whether the page has the shape of a phone's.
+pub fn Site.sized(mut s: Site, is_phone: bool) {
+    if is_phone != s.is_phone { s.is_same = false }
+    s.is_phone = is_phone
 }
 
 /// The thing with this number was pressed, typed in, moved or closed. `value` is what it holds now, or the name of a key.
@@ -148,7 +171,7 @@ pub fn Site.event(mut s: Site, number: u64, value: str) {
             // One at a time: what the finger passed while an answer was on its way is not worth showing any more.
             if moving is .Some(takes) && s.client.facts.sent.is_empty() { s.client.act(takes.number(at), face.same("")) }
         }
-        .Keys { enter, escape, words } => s.client.act(if value == "Escape" { escape } else { enter }, words)
+        .Keys { enter, back, escape, words } => s.client.act(match value { "Escape" => escape, "Shift Enter" => back, _ => enter }, words)
         .Rests(takes) => {
             let slid = std.mem.take(mut s.slid) ?? return
             s.slid = .Some(Slid { rests: true, ..slid })
@@ -241,27 +264,14 @@ pub fn Site.take_out(mut s: Site) -> Vec<(u64, str)> { s.client.take_out() }
 
 /// Everything the script has to do now, as JSON. For `steps` see [[dom.Tree.change]].
 pub fn Site.answer(mut s: Site) -> str {
-    for news in s.client.take_news() {
-        match news {
-            .Said(said) => s.tell(s.say(said.words), said.button)
-            .Failed(words) => { s.failed = s.say(words) }
-            .Copy(text) => { s.orders.copy = text.clone() }
-            .Focus(key) => { s.orders.focus = "field-$key" }
-            .Notify(key) => { s.orders.notify = .Some(key.clone()) }
-            .ToFront | .Search => {}
-            .Moved => {
-                s.combos = Map.new()
-                s.menu = .None
-                s.search = .None
-                let name = s.client.facts.place[0].clone()
-                if !s.opened.contains(name) { s.opened.push(name) }
-                s.orders.go = s.client.address()
-            }
-            .Stranger => if s.door is .None { s.door = .Some(Door {}) }
-            .Changed => { s.orders.reload = true }
-        }
+    let news = s.client.take_news()
+    loop {
+        for one in news { s.take_in(one) }
+        let _ = s.client.refresh()
+        s.follow_note()
+        news = s.client.take_news()
+        if news.is_empty() { break }
     }
-    let _ = s.client.refresh()
     s.let_go()
     let steps = "[]"
     if !s.is_same {
@@ -275,7 +285,61 @@ pub fn Site.answer(mut s: Site) -> str {
     s.orders.language = if s.client.facts.language is .Vi { "vi" } else { "en" }
     s.orders.wait = if s.door is .Some(_) { -1 } else { s.client.delay().ns / 1_000_000 }
     let orders = std.json.encode(std.mem.take(mut s.orders))
-    "{\"steps\":$steps,${orders[1..]}"
+    "{\"steps\":$steps,\"note\":${s.paper.take_orders(s.client.facts.now)},${orders[1..]}"
+}
+
+priv fn Site.take_in(mut s: Site, news: client.News) {
+    match news {
+        .Said(said) => s.tell(s.say(said.words), said.button)
+        .Failed(words) => { s.failed = s.say(words) }
+        .Copy(text) => { s.orders.copy = text.clone() }
+        .Focus(key) => { s.orders.focus = "field-$key" }
+        .Notify(key) => { s.orders.notify = .Some(key.clone()) }
+        .ToFront | .Search => {}
+        .Moved => {
+            s.combos = Map.new()
+            s.menu = .None
+            s.search = .None
+            let name = s.client.facts.place[0].clone()
+            if !s.opened.contains(name) { s.opened.push(name) }
+            s.orders.go = s.client.address()
+        }
+        .Stranger => if s.door is .None { s.door = .Some(Door {}) }
+        .Changed => { s.orders.reload = true }
+        .Tell(word) => s.paper.tell(word, s.client.facts.now)
+        .Item { tag, item } => s.paper.hear(tag, item, s.client.facts.now)
+        .Ended { tag, result } => s.paper.ended(tag, result, s.client.facts.now)
+        .Back => s.paper.back(s.client.facts.now)
+    }
+}
+
+/// Opens the note of the page or lets go of it, and does what it wants.
+priv fn Site.follow_note(mut s: Site) {
+    let now = s.client.facts.now
+    s.paper.set(s.is_phone, s.client.facts.language is .Vi)
+    s.paper.open(if s.client.page.body.len() == 1 && s.client.page.body[0] is .Writing { address, .. } { address.clone() } else { "" }, now)
+    for ask in s.paper.take_asks() {
+        match ask {
+            .Copy(text) => { s.orders.copy = text.clone() }
+            .Paste => {}
+            .ToText => { s.orders.focus = "note" }
+            .ToFind => { s.orders.focus = "field-find" }
+            .Say(words) => s.tell(s.say(words), .None)
+            .Go { place, then } => {
+                s.client.go(place)
+                if then != "" { s.paper.tell("at ${place["/notes".len()..]} $then", now) }
+            }
+            .Open(url) => { s.orders.open = url.clone() }
+        }
+    }
+    for one in s.paper.desk.take_out() {
+        match one {
+            .Begin { tag, request } => s.client.begin(tag, request)
+            .End { tag } => s.client.end(tag)
+            .Keep { key, value } => s.orders.keep.push([key.clone(), value.clone()])
+        }
+    }
+    if s.paper.arrange() { s.is_same = false }
 }
 
 priv fn title_of(s: Site) -> str {

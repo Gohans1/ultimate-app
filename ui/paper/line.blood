@@ -1,0 +1,209 @@
+/// A line of the note as the page builds it. A node is `[tag, {attributes}, text or [nodes]]`; one that stands for a stretch of
+/// the note has its two ends behind that, counted from the start of the line, and a 1 when the caret does not go inside.
+namespace paper
+
+priv fn quoted(text: str) -> str { std.json.encode(text.clone()) }
+
+priv fn node(tag: str, class: str, style: str, inside: str) -> str { "[${quoted(tag)},{\"class\":${quoted(class)}${if style == "" { "" } else { ",\"style\":${quoted(style)}" }}},$inside]" }
+
+/// Words that are not in the note stand in an attribute, for the page paints over all text of a stretch, such as what is new.
+priv fn says(class: str, style: str, words: str) -> str { "[\"i\",{\"class\":${quoted(class)},\"style\":${quoted(style)},\"data-says\":${quoted(words)},\"contenteditable\":\"false\",\"aria-hidden\":\"true\"},\"\"]" }
+
+/// Something beside the words. The caret never goes there.
+priv fn beside(class: str, style: str, inside: str) -> str { "[\"i\",{\"class\":${quoted(class)},\"style\":${quoted(style)},\"contenteditable\":\"false\",\"aria-hidden\":\"true\"},$inside]" }
+
+priv fn sign(icon: icons.Icon, class: str, style: str, size: icons.Size = .Window) -> str { beside("sign $class", style, quoted(icon.sign(size, .Regular))) }
+
+priv fn px(points: f32) -> str { "${points.round().to_i32()}px" }
+
+fn Paper.line_of(p: Paper, i: u64, k: u64) -> str {
+    let o = p.desk.notes[i]
+    let e = o.editor
+    let line = e.lines[k]
+    let look = looks.look_of(e, k, if p.is_phone { theme.PHONE } else { theme.PC })
+    let is_page = e.shown_as() == .Visual
+    let inside: Vec<str> = if is_page { p.blocks(e, k, look) } else { [] }
+    let is_row = is_page && line.kind is .Row { .. }
+    let first_free = line.from
+    for f in 0..line.fields.len() {
+        let end = if f + 1 == line.fields.len() { std.u64.MAX } else { line.from + line.fields[f].to.to_u64() }
+        let leaves = p.leaves(o, line, f, look, first_free, end)
+        first_free = end
+        let style = ""
+        if is_row {
+            style = "padding-top:${px(look.top())};padding-bottom:${px(look.below)}"
+            if f == 0 && look.left > 0.0 { style.push(";padding-left:${px(look.left)}") }
+            match line.fields[f].align { .Center => style.push(";text-align:center"), .Right => style.push(";text-align:right"), _ => {} }
+        }
+        inside.push("[\"div\",{\"class\":\"field\"${if style == "" { "" } else { ",\"style\":${quoted(style)}" }}},[${std.text.join(leaves, ",")}],${line.fields[f].from},${line.fields[f].to}]")
+    }
+    let class = "l"
+    if look.is_strong { class.push(" strong") }
+    if look.is_mono { class.push(" mono") }
+    if is_row { class.push(" row") }
+    if is_page && !line.frames.is_empty() {
+        if line.frames[line.frames.len() - 1] is .Item(marker) && marker.is_done == .Some(true) { class.push(" done") }
+        for frame in line.frames { if frame is .Quote { class.push(" quoted") } }
+    }
+    let style = "font-size:${px(look.size)};line-height:${px(look.row)}"
+    if !is_row {
+        if look.top() > 0.0 { style.push(";padding-top:${px(look.top())}") }
+        if look.below > 0.0 { style.push(";padding-bottom:${px(look.below)}") }
+        if look.left > 0.0 { style.push(";padding-left:${px(look.left)}") }
+        if look.right > 0.0 { style.push(";padding-right:${px(look.right)}") }
+    }
+    node("div", class, style, "[${std.text.join(inside, ",")}]")
+}
+
+// The words
+
+/// Old text and marks that stand at `from..end` of the note come between the words.
+priv fn Paper.leaves(p: Paper, o: notes.desk.OpenNote, line: editor.Line, f: u64, look: looks.Look, from: u64, end: u64) -> Vec<str> {
+    let field = line.fields[f]
+    let between: Vec<(u64, str)> = []
+    let line_end = line.from + line.fields[line.fields.len() - 1].to.to_u64()
+    for ghost in p.ghosts { if o.editor.lines[o.editor.line_at(ghost.at)].from == line.from && ghost.at >= from && ghost.at < end {
+        let at = (std.num.min(ghost.at, line_end) - line.from).to_u32()
+        between.push((ghost.at, "[\"del\",{\"class\":${quoted(if ghost.is_read { "read" } else { "" })},\"contenteditable\":\"false\"},${quoted(js.to_utf8(ghost.text))},$at,$at,1]"))
+    } }
+    for mark in o.note.marks { if o.editor.lines[o.editor.line_at(mark.offset)].from == line.from && mark.offset >= from && mark.offset < end { between.push((mark.offset, sign(.Bookmark, "mark", "", .Small))) } }
+    let out: Vec<str> = []
+    let is_seen = false
+    let is_broken = false
+    for run in field.runs {
+        if run.kind is .Sign | .Open(_) | .Close(_) { continue }
+        let start = line.from + run.from.to_u64()
+        let stop = line.from + run.to.to_u64()
+        push_between(mut out, mut between, start)
+        is_seen = true
+        is_broken = false
+        let class = class_of(run.style, look)
+        let colour = if run.colour is .Some(css) && is_colour(css.view()) { "color:${css.view()}" } else { "" }
+        match run.kind {
+            .Text => {
+                let at = start
+                while at < stop {
+                    let next = if line.tints.is_empty() { stop } else { line.from + line.tone_end((at - line.from).to_u32(), run.to).to_u64() }
+                    for (place, _) in between { if place > at && place < next { next = place } }
+                    out.push(leaf(with_tone(class, run.style, line, (at - line.from).to_u32()), colour, js.to_utf8(o.note.text()[at..next]), (at - line.from).to_u32(), (next - line.from).to_u32()))
+                    at = next
+                    if at < stop { push_between(mut out, mut between, at) }
+                }
+            }
+            .SoftBreak => out.push(leaf(class, "", " ", run.from, run.to))
+            .HardBreak => {
+                out.push("[\"br\",{},\"\",${run.from},${run.to}]")
+                is_broken = true
+            }
+            .Swapped(shown) => out.push(atom(with_tone(class, run.style, line, run.from), quoted(js.to_utf8(shown.view().view_of())), run.from, run.to))
+            .Thing => out.push(if line.kind.is_thing() { p.thing(line.kind, run.from, run.to) } else if o.editor.footnote_at(start) is .Some(label) { atom("footnote", quoted(js.to_utf8(label)), run.from, run.to) } else { picture(o.editor, start, run.from, run.to) })
+            _ => {}
+        }
+    }
+    push_between(mut out, mut between, std.u64.MAX)
+    // A row without letters has no height, and the browser has nowhere to put the caret.
+    if !is_seen || is_broken { out.push("[\"br\",{},\"\",${field.to},${field.to}]") }
+    out
+}
+
+priv fn push_between(mut out: Vec<str>, mut between: Vec<(u64, str)>, at: u64) {
+    let rest: Vec<(u64, str)> = []
+    for (place, node) in between { if place <= at { out.push(node.clone()) } else { rest.push((place, node.clone())) } }
+    between = rest
+}
+
+priv fn leaf(class: str, style: str, text: str, from: u32, to: u32) -> str {
+    let attributes = if class == "" && style == "" { "" } else if style == "" { "\"class\":${quoted(class)}" } else { "\"class\":${quoted(class)},\"style\":${quoted(style)}" }
+    "[\"span\",{$attributes},${quoted(text)},$from,$to]"
+}
+
+priv fn atom(class: str, inside: str, from: u32, to: u32) -> str { "[\"span\",{\"class\":${quoted(class)},\"contenteditable\":\"false\"},$inside,$from,$to,1]" }
+
+priv fn Paper.thing(p: Paper, kind: editor.Line.Kind, from: u32, to: u32) -> str {
+    let (icon, words): (icons.Icon, str) = match kind {
+        .Formula => (.Sigma, p.say("Formula. Edit it in the Source view.", "Công thức. Sửa ở chế độ Nguồn."))
+        .Properties => (.List, p.say("Properties. Edit them in the Source view.", "Thuộc tính. Sửa ở chế độ Nguồn."))
+        .Grid => (.Table, p.say("Table with merged cells. Edit it in the Source view.", "Bảng có ô gộp. Sửa ở chế độ Nguồn."))
+        _ => return atom("rule", "\"\"", from, to)
+    }
+    atom("thing", "[${sign(icon, "", "", .Small)},[\"span\",{},${quoted(words)}]]", from, to)
+}
+
+fn Paper.say(p: Paper, en: str, vi: str) -> str { if p.is_vietnamese { vi.clone() } else { en.clone() } }
+
+/// Only its name: the picture itself is not loaded, because it may come from a stranger's computer.
+priv fn picture(e: editor.Editor, at: u64, from: u32, to: u32) -> str {
+    let name = if e.picture_at(at) is .Some(image) { js.to_utf8(image.alt) } else { "" }
+    atom("picture", "[${sign(.Image, "", "")},[\"span\",{},${quoted(name)}]]", from, to)
+}
+
+/// A colour as a note may name it. It goes into the page, so nothing else may.
+priv fn is_colour(css: str) -> bool {
+    for byte in std.bytes.of_str(css) { if !(byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' || byte >= '0' && byte <= '9' || byte == '#' || byte == '(' || byte == ')' || byte == ',' || byte == '.' || byte == '%' || byte == ' ' || byte == '-') { return false } }
+    true
+}
+
+priv fn with_tone(class: str, style: editor.Style, line: editor.Line, at: u32) -> str {
+    if style.has(editor.SIGN) { return class.clone() }
+    let tone = line.tone_at(at) ?? return class.clone()
+    let name = match tone { .Word => "c-word", .Text => "c-text", .Number => "c-number", .Name => "c-name", .Comment => "c-comment", .Added => "c-added", .Removed => "c-removed" }
+    if class == "" { name } else { "$class $name" }
+}
+
+priv fn class_of(style: editor.Style, look: looks.Look) -> str {
+    if style.has(editor.SIGN) { return "sig" }
+    let out = ""
+    for (bit, name) in [(editor.BOLD, "bold"), (editor.ITALIC, "slanted"), (editor.STRIKE, "struck"), (editor.LINK, "link"), (editor.HIGHLIGHT, "lit"), (editor.KEY, "key"), (editor.MATH, "math")] { if style.has(bit) { out.push(if out == "" { name } else { " $name" }) } }
+    if style.has(editor.CODE) && !look.is_mono { out.push(if out == "" { "code" } else { " code" }) }
+    out
+}
+
+// What a line of the page has besides its words
+
+priv fn Paper.blocks(p: Paper, e: editor.Editor, k: u64, look: looks.Look) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = e.lines.view_of()
+    let line = lines[k]
+    let common = looks.shared(lines, k)
+    let goes_on = looks.shared(lines, k + 1)
+    let left: f32 = 0.0
+    // The free room below the last line belongs to no block.
+    let end = if k + 1 == lines.len() { std.num.max(0.0f32, look.below - 14.0) } else { 0.0 }
+    let callouts: u32 = 0
+    for frame in line.frames { if frame is .Callout(_) { callouts += 1 } }
+    for d in 0..line.frames.len() {
+        let is_first = d >= common
+        let top = if is_first { look.gap } else { 0.0 }
+        let place = "left:${px(left)};top:${px(top)};bottom:${px(end)}"
+        match line.frames[d] {
+            .Quote => out.push(beside("quote", place, "\"\""))
+            .Callout(kind) => {
+                callouts -= 1
+                let (icon, name, title): (icons.Icon, str, str) = match kind {
+                    .Note => (.Info, "info", p.say("Note", "Ghi chú"))
+                    .Tip => (.CircleCheck, "tip", p.say("Tip", "Mẹo"))
+                    .Important => (.MessageSquare, "important", p.say("Important", "Quan trọng"))
+                    .Warning => (.TriangleAlert, "warning", p.say("Warning", "Cảnh báo"))
+                    .Caution => (.OctagonX, "caution", p.say("Caution", "Cẩn thận"))
+                }
+                out.push(beside("callout $name${if is_first { " starts" } else { "" }}${if d >= goes_on { " ends" } else { "" }}", "$place;right:${px(callouts.to_f32() * 16.0)}", if is_first { "[${sign(icon, "", "")},[\"b\",{\"data-says\":${quoted(title)}},\"\"]]" } else { "\"\"" }))
+            }
+            .Item(marker) => if is_first {
+                let row = "left:${px(left)};top:${px(look.top())};height:${px(look.row)}"
+                if marker.is_done is .Some(is_done) { out.push("[\"i\",{\"class\":\"box${if is_done { " on" } else { "" }}\",\"style\":${quoted(row)},\"contenteditable\":\"false\",\"role\":\"checkbox\",\"aria-checked\":\"$is_done\"},[${if is_done { sign(.Check, "", "", .Small) } else { "" }}]]") } else {
+                    out.push(if marker.number is .Some(number) { says("number", row, "$number.") } else { beside("bullet", row, "\"\"") })
+                }
+            }
+            .Footnote(label) => if is_first { out.push(says("number", "left:${px(left)};top:${px(look.top())}", js.to_utf8(label))) }
+            .Details => if is_first { out.push(sign(.ChevronDown, "fold", "left:${px(left)};top:${px(look.top() + (look.row - 14.0) / 2.0)}", .Small)) }
+        }
+        left += looks.left_of(line.frames[d])
+    }
+    if line.kind is .Code {
+        let is_first = line.block_from is .Some(_)
+        let is_last = line.block_to is .Some(_)
+        out.push(says("card${if is_first { " starts" } else { "" }}${if is_last { " ends" } else { "" }}", "left:${px(left)};right:${px(look.right - looks.CARD_SIDE)};top:${px(look.gap)};bottom:${px(end)}", if is_first { if e.language_of(k).is_empty() { p.say("Text", "Chữ") } else { js.to_utf8(e.language_of(k)) } } else { "" }))
+        if is_first { out.push("[\"i\",{\"class\":\"take\",\"style\":${quoted("right:${px(look.right - looks.CARD_SIDE + 5.0)};top:${px(look.gap + 3.0)}")},\"contenteditable\":\"false\",\"role\":\"button\",\"title\":${quoted(p.say("Copy the code", "Sao chép đoạn mã"))}},[${sign(.Copy, "", "", .Small)},${sign(.Check, "", "", .Small)}]]") }
+    }
+    out
+}

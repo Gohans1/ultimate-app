@@ -1,0 +1,428 @@
+/// The note that is open on the page: what the person does to it, and what of it the page has to draw anew.
+namespace paper
+
+pub struct Paper {
+    pub desk: notes.desk.Desk
+    /// Its address is empty while no note is open.
+    pub sitting: notes.desk.Sitting
+    pub is_phone: bool = false
+    is_vietnamese: bool = false
+    /// The lines as the page has them, see [[line_of]].
+    shown: Vec<str> = []
+    ghosts: Vec<Ghost> = []
+    marks: Vec<notes.rules.Mark> = []
+    /// What an input method has put in so far: from where, and the words.
+    composed: Option<(u64, Vec<u16>)> = .None
+    ids: u32 = 0
+    /// What a note is told as soon as it is open: its address, and the words.
+    early: Option<(str, str)> = .None
+    asks: Vec<notes.desk.Ask> = []
+    sheet: Sheet = Sheet {}
+    /// Something that stands around the text may be another one now.
+    is_new: bool = false
+    pub around: Option<notes.desk.Around> = .None
+}
+
+/// Text that stood in the note before, struck out in front of the place `at`.
+@derive(Eq)
+struct Ghost { at: u64, text: Vec<u16>, is_read: bool = false }
+
+/// What the page has to do, all as JSON. A place is `[line, units behind its start]`.
+@derive(std.Default)
+struct Sheet {
+    /// `[first line, how many go, [new lines]]`.
+    lines: Vec<str> = []
+    caret: str = ""
+    show: str = ""
+    read: str = ""
+    glow: str = ""
+}
+
+/// What the person did, as `note.js` says it.
+@derive(std.Json)
+pub struct Deed {
+    pub what: str
+    /// Two places, or what the deed needs.
+    pub a: u32
+    pub b: u32
+    pub c: u32
+    pub d: u32
+    pub words: str
+}
+
+/// `kept` is what [[notes.desk.Outgoing.Keep]] said the last times.
+pub fn Paper.new(move kept: Map<str, str>) -> Paper { Paper { desk: notes.desk.Desk.new(move kept, true), sitting: notes.desk.Sitting.new("") } }
+
+pub fn Paper.is_open(p: Paper) -> bool { p.sitting.address != "" }
+
+fn Paper.at(p: Paper) -> Option<u64> { if p.is_open() { p.desk.find(p.sitting.address) } else { .None } }
+
+pub fn Paper.note(p: Paper) -> Option<view notes.desk.OpenNote> from { p } {
+    let i = p.at() ?? return .None
+    .Some(p.desk.notes[i])
+}
+
+/// Opens the note of the page, or lets go of it when that is "".
+pub fn Paper.open(mut p: Paper, address: str, now: i64) {
+    if p.sitting.address == address { return }
+    if p.is_open() {
+        p.desk.leave(p.sitting.address, now)
+        p.sitting.address = ""
+        p.around = .None
+        p.composed = .None
+        p.sheet = Sheet {}
+        p.shown = []
+    }
+    if address == "" { return }
+    let _ = p.desk.open(address)
+    let tab: Option<notes.desk.Tab> = if p.is_phone { .None } else { p.sitting.tab }
+    p.sitting = notes.desk.Sitting.new(address)
+    p.sitting.is_at_computer = false
+    p.sitting.tab = tab
+    p.draw_all()
+    p.is_new = true
+    p.settle(false)
+    p.tell_early(now)
+}
+
+pub fn Paper.set(mut p: Paper, is_phone: bool, is_vietnamese: bool) {
+    if p.is_phone == is_phone && p.is_vietnamese == is_vietnamese { return }
+    if is_phone && !p.is_phone { p.sitting.tab = .None }
+    p.is_phone = is_phone
+    p.is_vietnamese = is_vietnamese
+    p.draw_all()
+    p.is_new = true
+}
+
+// From the computer, and time
+
+pub fn Paper.hear(mut p: Paper, tag: str, item: str, now: i64) {
+    p.desk.hear(tag, item, now)
+    p.is_new = true
+    p.settle(false)
+    p.tell_early(now)
+}
+
+pub fn Paper.ended(mut p: Paper, tag: str, result: Result<str, action.Error>, now: i64) {
+    p.desk.ended(tag, result, now)
+    p.is_new = true
+    p.settle(false)
+}
+
+pub fn Paper.back(mut p: Paper, now: i64) {
+    p.desk.back(now)
+    p.is_new = true
+    p.settle(false)
+}
+
+/// True when something is new on the page or for the computer.
+pub fn Paper.tick(mut p: Paper, now: i64) -> bool {
+    let is_due = if p.desk.due() is .Some(at) { at <= now } else { false }
+    if !is_due { return false }
+    p.desk.tick(now)
+    p.is_new = true
+    p.settle(false)
+    true
+}
+
+/// How long until [[Paper.tick]] has something to do, in ms.
+pub fn Paper.wait(p: Paper, now: i64) -> Option<i64> { if p.desk.due() is .Some(at) { .Some(std.num.max(0i64, at - now)) } else { .None } }
+
+/// The page wants to hear which lines are on the screen, a few times each second.
+pub fn Paper.is_read(p: Paper) -> bool { p.note() is .Some(o) && o.reading is .Some(_) && !p.sitting.shows_list(o) }
+
+// What the person does
+
+pub fn Paper.take_asks(mut p: Paper) -> Vec<notes.desk.Ask> { std.mem.take(mut p.asks) }
+
+/// A word of [[notes.desk.Sitting.tell]]. One of `face.tell_at` waits for its note.
+pub fn Paper.tell(mut p: Paper, word: str, now: i64) {
+    let parts: Vec<str> = [part.clone() for part in word.split(" ")]
+    if parts[0] == "at" && parts.len() > 2 {
+        p.early = .Some((parts[1].clone(), std.text.join(parts[2..].to_vec(), " ")))
+        return p.tell_early(now)
+    }
+    let i = p.at() ?? return
+    p.ids += 1
+    p.sitting.tell(mut p.desk.notes[i], word, "b$now-${p.ids}", now)
+    // On a phone the contents lie over the text.
+    if p.is_phone && parts[0] == "go" { p.sitting.tab = .None }
+    p.desk.follow_view(i)
+    p.is_new = true
+    p.settle(false)
+    // The keyboard of a phone comes only when somebody wants to write.
+    if p.is_phone && parts[0] != "write" { p.asks = [ask.clone() for ask in p.asks if !(ask is .ToText)] }
+}
+
+priv fn Paper.tell_early(mut p: Paper, now: i64) {
+    let is_time = if p.early is .Some((address, _)) && p.sitting.address == address && p.note() is .Some(o) { o.is_here() } else { false }
+    if !is_time { return }
+    let (_, word) = std.mem.take(mut p.early) ?? return
+    p.tell(word, now)
+}
+
+/// False when nothing came of it that can be seen.
+pub fn Paper.on(mut p: Paper, deed: Deed, now: i64) -> bool {
+    let i = p.at() ?? return false
+    let words = js.units(deed.words.replace("\r\n", "\n"))
+    match deed.what {
+        "select" => p.desk.notes[i].select(p.place(i, deed.a, deed.b), p.place(i, deed.c, deed.d))
+        "type" => p.put(p.desk.notes[i].editor.type_text(p.desk.notes[i].note.text(), words), now)
+        "paste" => p.put(p.desk.notes[i].editor.paste(p.desk.notes[i].note.text(), words), now)
+        "break" => p.put(p.desk.notes[i].editor.line_break(p.desk.notes[i].note.text(), if deed.a == 1 { .Line } else { .Paragraph }), now)
+        "back" => p.put(p.desk.notes[i].editor.backspace(p.desk.notes[i].note.text(), deed.a == 1), now)
+        "delete" => p.put(p.desk.notes[i].editor.delete(p.desk.notes[i].note.text(), deed.a == 1), now)
+        "tab" => p.put(p.desk.notes[i].editor.tab(p.desk.notes[i].note.text(), deed.a == 1), now)
+        "copy" => p.asks.push(.Copy(js.to_utf8(p.desk.notes[i].editor.copied(p.desk.notes[i].note.text()).markdown)))
+        "cut" => {
+            let (copied, put) = p.desk.notes[i].editor.cut(p.desk.notes[i].note.text())
+            p.asks.push(.Copy(js.to_utf8(copied.markdown)))
+            if !copied.markdown.is_empty() { p.put(put, now) }
+        }
+        "take" => {
+            let line = std.num.min(deed.a.to_u64(), p.desk.notes[i].editor.lines.len() - 1)
+            p.asks.push(.Copy(js.to_utf8(p.desk.notes[i].editor.code_of(p.desk.notes[i].note.text(), line))))
+        }
+        "follow" => { let _ = p.sitting.follow_link(mut p.desk.notes[i], p.place(i, deed.a, deed.b)) }
+        "all" => {
+            p.desk.notes[i].editor.select_all()
+            let (from, to) = p.desk.notes[i].editor.ends()
+            p.desk.notes[i].select(from, to)
+        }
+        "compose" => p.compose(i, move words, now)
+        "composed" => {
+            p.composed = .None
+            p.desk.notes[i].compose(false, now)
+            p.is_new = true
+            p.say_caret(i)
+        }
+        "tick" => p.put(p.desk.notes[i].editor.tick(p.desk.notes[i].note.text(), std.num.min(deed.a.to_u64(), p.desk.notes[i].editor.lines.len() - 1)), now)
+        "again" => {
+            p.shown = []
+            p.sheet = Sheet {}
+            p.draw_all()
+            p.desk.notes[i].write(false)
+            p.settle(false)
+            p.say_caret(i)
+            p.sheet.glow = p.glow(i)
+        }
+        "word" => p.tell(deed.words, now)
+        "focus" => p.desk.notes[i].write(deed.a == 1)
+        "read" => {
+            p.scrolled(i, deed.a.to_u64(), deed.b.to_f32() / 1000.0, now)
+            return p.is_new
+        }
+        "see" => {
+            p.look(i, deed.a, deed.b, deed.c == 1, now)
+            p.settle(false)
+            return p.is_new
+        }
+        "unlight" => p.desk.notes[i].unlight()
+        "leave" => {
+            p.desk.notes[i].leave(now)
+            return false
+        }
+        _ => {}
+    }
+    p.settle(true)
+    true
+}
+
+priv fn Paper.place(p: Paper, i: u64, line: u32, units: u32) -> u64 {
+    let lines = p.desk.notes[i].editor.lines.view_of()
+    let from = lines[std.num.min(line.to_u64(), lines.len() - 1)].from
+    std.num.min(from + units.to_u64(), p.desk.notes[i].note.text().len())
+}
+
+priv fn Paper.put(mut p: Paper, move put: editor.Put, now: i64) {
+    let i = p.at() ?? return
+    if !p.desk.notes[i].put(put, now) && put.is_refused { p.asks.push(.Say(face.words("This cannot be changed here. Use the Source view.", "Không sửa được ở đây. Hãy dùng chế độ Nguồn."))) }
+    p.is_new = true
+}
+
+/// The word that an input method is putting together is another one now. It is in the text all the time, so that nothing is
+/// lost when the page goes away.
+priv fn Paper.compose(mut p: Paper, i: u64, move words: Vec<u16>, now: i64) {
+    let (from, before): (u64, Vec<u16>) = p.composed.clone() ?? (p.desk.notes[i].editor.selection().0, [])
+    if p.composed is .None { p.desk.notes[i].compose(true, now) }
+    let same: u64 = 0
+    while same < before.len() && same < words.len() && before[same] == words[same] { same += 1 }
+    if p.composed is .Some(_) { p.desk.notes[i].select(from + same, from + before.len()) } else { same = 0 }
+    if p.desk.notes[i].editor.selection().0 < p.desk.notes[i].editor.selection().1 { p.put(p.desk.notes[i].editor.backspace(p.desk.notes[i].note.text()), now) }
+    if same < words.len() { p.put(p.desk.notes[i].editor.type_text(p.desk.notes[i].note.text(), words[same..].to_vec()), now) }
+    p.composed = .Some((from, words))
+}
+
+/// The person moved the text, so the place is worth remembering.
+priv fn Paper.scrolled(mut p: Paper, i: u64, first: u64, part: f32, now: i64) {
+    let lines = p.desk.notes[i].editor.lines.view_of()
+    let at = lines[std.num.min(first, lines.len() - 1)].start()
+    let old = p.desk.notes[i].editor.top.at
+    p.desk.notes[i].editor.top = editor.Place { at, part }
+    let line: u32 = 0
+    for unit in p.desk.notes[i].note.text()[..std.num.min(at, p.desk.notes[i].note.text().len())] { if unit == '\n' { line += 1 } }
+    p.desk.notes[i].read_at(notes.Position { line, within: part.to_f64() }, now)
+    // The contents show which part is being read.
+    if p.sitting.tab == .Some(.Contents) && old != at { p.is_new = true }
+}
+
+/// The lines `first..=last` are on the screen. A line counts as one step high, however it is wrapped.
+priv fn Paper.look(mut p: Paper, i: u64, first: u32, last: u32, is_looking: bool, now: i64) {
+    if p.desk.notes[i].reading is .None { return }
+    let places: Vec<Option<notes.rules.Extent>> = []
+    if p.desk.notes[i].reading is .Some(reading) {
+        let e = p.desk.notes[i].editor
+        for change in reading.shown.changes {
+            let (top, end): (u64, u64) = (std.u64.MAX, 0)
+            for one in change.added {
+                top = std.num.min(top, e.line_at(one.start))
+                end = std.num.max(end, e.line_at(one.end) + 1)
+            }
+            for one in change.removed {
+                top = std.num.min(top, e.line_at(one.at))
+                end = std.num.max(end, e.line_at(one.at) + 1)
+            }
+            places.push(if end > top { .Some(notes.rules.Extent { top: top.to_f64(), bottom: end.to_f64() }) } else { .None })
+        }
+    }
+    p.desk.notes[i].look(places, notes.rules.Extent { top: first.to_f64(), bottom: last.to_f64() + 1.0 }, is_looking && !p.sitting.shows_list(p.desk.notes[i]), now)
+}
+
+// What the page has to draw
+
+/// `is_own`: the person typed, so what is on the screen stays where it is.
+priv fn Paper.settle(mut p: Paper, is_own: bool) {
+    for ask in p.sitting.take_asks() { p.asks.push(ask.clone()) }
+    let i = p.at() ?? return
+    let drawn = p.desk.notes[i].take_drawn()
+    if drawn.is_empty() { return }
+    p.is_new = true
+    let all = p.take_ghosts(i) || p.marks != p.desk.notes[i].note.marks
+    let changed: Option<editor.Changed> = .None
+    let read: Option<(u64, f32)> = .None
+    let show: Option<u64> = .None
+    let is_text = false
+    for one in drawn { match one {
+        .All => {
+            all = true
+            is_text = true
+        }
+        .Lines(lines) => {
+            is_text = true
+            if changed is .Some(_) { all = true } else { changed = .Some(lines) }
+        }
+        .Marks => {}
+        .Show(at) => { show = .Some(at) }
+        .Read(place) => { read = .Some((notes.rules.Lines.new(p.desk.notes[i].note.text()).start_of(place.line.to_u64()), place.within.to_f32())) }
+    } }
+    p.marks = p.desk.notes[i].note.marks.clone()
+    if is_text { p.sitting.follow(p.desk.notes[i]) }
+    if all { p.draw_all() } else if changed is .Some(lines) { p.draw_changed(lines) }
+    let e = p.desk.notes[i].editor
+    if read is .None && show is .None && is_text && !is_own { read = .Some((e.top.at, e.top.part)) }
+    if read is .Some((at, part)) { p.sheet.read = "[${e.line_at(at)},${(part * 1000.0).to_i32()}]" }
+    if show is .Some(at) { p.sheet.show = place_of(e, at) }
+    p.say_caret(i)
+    p.sheet.glow = p.glow(i)
+}
+
+priv fn Paper.say_caret(mut p: Paper, i: u64) {
+    let e = p.desk.notes[i].editor
+    let (anchor, caret) = e.ends()
+    p.sheet.caret = "[${place_of(e, anchor)},${place_of(e, caret)}]"
+}
+
+/// `[line, units]`.
+priv fn place_of(e: editor.Editor, at: u64) -> str {
+    let line = e.line_at(at)
+    "[$line,${at.saturating_sub(e.lines[line].from)}]"
+}
+
+/// Takes over the old text that is shown. True when it is another one.
+priv fn Paper.take_ghosts(mut p: Paper, i: u64) -> bool {
+    let ghosts: Vec<Ghost> = []
+    if p.desk.notes[i].reading is .Some(reading) {
+        for k in 0..reading.shown.changes.len() {
+            if reading.gone[k] { continue }
+            for one in reading.shown.changes[k].removed { ghosts.push(Ghost { at: one.at, text: one.text.clone(), is_read: reading.shown.read[k] }) }
+        }
+    }
+    if p.desk.notes[i].step is .Some(step) && !step.removed.is_empty() { ghosts.push(Ghost { at: step.at, text: step.removed.clone() }) }
+    let is_new = ghosts != p.ghosts
+    p.ghosts = ghosts
+    is_new
+}
+
+/// Stretches of the text with a ground of their own, each `[line, units, line, units]`.
+priv fn Paper.glow(p: Paper, i: u64) -> str {
+    let e = p.desk.notes[i].editor
+    let (added, seen, found, now): (Vec<str>, Vec<str>, Vec<str>, Vec<str>) = ([], [], [], [])
+    if p.desk.notes[i].reading is .Some(reading) {
+        for k in 0..reading.shown.changes.len() {
+            if reading.gone[k] { continue }
+            for one in reading.shown.changes[k].added { if reading.shown.read[k] { seen.push(stretch(e, one.start, one.end)) } else { added.push(stretch(e, one.start, one.end)) } }
+        }
+    }
+    if p.desk.notes[i].step is .Some(step) && step.to > step.at { added.push(stretch(e, step.at, step.to)) }
+    if p.sitting.find is .Some(find) {
+        for k in 0..find.places.len() { if find.at == .Some(k) { now.push(stretch(e, find.places[k].0, find.places[k].1)) } else { found.push(stretch(e, find.places[k].0, find.places[k].1)) } }
+    }
+    "{\"added\":[${std.text.join(added, ",")}],\"seen\":[${std.text.join(seen, ",")}],\"found\":[${std.text.join(found, ",")}],\"now\":[${std.text.join(now, ",")}],\"step\":${p.desk.notes[i].step is .Some(_)}}"
+}
+
+priv fn stretch(e: editor.Editor, from: u64, to: u64) -> str { "[${place_of(e, from)},${place_of(e, to)}]" }
+
+priv fn Paper.draw_all(mut p: Paper) {
+    let i = p.at() ?? return
+    let next: Vec<str> = [p.line_of(i, k) for k in 0..p.desk.notes[i].editor.lines.len()]
+    let old = std.mem.replace(mut p.shown, move next)
+    p.exchange(0, p.shown.len(), old)
+}
+
+priv fn Paper.draw_changed(mut p: Paper, changed: editor.Changed) {
+    let i = p.at() ?? return
+    let count = p.desk.notes[i].editor.lines.len()
+    // The lines next to it may be drawn otherwise now: a card ends there, or a list goes on.
+    let from = changed.at.saturating_sub(1)
+    let end = std.num.min(count, changed.at + changed.added + 1)
+    let old_end = std.num.min(p.shown.len(), changed.at + changed.removed + 1)
+    if count + (old_end - from) != p.shown.len() + (end - from) { return p.draw_all() }
+    let old = p.shown[from..old_end].to_vec()
+    let next: Vec<str> = p.shown[..from].to_vec()
+    for k in from..end { next.push(p.line_of(i, k)) }
+    for one in p.shown[old_end..] { next.push(one.clone()) }
+    p.shown = next
+    p.exchange(from, end, old)
+}
+
+/// Says how the page comes from `old` to what is now in `shown` at `first..behind`.
+priv fn Paper.exchange(mut p: Paper, first: u64, behind: u64, old: Vec<str>) {
+    let (from, to) = (first, behind)
+    let end = old.len()
+    while to > from && end > 0 && p.shown[to - 1] == old[end - 1] {
+        to -= 1
+        end -= 1
+    }
+    let same: u64 = 0
+    while from < to && same < end && p.shown[from] == old[same] {
+        from += 1
+        same += 1
+    }
+    if from < to || same < end { p.sheet.lines.push("[$from,${end - same},[${std.text.join(p.shown[from..to].to_vec(), ",")}]]") }
+}
+
+priv fn or_null(json: str) -> str { if json == "" { "null" } else { json.clone() } }
+
+/// What the page has to do now, as JSON, or "null".
+pub fn Paper.take_orders(mut p: Paper, now: i64) -> str {
+    let sheet = std.mem.take(mut p.sheet)
+    if !p.is_open() { return "null" }
+    "{\"lines\":[${std.text.join(sheet.lines, ",")}],\"caret\":${or_null(sheet.caret)},\"show\":${or_null(sheet.show)},\"read\":${or_null(sheet.read)},\"glow\":${or_null(sheet.glow)},\"see\":${p.is_read()},\"wait\":${p.wait(now) ?? -1}}"
+}
+
+/// Makes [[Paper.around]] anew if something happened. True when it did.
+pub fn Paper.arrange(mut p: Paper) -> bool {
+    if !std.mem.replace(mut p.is_new, false) { return false }
+    p.around = if p.note() is .Some(o) { .Some(p.sitting.around(o)) } else { .None }
+    true
+}

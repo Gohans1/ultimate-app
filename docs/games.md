@@ -1,6 +1,6 @@
 # Games
 
-A game is a mini app of the group Games. It plays in the browser that shows it, never on the computer that runs the program: nothing is drawn there and sent as pictures. The same folder goes into two builds:
+A game is a mini app of the group Games. It plays on the device that shows it: in the browser of a phone or another computer, and natively in the window. Nothing is drawn on one computer and sent to another as pictures. The same folder goes into two builds:
 
 - **the app** (`blood run build.main`): the paired page and the window of the owner. Every game is in it.
 - **the public page** (`blood run build.main -- public`): plain files for any web server, without login and without a way back to the owner's computer. Only games with `is_public: true` are in it.
@@ -37,9 +37,26 @@ export async function mount(root) { …; return { close() { … } } }
 
 ## The core
 
-All rules, the scene, the camera and what is to be drawn live in Blood packages with `caps: []`. They know no browser: they are told the time that has passed, the size, and what is pressed, and answer what to draw. Shaders are WGSL. Then only `web/` has to be written a second time for the window.
+All rules, the scene, the camera and what is to be drawn live in Blood packages with `caps: []`. They know no browser: they are told the time that has passed, the size, and what is pressed, and answer what to draw. Shaders are WGSL. So `web/` and `native/` stay thin.
 
-**The window.** Blood's own `ui` draws with Direct3D 12 on Windows and has no place for another program's shaders in it. [bgpu](https://github.com/Joseluk/bgpu) (MIT, Blood 0.0.23) is wgpu written in Blood: WGSL and one API for Direct3D 12 and for WebGPU in the browser, with compute. It says that its API still changes. So the way for the window is: the game as a process of its own, whose window lies in ours, drawing with bgpu; when its page closes the process ends, and all memory with it. This is not built yet and not tried here; it comes with the first game.
+## The window
+
+In a browser and on a phone the game draws with WebGPU. In the window of the program it draws natively, not in a web view, with [bgpu](https://github.com/Joseluk/bgpu) (MIT, written in Blood): one API and WGSL for Direct3D 12, Vulkan and the WebGPU of a browser. Its author says that the API still changes and that in a browser it needs WebAssembly JSPI. The program itself does not use bgpu: only the game's own folder depends on it.
+
+```
+apps/<name>/
+  web/       as above
+  native/    package.blood and main.blood: the same core, drawn with bgpu
+```
+
+- `native/` becomes a program of its own beside `ultimate.exe`. It is started when its page is opened and ended when the page is left, so nothing of it, neither code nor memory of the GPU, is there before or after. A game that crashes does not take the program with it.
+- It is started with `--window <handle> --size <wide>x<high> --language en|vi`. With `--window` it makes its window a child of that one and fills it; the program moves and sizes that place with the page. Without it, it opens a window of its own.
+- It ends by itself when the place is gone, or its standard input closes. It has five seconds to save.
+- Progress lies in the program's data folder, under the game's name. It is not shared with the browser.
+
+Which of the two ways is used: **a window of its own**, until the other one has been tried. `ui` has no place for foreign drawing, a child window of another process makes both wait for each other's input, and whether it lies right above what `ui` draws must be seen first. The page of the game then shows what runs and a button to bring it to the front.
+
+Not built yet: it comes with the first game. The web side above is.
 
 ## Before it is public
 
