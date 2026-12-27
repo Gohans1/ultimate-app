@@ -208,6 +208,7 @@ function spot([line, at]) {
 function put([anchor, caret]) {
   const a = spot(anchor), b = spot(caret)
   if (!a || !b) return
+  point(host.children[caret[0]])
   known = JSON.stringify([anchor, caret])
   const now = getSelection()
   if (now.anchorNode === a[0] && now.anchorOffset === a[1] && now.focusNode === b[0] && now.focusOffset === b[1]) return
@@ -236,6 +237,14 @@ function come(e) {
   scroller.scrollTop += top() - before
 }
 
+let current = null
+function point(line) {
+  if (current === line) return
+  current?.classList.remove('now')
+  current = line
+  current?.classList.add('now')
+}
+
 function moved() {
   const now = getSelection()
   if (composing || !host || document.activeElement !== host || !host.contains(now.anchorNode) || !host.contains(now.focusNode)) return
@@ -243,6 +252,7 @@ function moved() {
   if (!places[0] || !places[1] || JSON.stringify(places) === known) return
   known = JSON.stringify(places)
   const [[a, b], [c, d]] = places
+  point(host.children[c])
   deed('select', { a, b, c, d })
 }
 document.addEventListener('selectionchange', moved)
