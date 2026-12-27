@@ -1,0 +1,127 @@
+/// The two pictures of Lumen in the window: the process that draws them, from the moment they have a place until the page is left.
+namespace ultimate
+
+struct Easel {
+    painter: Option<lumen.process.Painter> = .None
+    /// Where the pictures were, as the page was told last.
+    portrait: Option<ui.Rect> = .None
+    studio: Option<ui.Rect> = .None
+    /// How often it ended by itself since the page was opened.
+    ends: u32 = 0
+    /// To be given to the painter with the next picture.
+    wishes: Vec<Wish> = []
+}
+
+priv enum Wish { Capture { purpose: str, size: lumen.Size }, Save(str) }
+
+/// It is started again once without a word.
+priv const ENDS_MOST: u32 = 1
+
+/// Has everything painted as the page wants it. True when that changed the page itself, so that there is another picture of it to draw.
+fn Easel.follow(mut e: Easel, mut scene: ui.Scene<shell.Msg>, mut desk: Desk, window: u64) -> bool needs { DeskApi, lumen.process.Thread, ui.WindowHost, std.sys.Process, std.sys.Fs } {
+    if !desk.shell.studio.is_here {
+        e.end()
+        e.ends = 0
+        return false
+    }
+    let is_new = false
+    let (portrait, studio) = (scene.rect_of(shell.portrait_id()), scene.rect_of(shell.studio_id()))
+    if portrait != e.portrait || studio != e.studio {
+        e.portrait = portrait
+        e.studio = studio
+        ui.dispatch_with(mut scene, mut desk.shell, .Studio(.Placed { portrait, studio }), shell.draw, shell.on)
+        is_new = true
+    }
+    let .Some(wanted) = desk.shell.scene() else {
+        e.end()
+        return is_new
+    }
+    let painter = match std.mem.take(mut e.painter) {
+        .Some(running) => move running
+        .None => {
+            if portrait is .None && studio is .None { return is_new }
+            match try lumen.process.Painter.start(window, beside("web/studio/lumen/assets")) {
+                .Ok(new) => move new
+                .Err(_) => {
+                    ui.dispatch_with(mut scene, mut desk.shell, .Studio(.Trouble(.Refused)), shell.draw, shell.on)
+                    return true
+                }
+            }
+        }
+    }
+    for wish in std.mem.take(mut e.wishes) {
+        match wish {
+            .Capture { purpose, size } => painter.capture(purpose, size)
+            .Save(path) => painter.save(path)
+        }
+    }
+    let scale = scale_of(window)
+    let paint = lumen.process.Scene { portrait: place_of(portrait, scale), studio: place_of(studio, scale), scale, split: wanted.split, order: wanted.order.clone(), shows: wanted.portrait.clone() }
+    match try painter.step(paint, desk.shell.is_front, ui.WindowHost.now_ns()) {
+        .Ok(told) => {
+            // Nothing is there: it was taken out above.
+            if std.mem.replace(mut e.painter, .Some(move painter)) is .Some(other) { lumen.process.Painter.end(move other) }
+            for one in told {
+                let at: shell.AtStudio = match one {
+                    .Shown(stage) => .Shown(stage)
+                    .Captured { purpose, jpeg } => .Captured { purpose: purpose.clone(), jpeg: jpeg.clone() }
+                    .Saved { path, is_there } => .Saved { path: path.clone(), is_there }
+                }
+                ui.dispatch_with(mut scene, mut desk.shell, .Studio(move at), shell.draw, shell.on)
+                is_new = true
+            }
+        }
+        .Err(why) => {
+            lumen.process.Painter.end(move painter)
+            e.ends += 1
+            if why == .Refused || e.ends > ENDS_MOST {
+                e.ends = 0
+                ui.dispatch_with(mut scene, mut desk.shell, .Studio(.Trouble(if why == .Refused { .Refused } else { .Ended })), shell.draw, shell.on)
+                is_new = true
+            }
+        }
+    }
+    is_new
+}
+
+/// With the window.
+fn Easel.close(move e: Easel) needs { std.sys.Process } {
+    let Easel { painter, .. } = move e
+    if move painter is .Some(running) { lumen.process.Painter.end(move running) }
+}
+
+fn Easel.end(mut e: Easel) needs { std.sys.Process } {
+    if std.mem.take(mut e.painter) is .Some(running) { lumen.process.Painter.end(move running) }
+    e.portrait = .None
+    e.studio = .None
+    e.wishes = []
+}
+
+/// How long the window may sleep while a picture is awaited.
+fn Easel.wait(e: Easel) -> Option<i64> { if e.painter is .Some(painter) { .Some(painter.wait_ms().to_i64()) } else { .None } }
+
+fn Easel.capture(mut e: Easel, purpose: str, size: lumen.Size) { if e.painter is .Some(_) { e.wishes.push(.Capture { purpose: purpose.clone(), size }) } }
+
+/// Has the portrait written among the pictures of the person. The answer comes from [[Easel.follow]]; false when there will be none.
+fn Easel.export(mut e: Easel, name: str) -> bool needs { win.desktop.Pictures, std.sys.Fs } {
+    if e.painter is .None { return false }
+    let folder = (try draw.engine.folder()).ok() ?? return false
+    if (try std.sys.Fs.make_dir_all(folder)).is_err() { return false }
+    let stem = name.strip_suffix(".png") ?? name
+    let path = "$folder\\$stem.png"
+    for number in 2..1000 {
+        if (try std.sys.Fs.stat(path)).is_err() { break }
+        path = "$folder\\$stem ($number).png"
+    }
+    e.wishes.push(.Save(path))
+    true
+}
+
+/// In the dots of the window.
+priv fn place_of(at: Option<ui.Rect>, scale: f32) -> Option<lumen.gl.windows.Place> {
+    let .Some(r) = at else { return .None }
+    let (left, top) = (dots(r.x, scale), dots(r.y, scale))
+    .Some(lumen.gl.windows.Place { x: left, y: top, width: dots(r.x + r.w, scale) - left, height: dots(r.y + r.h, scale) - top })
+}
+
+priv fn dots(points: f32, scale: f32) -> i32 { std.f32.round(points * scale).to_i32() }

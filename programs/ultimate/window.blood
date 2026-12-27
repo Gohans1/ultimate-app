@@ -29,7 +29,7 @@ priv const WHEEL_EASE_MS: f64 = 45.0
 priv const MAX_ANSWER: u64 = 128 << 20
 
 pub bundle Around = {
-    Inbox, DeskApi, ui.WindowHost, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.TlsRoots, std.tasks.Tasks,
+    lumen.process.Thread, win.desktop.Pictures, Inbox, DeskApi, ui.WindowHost, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.TlsRoots, std.tasks.Tasks,
 }
 
 pub fn show_window(told: str, home: str) -> u8 needs { Around } {
@@ -95,6 +95,8 @@ priv struct Desk {
     /// Points the wheel has turned that the page has not scrolled yet, and when it last did.
     wheel: f64 = 0.0
     wheel_at: f64 = 0.0
+    /// The keys that are held while it turns.
+    wheel_mods: u32 = 0
     /// Where the caret of the open note is, as an input method was told last.
     caret: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
 }
@@ -116,18 +118,22 @@ priv fn run_window(out: std.sync.Channel<(u64, str)>, errands: std.sync.Channel<
     let memory = Memory.load(home)
     memory.give_back(window, place, mut desk.shell)
     if place == app.SEARCH { ui.dispatch_with(mut scene, mut desk.shell, .Command, shell.draw, shell.on) }
+    let easel = Easel {}
+    defer Easel.close(move easel)
     let events: [ui.engine.HostEvent; 32] = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 32]
     loop {
         let is_moving = show(mut scene, mut desk, mut sh)
-        let moving = fit_note(mut scene, mut desk, mut sh) || is_moving
-        let many = sh.poll(wait_ms(scene, moving, sooner(memory.due(now_ms()), desk.shell.wait(host.now_ms()))), mut events)
+        let is_new = easel.follow(mut scene, mut desk, window)
+        let moving = fit_note(mut scene, mut desk, mut sh) || is_moving || is_new
+        let _ = sh.set_cursor(desk.shell.cursor())
+        let many = sh.poll(wait_ms(scene, moving, sooner(sooner(memory.due(now_ms()), desk.shell.wait(host.now_ms())), easel.wait())), mut events)
         desk.shell.is_front = DeskApi.front() == window
         // What is typed after a quiet while has its own time, not that of the last picture.
         let _ = desk.shell.client.tick(host.now_ms())
         for i in 0..many { if !take(mut scene, mut desk, mut sh, events[i]) { return 0 } }
         catch_up(mut scene, mut desk, mut sh)
-        for wanted in move desk.shell.pane.take_wanted() { let _ = errands.try_send(Errand { wanted: move wanted, scale: scale_of(window) }) }
-        for id in desk.shell.pane.take_gone() { sh.release_image(id) }
+        for wanted in move desk.shell.take_wanted() { let _ = errands.try_send(Errand { wanted: move wanted, scale: scale_of(window) }) }
+        for id in desk.shell.take_gone() { sh.release_image(id) }
         memory.keep(window, desk.shell, now_ms())
         for (lane, text) in desk.shell.client.take_out() { let _ = out.try_send((lane, text.clone())) }
         for order in desk.shell.take_orders() {
@@ -136,6 +142,9 @@ priv fn run_window(out: std.sync.Channel<(u64, str)>, errands: std.sync.Channel<
                 .Paste => if sh.clipboard_read() is .Some(text) && text != "" { ui.dispatch_with(mut scene, mut desk.shell, .Note(.Paste(text)), shell.draw, shell.on) }
                 .Keep { key, value } => { let _ = keep_draft(home, key, value) }
                 .ToFront => bring_to_front(window)
+                .Capture { purpose, size } => easel.capture(purpose, size)
+                .Export(name) => if !easel.export(name) { ui.dispatch_with(mut scene, mut desk.shell, .Studio(.Saved { path: "", is_there: false }), shell.draw, shell.on) }
+                .Show(path) => { let _ = try win.desktop.Pictures.show(path) }
                 .Restart => {
                     start_anew()
                     return 0
@@ -216,6 +225,7 @@ priv fn take(mut scene: ui.Scene<shell.Msg>, mut desk: Desk, mut sh: ui.Window, 
     if event.kind == ui.engine.EV_QUIT { return false }
     if event.kind == ui.engine.EV_SCROLL && event.a == 0 && event.mods & CTRL == 0 {
         if desk.wheel == 0.0 { desk.wheel_at = now_ms() }
+        desk.wheel_mods = event.mods
         desk.wheel -= event.b.to_f64() / 16.0 * 4.0
         return true
     }
@@ -231,9 +241,9 @@ priv fn catch_up(mut scene: ui.Scene<shell.Msg>, mut desk: Desk, mut sh: ui.Wind
     if desk.shell.client.tick(now) || desk.shell.wait(now) == .Some(0) { ui.dispatch_with(mut scene, mut desk.shell, .Tick(now), shell.draw, shell.on) }
     if desk.wheel != 0.0 {
         let turned = turn_wheel(mut desk)
-        route(mut scene, mut desk, mut sh, ui.engine.EV_SCROLL, std.f64.round(-turned * 16.0).to_i32())
+        route(mut scene, mut desk, mut sh, ui.engine.EV_SCROLL, desk.wheel_mods, std.f64.round(-turned * 16.0).to_i32())
     }
-    route(mut scene, mut desk, mut sh, ui.engine.EV_TICK, 0)
+    route(mut scene, mut desk, mut sh, ui.engine.EV_TICK, 0, 0)
 }
 
 fn msg_of(move news: News, mut sh: ui.Window) -> shell.Msg needs { ui.WindowHost } {
@@ -248,8 +258,8 @@ fn msg_of(move news: News, mut sh: ui.Window) -> shell.Msg needs { ui.WindowHost
     }
 }
 
-priv fn route(mut scene: ui.Scene<shell.Msg>, mut desk: Desk, mut sh: ui.Window, kind: u32, b: i32) needs { ui.WindowHost } {
-    let _ = sh.route_event_with(ui.engine.HostEvent { kind, mods: 0, a: 0, b, t_ns: ui.WindowHost.now_ns() }, mut scene, mut desk.shell, shell.draw, shell.on)
+fn route(mut scene: ui.Scene<shell.Msg>, mut desk: Desk, mut sh: ui.Window, kind: u32, mods: u32, b: i32) needs { ui.WindowHost } {
+    let _ = sh.route_event_with(ui.engine.HostEvent { kind, mods, a: 0, b, t_ns: ui.WindowHost.now_ns() }, mut scene, mut desk.shell, shell.draw, shell.on)
 }
 
 /// The points to scroll now: a notch of the wheel is a glide, not a jump.
