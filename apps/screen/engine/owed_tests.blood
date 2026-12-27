@@ -1,0 +1,346 @@
+/// How the screen was before is never lost, whatever sleeps, refuses or cannot be read.
+namespace screen.engine
+
+priv shareable service Trouble {
+    fn fail_loads(name: str, times: u32);
+    fn fail_saves(is_so: bool);
+    /// Nothing at all can be saved.
+    fn fill_disk(is_so: bool);
+    /// As if the file had been written by hand.
+    fn put(name: str, text: str);
+}
+
+priv struct Troubled { entries: Map<str, str>, name: str = "", loads: u32 = 0, no_saves: bool = false, is_full: bool = false }
+
+priv fn forget(move state: std.sync.Mutex<Troubled>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+priv fn held_by_another() -> action.Error {
+    action.Error { reason: .Unavailable, message: "held by another program", next: "try again" }
+}
+
+/// A store whose files cannot be read or written for a while, as when a backup program holds them.
+priv layer TroubledStore: store.Store, Trouble {
+    let state: std.sync.Mutex<Troubled> = std.sync.Mutex.new<Troubled>(Troubled { entries: Map.new() })
+    defer forget(move state)
+
+    fn load(name: str) -> Option<store.Entry> fails { action.Error } {
+        state.with { mut s =>
+            if s.loads > 0 && s.name == name {
+                s.loads -= 1
+                fail held_by_another()
+            }
+            match s.entries.get_cloned(name) {
+                .Some(text) => {
+                    if !store.is_json(text) { fail action.Error { reason: .Broken, message: "`$name` is damaged", next: "save it anew", code: store.DAMAGED } }
+                    .Some(store.Entry { version: store.version_of(text), text })
+                },
+                .None => .None,
+            }
+        }
+    }
+    fn save_then(name: str, text: str, _seen: u64, then: || -> ()) -> bool fails { action.Error } {
+        state.with { mut s =>
+            if s.is_full || s.no_saves && name == HELD.name { fail held_by_another() }
+            s.entries.insert(name.clone(), text.clone())
+            then()
+            true
+        }
+    }
+    fn remove(_name: str) fails { action.Error } {}
+    fn names(_prefix: str) -> Vec<str> fails { action.Error } { [] }
+    fn fail_loads(name: str, times: u32) { state.with { mut s => s.name = name.clone(); s.loads = times } }
+    fn fail_saves(is_so: bool) { state.with { mut s => s.no_saves = is_so } }
+    fn fill_disk(is_so: bool) { state.with { mut s => s.is_full = is_so } }
+    fn put(name: str, text: str) { state.with { mut s => s.entries.insert(name.clone(), text.clone()) } }
+}
+
+priv bundle Troubles = {
+    std.tasks.PoolTasks, std.sys.Clock.Live, std.Log.Null, TroubledStore, action.Host.Live,
+    win.screen.Display.Test, Guard.Test, Live
+}
+
+priv fn rest_ms(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+priv fn shown(handle: u64) -> u32 needs { win.screen.Display } {
+    match win.screen.Display.backlight(handle) { .Some(now) => now.current, .None => 0 }
+}
+
+/// Waits up to 10 seconds for the monitor to show `value`.
+priv fn await_light(handle: u64, value: u32) needs { win.screen.Display, std.sys.Clock, std.test.Asserts } {
+    for _ in 0..1000 {
+        if shown(handle) == value { return }
+        rest_ms(10)
+    }
+    std.test.assert_eq("backlight", shown(handle), value)
+}
+
+priv fn statuses() -> Vec<str> needs { action.Host } { [s.name.clone() for s in action.Host.statuses()] }
+
+priv fn plain_ramp() -> Option<Vec<u16>> { .Some([(i % 256 * 256).to_u16() for i in 0u32..768]) }
+
+priv fn run_for(ms: i64) needs { screen.Actions, action.Orders, std.tasks.Tasks, std.sys.Clock } { while_dimming() { rest_ms(ms) } }
+
+@timeout(ms: 60000) test "a monitor that sleeps when the program ends gets its light at the next start" {
+    provide { Fakes } {
+        plug()
+        let _ = change("{\"is_on\":true,\"browsing\":60}")?
+        while_dimming() {
+            await_light(7, 60)
+            await_told(60)
+            win.screen.Display.TestControl.sleep(7)
+        }
+        std.test.assert_eq("kept, and no guard stays", (HELD.or_default().originals, Guard.TestControl.left(), Guard.TestControl.held().len()), ([dark_at(60)], [dark_at(60)], 0u64))
+        // Once more while it still sleeps.
+        run_for(500)
+        std.test.assert_eq("still kept", HELD.or_default().originals.contains(dark_at(60)), true)
+        assert win.screen.Display.ramp() == plain_ramp()
+        win.screen.Display.TestControl.wake(7, 17)
+        run_for(500)
+        std.test.assert_eq("given back", shown(17), 80)
+        assert HELD.or_default().originals.is_empty() && Guard.TestControl.held().is_empty()
+    }
+}
+
+@timeout(ms: 90000) test "a monitor that sleeps for a while is not given up, and nobody is alarmed" {
+    provide { Fakes } {
+        plug()
+        let _ = change("{\"is_on\":true,\"follows_matches\":true,\"browsing\":60}")?
+        while_dimming() {
+            await_light(7, 60)
+            await_told(60)
+            win.screen.Display.TestControl.sleep(7)
+            rest_ms(21000)
+            assert win.screen.Display.ramp() == plain_ramp() && statuses().is_empty()
+            std.test.assert_eq("held", HELD.or_default().originals, [dark_at(60)])
+            win.screen.Display.TestControl.wake(7, 17)
+            win.screen.Display.set_backlight(17, 95)
+            for _ in 0..1000 {
+                assert !statuses().contains("screen.refused")
+                if shown(17) == 60 { break }
+                rest_ms(10)
+            }
+            assert shown(17) == 60 && win.screen.Display.ramp() == plain_ramp()
+        }
+        std.test.assert_eq("given back", (shown(17), HELD.or_default().originals.len()), (80u32, 0u64))
+    }
+}
+
+@timeout(ms: 60000) test "while the record cannot be read the screen is left alone and the person is told" {
+    provide { Troubles } {
+        plug()
+        let _ = change("{\"is_on\":true,\"browsing\":60}")?
+        // What a power cut leaves.
+        win.screen.Display.set_backlight(7, 60)
+        assert save_held([light(80)])
+        Trouble.fail_loads(HELD.name, 1)
+        while_dimming() {
+            await_statuses(["screen.unkept"])
+            std.test.assert_eq("untouched", win.screen.Display.TestControl.calls(), ["backlight 7 = 60"])
+            for _ in 0..1000 { if statuses().is_empty() { break }; rest_ms(10) }
+            await_call("backlight 7 = 60")
+            assert statuses().is_empty()
+        }
+        std.test.assert_eq("given back", (shown(7), HELD.or_default().originals.len()), (80u32, 0u64))
+    }
+}
+
+@timeout(ms: 60000) test "a damaged record: the ramp is plain again, the backlight stays, the person is told once" {
+    for text in ["{\"originals\":[{\"Moonlight\":3}]}", "[]", "no JSON {"] {
+        provide { Troubles } {
+            plug()
+            win.screen.Display.set_backlight(7, 60)
+            assert win.screen.Display.set_ramp([(i % 256 * 150).to_u16() for i in 0u32..768])
+            Trouble.put(HELD.name, text)
+            while_dimming() { rest_ms(300) }
+            assert win.screen.Display.ramp() == plain_ramp()
+            std.test.assert_eq("told", (shown(7), statuses()), (60u32, ["screen.forgotten"]))
+            assert load_held()?.is_empty()
+
+            let _ = change("{\"is_on\":true,\"browsing\":70}")?
+            assert statuses().is_empty()
+            while_dimming() {
+                await_light(7, 70)
+                assert statuses().is_empty()
+            }
+            std.test.assert_eq("as it was found", shown(7), 60)
+        }
+    }
+}
+
+@timeout(ms: 60000) test "a dark ramp that Windows does not change back does not stop the dimmer for good" {
+    provide { Troubles } {
+        plug()
+        assert win.screen.Display.set_ramp([(i % 256 * 150).to_u16() for i in 0u32..768])
+        win.screen.Display.TestControl.set_ramp_stuck(true)
+        let _ = change("{\"is_on\":true,\"browsing\":60}")?
+        Trouble.put(HELD.name, "no JSON {")
+        while_dimming() {
+            rest_ms(500)
+            std.test.assert_eq("tried again first", shown(7), 80)
+            rest_s(5)
+            await_light(7, 60)
+        }
+        std.test.assert_eq("given back", shown(7), 80)
+    }
+}
+
+@timeout(ms: 60000) test "damaged settings darken nothing, and the next change heals them" {
+    provide { Troubles } {
+        plug()
+        Trouble.put(SETTINGS.name, "no JSON {")
+        // Ends by itself: waiting would not make them better.
+        let source = std.tasks.CancelSource.new()
+        screen.Actions.dim(action.Stop.of(source))
+        std.tasks.CancelSource.close(move source)
+        assert win.screen.Display.TestControl.calls().is_empty()
+        let _ = change("{\"is_on\":true,\"browsing\":60}")?
+        while_dimming() { await_light(7, 60) }
+        std.test.assert_eq("given back", shown(7), 80)
+    }
+}
+
+@timeout(ms: 60000) test "settings that are damaged while the dimmer is on stay in force" {
+    provide { Troubles } {
+        plug()
+        let _ = change("{\"is_on\":true,\"follows_matches\":true,\"browsing\":60,\"gaming\":85}")?
+        while_dimming() {
+            await_light(7, 60)
+            Trouble.put(SETTINGS.name, "no JSON {")
+            news(true, 0)
+            await_light(7, 85)
+            let kept = SETTINGS.or_default()
+            assert kept.is_on && kept.browsing == 60 && kept.mode == .Gaming
+        }
+        std.test.assert_eq("given back", shown(7), 80)
+    }
+}
+
+@timeout(ms: 60000) test "nothing gets dark while the record cannot be saved" {
+    provide { Troubles } {
+        plug()
+        let _ = change("{\"is_on\":true,\"browsing\":60}")?
+        Trouble.fail_saves(true)
+        while_dimming() {
+            await_statuses(["screen.unkept"])
+            std.test.assert_eq("bright", shown(7), 80)
+            Trouble.fail_saves(false)
+            await_light(7, 60)
+            await_told(60)
+            std.test.assert_eq("saved", (HELD.or_default().originals, statuses().len()), ([dark_at(60)], 0u64))
+        }
+        std.test.assert_eq("given back", shown(7), 80)
+    }
+}
+
+@timeout(ms: 60000) test "settings that cannot be read at the start are read later" {
+    provide { Troubles } {
+        plug()
+        // From an earlier run of the program: this one knows them only from the file.
+        Trouble.put(SETTINGS.name, "{\"is_on\":true,\"browsing\":60}")
+        Trouble.fail_loads(SETTINGS.name, 1)
+        while_dimming() { await_light(7, 60) }
+        std.test.assert_eq("given back", shown(7), 80)
+    }
+}
+
+@timeout(ms: 60000) test "a brightness that a person chose after a crash stays theirs" {
+    provide { Fakes } {
+        plug()
+        let _ = change("{\"is_on\":true,\"browsing\":60}")?
+        assert save_held([dark_at(60)])
+        // The guard has given 80 back, and the person has turned it to 30.
+        win.screen.Display.set_backlight(7, 30)
+        while_dimming() {
+            await_light(7, 60)
+            await_told(60)
+        }
+        std.test.assert_eq("theirs", (shown(7), HELD.or_default().originals.len()), (30u32, 0u64))
+        // The same with the dimmer off.
+        assert save_held([dark_at(60)])
+        let _ = change("{\"is_on\":false}")?
+        until_it_ends() { () }
+        std.test.assert_eq("still theirs", (shown(7), HELD.or_default().originals.len()), (30u32, 0u64))
+    }
+}
+
+@timeout(ms: 60000) test "the change to the ramp is known before it is dark, also inside a match" {
+    provide { Fakes } {
+        plug()
+        let _ = change("{\"is_on\":true,\"follows_matches\":true,\"browsing\":60,\"gaming\":85}")?
+        news(false, 0)
+        while_dimming() {
+            await_light(7, 60)
+            await_told(60)
+            win.screen.Display.TestControl.set_stuck(true)
+            let _ = try change("{\"browsing\":70}")
+            rest_ms(1000)
+            news(false, 1)
+            for _ in 0..1000 {
+                // The record first, then the dark.
+                let is_dark = win.screen.Display.ramp() != plain_ramp()
+                let kept = HELD.or_default().originals
+                if is_dark {
+                    std.test.assert_eq("both are kept", kept, [.Ramp { entries: plain_ramp() ?? [] }, light(80)])
+                    std.test.assert_eq("the guard knows", Guard.TestControl.held(), kept)
+                    break
+                }
+                rest_ms(10)
+            }
+            assert win.screen.Display.ramp() != plain_ramp()
+            win.screen.Display.TestControl.set_stuck(false)
+        }
+        assert win.screen.Display.ramp() == plain_ramp() && HELD.or_default().originals.is_empty()
+        std.test.assert_eq("given back", shown(7), 80)
+    }
+}
+
+@timeout(ms: 60000) test "a guard that gives back late is corrected" {
+    provide { Fakes } {
+        plug()
+        let _ = change("{\"is_on\":true,\"browsing\":60}")?
+        while_dimming() {
+            await_light(7, 60)
+            await_told(60)
+            win.screen.Display.set_backlight(7, 80)
+            for _ in 0..140 { if shown(7) == 60 { break }; rest_ms(100) }
+            std.test.assert_eq("dark again", shown(7), 60)
+        }
+        std.test.assert_eq("given back", shown(7), 80)
+    }
+}
+
+@timeout(ms: 90000) test "a monitor that takes nothing at the end is asked until it does" {
+    provide { Fakes } {
+        plug()
+        let _ = change("{\"is_on\":true,\"browsing\":60,\"gaming\":85}")?
+        for wait in 0..12 {
+            while_dimming() {
+                rest_ms(wait.to_i64() * 3)
+                win.screen.Display.TestControl.set_stuck(true)
+            }
+            if shown(7) != 80 {
+                let held = HELD.or_default().originals
+                assert held == [light(80)] || held == [dark_at(60)]
+                std.test.assert_eq("the guard tries it too", Guard.TestControl.left(), held)
+            }
+            win.screen.Display.TestControl.set_stuck(false)
+            while_dimming() {
+                await_light(7, 60)
+                await_told(60)
+            }
+            std.test.assert_eq("after $wait", (shown(7), HELD.or_default().originals.len(), Guard.TestControl.held().len()), (80u32, 0u64, 0u64))
+        }
+    }
+}
+
+@timeout(ms: 60000) test "what the person set is still there after the work was ended and started again" {
+    provide { Fakes } {
+        plug()
+        let _ = change("{\"is_on\":true,\"follows_matches\":true,\"browsing\":60,\"gaming\":85}")?
+        let before = SETTINGS.or_default()
+        while_dimming() { await_light(7, 60) }
+        std.test.assert_eq("settings", SETTINGS.or_default(), before)
+        while_dimming() { await_light(7, 60) }
+        std.test.assert_eq("as before", (shown(7), SETTINGS.or_default()), (80u32, before))
+    }
+}
