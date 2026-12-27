@@ -1,0 +1,192 @@
+﻿/// Reviewer A, round 2: what the repairs of round 1 brought in.
+namespace host
+
+/// Two mini apps whose off and restore answer at once.
+priv layer TwoWell: Apps, MiniApps {
+    fn check(_name: str, _input: str) fails { action.Error } {}
+    fn run(_name: str, _input: str, _line: action.Line) -> str fails { action.Error } { "{}" }
+    fn subject(_name: str, _input: str) -> Option<str> fails { action.Error } { .None }
+    fn work(_name: str, _stop: action.Stop) {}
+    fn off(_app: str) -> str fails { action.Error } { "{}" }
+    fn restore(_app: str, _left: str) fails { action.Error } {}
+}
+
+priv fn two_well() -> Vec<action.App> {
+    [
+        action.App { name: "egg", description: "", actions: [], works: [] },
+        action.App { name: "pan", description: "", actions: [], works: [] },
+    ]
+}
+
+/// An off that hangs leaves the mini app on, and the file says on.
+priv fn off_hangs(over: std.tasks.CancelSource) needs { Crew, Switches, std.sys.Clock, std.test.Asserts, store.Store } {
+    defer Crew.close()
+    let from = now_ms()
+    let result = try Switches.off("egg")
+    let took = now_ms() - from
+    assert result is .Err(e) && e.code == "app.no_answer"
+    std.test.assert_eq("off failed after $took ms", took >= 4_500 && took < 7_500, true)
+    assert Switches.list()[0].is_on
+    let kept: Option<store.Entry> = match try store.Store.load("app.off") { .Ok(found) => found, .Err(_) => .None }
+    match kept {
+        .Some(entry) => assert !entry.text.contains("egg")
+        .None => {}
+    }
+    // A second off while the first still hangs: busy, not a second off.
+    let again = try Switches.off("egg")
+    assert again is .Err(e) && e.code == "app.busy"
+    over.cancel()
+    pause(300)
+    let third = try Switches.off("egg")
+    assert third is .Ok(_)
+    assert !Switches.list()[0].is_on
+}
+
+test "an off that hangs leaves the mini app on, and the file says on" {
+    let over = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move over)
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, HangingEgg(over), Crew.Live(hanging_and_well()), Switches.Live(hanging_and_well()) } {
+        let _ = all { run_crew(), off_hangs(over) }
+    }
+}
+
+/// A call that ignores its cancel keeps the mini app on.
+priv fn call_hangs(over: std.tasks.CancelSource) needs { Crew, Switches, std.sys.Clock, std.test.Asserts } {
+    defer Crew.close()
+    let out = std.sync.Channel.unbounded<action.Message>()
+    defer std.sync.Channel.release(move out)
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    Crew.call("egg.stir", "{}", .Phone, action.Line.new(1, out.sink(), stop.share()))
+    pause(200)
+    let from = now_ms()
+    let result = try Switches.off("egg")
+    let took = now_ms() - from
+    assert result is .Err(e) && e.code == "app.busy"
+    std.test.assert_eq("busy after $took ms", took >= 4_500 && took < 7_500, true)
+    assert Switches.list()[0].is_on
+    over.cancel()
+    pause(300)
+    assert (try Switches.off("egg")) is .Ok(_)
+    assert !Switches.list()[0].is_on
+}
+
+test "a call that ignores its cancel keeps the mini app on" {
+    let over = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move over)
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, HangingEgg(over), Crew.Live(hanging_and_well()), Switches.Live(hanging_and_well()) } {
+        let _ = all { run_crew(), call_hangs(over) }
+    }
+}
+
+/// One work hangs at the start; the next one still runs at once.
+priv layer OneHangs(ran: std.sync.Channel<bool>, over: std.tasks.CancelSource): Apps, MiniApps needs { std.sys.Clock } {
+    fn check(_name: str, _input: str) fails { action.Error } {}
+    fn run(_name: str, _input: str, _line: action.Line) -> str fails { action.Error } { "{}" }
+    fn subject(_name: str, _input: str) -> Option<str> fails { action.Error } { .None }
+    fn work(name: str, _stop: action.Stop) {
+        if name == "pan.a" { while !over.is_cancelled() { pause(10) } } else { let _ = ran.try_send(true) }
+    }
+    fn off(_app: str) -> str fails { action.Error } { "{}" }
+    fn restore(_app: str, _left: str) fails { action.Error } {}
+}
+
+priv fn works_at_start(ran: std.sync.Channel<bool>, over: std.tasks.CancelSource) needs { Crew, std.sys.Clock, std.test.Asserts } {
+    defer Crew.close()
+    defer over.cancel()
+    let from = now_ms()
+    assert ran.recv_timeout(2_000_000_000) is .Ok(_)
+    let took = now_ms() - from
+    std.test.assert_eq("the second work ran after $took ms", took < 1_000, true)
+    std.test.assert_eq("tasks", Crew.there(), 2u64)
+}
+
+test "a work that hangs at the start holds up no other work" {
+    let ran = std.sync.Channel.unbounded<bool>()
+    defer std.sync.Channel.release(move ran)
+    let over = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move over)
+    let apps: Vec<action.App> = [action.App { name: "pan", description: "", actions: [], works: ["pan.a", "pan.b"] }]
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, OneHangs(ran, over), Crew.Live(apps), Switches.Live(apps) } {
+        let _ = all { run_crew(), works_at_start(ran, over) }
+    }
+}
+
+/// Thirty calls of one mini app by phones fit; the window still gets two.
+priv fn fill_phone(over: std.tasks.CancelSource) needs { Crew, std.sys.Clock, std.test.Asserts } {
+    defer Crew.close()
+    defer over.cancel()
+    let out = std.sync.Channel.unbounded<action.Message>()
+    defer std.sync.Channel.release(move out)
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    for i in 1..=30u64 { Crew.call("egg.stir", "{}", .Phone, action.Line.new(i, out.sink(), stop.share())) }
+    Crew.call("egg.stir", "{}", .Phone, action.Line.new(31, out.sink(), stop.share()))
+    Crew.call("egg.stir", "{}", .Window, action.Line.new(32, out.sink(), stop.share()))
+    Crew.call("egg.stir", "{}", .Window, action.Line.new(33, out.sink(), stop.share()))
+    Crew.call("egg.stir", "{}", .Window, action.Line.new(34, out.sink(), stop.share()))
+    let refused: Vec<u64> = []
+    for _ in 0..2 {
+        match out.recv_timeout(2_000_000_000) {
+            .Ok(.Failed { call, error }) if error.code == "app.busy" => refused.push(call)
+            .Ok(.Failed { call, error }) => refused.push(call)
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    std.test.assert_eq("refused", refused, [31u64, 34u64])
+}
+
+test "thirty calls of one mini app by phones fit, and the window still gets two" {
+    let over = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move over)
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, HangingEgg(over), Crew.Live(hanging_and_well()), Switches.Live(hanging_and_well()) } {
+        let _ = all { run_crew(), fill_phone(over) }
+    }
+}
+
+/// Undo of one mini app leaves the other off.
+priv fn undo_two() needs { Crew, Switches, std.sys.Clock } {
+    defer Crew.close()
+    assert (try Switches.off("egg")) is .Ok(_)
+    assert (try Switches.off("pan")) is .Ok(_)
+    let listed = Switches.list()
+    assert !listed[0].is_on && !listed[1].is_on
+    assert (try Switches.on("egg", true)) is .Ok(.None)
+    let after = Switches.list()
+    assert after[0].is_on && !after[1].is_on
+    assert (try Switches.on("pan", true)) is .Ok(.None)
+    let last = Switches.list()
+    assert last[0].is_on && last[1].is_on
+}
+
+test "undo of one mini app leaves the other off" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, TwoWell, Crew.Live(two_well()), Switches.Live(two_well()) } {
+        let _ = all { run_crew(), undo_two() }
+    }
+}
+
+priv fn try_off(ch: std.sync.Channel<str>) needs { Switches } {
+    match try Switches.off("egg") {
+        .Ok(_) => { let _ = ch.try_send("ok") }
+        .Err(e) => { let _ = ch.try_send(e.code.clone()) }
+    }
+}
+
+priv fn off_twice() needs { Crew, Switches, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } {
+    defer Crew.close()
+    let first = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move first)
+    let second = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move second)
+    let _ = all { try_off(first), try_off(second) }
+    let a = first.recv() ?? ""
+    let b = second.recv() ?? ""
+    std.test.assert_eq("one off, one is_off: $a $b", (a == "ok" && b == "app.is_off") || (b == "ok" && a == "app.is_off"), true)
+}
+
+test "two offs of one mini app at once: one off, one is_off" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, TwoWell, Crew.Live(two_well()), Switches.Live(two_well()) } {
+        let _ = all { run_crew(), off_twice() }
+    }
+}
