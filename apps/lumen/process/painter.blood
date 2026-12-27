@@ -1,0 +1,106 @@
+/// The process that draws, as the program sees it. Nothing here waits for it: it gets one order at a time and the
+/// next when it has answered, so a pipe never fills, and it is ended when an answer takes too long.
+namespace lumen_process
+
+pub struct Painter {
+    priv child: std.sys.IoChild,
+    /// Its window, once it has one.
+    priv window: u64 = 0,
+    /// What came without its end of line yet.
+    priv text: str = "",
+    priv number: u64 = 0,
+    /// When the order was sent that it has not answered.
+    priv sent_ns: Option<u64> = .None,
+    priv shown: Option<(Place, u32)> = .None,
+    priv asked: u64 = 0,
+    priv asked_ns: Option<u64> = .None,
+    priv last_ask_ns: u64 = 0,
+    /// From an order to the answer that it is drawn, for the numbers.
+    pub took_ns: Vec<u64> = [],
+}
+
+@derive(Copy, Eq, Show)
+pub enum Failure { Gone, WindowHangs, DrawingHangs, NotComposed }
+
+priv const NS_PER_S: u64 = 1_000_000_000
+/// A window that does not answer Windows can hold up ours, a drawing that takes long cannot.
+priv const ANSWER_LIMIT_NS: u64 = 3 * NS_PER_S
+priv const DRAWING_LIMIT_NS: u64 = 20 * NS_PER_S
+
+/// `pkg/ui` draws over its child windows only with DirectComposition. Where that does not start it opens an ordinary
+/// window without this mark, and a picture would lie over the controls.
+priv const COMPOSED: u64 = 0x0020_0000
+
+pub fn is_composed(window: u64) -> bool needs { Desk } { Desk.get_long(window, -20) & COMPOSED != 0 }
+
+/// Starts this program again in its other role, tied to us: Windows ends it when we are gone.
+pub fn Painter.start(parent: u64) -> Painter needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(std.sys.Process.self_path()?)
+    std.sys.arg(mut command, "draw-into")
+    std.sys.arg(mut command, "$parent")
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: false
+    }
+    Painter { child: std.sys.spawn_io(command, options)? }
+}
+
+/// Hears what it says, asks when somebody uses the program whether it still answers, and sends the picture that is
+/// wanted now if it shows another one.
+pub fn Painter.step(
+    mut p: Painter, place: Place, colour: u32, is_used: bool, now_ns: u64,
+) needs { Desk } fails { Failure } {
+    p.hear(now_ns)?
+    if p.asked_ns is .Some(at) && now_ns - at > ANSWER_LIMIT_NS { fail Failure.WindowHangs }
+    if p.sent_ns is .Some(at) && now_ns - at > DRAWING_LIMIT_NS { fail Failure.DrawingHangs }
+    if p.window == 0 { return }
+    if is_used && p.asked_ns is .None && now_ns - p.last_ask_ns > NS_PER_S {
+        p.asked += 1
+        p.asked_ns = .Some(now_ns)
+        p.last_ask_ns = now_ns
+        let _ = Desk.post(p.window, ASK, p.asked, 0)
+    }
+    if p.sent_ns is .None && p.shown != .Some((place, colour)) {
+        p.number += 1
+        let line = "${std.json.encode(Order { number: p.number, place, colour })}\n"
+        p.child.write_all(std.bytes.of_str(line)) catch { std.sys.IoError { .. } => fail Failure.Gone }
+        p.sent_ns = .Some(now_ns)
+        p.shown = .Some((place, colour))
+    }
+}
+
+priv fn Painter.hear(mut p: Painter, now_ns: u64) fails { Failure } {
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let count: Option<u64> = try { .Some(p.child.read_stdout_within(mut bytes, 0)?) } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => .None
+            std.sys.IoError { .. } => .Some(0)
+        }
+        if count is .None { break }
+        if count == .Some(0) { fail Failure.Gone }
+    }
+    p.text = "${p.text}${std.text.from_utf8_lossy(bytes.view_of())}"
+    for line in take_lines(mut p.text) {
+        let answer = try { std.json.decode<Answer>(line)? } catch { std.json.Bad { .. } => fail Failure.Gone }
+        match answer {
+            .Window { handle } => { p.window = handle }
+            .Drawn { number } => if number == p.number {
+                if p.sent_ns is .Some(at) { p.took_ns.push(now_ns - at) }
+                p.sent_ns = .None
+            }
+            .Here { number } => if number == p.asked { p.asked_ns = .None }
+        }
+    }
+}
+
+pub fn Painter.has_drawn(p: Painter) -> bool { p.took_ns.len() > 0 }
+
+/// How long the program may sleep: Windows wakes it when an answer comes, this is for the answers that do not.
+pub fn Painter.wait_ms(p: Painter) -> u64 {
+    if p.window == 0 { 5 } else if p.asked_ns is .Some(_) || p.sent_ns is .Some(_) { 250 } else { 2000 }
+}
+
+/// Ends the process, whatever it is doing.
+pub fn Painter.end(move p: Painter) needs { std.sys.Process } {
+    let Painter { child, .. } = move p
+    child.abort()
+}

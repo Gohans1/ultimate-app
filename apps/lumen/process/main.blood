@@ -1,0 +1,201 @@
+/// `lumen_process` opens a window whose picture another process draws; `lumen_process draw-into <window>` is that other
+/// process. What happens goes to the error output, with the milliseconds since the start.
+namespace lumen_process
+
+pub bundle Around = { ui.WindowHost, Desk, std.sys.Process, std.sys.Stdio }
+
+/// The box with everything, which the loop and [[live]] take in turn.
+priv struct Program {
+    window: ui.Window,
+    scene: ui.Scene<Msg>,
+    app: App,
+    painter: Option<Painter>,
+    start_ns: u64,
+    opened_ns: u64 = 0,
+    has_drawn: bool = false,
+    scroll: f32 = 0.0,
+    text: str = "",
+    is_used: bool = false,
+    is_open: bool = true,
+}
+
+priv const NS_PER_MS: u64 = 1_000_000
+priv const WIDTH: f32 = 1000.0
+priv const HEIGHT: f32 = 700.0
+
+pub extern service Callback {
+    @c_symbol("lumen_process_live")
+    fn live() -> std.ffi.CFn<ui.LiveEventCAbi>;
+}
+
+/// `ui` calls it while the user pulls at the window's edge, when [[ui.poll_live]] does not return.
+@c_fn("lumen_process_live")
+pub fn live(host: u64, event: ui.engine.HostEvent, handle: u64) -> u64 {
+    provide { ui.WindowHost, Desk, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let .Some(p) = std.hot.try_box_take<Program>(handle) else { return 0 }
+        p.hear(event)
+        p.step()
+        std.hot.box_put<Program>(handle, move p)
+        1
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 2 && args[0] == "draw-into" {
+        let parent = std.num.parse_u64(args[1]) ?? 0
+        return provide { Desk, std.tasks.PoolTasks } { be_child(parent) }
+    }
+    provide { ui.WindowHost, Desk, Callback } { run() }
+}
+
+priv fn run() -> u8 needs { Around, Callback } {
+    let start_ns = ui.WindowHost.now_ns()
+    let mode = ui.SurfaceMode.Standard { min_w_pt: 500.0, min_h_pt: 400.0 }
+    let new = Program {
+        window: ui.Window.open(WIDTH, HEIGHT, "Picture of another process", .Dark, mode)
+        scene: ui.Scene.open<Msg>(1024, WIDTH, HEIGHT), app: App { width: WIDTH, height: HEIGHT }
+        painter: .None, start_ns
+    }
+    let handle = match std.hot.try_box_new<Program>(move new) {
+        .Ok(handle) => handle
+        .Err(p) => return p.leave()
+    }
+    let events: [ui.engine.HostEvent; 32] = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 32]
+    loop {
+        let p = std.hot.box_take<Program>(handle)
+        p.step()
+        let (host, wait, is_open) = (p.window.host_handle(), p.wait_ms(), p.is_open)
+        if !is_open { return p.leave() }
+        std.hot.box_put<Program>(handle, move p)
+        let count = ui.poll_live(host, wait, mut events, Callback.live(), handle)
+        let after = std.hot.box_take<Program>(handle)
+        for i in 0..count { after.hear(events[i]) }
+        std.hot.box_put<Program>(handle, move after)
+    }
+}
+
+/// First the other process ends: a window cannot close while one inside it does not answer.
+priv fn Program.leave(move p: Program) -> u8 needs { Around } {
+    p.close_page()
+    let Program { window, painter, .. } = move p
+    if move painter is .Some(one) { one.end() }
+    window.close()
+    0
+}
+
+priv fn Program.say(p: Program, what: str) needs { ui.WindowHost, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${(ui.WindowHost.now_ns() - p.start_ns) / NS_PER_MS} $what")
+}
+
+priv fn Program.wait_ms(p: Program) -> u64 {
+    if p.scene.wants_frame() { return 8 }
+    if p.painter is .Some(painter) { painter.wait_ms() } else { 2000 }
+}
+
+priv fn Program.hear(mut p: Program, e: ui.engine.HostEvent) needs { ui.WindowHost } {
+    if e.kind == ui.engine.EV_QUIT {
+        p.is_open = false
+        return
+    }
+    if e.kind == ui.engine.EV_RESIZE {
+        p.app.width = e.a.to_f32() / 16.0
+        p.app.height = e.b.to_f32() / 16.0
+        p.scene.invalidate()
+    }
+    p.is_used = true
+    if !p.window.route_event_with(e, mut p.scene, mut p.app, draw, on) { p.is_open = false }
+}
+
+priv fn Program.step(mut p: Program) needs { Around } {
+    let kind = p.scene.step_host_with(p.app, mut p.window, draw)
+    if !(kind is .Idle) { let _ = p.window.present(mut p.scene, kind, p.scene.wants_frame()) }
+    if p.app.text != p.text {
+        p.text = p.app.text.clone()
+        p.say("text ${p.text}")
+    }
+    let scroll = p.scene.scroll_of(ui.key("main").child("side").child("rows"))
+    if scroll != p.scroll {
+        p.scroll = scroll
+        p.say("scroll $scroll")
+    }
+    match p.app.page {
+        .Open => p.show_picture()
+        .Closed | .Failed(_) => p.close_page()
+    }
+    p.is_used = false
+}
+
+priv fn Program.close_page(mut p: Program) needs { Around } {
+    let .Some(painter) = std.mem.replace(mut p.painter, .None) else { return }
+    let took = painter.took_ns.clone()
+    let start = ui.WindowHost.now_ns()
+    painter.end()
+    p.say("page closed, process ended in ${(ui.WindowHost.now_ns() - start) / NS_PER_MS} ms")
+    took.sort_u64()
+    if took.len() > 0 {
+        p.say("orders ${took.len()}, middle ${took[took.len() / 2] / 1000} us, worst ${took[took.len() - 1] / 1000} us")
+    }
+}
+
+priv fn Program.show_picture(mut p: Program) needs { Around } {
+    if p.painter is .None {
+        p.opened_ns = ui.WindowHost.now_ns()
+        p.has_drawn = false
+        let window = program_window()
+        if !is_composed(window) {
+            p.give_up(.NotComposed)
+            return
+        }
+        let started: Option<Painter> = try { .Some(Painter.start(window)?) } catch {
+            std.sys.IoError { .. } => { p.give_up(.Gone); .None }
+        }
+        let old = std.mem.replace(mut p.painter, move started)
+        if move old is .Some(previous) { previous.end() }
+    }
+    let .Some(place) = p.place() else { return }
+    let .Some(painter) = std.mem.replace(mut p.painter, .None) else { return }
+    let failure: Option<Failure> = try {
+        painter.step(place, p.app.rgb(), p.is_used, ui.WindowHost.now_ns())?
+        .None
+    } catch { why => .Some(why) }
+    let has_drawn = painter.has_drawn()
+    let old = std.mem.replace(mut p.painter, .Some(move painter))
+    if move old is .Some(previous) { previous.end() }
+    if has_drawn && !p.has_drawn {
+        p.has_drawn = true
+        p.say("first picture ${(ui.WindowHost.now_ns() - p.opened_ns) / NS_PER_MS} ms after opening")
+    }
+    if failure is .Some(why) { p.give_up(why) }
+}
+
+priv fn Program.give_up(mut p: Program, why: Failure) needs { Around } {
+    p.say("failed $why")
+    p.close_page()
+    p.app.page = .Failed(why)
+    p.scene.invalidate()
+}
+
+/// Where the picture belongs, in dots.
+priv fn Program.place(p: Program) -> Option<Place> needs { ui.WindowHost } {
+    let .Some(hole) = p.scene.surface(PICTURE) else { return .None }
+    let scale = (p.window.pixel_size().w.to_f32() / p.app.width * 100.0).round() / 100.0
+    .Some(Place {
+        x: (hole.rect.x * scale).round().to_i32(), y: (hole.rect.y * scale).round().to_i32()
+        width: (hole.rect.w * scale).round().to_i32(), height: (hole.rect.h * scale).round().to_i32()
+    })
+}
+
+/// The window of this process that `pkg/ui` made; it gives no other way to find it.
+priv fn program_window() -> u64 needs { Desk } {
+    let class = std.utf16.utf8_to_utf16("BloodUiWindowClass")
+    class.push(0)
+    let window: u64 = 0
+    loop {
+        window = Desk.find_window(0, window, class, 0)
+        if window == 0 { return 0 }
+        let process: u32 = 0
+        let _ = Desk.owner(window, mut process)
+        if process == Desk.this_process() { return window }
+    }
+}

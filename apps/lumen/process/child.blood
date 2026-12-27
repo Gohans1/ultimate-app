@@ -1,0 +1,136 @@
+/// The process that draws. Its window lies in a window of the program, and Windows ties the input of both together:
+/// whoever owns a window has to answer Windows at any time. So one thread only answers, and another one draws.
+namespace lumen_process
+
+/// `MSG`.
+@repr(C) @derive(Copy)
+priv struct Message {
+    window: u64 = 0
+    kind: u32 = 0
+    w: u64 = 0
+    l: u64 = 0
+    time: u32 = 0
+    x: i32 = 0
+    y: i32 = 0
+    private: u32 = 0
+}
+
+pub shareable extern service Desk {
+    fn dpi_awareness(context: u64) -> i32 = "SetProcessDpiAwarenessContext";
+    fn create_window(
+        extended: u32, @ptr class: [u16], title: u64, style: u32, x: i32, y: i32, width: i32, height: i32,
+        parent: u64, menu: u64, module: u64, data: u64,
+    ) -> u64 = "CreateWindowExW";
+    fn find_window(parent: u64, after: u64, @ptr class: [u16], title: u64) -> u64 = "FindWindowExW";
+    fn get_long(window: u64, index: i32) -> u64 = "GetWindowLongPtrW";
+    fn owner(window: u64, mut process: u32) -> u32 = "GetWindowThreadProcessId";
+    fn this_process() -> u32 = "GetCurrentProcessId";
+    fn set_opacity(window: u64, key: u32, alpha: u8, flags: u32) -> i32 = "SetLayeredWindowAttributes";
+    fn set_place(window: u64, after: u64, x: i32, y: i32, width: i32, height: i32, flags: u32) -> i32 = "SetWindowPos";
+    fn next(mut message: Message, window: u64, first: u32, last: u32) -> i32 = "GetMessageW";
+    fn dispatch(message: Message) -> u64 = "DispatchMessageW";
+    fn post(window: u64, kind: u32, w: u64, l: u64) -> i32 = "PostMessageW";
+    fn post_to_thread(thread: u32, kind: u32, w: u64, l: u64) -> i32 = "PostThreadMessageW";
+    fn sleep(ms: u32) = "Sleep";
+    fn get_dc(window: u64) -> u64 = "GetDC";
+    fn choose_format(dc: u64, @ptr wanted: [u8]) -> i32 = "ChoosePixelFormat";
+    fn set_format(dc: u64, format: i32, @ptr wanted: [u8]) -> i32 = "SetPixelFormat";
+    fn create_context(dc: u64) -> u64 = "wglCreateContext";
+    fn make_current(dc: u64, context: u64) -> i32 = "wglMakeCurrent";
+    fn clear_colour(red: f32, green: f32, blue: f32, alpha: f32) = "glClearColor";
+    fn clear(mask: u32) = "glClear";
+    fn finish() = "glFinish";
+    fn swap(dc: u64) -> i32 = "SwapBuffers";
+}
+
+/// The program asks whether the window still answers. Its number comes back.
+pub const ASK: u32 = 0x8000
+/// Only a test sends these: the thread that answers sleeps so many milliseconds, or the next picture takes so long.
+pub const HANG: u32 = 0x8001
+pub const HANG_DRAWING: u32 = 0x8002
+priv const QUIT: u32 = 0x12
+
+/// Draws into `parent`, a window of another process, until the program closes the pipe or is gone.
+pub fn be_child(parent: u64) -> u8 needs { Desk, std.sys.Stdio, std.tasks.Tasks } {
+    let _ = Desk.dpi_awareness(0xffff_ffff_ffff_fffc) // per monitor, as the program's window: Windows ties no others
+    let class = std.utf16.utf8_to_utf16("STATIC")
+    class.push(0)
+    // Layered, silent to its parent and no goal for the mouse; a child, visible, disabled, beside its siblings
+    let window = Desk.create_window(0x0008_0024, class, 0, 0x5c00_000d, 0, 0, 1, 1, parent, 0, 0, 0)
+    if window == 0 { return 3 }
+    let _ = Desk.set_opacity(window, 0, 255, 2)
+    let process: u32 = 0
+    let thread = Desk.owner(window, mut process)
+    tell(.Window { handle: window })
+    let pause = std.sync.Atomic.new<u64>(0)
+    scope {
+        let drawing = fork {
+            draw_orders(window, parent, pause)
+            let _ = Desk.post_to_thread(thread, QUIT, 0, 0)
+        }
+        answer_windows(parent, pause)
+        std.tasks.Task.join_ok(move drawing)
+    }
+    0
+}
+
+priv fn tell(a: Answer) needs { std.sys.Stdio } {
+    let line = "${std.json.encode(a)}\n"
+    // The program is gone when nobody reads: then the pipe for the orders ends too
+    std.sys.Stdio.write_out(std.bytes.of_str(line)) catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn answer_windows(parent: u64, pause: std.sync.Atomic<u64>) needs { Desk, std.sys.Stdio } {
+    let m = Message {}
+    while Desk.next(mut m, 0, 0, 0) > 0 {
+        match m.kind {
+            ASK => {
+                tell(.Here { number: m.w })
+                let _ = Desk.post(parent, 0, 0, 0)
+            }
+            HANG => Desk.sleep(m.w.to_u32())
+            HANG_DRAWING => pause.store(m.w, .Release)
+            _ => { let _ = Desk.dispatch(m) }
+        }
+    }
+}
+
+/// `PIXELFORMATDESCRIPTOR`: 32 bits, two buffers, OpenGL in a window.
+priv fn wanted_format() -> Vec<u8> {
+    let format = Vec.filled<u8>(40, 0)
+    format[0] = 40
+    format[2] = 1
+    format[4] = 0x25
+    format[9] = 32
+    format
+}
+
+priv fn draw_orders(window: u64, parent: u64, pause: std.sync.Atomic<u64>) needs { Desk, std.sys.Stdio } {
+    let dc = Desk.get_dc(window)
+    let wanted = wanted_format()
+    if Desk.set_format(dc, Desk.choose_format(dc, wanted), wanted) == 0 { return }
+    let context = Desk.create_context(dc)
+    if context == 0 || Desk.make_current(dc, context) == 0 { return }
+    let (bytes, text) = (std.bytes.Bytes.new(), "")
+    loop {
+        bytes.clear()
+        let count = std.sys.Stdio.read_in(mut bytes) catch { std.sys.IoError { .. } => 0 }
+        if count == 0 { return }
+        text = "$text${std.text.from_utf8_lossy(bytes.view_of())}"
+        for line in take_lines(mut text) {
+            let order = try { std.json.decode<Order>(line)? } catch { std.json.Bad { .. } => return }
+            Desk.sleep(pause.load(.Acquire).to_u32())
+            pause.store(0, .Release)
+            let at = order.place
+            let _ = Desk.set_place(window, 0, at.x, at.y, at.width, at.height, 0x14) // above, without focus
+            Desk.clear_colour(part(order.colour, 16), part(order.colour, 8), part(order.colour, 0), 1.0)
+            Desk.clear(0x4000)
+            let _ = Desk.swap(dc)
+            Desk.finish()
+            tell(.Drawn { number: order.number })
+            let _ = Desk.post(parent, 0, 0, 0)
+        }
+    }
+}
+
+priv fn part(colour: u32, shift: u32) -> f32 { ((colour >> shift) & 0xff).to_f32() / 255.0 }
