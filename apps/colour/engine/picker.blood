@@ -1,0 +1,158 @@
+/// The tool: a process of its own that shows the magnifier, says each colour that is taken, and ends.
+namespace colour.engine
+
+/// After so many half seconds without mouse or keys it ends by itself.
+priv const PATIENCE: u32 = 120
+
+/// Something that lies over the frozen screen, and what it covers.
+priv struct Laid { below: win.overlay.Picture }
+
+priv fn lay(p: win.overlay.Picture, below: win.overlay.Picture) -> Laid needs { win.overlay.Overlay } {
+    win.overlay.Overlay.write(p)
+    Laid { below: win.overlay.Picture { area: below.area, pixels: below.pixels.clone() } }
+}
+
+priv struct Desk {
+    at: win.overlay.Point,
+    language: colour.Language,
+    help: Help,
+    help_laid: Option<Laid> = .None,
+    glass_laid: Option<Laid> = .None,
+    /// The colour under the pointer.
+    colour: colour.Rgb = colour.Rgb { r: 0, g: 0, b: 0 },
+    taken: u64 = 0,
+}
+
+priv fn take_off(mut laid: Option<Laid>) -> win.overlay.Area needs { win.overlay.Overlay } {
+    match move std.mem.take(mut laid) {
+        .Some(l) => {
+            win.overlay.Overlay.write(l.below)
+            l.below.area
+        },
+        .None => win.overlay.Area {},
+    }
+}
+
+/// Draws everything anew that depends on where the pointer is.
+priv fn look(mut desk: Desk) needs { win.overlay.Overlay } {
+    let screen = win.overlay.Overlay.screen(desk.at.x, desk.at.y)
+    let changed = take_off(mut desk.glass_laid)
+    let place = help_area(desk.help, desk.at, screen)
+    let lies_there = match desk.help_laid { .Some(l) => l.below.area == place, .None => false }
+    if !lies_there {
+        let old = take_off(mut desk.help_laid)
+        // It may be another screen with another scale.
+        desk.help = make_help(desk.language, screen)
+        let new = help_area(desk.help, desk.at, screen)
+        let below = win.overlay.Overlay.read(new)
+        desk.help_laid = .Some(lay(draw_help(desk.help, below, screen), below))
+        win.overlay.Overlay.show(old)
+        win.overlay.Overlay.show(new)
+    }
+    let looked = win.overlay.Overlay.read(looked_at(desk.at))
+    desk.colour = middle_of(looked)
+    let below = win.overlay.Overlay.read(glass_area(desk.at, screen))
+    desk.glass_laid = .Some(lay(draw_glass(looked, below, screen, desk.taken), below))
+    win.overlay.Overlay.show(changed)
+    win.overlay.Overlay.show(below.area)
+}
+
+priv fn say(word: Word) needs { std.sys.Stdio } {
+    // It fails when the program is gone. Then this process is about to end as well.
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(word)}\n"))
+}
+
+priv fn take(mut desk: Desk) needs { win.overlay.Overlay, std.sys.Stdio } {
+    desk.taken += 1
+    say(.Took { colour: desk.colour })
+    win.overlay.Overlay.copy("${desk.colour}") catch { e => say(.Failed { message: "$e" }) }
+}
+
+/// How far a key moves the pointer.
+priv fn step(key: u32, shift: bool) -> Option<win.overlay.Point> {
+    let far = if shift { 10 } else { 1 }
+    match key {
+        0x25 => .Some(win.overlay.Point { x: -far, y: 0 }),
+        0x26 => .Some(win.overlay.Point { x: 0, y: -far }),
+        0x27 => .Some(win.overlay.Point { x: far, y: 0 }),
+        0x28 => .Some(win.overlay.Point { x: 0, y: far }),
+        _ => .None,
+    }
+}
+
+priv fn work(input: colour.Pick) needs { win.overlay.Overlay, std.sys.Stdio } {
+    let at = win.overlay.Overlay.pointer()
+    let desk = Desk { at, language: input.language, help: make_help(input.language, win.overlay.Overlay.screen(at.x, at.y)) }
+    look(mut desk)
+    // The window stays until the button is up again, or the second click of two would go to what lies below.
+    let is_done = false
+    let quiet = 0u32
+    loop {
+        let event = win.overlay.Overlay.next()
+        if event == .Tick {
+            quiet += 1
+            if quiet >= PATIENCE { return }
+            continue
+        }
+        match event {
+            .Moved { x, y, shift: _ } => if !is_done && desk.at != (win.overlay.Point { x, y }) {
+                quiet = 0
+                desk.at = win.overlay.Point { x, y }
+                look(mut desk)
+            },
+            .Pressed { x, y, shift } => if !is_done {
+                quiet = 0
+                desk.at = win.overlay.Point { x, y }
+                look(mut desk)
+                take(mut desk)
+                if shift { look(mut desk) } else { is_done = true }
+            },
+            .Released { .. } => {
+                quiet = 0
+                if is_done { return }
+            },
+            .Key { key, shift, control: _ } => {
+                quiet = 0
+                match key {
+                    0x1B => return, // Esc
+                    0x0D => { // Enter
+                        take(mut desk)
+                        if !shift { return }
+                        look(mut desk)
+                    },
+                    _ => if step(key, shift) is .Some(by) {
+                        win.overlay.Overlay.move_pointer(desk.at.x + by.x, desk.at.y + by.y)
+                        // Windows keeps it on the screens.
+                        desk.at = win.overlay.Overlay.pointer()
+                        look(mut desk)
+                    },
+                }
+            },
+            .Stopped => return,
+            .Typed { .. } => quiet = 0,
+            .Tick => {},
+        }
+    }
+}
+
+priv fn first_line() -> str needs { std.sys.Stdio } {
+    let told = std.bytes.Bytes.new()
+    while std.bytes.find_byte_opt(told.view_of(), 10) is .None && (std.sys.Stdio.read_in(mut told) ?? 0) > 0 {}
+    std.text.from_utf8_lossy(told.view_of()).trim().clone()
+}
+
+/// The whole life of the tool, for the arguments [[win.overlay.ROLE]] and [[colour.engine.TOOL]]. The answer is the
+/// exit code.
+pub fn pick_colours() -> u8 needs { win.overlay.Overlay, std.sys.Stdio } {
+    let input = try std.json.decode<colour.Pick>(first_line())
+    if input is .Ok(pick) {
+        win.overlay.Overlay.open(.Frozen) catch { e => {
+            say(.Failed { message: "$e" })
+            return 1
+        } }
+        work(pick)
+        win.overlay.Overlay.close()
+        return 0
+    }
+    2
+}

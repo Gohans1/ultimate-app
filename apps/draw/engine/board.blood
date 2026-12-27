@@ -1,0 +1,384 @@
+﻿/// The tool: a process of its own that lies over the screen while the person draws.
+namespace draw.engine
+
+/// The first line that the tool reads.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Order { language: draw.Language, settings: draw.Settings }
+
+/// What the tool says to the program, one JSON value in each line.
+@derive(Eq, Show, std.Json)
+pub enum Word {
+    /// The drawing is finished and stays.
+    Stays,
+    Saved { name: str },
+    /// The picture could not be saved, and the drawing goes on.
+    NotSaved,
+    Failed { message: str },
+}
+
+/// A shape that is being drawn.
+pub struct Stroke { start: win.overlay.Point, shape: Shape, pieces: Vec<Piece> }
+
+/// A text that is being typed, in the units in which Windows gives it.
+pub struct Typing { shape: Shape, units: Vec<u16>, size: i32, picture: win.overlay.Picture }
+
+pub struct Board {
+    sheet: Sheet,
+    drawing: Drawing = Drawing {},
+    bar: Bar,
+    chosen: Chosen,
+    at: win.overlay.Point,
+    is_down: bool = false,
+    /// Whether the eraser has taken something since the button went down.
+    has_erased: bool = false,
+    stroke: Option<Stroke> = .None,
+    typing: Option<Typing> = .None,
+}
+
+pub bundle Around = { win.overlay.Overlay, win.desktop.Pictures, std.sys.Stdio, std.sys.Fs }
+
+pub fn say(word: Word) needs { std.sys.Stdio } {
+    // It fails when the program is gone. Then this process is about to end as well.
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(word)}\n"))
+}
+
+/// Brings `areas` onto the screen, with everything that lies there.
+pub fn Board.paint(b: Board, areas: Vec<win.overlay.Area>) needs { win.overlay.Overlay } {
+    let all = win.overlay.Area {}
+    let (colour, opacity) = match b.stroke { .Some(s) => (s.shape.colour, s.shape.opacity), .None => (0u32, 0u32) }
+    for area in areas {
+        let picture = b.sheet.seen(area, colour, opacity)
+        if picture.area.is_empty() { continue }
+        if b.typing is .Some(t) { picture.lay(t.picture) }
+        picture.lay(b.bar.picture)
+        picture.lay(b.bar.name)
+        win.overlay.Overlay.write(picture)
+        all = all.around(picture.area)
+    }
+    if !all.is_empty() { win.overlay.Overlay.show(all) }
+}
+
+pub fn Board.draw_bar(mut b: Board) needs { win.overlay.Overlay } {
+    let areas = b.bar.covers()
+    b.bar.draw(b.chosen)
+    for a in b.bar.covers() { areas.push(a) }
+    b.paint(areas)
+}
+
+/// Draws `areas` anew after a shape went or came back.
+pub fn Board.rebuild(mut b: Board, areas: Vec<win.overlay.Area>) needs { win.overlay.Overlay } {
+    // Many small areas over each other cost more than one large one.
+    let few: Vec<win.overlay.Area> = if areas.len() <= 200 { areas.clone() } else { let one: Vec<win.overlay.Area> = []; one.push(together(areas)); one }
+    for a in few { b.sheet.rebuild(b.drawing.shapes, a) }
+    b.paint(few)
+}
+
+pub fn together(areas: Vec<win.overlay.Area>) -> win.overlay.Area {
+    let all = win.overlay.Area {}
+    for a in areas { all = all.around(a) }
+    all
+}
+
+/// How thick a line is at 100 %.
+pub fn thickness(line: draw.Line, tool: Tool) -> i32 {
+    let pen = match line { .Thin => 3, .Medium => 5, .Thick => 9 }
+    if tool == .Marker { pen * 4 } else { pen }
+}
+
+pub fn Board.begin_stroke(mut b: Board) needs { win.overlay.Overlay } {
+    let tool = b.chosen.tool
+    let form = if tool == .Box { Form.Box { from: b.at, to: b.at } } else { Form.Path { points: [b.at], has_head: tool == .Arrow } }
+    let screen = win.overlay.Overlay.screen(b.at.x, b.at.y)
+    let shape = Shape {
+        form, colour: b.chosen.ink.number(), thick: screen.scaled(thickness(b.chosen.line, tool)),
+        opacity: if tool == .Marker { 115 } else { 255 }, // 45 %
+    }
+    b.stroke = .Some(Stroke { start: b.at, shape, pieces: [] })
+    b.go_on(false)
+}
+
+/// The stroke goes on to where the pointer is.
+pub fn Board.go_on(mut b: Board, shift: bool) needs { win.overlay.Overlay } {
+    let to = b.at
+    let changed: Vec<win.overlay.Area> = []
+    let stroke = std.mem.take(mut b.stroke)
+    match move stroke {
+        .Some(s) => {
+            let form = match move s.shape.form {
+                .Path { points, has_head } => {
+                    let next: Vec<win.overlay.Point> = if shift { [s.start, straight(s.start, to)] } else if points[points.len() - 1] != to { let p = points.clone(); p.push(to); p } else { points }
+                    Form.Path { points: next, has_head }
+                },
+                .Box { from, to: end } => Form.Box { from, to: if shift { square(s.start, to) } else { to } },
+                .Text { at, text, lines } => Form.Text { at, text, lines },
+            }
+            s.shape.form = form
+            let now = s.shape.pieces()
+            changed = b.sheet.redraw(s.pieces, now, s.shape.thick)
+            s.pieces = now
+            b.stroke = .Some(s)
+        },
+        .None => {},
+    }
+    b.paint(changed)
+}
+
+pub fn square(from: win.overlay.Point, to: win.overlay.Point) -> win.overlay.Point {
+    let far = std.num.max(std.i32.abs(to.x - from.x), std.i32.abs(to.y - from.y))
+    win.overlay.Point { x: from.x + if to.x < from.x { -far } else { far }, y: from.y + if to.y < from.y { -far } else { far } }
+}
+
+pub fn Board.end_stroke(mut b: Board) needs { win.overlay.Overlay } {
+    let stroke = std.mem.take(mut b.stroke) ?? return
+    let areas = stroke.shape.areas()
+    let is_nothing = match stroke.shape.form {
+        .Path { points, has_head } => has_head && points.len() == 1,
+        .Box { from, to } => from == to,
+        .Text { .. } => true,
+    }
+    if is_nothing {
+        for a in areas { b.sheet.wipe(a) }
+        b.paint(areas)
+        return
+    }
+    b.sheet.settle(areas, stroke.shape.colour, stroke.shape.opacity)
+    b.drawing.add(stroke.shape)
+}
+
+/// Takes every shape that lies on the way from `from` to the pointer.
+pub fn Board.erase(mut b: Board, from: win.overlay.Point) needs { win.overlay.Overlay } {
+    let reach = b.bar.screen.scaled(8)
+    let way = Piece { from, to: b.at }
+    let steps = std.num.max(std.i32.abs(b.at.x - from.x), std.i32.abs(b.at.y - from.y)) / reach + 1
+    let areas = b.drawing.erase(b.has_erased, |s| -> bool {
+        let is_touched = false
+        for i in 0..steps + 1 {
+            let at = win.overlay.Point { x: way.from.x + (way.to.x - way.from.x) * i / steps, y: way.from.y + (way.to.y - way.from.y) * i / steps }
+            if s.is_touched(at, reach) { is_touched = true }
+        }
+        is_touched
+    })
+    if areas.is_empty() { return }
+    b.has_erased = true
+    b.rebuild(areas)
+}
+
+pub fn Board.begin_text(mut b: Board) needs { win.overlay.Overlay } {
+    let screen = win.overlay.Overlay.screen(b.at.x, b.at.y)
+    let size = screen.scaled(match b.chosen.line { .Thin => 18, .Medium => 26, .Thick => 40 })
+    // The middle of the first line is where the pointer was.
+    let at = win.overlay.Point { x: b.at.x, y: b.at.y - size * 2 / 3 }
+    let shape = Shape { form: .Text { at, text: "", lines: [] }, colour: b.chosen.ink.number(), thick: 0, opacity: 255 }
+    b.typing = .Some(Typing { shape, units: [], size, picture: win.overlay.Picture.clear(win.overlay.Area {}) })
+    b.retype()
+}
+
+/// Draws the text that is being typed, with the place where the next letter goes.
+pub fn Board.retype(mut b: Board) needs { win.overlay.Overlay } {
+    let areas: Vec<win.overlay.Area> = []
+    let typing = std.mem.take(mut b.typing)
+    match move typing {
+        .Some(t) => {
+            let text = std.utf16.utf16_to_utf8_lossy(t.units)
+            let font = win.overlay.Font { face: .Text, size: t.size, is_bold: true }
+            let height = win.overlay.Overlay.letters("Ag", font).height
+            let lines: Vec<win.overlay.Letters> = []
+            for line in std.text.split(text, "\n") {
+                let l = win.overlay.Overlay.letters(line, font)
+                lines.push(if l.height == 0 { win.overlay.Letters { width: 0, height, coverage: [] } } else { l })
+            }
+            let last = lines[lines.len() - 1].width
+            let colour = t.shape.colour
+            match move t.shape.form {
+                .Text { at, text: _, lines: _ } => {
+                    let whole = text
+                    let all = lines
+                    let area = text_area(at, all)
+                    let picture = win.overlay.Picture.clear(win.overlay.Area { right: area.right + 4, ..area })
+                    let top = at.y
+                    for l in all {
+                        picture.write(at.x, top, l, colour)
+                        top += l.height
+                    }
+                    picture.fill(win.overlay.Area.sized(at.x + last + 1, top - height, 2, height), colour)
+                    areas.push(t.picture.area)
+                    areas.push(area.grown(4))
+                    t.picture = picture
+                    t.shape.form = .Text { at, text: whole, lines: all }
+                },
+                other => t.shape.form = other,
+            }
+            b.typing = .Some(t)
+        },
+        .None => {},
+    }
+    b.paint(areas)
+}
+
+pub fn Board.type(mut b: Board, unit: u16) needs { win.overlay.Overlay } {
+    let typing = std.mem.take(mut b.typing)
+    match move typing {
+        .Some(t) => {
+            match unit {
+                8 => {
+                    // A letter beyond 65536 is two units.
+                    if t.units.is_empty() { b.typing = .Some(t); return }
+                    let last = t.units.pop() ?? return
+                    if last >= 0xDC00 && last <= 0xDFFF && !t.units.is_empty() { let _ = t.units.pop() ?? 0 }
+                },
+                13 => t.units.push(10),
+                _ => if unit >= 32 && unit != 127 { t.units.push(unit) } else { b.typing = .Some(t); return },
+            }
+            b.typing = .Some(t)
+        },
+        .None => {},
+    }
+    b.retype()
+}
+
+pub fn Board.end_text(mut b: Board) needs { win.overlay.Overlay } {
+    let typing = std.mem.take(mut b.typing) ?? return
+    if !std.utf16.utf16_to_utf8_lossy(typing.units).trim().is_empty() {
+        b.sheet.lay(typing.shape, b.sheet.under.area)
+        b.drawing.add(typing.shape)
+    }
+    b.paint([typing.picture.area])
+}
+
+/// What a button or its key does. True when the person has finished.
+pub fn Board.press(mut b: Board, button: Button) -> bool needs { Around } {
+    b.end_text()
+    match button {
+        .Tool { tool } => b.chosen.tool = tool,
+        .Ink { ink } => b.chosen.ink = ink,
+        .Line { line } => b.chosen.line = line,
+        .Undo => {
+            let areas = b.drawing.undo()
+            b.rebuild(areas)
+        },
+        .Clear => {
+            let areas = b.drawing.erase(false, |_| -> bool { true })
+            b.rebuild(areas)
+        },
+        .Save => b.save(),
+        .Done => return true,
+    }
+    b.draw_bar()
+    false
+}
+
+/// Saves the screen of the bar as it is, only without the bar.
+pub fn Board.save(mut b: Board) needs { Around } {
+    let areas = b.bar.covers()
+    let nothing = win.overlay.Picture.clear(win.overlay.Area {})
+    b.bar.name = win.overlay.Picture.clear(win.overlay.Area {})
+    b.bar.picture = nothing
+    b.paint(areas)
+    let photo = try win.overlay.Overlay.photograph(b.bar.screen.area)
+    b.draw_bar()
+    let name: Option<str> = if photo is .Ok(p) { save_picture(p) } else { .None }
+    say(match name { .Some(n) => .Saved { name: n }, .None => .NotSaved })
+}
+
+pub fn Board.take(mut b: Board, event: win.overlay.Event) -> bool needs { Around } {
+    match event {
+        .Pressed { x, y, shift: _ } => {
+            b.at = win.overlay.Point { x, y }
+            b.end_text()
+            if b.bar.button_at(b.at) is .Some(button) { return b.press(button) }
+            if b.bar.area.has(x, y) { return false }
+            b.is_down = true
+            b.has_erased = false
+            b.make_way()
+            match b.chosen.tool {
+                .Text => b.begin_text(),
+                .Eraser => b.erase(b.at),
+                _ => b.begin_stroke(),
+            }
+        },
+        .Moved { x, y, shift } => {
+            let from = b.at
+            b.at = win.overlay.Point { x, y }
+            if b.is_down {
+                b.make_way()
+                if b.chosen.tool == .Eraser { b.erase(from) } else { b.go_on(shift) }
+                return false
+            }
+            let hovered = b.bar.button_at(b.at)
+            if hovered != b.chosen.hovered {
+                b.chosen.hovered = hovered
+                b.draw_bar()
+            }
+        },
+        .Released { .. } => {
+            b.is_down = false
+            b.end_stroke()
+        },
+        .Key { key, shift: _, control } => {
+            // A key in the middle of a stroke would change what the stroke is.
+            if b.is_down && key != 0x1B { return false }
+            if b.typing is .Some(_) && !control {
+                if key == 0x1B { b.end_text() }
+                return false
+            }
+            b.end_stroke()
+            if button_of(key, control, b.chosen.line) is .Some(button) { return b.press(button) }
+        },
+        .Typed { unit } => b.type(unit),
+        .Tick | .Stopped => {},
+    }
+    false
+}
+
+/// The bar goes to the other edge when the pen comes near.
+pub fn Board.make_way(mut b: Board) needs { win.overlay.Overlay } {
+    if !b.bar.is_in_the_way(b.at) { return }
+    let is_up = b.bar.is_up()
+    b.bar.put(!is_up)
+    b.draw_bar()
+}
+
+/// Lets the person draw. True when the drawing is to stay.
+pub fn draw_on(order: Order, area: win.overlay.Area) -> bool needs { Around } {
+    let at = win.overlay.Overlay.pointer()
+    let bar = Bar.new(win.overlay.Overlay.screen(at.x, at.y), order.language)
+    let b = Board { sheet: Sheet.new(area), bar, chosen: Chosen { tool: .Pen, ink: order.settings.ink, line: order.settings.line }, at }
+    b.draw_bar()
+    loop {
+        let event = win.overlay.Overlay.next()
+        if event == .Stopped { return false }
+        if b.take(event) { break }
+    }
+    if order.settings.clears || b.drawing.shapes.is_empty() { return false }
+    // What only held the clicks is wholly see-through from now on.
+    let last = b.sheet.seen(area, 0, 0)
+    for i in 0..last.pixels.len() { if last.pixels[i] == win.overlay.HELD { last.pixels[i] = 0 } }
+    win.overlay.Overlay.write(last)
+    win.overlay.Overlay.show(area)
+    true
+}
+
+pub fn first_line() -> str needs { std.sys.Stdio } {
+    let told = std.bytes.Bytes.new()
+    while std.bytes.find_byte_opt(told.view_of(), 10) is .None && (std.sys.Stdio.read_in(mut told) ?? 0) > 0 {}
+    std.text.from_utf8_lossy(told.view_of()).trim().clone()
+}
+
+/// The whole life of the tool, for the arguments [[win.overlay.ROLE]] and [[draw.engine.TOOL]]. The answer is the exit code.
+pub fn draw_over() -> u8 needs { win.overlay.Overlay, win.desktop.Pictures, std.sys.Stdio, std.sys.Fs } {
+    let read = try std.json.decode<Order>(first_line())
+    if read is .Ok(order) {
+        win.overlay.Overlay.open(.Live) catch { e => {
+            say(.Failed { message: "$e" })
+            return 1
+        } }
+        if draw_on(order, win.overlay.Overlay.area()) {
+            win.overlay.Overlay.let_through()
+            say(.Stays)
+            while win.overlay.Overlay.next() != .Stopped {}
+        }
+        win.overlay.Overlay.close()
+        return 0
+    }
+    2
+}

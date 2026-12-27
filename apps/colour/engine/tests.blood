@@ -1,0 +1,156 @@
+namespace colour.engine
+
+priv bundle Around = { std.tasks.PoolTasks, store.Store.Memory, action.Host.Live, Live }
+
+priv fn picked_now() -> Vec<str> needs { store.Store } {
+    let picked = PICKED.get() ?? colour.Picked {}
+    ["$c" for c in picked.colours]
+}
+
+test "what the tool takes is kept, newest first and none twice" {
+    provide { Around, win.overlay.Stage.Test(["{\"Took\":{\"colour\":\"#2E7D5B\"}}", "noise", "{\"Took\":{\"colour\":\"#FFFFFF\"}}", "{\"Took\":{\"colour\":\"#2E7D5B\"}}"]) } {
+        let haul = colour.Actions.pick(colour.Pick { language: .Vi })?
+        std.test.assert_eq("answer", ["$c" for c in haul.colours], ["#2E7D5B", "#FFFFFF"])
+        std.test.assert_eq("kept", picked_now(), ["#2E7D5B", "#FFFFFF"])
+        std.test.assert_eq("started", win.overlay.Stage.TestControl.started(), ["colour {\"language\":\"vi\"}"])
+    }
+}
+
+test "eight are kept, and clearing can be taken back" {
+    let lines: Vec<str> = []
+    for i in 0u32..10 { lines.push(std.json.encode(Word.Took { colour: colour.Rgb.of(i) })) }
+    provide { Around, win.overlay.Stage.Test(lines) } {
+        let _ = colour.Actions.pick(colour.Pick {})?
+        std.test.assert_eq("kept", picked_now(), ["#00000${i}" for i in [9u32, 8, 7, 6, 5, 4, 3, 2]])
+        let before = colour.Actions.clear()?
+        std.test.assert_eq("cleared", (before.colours.len(), picked_now().len()), (8u64, 0u64))
+        let _ = colour.Actions.put_back(before)?
+        std.test.assert_eq("put back", picked_now()[0], "#000009")
+    }
+}
+
+test "a tool that cannot show itself is an error" {
+    provide { Around, win.overlay.Stage.Test([std.json.encode(Word.Failed { message: "Access is denied" })]) } {
+        match try colour.Actions.pick(colour.Pick {}) {
+            .Err(e) => std.test.assert_eq("error", (e.code, e.message), ("colour.no_picker", "the magnifier cannot be shown: Access is denied")),
+            .Ok(_) => assert false,
+        }
+        assert (try colour.Actions.convert(colour.Written { text: "greenish" })) is .Err(_)
+        std.test.assert_eq("converted", colour.Actions.convert(colour.Written { text: "hsl(120deg 100% 25%)" })?.hex, "#008000")
+    }
+}
+
+// The tool, on two screens beside each other: the right one is the main screen, the left one shows 150 %.
+
+priv const LEFT: win.overlay.Screen = win.overlay.Screen { area: win.overlay.Area { left: -700, top: -100, right: 0, bottom: 600 }, dpi: 144 }
+priv const MAIN: win.overlay.Screen = win.overlay.Screen { area: win.overlay.Area { left: 0, top: 0, right: 800, bottom: 600 }, dpi: 96 }
+
+/// Every pixel has a colour of its own place.
+priv fn colour_at(x: i32, y: i32) -> u32 { ((x + 1000) * 7 + (y + 1000) * 4099).to_u32() & 0xFFFFFF }
+
+priv fn wallpaper() -> win.overlay.Picture {
+    let p = win.overlay.Picture.clear(LEFT.area.around(MAIN.area))
+    for y in p.area.top..p.area.bottom {
+        for x in p.area.left..p.area.right { p.put(x, y, colour_at(x, y), 255) }
+    }
+    p
+}
+
+priv fn hex_at(x: i32, y: i32) -> str { "${colour.Rgb.of(colour_at(x, y))}" }
+
+/// What the tool says and copies when `events` happen.
+@inline priv fn play(events: Vec<win.overlay.Event>, check: |str, Vec<str>| -> ()) needs { std.test.Asserts } {
+    let screens: Vec<win.overlay.Screen> = [LEFT, MAIN]
+    let (below, pointer) = (wallpaper(), win.overlay.Point { x: 400, y: 300 })
+    provide { win.overlay.Overlay.Test(screens, below, pointer, events), std.sys.Stdio.Capture } {
+        assert (try win.overlay.Overlay.open(.Frozen)) is .Ok(_)
+        work(colour.Pick {})
+        check(std.sys.Stdio.Capture.stdout_text() ?? "", win.overlay.Overlay.TestControl.copied())
+    }
+}
+
+priv fn said(places: Vec<(i32, i32)>) -> str {
+    let out = ""
+    for (x, y) in places { out.push("${std.json.encode(Word.Took { colour: colour.Rgb.of(colour_at(x, y)) })}\n") }
+    out
+}
+
+test "a click takes the exact pixel and ends" {
+    play([.Moved { x: 10, y: 20, shift: false }, .Pressed { x: 11, y: 20, shift: false }, .Moved { x: 50, y: 50, shift: false }, .Released { x: 50, y: 50 }, .Pressed { x: 5, y: 5, shift: false }]) { told, copied =>
+        std.test.assert_eq("told", told, said([(11, 20)]))
+        std.test.assert_eq("copied", copied, [hex_at(11, 20)])
+    }
+}
+
+test "Shift takes several, also on the other screen, and Esc ends" {
+    play([.Pressed { x: -600, y: -100, shift: true }, .Released { x: -600, y: -100 }, .Pressed { x: 799, y: 599, shift: true }, .Key { key: 0x1B, shift: false, control: false }, .Pressed { x: 1, y: 1, shift: false }]) { told, copied =>
+        std.test.assert_eq("told", told, said([(-600, -100), (799, 599)]))
+        std.test.assert_eq("copied", copied, [hex_at(-600, -100), hex_at(799, 599)])
+    }
+}
+
+priv fn key(key: u32, shift: bool) -> win.overlay.Event { .Key { key, shift, control: false } }
+
+test "arrows move by one and by ten, and stop at the edge" {
+    play([key(0x27, false), key(0x28, true), key(0x25, false), key(0x26, false), key(0x0D, true), .Moved { x: 797, y: 300, shift: false }, key(0x27, true), key(0x0D, false), key(0x0D, false)]) { told, _copied =>
+        std.test.assert_eq("told", told, said([(400, 309), (799, 300)]))
+    }
+}
+
+test "a minute without a word ends it" {
+    let events: Vec<win.overlay.Event> = Vec.filled(119, win.overlay.Event.Tick)
+    events.push(.Moved { x: 1, y: 1, shift: false })
+    for _ in 0..119 { events.push(.Tick) }
+    events.push(.Pressed { x: 7, y: 7, shift: true })
+    for _ in 0..120 { events.push(.Tick) }
+    events.push(.Pressed { x: 8, y: 8, shift: true })
+    play(events) { told, _copied => std.test.assert_eq("told", told, said([(7, 7)])) }
+}
+
+test "the magnifier stays on the screen and never covers what it shows" {
+    for screen in [LEFT, MAIN] {
+        for x in [screen.area.left, screen.area.left + 7, screen.area.left + 300, screen.area.right - 230, screen.area.right - 1] {
+            for y in [screen.area.top, screen.area.top + 300, screen.area.bottom - 240, screen.area.bottom - 1] {
+                let glass = glass_area(win.overlay.Point { x, y }, screen)
+                assert glass.shared(screen.area) == glass
+                assert glass.shared(looked_at(win.overlay.Point { x, y })).is_empty()
+            }
+        }
+    }
+}
+
+test "the magnifier shows the pixels as squares, and leaves nothing behind" {
+    let screens: Vec<win.overlay.Screen> = [LEFT, MAIN]
+    let events: Vec<win.overlay.Event> = []
+    let (below, at) = (wallpaper(), win.overlay.Point { x: 100, y: 100 })
+    provide { win.overlay.Overlay.Test(screens, below, at, events), std.sys.Stdio.Capture } {
+        let desk = Desk { at, language: .En, help: make_help(.En, MAIN) }
+        look(mut desk)
+        let glass = glass_area(at, MAIN)
+        let seen = win.overlay.Overlay.TestControl.seen(MAIN.area)
+        for (column, row) in [(0i32, 2i32), (3, 1), (10, 8), (5, 4)] {
+            let middle = (glass.left + 1 + column * 17 + 8, glass.top + 1 + row * 17 + 8)
+            std.test.assert_eq("cell $column $row", seen.at(middle.0, middle.1), 0xFF000000 | colour_at(95 + column, 96 + row))
+        }
+        std.test.assert_eq("corner", seen.at(glass.left, glass.top), 0xFF000000 | colour_at(glass.left, glass.top))
+        // Over the help, which gives way, and to the other screen, which gets its own.
+        for (x, y) in [(400i32, 560i32), (399, 40), (-300, 200), (-300, 470)] {
+            desk.at = win.overlay.Point { x, y }
+            look(mut desk)
+        }
+        let _ = take_off(mut desk.glass_laid)
+        let _ = take_off(mut desk.help_laid)
+        let left = win.overlay.Overlay.read(LEFT.area.around(MAIN.area))
+        assert left.pixels == wallpaper().pixels
+    }
+}
+
+test "only a tool that was asked in the right way opens a window" {
+    let screens: Vec<win.overlay.Screen> = [MAIN]
+    let events: Vec<win.overlay.Event> = []
+    let (below, at) = (wallpaper(), win.overlay.Point { x: 1, y: 1 })
+    provide { win.overlay.Overlay.Test(screens, below, at, events), std.sys.Stdio.Capture } {
+        std.test.assert_eq("exit code", pick_colours(), 2)
+        assert !win.overlay.Overlay.TestControl.is_open()
+    }
+}
