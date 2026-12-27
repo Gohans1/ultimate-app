@@ -397,7 +397,7 @@ function float() {
   const { scroller } = main, box = scroller?.closest('.middle')
   const all = box?.querySelectorAll('[data-float]')
   if (!all?.length || !(known || caret)) return
-  const [a, b] = (known ? JSON.parse(known) : caret).map(spot)
+  const [a, b] = (known ? JSON.parse(known) : caret).map(place => spot(place))
   if (!a || !b) return
   const range = new Range(), edge = scroller.getBoundingClientRect(), from = box.getBoundingClientRect()
   range.setStart(...a)
