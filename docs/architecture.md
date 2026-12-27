@@ -282,6 +282,13 @@ So a mini app is written once and looks the same in the window, in a browser on 
 
 **A page that nobody sees** closes its connection after a minute, or at once when the browser puts it aside.
 
+### Lumen
+
+Lumen is the one page that is not drawn from faces alone, because its two pictures come from the graphics card. `apps/lumen/room` holds all it knows: it turns hands, words and agents into a set of lamps, and says as data what is to be painted and which names, buttons and panels stand around. The rest only follows:
+
+- **On a page**, `apps/lumen/web` paints with WebGL 2 on two canvases, in a WASM module of its own that is loaded when Lumen opens.
+- **In the window**, a second process of the program (`apps/lumen/process`) paints with OpenGL into two child windows, and `ui` leaves holes over them. A graphics driver keeps memory for as long as a process lives, and one that hangs would take the window along; so this process starts with the page and ends with it, and is started again when it dies. The names of the lamps, menus and hints lie over the holes and are drawn by `ui`.
+
 ## Decisions
 
 - **Typed services, not a list built at run time.** Blood has no values that hold "any action". The derive reads the service at compile time, so a wrong input type is a compile error and calling by name costs one `match`.

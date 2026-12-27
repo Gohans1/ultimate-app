@@ -11,6 +11,7 @@ One light Windows program for everything I need on my computer. The same app is 
 - **Screen**: its brightness, for browsing and for games.
 - **Localhost**: every server on this computer, with a button to share it on Tailscale.
 - **Colour** and **Draw**: take a colour from the screen, draw on it.
+- **Lumen**: a studio with a bust and lamps, to learn how a portrait is lit.
 
 ## Build and run
 
@@ -47,6 +48,8 @@ How it fits together: [docs/architecture.md](docs/architecture.md). Games: [docs
 |---|---|
 | `programs/page/page.js`, `note.js` | A browser hands events, sockets and its page only to JavaScript. They decide nothing: Blood says what to change. |
 | `programs/page/worker.js` | A notification reaches a closed page only through a service worker. |
+| `apps/lumen/web/lumen.js`, `bridge.js` | WebGL, pointers and the two canvases of Lumen on a page. What to draw and what a hand means is decided in Blood. |
+| `apps/lumen/scene/glsl` | The shaders. A graphics card takes only GLSL here. |
 | `ui/web/page.css`, `tools/build/public.css` | The looks of a page. The colours and sizes in them come from Blood. |
 | `tools/build/sample/orbs/web/game.js` | The sample game that proves the public build; it is in no program. |
 | `tools/fonts/build.py` | Cuts the fonts with fontTools. Not needed to build the program. |
