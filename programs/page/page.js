@@ -82,8 +82,8 @@ function obey(orders) {
   if (orders.notify !== null) notify(orders.notify)
   wait = orders.wait
   if (orders.language !== document.documentElement.lang) document.documentElement.lang = localStorage.language = orders.language
-  // Once: a page that is still another version after that is what the computer has.
-  if (orders.reload && sessionStorage.reloaded !== '1') { sessionStorage.reloaded = '1'; location.reload() }
+  // A page that is still another version right after that is what the computer has.
+  if (orders.reload && Date.now() - (sessionStorage.reloaded ?? 0) > 60_000) { sessionStorage.reloaded = Date.now(); location.reload() }
 }
 
 // Text that is not on the computer yet stays in this browser.
