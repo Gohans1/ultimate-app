@@ -1,0 +1,162 @@
+namespace probe
+
+type Big = u32 where 1 <= self && self <= 1_000_000
+priv const TOP: u32 = 9
+type Named = u32 where self <= TOP
+type Small = u32 where 1 <= self && self <= 60
+
+@derive(std.Json, action.Schema)
+priv struct Limits { big: Big = 5, named: Named = 1, signed: i32 = -5, share: f64 = 0.5 }
+
+@derive(std.Json, action.Schema)
+@std.Json(tag: "kind", rename_all: "snake_case")
+priv enum Pick { One { at: u64 }, Two }
+
+test "P1 schemas of limits" {
+    dbg(action.schema_of<Limits>())
+    dbg(action.schema_of<action.Patch<egg.Settings>>())
+    dbg(action.schema_of<Pick>())
+    assert true
+}
+
+test "P3 a version seen before a restart does not overwrite what was saved since" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/notes.a.json", std.bytes.of_str("\"first\""))?
+        let seen: u64 = 0
+        provide { store.disk.Live("/data") } {
+            if store.Store.load("notes.a")? is .Some(e) { seen = e.version }
+            assert store.Store.save("notes.a", "\"from the PC\"", seen)?
+        }
+        provide { store.disk.Live("/data") } {
+            let took = store.Store.save("notes.a", "\"from the phone, based on first\"", seen)?
+            dbg(store.Store.load("notes.a")?)
+            assert !took
+        }
+    }
+}
+
+test "P4 check refuses what run refuses, for a patch" {
+    let refused = try { egg.Actions.ByName.check("egg.set", r#"{"volume":101}"#)?; false } catch { _e => true }
+    assert refused
+}
+
+priv const TASTE: store.Kept<egg.Settings> = store.Kept { name: "test.taste" }
+
+priv fn many_changes(from: u32) needs { store.Store, action.Host } {
+    for i: u32 in 0..50 {
+        let n = from + i
+        let _ = try TASTE.change(action.Patch { fields: "{\"rings\":$n}" })
+    }
+}
+
+test "P5 the last news is what is stored" {
+    let wrong: u64 = 0
+    for _ in 0..200 {
+        let items = std.sync.Channel.new<action.Message>(1000)
+        defer std.sync.Channel.release(move items)
+        let line = action.Line.new(1, items.sink(), std.tasks.CancelSource.new())
+        defer action.Line.close(move line)
+        provide { store.Store.Memory, action.Host.Live, std.tasks.PoolTasks } {
+            let follower = action.Host.follow("test.taste", line)
+            action.Host.begin(follower)
+            let _ = all { many_changes(0), many_changes(100), many_changes(200), many_changes(300) }
+            action.Host.unfollow(follower)
+            let last: str = ""
+            while items.len() > 0 { if (items.recv() ?? break) is .Item { item, .. } { last = item.clone() } }
+            if last != std.json.encode(TASTE.get()) { wrong += 1 }
+        }
+    }
+    std.test.assert_eq("rounds of 200 that end with old news", wrong, 0)
+}
+
+test "P6 deep and hostile JSON ends in an error" {
+    let deep: str = ""
+    for _ in 0..500_000 { deep.push("[") }
+    for text in ["{\"volume\":$deep", "$deep", "{\"a\":$deep}"] {
+        let refused = try { egg.Actions.ByName.check("egg.boil", text)?; false } catch { _e => true }
+        assert refused
+        let bad: Option<wire.Ask> = try std.json.decode<wire.Ask>("{\"type\":\"call\",\"id\":1,\"action\":\"a\",\"input\":$text}")
+        assert bad is .None
+    }
+}
+
+
+/// A store whose first save takes its time before it answers, as a busy disk does.
+priv layer Slow: store.Store needs { store.Store, std.tasks.Tasks } {
+    fn save_then(name: str, text: str, seen: u64, then: || -> ()) -> bool fails { action.Error } {
+        let ok = store.Store.save_then(name, text, seen, then)?
+        if text.contains("\"rings\":1,") || text.contains("\"rings\":1}") { let _: Option<()> = try std.tasks.sleep(std.time.millis(50)) }
+        ok
+    }
+    ..
+}
+
+priv fn one_change(n: u32, wait: i64) needs { store.Store, action.Host, std.tasks.Tasks } {
+    if wait > 0 { let _: Option<()> = try std.tasks.sleep(std.time.millis(wait)) }
+    let _ = try TASTE.change(action.Patch { fields: "{\"rings\":$n}" })
+}
+
+test "P9 the order of news is the order of saves" {
+    let items = std.sync.Channel.new<action.Message>(1000)
+    defer std.sync.Channel.release(move items)
+    let line = action.Line.new(1, items.sink(), std.tasks.CancelSource.new())
+    defer action.Line.close(move line)
+    provide { store.Store.Memory, Slow, action.Host.Live, std.tasks.PoolTasks } {
+        let follower = action.Host.follow("test.taste", line)
+        action.Host.begin(follower)
+        let _ = all { one_change(1, 0), one_change(2, 20) }
+        action.Host.unfollow(follower)
+        let last: str = ""
+        while items.len() > 0 { if (items.recv() ?? break) is .Item { item, .. } { last = item.clone() } }
+        std.test.assert_eq("last news", last, std.json.encode(TASTE.get()))
+    }
+}
+
+priv fn boil_many(from: u32) needs { egg.Actions } { for i: u32 in 0..25 { let _ = egg.Actions.boil(egg.Boil { minutes: egg.Minutes((from + i) % 60 + 1) }) } }
+
+test "P10 the last news of the egg is the egg" {
+    let wrong: u64 = 0
+    for _ in 0..400 {
+        let items = std.sync.Channel.new<action.Message>(1000)
+        defer std.sync.Channel.release(move items)
+        let line = action.Line.new(1, items.sink(), std.tasks.CancelSource.new())
+        defer action.Line.close(move line)
+        provide { egg.engine.Live, store.Store.Memory, action.Host.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+            let follower = action.Host.follow(egg.CHANGES.name, line)
+            action.Host.begin(follower)
+            let _ = all { boil_many(0), boil_many(25) }
+            action.Host.unfollow(follower)
+            let last: str = ""
+            while items.len() > 0 { if (items.recv() ?? break) is .Item { item, .. } { last = item.clone() } }
+            if last != std.json.encode(egg.Actions.now()) { wrong += 1 }
+        }
+    }
+    dbg("$wrong of 400")
+    std.test.assert_eq("rounds of 50 boils that end with old news", wrong, 0)
+}
+
+/// The first look at the disk fails, as when another program holds the file for a moment.
+priv layer Held: store.Store needs { store.Store } {
+    let looks: std.sync.Mutex<u32> = std.sync.Mutex.new<u32>(0)
+    defer looks_close(move looks)
+    fn load(name: str) -> Option<store.Entry> fails { action.Error } {
+        let n = looks.with { mut l => { l += 1; l } }
+        if n == 1 { fail action.Error { reason: .Unavailable, message: "held", code: "store.disk" } }
+        store.Store.load(name)?
+    }
+    ..
+}
+priv fn looks_close(move looks: std.sync.Mutex<u32>) { let _ = std.sync.Mutex.into_inner(move looks) }
+
+test "P12 reading, changing one field and setting back keeps the others when the file was held for a moment" {
+    provide { store.Store.Memory, action.Host.Live } {
+        let _ = TASTE.change(action.Patch { fields: r#"{"volume":11,"rings":9}"# })?
+        provide { Held } {
+            assert (try TASTE.edit { mut s => s.rings = 5 }) is .Err(_)
+            let _ = TASTE.edit({ mut s => s.rings = 5 })?
+        }
+        dbg(TASTE.get())
+        assert TASTE.get().volume == 11
+    }
+}

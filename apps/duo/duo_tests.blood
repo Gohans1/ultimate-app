@@ -1,0 +1,204 @@
+namespace duo
+
+fn mini_list() -> Vec<action.App> { [egg.Actions.ByName.app(), errands.Actions.ByName.app(), app.Actions.ByName.app()] }
+
+layer Minis: host.MiniApps needs { egg.Actions, errands.Actions } {
+    fn off(app: str) -> str fails { action.Error } {
+        match app { "egg" => egg.Actions.ByName.off()?, "errands" => errands.Actions.ByName.off()?, _ => "{}" }
+    }
+    fn restore(app: str, left: str) fails { action.Error } {
+        match app { "egg" => egg.Actions.ByName.restore(left)?, "errands" => errands.Actions.ByName.restore(left)?, _ => {} }
+    }
+}
+
+layer Every: host.Apps needs { egg.Actions, errands.Actions, app.Actions } {
+    fn subject(name: str, input: str) -> Option<str> fails { action.Error } {
+        match action.app_of(name) {
+            "egg" => egg.Actions.ByName.subject(name, input)?
+            "errands" => errands.Actions.ByName.subject(name, input)?
+            _ => app.Actions.ByName.subject(name, input)?
+        }
+    }
+    fn check(name: str, input: str) fails { action.Error } {
+        match action.app_of(name) {
+            "egg" => egg.Actions.ByName.check(name, input)?
+            "errands" => errands.Actions.ByName.check(name, input)?
+            _ => app.Actions.ByName.check(name, input)?
+        }
+    }
+    fn run(name: str, input: str, line: action.Line) -> str fails { action.Error } {
+        match action.app_of(name) {
+            "egg" => egg.Actions.ByName.run(name, input, line)?
+            "errands" => errands.Actions.ByName.run(name, input, line)?
+            _ => app.Actions.ByName.run(name, input, line)?
+        }
+    }
+    fn work(name: str, stop: action.Stop) {
+        match action.app_of(name) {
+            "egg" => egg.Actions.ByName.work(name, stop)
+            "errands" => errands.Actions.ByName.work(name, stop)
+            _ => app.Actions.ByName.work(name, stop)
+        }
+    }
+}
+
+layer NoWindow: host.Program needs { host.Crew } {
+    fn open_window() {}
+    fn quit() { host.Crew.close() }
+}
+
+layer Count: std.sys.Random {
+    let count: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+    defer drop_count(move count)
+    fn bytes(n: u64) -> Vec<u8> { count.with { mut c => c += 1; std.rand.stream_bytes(c, n) } }
+}
+fn drop_count(move count: std.sync.Mutex<u64>) { let _ = std.sync.Mutex.into_inner(move count) }
+
+@derive(Copy)
+struct Wire { said: view std.sync.Channel<str>, heard: view std.sync.Channel<str> }
+
+fn say(text: str) { let _ = dbg(text.clone()) }
+
+/// A client for as long as `part` runs.
+fn as_client(client: host.Client, part: |Wire| -> ()) needs { host.Crew, host.Apps, host.Guard, host.Guests, std.tasks.Tasks } {
+    let said = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move said)
+    let heard = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move heard)
+    let _ = all { talk(client, said, heard), play(said, heard, part) }
+}
+fn talk(client: host.Client, said: std.sync.Channel<str>, heard: std.sync.Channel<str>) needs { host.Crew, host.Apps, host.Guard, host.Guests, std.tasks.Tasks } {
+    host.converse("1", || .Ok(client.clone()), || next_said(said), { _, text => heard.try_send(text.clone()).is_ok() }, || said.close())
+    heard.close()
+}
+fn next_said(said: std.sync.Channel<str>) -> Option<str> { match try said.recv() { .Ok(text) => .Some(text), .Err(_) => .None } }
+fn play(said: view std.sync.Channel<str>, heard: view std.sync.Channel<str>, part: |Wire| -> ()) {
+    let w = Wire { said, heard }
+    let _ = w.hear()
+    part(w)
+    said.close()
+}
+fn Wire.call(w: Wire, id: u64, action: str, input: str = "{}", confirm: str = "") {
+    let _ = w.said.try_send(std.json.encode(wire.Ask.Call { id, action: action.clone(), input: input.clone(), confirm: confirm.clone() }))
+}
+fn Wire.hear(w: Wire, ms: u64 = 3000) -> str { match w.heard.recv_timeout(ms * 1_000_000) { .Ok(text) => text, .Err(_) => "(silence)" } }
+/// Calls and gives what came back next.
+fn Wire.ask(w: Wire, id: u64, action: str, input: str = "{}", confirm: str = "") -> str { w.call(id, action, input, confirm); w.hear() }
+fn code_in(text: str) -> str {
+    match try std.json.decode<wire.Tell>(text) { .Ok(.Failed { error, .. }) => error.confirm.clone(), _ => "" }
+}
+
+fn first_ask() -> u64 needs { host.Guard } { let asks = host.Guard.asks(); if asks.len() > 0 { asks[0].ask } else { 0 } }
+fn answer_text(ask: u64, verdict: str) -> str { "{\"ask\":$ask,\"verdict\":\"$verdict\"}" }
+
+fn window() -> host.Client { host.Client { kind: .Window } }
+fn phone(id: str) -> host.Client { host.Client { kind: .Phone, id: id.clone() } }
+fn agent() -> host.Client { host.Client { kind: .Mcp } }
+fn pause(ms: i64) needs { std.tasks.Tasks } { let _: Option<()> = try std.tasks.sleep(std.time.millis(ms)) }
+
+fn two_clients() needs { host.Crew, host.Apps, host.Guard, host.Guests, std.tasks.Tasks } {
+    defer host.Crew.close()
+    as_client(window()) { w =>
+        say(w.ask(1, "errands.watch"))
+        say(w.ask(2, "app.statuses"))
+        as_client(phone("p")) { p =>
+            say(p.ask(1, "errands.add", r#"{"text":"milk","within":5}"#))
+            say("window: ${w.hear()}")
+            say(p.ask(2, "errands.add", r#"{"text":"milk","within":721}"#))
+            let ask = p.ask(3, "errands.remove", r#"{"id":1}"#)
+            say(ask.clone())
+            let code = code_in(ask)
+            say("other input: ${p.ask(4, "errands.remove", r#"{"id":2}"#, code)}")
+            say("window with the phone's code: ${w.ask(5, "errands.remove", r#"{"id":1}"#, code)}")
+            say("yes: ${p.ask(6, "errands.remove", r#"{"id":1}"#, code)}")
+            say("window: ${w.hear()}")
+            say("again: ${p.ask(7, "errands.remove", r#"{"id":1}"#, code)}")
+            let look = p.ask(8, "errands.export")
+            say("export: ${p.ask(9, "errands.export", "{}", code_in(look))}")
+        }
+        as_client(agent()) { a =>
+            say(a.ask(1, "errands.export"))
+            say("window: ${w.hear()}")
+            say("agent answers itself: ${a.ask(2, "app.answer", answer_text(first_ask(), "always"))}")
+            say("yes: ${w.ask(9, "app.answer", answer_text(first_ask(), "once"))}")
+            say("window: ${w.hear()}")
+            say("agent: ${a.ask(3, "errands.export")}")
+            say("agent again: ${a.ask(4, "errands.export")}")
+        }
+    }
+}
+
+test "D1 two clients" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, Count, egg.engine.Live, errands.engine.Live, Minis, host.Crew.Live(mini_list()), host.Switches.Live(mini_list()), host.Guard.Live, host.Devices.Live, host.Guests.Live, NoWindow, app.engine.Live, Every } {
+        let _ = all { host.run_crew(), two_clients() }
+    }
+}
+
+fn undo_part() needs { host.Crew, host.Apps, host.Guard, host.Guests, std.tasks.Tasks } {
+    defer host.Crew.close()
+    as_client(window()) { w =>
+        let _ = w.ask(1, "errands.add", r#"{"text":"milk"}"#)
+        say(w.ask(2, "errands.watch"))
+        w.call(3, "app.switch_off", r#"{"app":"errands"}"#)
+        for _ in 0..3 { say("off: ${w.hear(700)}") }
+        say("call while off: ${w.ask(4, "errands.list")}")
+        say("undo: ${w.ask(5, "app.switch_on", r#"{"app":"errands","undo":true}"#)}")
+        say("list: ${w.ask(6, "errands.list")}")
+        // Off again, and in between another mini app is switched on.
+        let _ = w.ask(7, "egg.boil", r#"{"minutes":30}"#)
+        say("errands off: ${w.ask(8, "app.switch_off", r#"{"app":"errands"}"#)}")
+        say("egg off: ${w.ask(9, "app.switch_off", r#"{"app":"egg"}"#)}")
+        say("errands on: ${w.ask(10, "app.switch_on", r#"{"app":"errands"}"#)}")
+        say("egg undo: ${w.ask(11, "app.switch_on", r#"{"app":"egg","undo":true}"#)}")
+        say("egg: ${w.ask(12, "egg.now")}")
+        say("errands: ${w.ask(13, "errands.list")}")
+    }
+}
+
+test "D2 undo, and undo after another was switched on" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, Count, egg.engine.Live, errands.engine.Live, Minis, host.Crew.Live(mini_list()), host.Switches.Live(mini_list()), host.Guard.Live, host.Devices.Live, host.Guests.Live, NoWindow, app.engine.Live, Every } {
+        let _ = all { host.run_crew(), undo_part() }
+    }
+}
+
+/// An agent that opens streams and forgets them, until `done` is closed.
+fn wild(count: u64, ready: std.sync.Channel<bool>, done: std.sync.Channel<bool>) needs { host.Crew, host.Apps, host.Guard, host.Guests, std.tasks.Tasks } {
+    as_client(agent()) { a =>
+        for i in 1..=count { let _ = a.ask(i, "egg.watch") }
+        let _ = ready.try_send(true)
+        let _ = try done.recv()
+    }
+}
+
+fn among_them(ready: std.sync.Channel<bool>, done: std.sync.Channel<bool>) needs { host.Crew, host.Apps, host.Guard, host.Guests, action.Host, std.tasks.Tasks } {
+    defer host.Crew.close()
+    for _ in 0..5 { let _ = try ready.recv() }
+    as_client(window()) { w =>
+        say("one more watch: ${w.ask(1, "egg.watch")}")
+        say("boil: ${w.ask(2, "egg.boil", r#"{"minutes":30}"#)}")
+        say("next: ${w.hear(500)}")
+        pause(300)
+        say("statuses while an egg cooks: ${action.Host.statuses().len()}")
+        say("window calls: ${w.ask(3, "app.settings")}")
+        say("window calls: ${w.ask(4, "egg.now")}")
+        w.call(5, "app.quit")
+        say("quit: ${w.hear()}")
+    }
+    done.close()
+    pause(500)
+    say("statuses once the agents are gone: ${action.Host.statuses().len()}")
+}
+
+fn crowded() needs { host.Crew, host.Apps, host.Guard, host.Guests, action.Host, std.tasks.Tasks } {
+    let ready = std.sync.Channel.unbounded<bool>()
+    defer std.sync.Channel.release(move ready)
+    let done = std.sync.Channel.unbounded<bool>()
+    defer std.sync.Channel.release(move done)
+    let _ = all { wild(48, ready, done), wild(48, ready, done), wild(48, ready, done), wild(48, ready, done), wild(6, ready, done), among_them(ready, done) }
+}
+
+test "D3 an agent gone wild and the work of others" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, Count, egg.engine.Live, errands.engine.Live, Minis, host.Crew.Live(mini_list()), host.Switches.Live(mini_list()), host.Guard.Live, host.Devices.Live, host.Guests.Live, NoWindow, app.engine.Live, Every } {
+        let _ = all { host.run_crew(), crowded() }
+    }
+}

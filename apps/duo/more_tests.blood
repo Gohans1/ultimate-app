@@ -1,0 +1,232 @@
+namespace duo
+
+fn known_id(key: str) -> str needs { host.Devices } { match try host.Devices.known(key) { .Ok(.Some(id)) => id, .Ok(.None) => "unknown", .Err(e) => "cannot tell: ${e.message}" } }
+
+fn paired() -> str needs { host.Devices } { try { host.Devices.admit(host.Devices.pair()?.code, "Pixel")? } catch { _ => "" } }
+
+/// Asks who comes, as the program will. The person forgets the phone right after the first look.
+fn who_is(key: str, looks: std.sync.Atomic<u32>) -> Result<host.Client, action.Error> needs { host.Devices, host.Guests } {
+    let found = try host.Devices.known(key)
+    if looks.fetch_add(1, .SeqCst) == 0 && found is .Ok(.Some(id)) {
+        let _ = try host.Devices.forget(id)
+        host.Guests.dismiss(id, action.Error { reason: .Denied, message: "locked out" })
+    }
+    match found { .Ok(.Some(id)) => .Ok(phone(id)), .Ok(.None) => .Err(action.Error { reason: .Denied, message: "not paired" }), .Err(e) => .Err(e) }
+}
+
+fn talk_by_key(key: str, looks: std.sync.Atomic<u32>, said: std.sync.Channel<str>, heard: std.sync.Channel<str>) needs { host.Crew, host.Apps, host.Guard, host.Guests, host.Devices, std.tasks.Tasks } {
+    host.converse("1", || who_is(key, looks), || next_said(said), { _, text => heard.try_send(text.clone()).is_ok() }, || said.close())
+    heard.close()
+}
+
+fn boil_as_forgotten(said: view std.sync.Channel<str>, heard: view std.sync.Channel<str>) needs { egg.Actions } {
+    let w = Wire { said, heard }
+    w.call(1, "egg.boil", r#"{"minutes":30}"#)
+    say("the forgotten phone hears: ${w.hear()}")
+    say("and then: ${w.hear(500)}")
+    say("the egg: ${std.json.encode(egg.Actions.now())}")
+}
+
+fn forget_race() needs { host.Crew, host.Apps, host.Guard, host.Guests, host.Devices, egg.Actions, std.tasks.Tasks } {
+    defer host.Crew.close()
+    let key = paired()
+    let looks = std.sync.Atomic.new<u32>(0)
+    let said = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move said)
+    let heard = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move heard)
+    let _ = all { talk_by_key(key, looks, said, heard), boil_as_forgotten(said, heard) }
+}
+
+test "D4 a phone is forgotten while it connects" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, Count, egg.engine.Live, errands.engine.Live, Minis, host.Crew.Live(mini_list()), host.Switches.Live(mini_list()), host.Guard.Live, host.Devices.Live, host.Guests.Live, NoWindow, app.engine.Live, Every } {
+        let _ = all { host.run_crew(), forget_race() }
+    }
+}
+
+/// A phone that sends and does not read: its socket takes two messages.
+fn hang(said: std.sync.Channel<str>, heard: std.sync.Channel<str>) { said.close(); heard.close() }
+
+fn deaf(client: host.Client, said: std.sync.Channel<str>, heard: std.sync.Channel<str>) needs { host.Crew, host.Apps, host.Guard, host.Guests, std.tasks.Tasks } {
+    host.converse("1", || .Ok(client.clone()), || next_said(said), { _, text => heard.send(text.clone()).is_ok() }, || hang(said, heard))
+    heard.close()
+}
+
+fn deaf_part(said: view std.sync.Channel<str>, heard: view std.sync.Channel<str>) needs { host.Crew, host.Apps, host.Guard, host.Guests, host.Devices, std.tasks.Tasks } {
+    defer host.Crew.close()
+    let p = Wire { said, heard }
+    let _ = p.hear()
+    for i: u64 in 1..=6 { p.call(i, "egg.now") }
+    pause(300)
+    let id = host.Devices.list()[0].id.clone()
+    as_client(window()) { w =>
+        say("forget: ${w.ask(1, "app.forget_device", "{\"id\":\"$id\"}")}")
+        pause(300)
+        p.call(7, "egg.boil", r#"{"minutes":30}"#)
+        pause(500)
+        say("the egg after the forgotten phone asked to boil: ${w.ask(2, "egg.now")}")
+    }
+    for _ in 0..12 { say("the phone reads at last: ${p.hear(200)}") }
+    said.close()
+}
+
+fn deaf_all() needs { host.Crew, host.Apps, host.Guard, host.Guests, host.Devices, std.tasks.Tasks } {
+    let key = paired()
+    let id = known_id(key)
+    let said = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move said)
+    let heard = std.sync.Channel.new<str>(2)
+    defer std.sync.Channel.release(move heard)
+    let _ = all { deaf(phone(id), said, heard), deaf_part(said, heard) }
+}
+
+test "D5 a phone that does not read is forgotten" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, Count, egg.engine.Live, errands.engine.Live, Minis, host.Crew.Live(mini_list()), host.Switches.Live(mini_list()), host.Guard.Live, host.Devices.Live, host.Guests.Live, NoWindow, app.engine.Live, Every } {
+        let _ = all { host.run_crew(), deaf_all() }
+    }
+}
+
+shareable service Disk {
+    /// "" works, "load" fails to read, "save" fails to write.
+    fn fail_at(what: str)
+    fn fails_at() -> str
+}
+layer Disk.Live: Disk {
+    let what: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
+    defer drop_what(move what)
+    fn fail_at(to: str) { what.with { mut w => w = to.clone() } }
+    fn fails_at() -> str { what.with { mut w => w.clone() } }
+}
+fn drop_what(move what: std.sync.Mutex<str>) { let _ = std.sync.Mutex.into_inner(move what) }
+
+/// The host's own files are held by another program now and then.
+layer Held: store.Store needs { store.Store, Disk } {
+    fn load(name: str) -> Option<store.Entry> fails { action.Error } {
+        if Disk.fails_at() == "load" && name.starts_with("app.") { fail action.Error { reason: .Unavailable, message: "the file is held", code: "store.load" } }
+        store.Store.load(name)?
+    }
+    fn save_then(name: str, text: str, seen: u64, then: || -> ()) -> bool fails { action.Error } {
+        if Disk.fails_at() == "save" && name.starts_with("app.") { fail action.Error { reason: .Unavailable, message: "the file is held", code: "store.save" } }
+        store.Store.save_then(name, text, seen, then)?
+    }
+    ..
+}
+
+fn held_files() needs { host.Crew, host.Apps, host.Guard, host.Guests, host.Devices, host.Switches, Disk, std.tasks.Tasks } {
+    defer host.Crew.close()
+    as_client(window()) { w =>
+        let _ = w.ask(1, "egg.boil", r#"{"minutes":30}"#)
+        say("off: ${w.ask(2, "app.switch_off", r#"{"app":"egg"}"#)}")
+        Disk.fail_at("load")
+        say("list while held: ${std.json.encode(host.Switches.list())}")
+        say("undo while held: ${w.ask(3, "app.switch_on", r#"{"app":"egg","undo":true}"#)}")
+        Disk.fail_at("")
+        say("egg after that: ${w.ask(4, "egg.now")}")
+        say("undo again: ${w.ask(5, "app.switch_on", r#"{"app":"egg","undo":true}"#)}")
+        say("egg: ${w.ask(6, "egg.now")}")
+
+        let _ = w.ask(7, "egg.boil", r#"{"minutes":30}"#)
+        say("off: ${w.ask(8, "app.switch_off", r#"{"app":"egg"}"#)}")
+        Disk.fail_at("save")
+        say("undo while it cannot be saved: ${w.ask(9, "app.switch_on", r#"{"app":"egg","undo":true}"#)}")
+        Disk.fail_at("")
+        say("undo again: ${w.ask(10, "app.switch_on", r#"{"app":"egg","undo":true}"#)}")
+        say("egg: ${w.ask(11, "egg.now")}")
+        Disk.fail_at("save")
+        say("off while it cannot be saved: ${w.ask(12, "app.switch_off", r#"{"app":"egg"}"#)}")
+        say("egg: ${w.ask(13, "egg.now")}")
+        Disk.fail_at("")
+    }
+    let key = paired()
+    Disk.fail_at("load")
+    say("a paired phone while the file is held is known: ${std.json.encode(known_id(key))}")
+}
+
+test "D6 the program's own files are held for a moment" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, Disk.Live, Held, std.sys.Clock.Live, std.Log.Null, Count, egg.engine.Live, errands.engine.Live, Minis, host.Crew.Live(mini_list()), host.Switches.Live(mini_list()), host.Guard.Live, host.Devices.Live, host.Guests.Live, NoWindow, app.engine.Live, Every } {
+        let _ = all { host.run_crew(), held_files() }
+    }
+}
+
+fn admitted(about: action.About, client: host.Client) -> str needs { host.Guard } {
+    try { let _ = host.Guard.admit(about, "{}", "", client, || .Ok(""))?; "ran" } catch { e => e.code }
+}
+
+test "D7 a yes in the last minute" {
+    provide { std.tasks.PoolTasks, Count, std.sys.Clock.Test, store.Store.Memory, action.Host.Live, host.Crew.Live(mini_list()) } {
+        provide { host.Guard.Live } {
+            let about = action.About { name: "errands.remove", description: "", danger: .Dangerous, streams: false, who: .Anyone, private: false, input: "{}", output: "{}" }
+            say(admitted(about, agent()))
+            std.sys.Clock.Test.advance(std.time.seconds(590))
+            host.Guard.answer(app.Answer { ask: first_ask(), verdict: .Once })?
+            std.sys.Clock.Test.advance(std.time.seconds(20))
+            say("20 s after the yes: ${admitted(about, agent())}")
+        }
+    }
+}
+
+test "D8 undo a second too late" {
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.Log.Null, Count, egg.engine.Live, errands.engine.Live, Minis, host.Crew.Live(mini_list()), host.Switches.Live(mini_list()) } {
+        let _ = egg.Actions.boil(egg.Boil { minutes: 30 })
+        host.Switches.off("egg")?
+        std.sys.Clock.Test.advance(std.time.seconds(61))
+        let missed = host.Switches.on("egg", true)?
+        say("told: ${missed is .Some(_)}, egg: ${std.json.encode(egg.Actions.now())}")
+    }
+}
+
+fn started_held() needs { host.Crew, host.Apps, host.Guard, host.Guests, host.Switches, Disk, std.tasks.Tasks } {
+    defer host.Crew.close()
+    as_client(window()) { w =>
+        let _ = w.ask(1, "egg.boil", r#"{"minutes":30}"#)
+        say("switched on for the program: ${std.json.encode(host.Switches.list())}")
+        Disk.fail_at("")
+        say("the list a moment later: ${std.json.encode(host.Switches.list())}")
+        say("and the egg that is off: ${w.ask(2, "egg.now")}")
+        say("switch off: ${w.ask(3, "app.switch_off", r#"{"app":"egg"}"#)}")
+    }
+}
+
+test "D9 the program starts while its list of what is off is held" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, Disk.Live, Held, std.sys.Clock.Live, std.Log.Null, Count, egg.engine.Live, errands.engine.Live, Minis } {
+        provide { host.Crew.Live(mini_list()), host.Switches.Live(mini_list()) } { host.Switches.off("egg")? }
+        // The program ended and starts again.
+        Disk.fail_at("load")
+        provide { host.Crew.Live(mini_list()), host.Switches.Live(mini_list()), host.Guard.Live, host.Devices.Live, host.Guests.Live, NoWindow, app.engine.Live, Every } {
+            let _ = all { host.run_crew(), started_held() }
+        }
+    }
+}
+
+fn boils(ready: std.sync.Channel<bool>, done: std.sync.Channel<bool>) needs { host.Crew, host.Apps, host.Guard, host.Guests, action.Host, std.tasks.Tasks } {
+    defer host.Crew.close()
+    for _ in 0..5 { let _ = try ready.recv() }
+    as_client(window()) { w =>
+        let dropped: u64 = 0
+        let refused: u64 = 0
+        for i: u64 in 1..=60 {
+            let answer = w.ask(2 * i, "egg.boil", r#"{"minutes":30}"#)
+            pause(20)
+            if !answer.contains("done") { refused += 1 } else if action.Host.statuses().len() == 0 { dropped += 1 }
+            let _ = w.ask(2 * i + 1, "egg.throw_away")
+            let _ = w.ask(200 + i, "egg.cancel")
+            pause(20)
+        }
+        say("of 60 boils $refused were refused, and $dropped were answered done while no timer runs")
+    }
+    done.close()
+}
+
+fn boils_in_a_crowd() needs { host.Crew, host.Apps, host.Guard, host.Guests, action.Host, std.tasks.Tasks } {
+    let ready = std.sync.Channel.unbounded<bool>()
+    defer std.sync.Channel.release(move ready)
+    let done = std.sync.Channel.unbounded<bool>()
+    defer std.sync.Channel.release(move done)
+    let _ = all { wild(48, ready, done), wild(48, ready, done), wild(48, ready, done), wild(48, ready, done), wild(7, ready, done), boils(ready, done) }
+}
+
+test "D10 work that is started while nearly everything is taken" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, Count, egg.engine.Live, errands.engine.Live, Minis, host.Crew.Live(mini_list()), host.Switches.Live(mini_list()), host.Guard.Live, host.Devices.Live, host.Guests.Live, NoWindow, app.engine.Live, Every } {
+        let _ = all { host.run_crew(), boils_in_a_crowd() }
+    }
+}

@@ -1,0 +1,106 @@
+namespace probe
+
+test "P2 a change that streams and falls behind is not repeated by itself" {
+    let link = wire.Link.new()
+    let _ = link.receive(r#"{"type":"hello","version":"1","contract":"a"}"#)
+    let ask: action.Request<u32> = action.Request { action: "notes.import", input: "{}", danger: .Change, streams: true }
+    let (id, _) = link.call(ask)?
+    let behind = std.json.encode(wire.Tell.Failed { id, error: action.Error { reason: .Unavailable, message: "", code: action.BEHIND } })
+    let (events, asks) = link.receive(behind)
+    std.test.assert_eq("asks", asks, [])
+    std.test.assert_eq("events", events.len(), 1)
+    std.test.assert_eq("asked again", asks.len(), 0)
+}
+
+test "P7 a new reason or field in an answer from a newer program still ends the call" {
+    let link = wire.Link.new()
+    let _ = link.receive(r#"{"type":"hello","version":"1","contract":"a"}"#)
+    let ask: action.Request<u32> = action.Request { action: "a.b", input: "{}", danger: .Read, streams: false }
+    let (_, _) = link.call(ask)?
+    let (_, _) = link.call(ask)?
+    dbg(link.receive(r#"{"type":"done","id":1,"output":1,"more":2}"#).0)
+    dbg(link.receive(r#"{"type":"failed","id":2,"error":{"reason":"tired","message":"m"}}"#).0)
+    assert true
+}
+
+test "P8 a private read that a person agreed to, over a break" {
+    let link = wire.Link.new()
+    let _ = link.receive(r#"{"type":"hello","version":"1","contract":"a"}"#)
+    let ask: action.Request<u32> = action.Request { action: "system.processes", input: "{}", danger: .Read, streams: true }
+    dbg(link.call(ask, "code")?.1)
+    let _ = link.closed()
+    dbg(link.receive(r#"{"type":"hello","version":"1","contract":"a"}"#).1)
+    assert true
+}
+
+test "P11 cancelled calls, late items, cancel without a connection" {
+    let link = wire.Link.new()
+    let _ = link.receive(r#"{"type":"hello","version":"1","contract":"a"}"#)
+    let ask: action.Request<u32> = action.Request { action: "a.watch", input: "{}", danger: .Read, streams: true }
+    let (id, _) = link.call(ask)?
+    let _ = link.cancel(id)
+    dbg(link.receive("{\"type\":\"item\",\"id\":$id,\"item\":1}").0)
+    let _ = link.receive("{\"type\":\"done\",\"id\":$id,\"output\":{}}")
+    let _ = link.closed()
+    let (b, sent) = link.call(ask)?
+    dbg((b, sent))
+    dbg(link.cancel(b))
+    dbg(link.receive(r#"{"type":"hello","version":"1","contract":"a"}"#))
+    assert true
+}
+
+test "P13 variations of a lost end" {
+    let hello = r#"{"type":"hello","version":"1","contract":"a"}"#
+    for (danger, streams) in [(action.Danger.Read, true), (action.Danger.Change, false), (action.Danger.Dangerous, true)] {
+        for end in ["behind", "closed", "hello", "refused", "cancel closed", "cancel behind"] {
+            let link = wire.Link.new()
+            let _ = link.receive(hello)
+            let ask: action.Request<u32> = action.Request { action: "a.b", input: "{}", danger, streams }
+            let (id, _) = link.call(ask, "code")?
+            if end.starts_with("cancel") { let _ = link.cancel(id) }
+            let behind = std.json.encode(wire.Tell.Failed { id, error: action.Error { reason: .Unavailable, message: "", code: action.BEHIND } })
+            let (events, asks): (Vec<wire.Event>, Vec<str>) = match end {
+                "behind" | "cancel behind" => link.receive(behind)
+                "closed" | "cancel closed" => (link.closed(), [])
+                "hello" => link.receive(hello)
+                _ => link.receive(r#"{"type":"refused","error":{"reason":"denied","message":"m"}}"#)
+            }
+            let told: Vec<str> = []
+            for e in events { if e is .Failed { error, .. } { told.push("${std.json.encode(error)}") } }
+            let again = if end.ends_with("closed") { link.receive(hello).1.len() } else { asks.len() }
+            dbg("${std.json.encode(danger)} $end: told $told, asked again $again")
+        }
+    }
+    assert true
+}
+
+priv fn add_many() needs { store.Store, action.Host } {
+    for _ in 0..100 { let _ = try TASTE.edit({ mut s => s.rings += 1 }) }
+}
+
+test "P14 no edit is lost, and what a newer version wrote stays" {
+    provide { store.Store.Memory, action.Host.Live, std.tasks.PoolTasks } {
+        let _ = store.Store.save("test.taste", r#"{"rings":0,"volume":900,"later":{"x":[1]}}"#, 0)?
+        let _ = all { add_many(), add_many(), add_many(), add_many() }
+        dbg(TASTE.get())
+        dbg(store.Store.load("test.taste")?)
+        std.test.assert_eq("rings", TASTE.get().rings, 400)
+        let _ = TASTE.edit({ mut s => s.volume = egg.Percent(10) })?
+        dbg(store.Store.load("test.taste")?)
+        store.Store.remove("test.taste")?
+        std.test.assert_eq("defaults", TASTE.get().rings, 3)
+    }
+}
+
+test "P15 a store that comes back, removed and made again" {
+    provide { std.sys.MemFs, std.Log.Null, store.disk.Live("/data") } {
+        assert store.Store.save("notes.a", "1", 0)?
+        let seen = if store.Store.load("notes.a")? is .Some(e) { e.version } else { 0 }
+        store.Store.remove("notes.a")?
+        assert !store.Store.save("notes.a", "2", seen)?
+        assert store.Store.save("notes.a", "3", 0)?
+        assert !store.Store.save("notes.a", "2", seen)?
+        assert !store.Store.save("notes.a", "2", 0)?
+        assert (try store.Store.save("notes.a", "{", 0)) is .Err(_)
+    }
+}

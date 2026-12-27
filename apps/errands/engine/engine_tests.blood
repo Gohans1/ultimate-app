@@ -1,0 +1,94 @@
+namespace errands.engine
+
+test "errands: whole life by name" {
+    let items = std.sync.Channel.new<action.Message>(8)
+    defer std.sync.Channel.release(move items)
+    let line = action.Line.new(1, items.sink(), std.tasks.CancelSource.new())
+    defer action.Line.close(move line)
+    provide { Live, store.Store.Memory, action.Host.Live, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        dbg(errands.Actions.ByName.run("errands.add", r#"{"text":"milk","within":3}"#, line)?)
+        dbg(errands.Actions.ByName.run("errands.list", "", line)?)
+        dbg(errands.Actions.ByName.run("errands.export", "", line)?)
+        dbg(errands.Actions.ByName.run("errands.set", r#"{"most":1}"#, line)?)
+        for (name, input) in [
+            ("errands.add", r#"{"text":"tea"}"#), ("errands.add", r#"{"text":"tea","within":0}"#), ("errands.add", r#"{"text":"tea","within":721}"#),
+            ("errands.add", "{}"), ("errands.add", r#"{"text":5}"#), ("errands.add", r#"{"text":"x","when":1}"#), ("errands.add", "null"), ("errands.add", "[1"),
+            ("errands.remove", r#"{"id":9}"#), ("errands.remove", r#"{"id":-1}"#), ("errands.remove", r#"{"id":99999999999999999999999}"#), ("errands.remove", r#"{"id":1.5}"#),
+            ("errands.set", r#"{"most":0}"#), ("errands.set", r#"{"most":1001}"#), ("errands.set", r#"{"mst":1}"#), ("errands.set", "[]"), ("errands.set", "null"), ("errands.set", "3"),
+            ("errands.nothing", "{}"), ("errands.remind", "{}"), ("", ""), ("errands.list", r#"{"x":1}"#), ("errands.list", "[]"),
+        ] {
+            try { let out = errands.Actions.ByName.run(name, input, line)?; dbg("$name $input OK $out") } catch { e => dbg("$name $input -> ${std.json.encode(e)}") }
+            try { errands.Actions.ByName.check(name, input)?; dbg("     check OK") } catch { e => dbg("     check fails ${e.code}") }
+        }
+        let app = errands.Actions.ByName.app()
+        for a in app.actions { dbg(std.json.encode(a)) }
+    }
+    assert true
+}
+
+priv fn serve(lines: std.sync.Channel<action.Line>) needs { errands.Actions } {
+    let line = lines.recv() ?? return
+    defer action.Line.close(move line)
+    line.finish(try errands.Actions.ByName.run("errands.watch", "", line))
+}
+
+priv fn flood(items: std.sync.Channel<action.Message>, seen: std.sync.Mutex<str>) needs { errands.Actions, std.tasks.Tasks } {
+    while items.len() == 0 { let _: Option<()> = try std.tasks.sleep(std.time.millis(1)) }
+    // The first item may leave before the stream has begun, so the flood goes on until it is cut.
+    for i in 0..20 {
+        let _ = try errands.Actions.add(errands.Add { text: "errand $i" })
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(2))
+    }
+    loop {
+        match items.recv_timeout(2_000_000_000) {
+            .Ok(m) => seen.with { mut s => s.push(match m { .Item { item, .. } => "$item;", .Done { .. } => "done", .Failed { error, .. } => "failed ${error.code}" }) },
+            .Err(_) => return,
+        }
+    }
+}
+
+test "errands: a slow client is cut off, told so, and holds nobody up" {
+    let items = std.sync.Channel.new<action.Message>(2)
+    defer std.sync.Channel.release(move items)
+    let lines = std.sync.Channel.new<action.Line>(1)
+    defer std.sync.Channel.close_drain(move lines) { move l => l.close() }
+    match move lines.try_send(action.Line.new(1, items.sink(), std.tasks.CancelSource.new())) { .Ok(_) => {}, .Err(.Full { item } | .Closed { item }) => item.close() }
+    let seen = std.sync.Mutex.new<str>("")
+    provide { store.Store.Memory, action.Host.Live, std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+        provide { Live } {
+            let _ = all { serve(lines), flood(items, seen) }
+            assert !action.Host.is_followed(errands.CHANGES.name)
+        }
+    }
+    let got = std.sync.Mutex.into_inner(move seen)
+    dbg(got.clone())
+    assert got.ends_with("failed action.behind")
+}
+
+priv fn work(stops: std.sync.Channel<std.tasks.CancelSource>) needs { errands.Actions } {
+    let source = stops.recv() ?? return
+    defer std.tasks.CancelSource.close(move source)
+    errands.Actions.ByName.work(errands.Actions.Api.remind(), action.Stop.of(source))
+}
+
+test "errands: the reminder shows when an errand is near, and work without errands ends" {
+    let stops = std.sync.Channel.new<std.tasks.CancelSource>(1)
+    defer std.sync.Channel.close_drain(move stops) { move s => s.close() }
+    match move stops.try_send(std.tasks.CancelSource.new()) { .Ok(_) => {}, .Err(.Full { item } | .Closed { item }) => item.close() }
+    provide { Live, store.Store.Memory, action.Host.Live, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let _ = errands.Actions.add(errands.Add { text: "milk", within: .Some(errands.Within { hours: 1 }) })?
+        work(stops)
+        std.test.assert_eq("shown", action.Host.statuses().len(), 1)
+    }
+}
+
+test "errands: off empties, restore brings back" {
+    provide { Live, store.Store.Memory, action.Host.Live, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let _ = errands.Actions.add(errands.Add { text: "milk" })?
+        let left = errands.Actions.ByName.off()?
+        dbg(left.clone())
+        assert errands.Actions.list().len() == 0
+        errands.Actions.ByName.restore(left)?
+        assert errands.Actions.list().len() == 1
+    }
+}

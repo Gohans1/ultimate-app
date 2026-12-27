@@ -1,0 +1,98 @@
+namespace errands.engine
+
+priv const SETTINGS: store.Kept<errands.Settings> = store.Kept { name: "errands.settings" }
+
+@derive(Eq, Show, Default, std.Json, action.Schema)
+priv struct Kept { errands: Vec<errands.Errand> = [], last: u64 = 0 }
+
+priv const LIST: store.Kept<Kept> = store.Kept { name: "errands.list" }
+
+pub layer Live: errands.Actions needs { action.Host, store.Store, std.sys.Clock, std.tasks.Tasks } {
+    let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+    defer close(move lock)
+
+    fn list() -> Vec<errands.Errand> { LIST.get().errands }
+    fn watch(out: action.Stream<errands.Changed>) { out.follow(errands.CHANGES) { errands.Changed { count: LIST.get().errands.len() } } }
+    fn add(input: errands.Add) -> errands.Errand fails { action.Error } {
+        if input.text.trim() == "" {
+            fail action.Error { reason: .Invalid, message: "an errand needs a text", next: "give `text`", code: "errands.empty" }
+        }
+        let most: u64 = SETTINGS.get().most
+        let due: Option<i64> = match input.within { .Some(w) => { let h: u32 = w.hours; .Some(now_ms() + h.to_i64() * 3_600_000) }, .None => .None }
+        lock.with { _ =>
+            let after = LIST.edit({ mut l =>
+                if l.errands.len() >= most {
+                    fail action.Error { reason: .Conflict, message: "there are $most errands already", next: "remove one or raise `most`", code: "errands.full" }
+                }
+                l.last += 1
+                l.errands.push(errands.Errand { id: l.last, text: input.text.clone(), due })
+            })?
+            changed(after.errands.len())
+            errands.Errand { id: after.last, text: input.text.clone(), due }
+        }
+    }
+    fn remove(input: errands.Remove) fails { action.Error } {
+        lock.with { _ =>
+            let after = LIST.edit({ mut l =>
+                let before = l.errands.len()
+                l.errands.retain { e => e.id != input.id }
+                if l.errands.len() == before {
+                    fail action.Error { reason: .NotFound, message: "there is no errand ${input.id}", next: "look at `errands.list`", code: "errands.gone" }
+                }
+            })?
+            changed(after.errands.len())
+        }
+    }
+    fn remove_subject(input: errands.Remove) -> Option<str> fails { action.Error } {
+        for e in LIST.now()?.errands { if e.id == input.id { return .Some(e.text.clone()) } }
+        .None
+    }
+    fn export() -> str { std.text.join([e.text.clone() for e in LIST.get().errands], "\n") }
+    fn settings(out: action.Stream<errands.Settings>) fails { action.Error } { SETTINGS.watch(out)? }
+    fn set(input: action.Patch<errands.Settings>) -> errands.Settings fails { action.Error } { SETTINGS.change(input)? }
+    fn remind(stop: action.Stop) {
+        while SETTINGS.get().reminds {
+            let next = soonest(LIST.get().errands) ?? return
+            let hours: u32 = SETTINGS.get().remind
+            let wait = next.due - hours.to_i64() * 3_600_000 - now_ms()
+            if wait <= 0 {
+                action.Host.show(action.Status { name: "errands.due", text: action.Words { en: "An errand is due", vi: "Có việc sắp đến hạn" }, mood: .Alert, since: now_ms(), until: .Some(next.due) })
+                return
+            }
+            if !stop.wait(std.time.millis(wait)) { return }
+        }
+        action.Host.clear("errands.due")
+    }
+    fn off() -> errands.Left fails { action.Error } {
+        lock.with { _ =>
+            let left = errands.Left { errands: LIST.get().errands }
+            let _ = LIST.edit({ mut l => l.errands = [] })?
+            changed(0)
+            left
+        }
+    }
+    fn restore(left: errands.Left) fails { action.Error } {
+        lock.with { _ =>
+            let after = LIST.edit({ mut l => l.errands = left.errands.clone() })?
+            changed(after.errands.len())
+        }
+    }
+}
+
+priv struct Due { due: i64 }
+
+priv fn soonest(all: Vec<errands.Errand>) -> Option<Due> {
+    let best: Option<i64> = .None
+    for e in all { if e.due is .Some(d) { best = .Some(match best { .Some(b) if b < d => b, _ => d }) } }
+    match best { .Some(due) => .Some(Due { due }), .None => .None }
+}
+
+priv fn changed(count: u64) needs { action.Host } {
+    errands.CHANGES.publish(errands.Changed { count })
+    action.Host.stop(errands.Actions.Api.remind())
+    action.Host.start(errands.Actions.Api.remind())
+}
+
+priv fn close(move lock: std.sync.Mutex<()>) { let _ = std.sync.Mutex.into_inner(move lock) }
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }

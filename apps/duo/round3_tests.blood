@@ -1,0 +1,113 @@
+namespace duo
+
+/// Answers that nobody takes, from a client that goes on asking.
+fn flood_part(said: view std.sync.Channel<str>, heard: view std.sync.Channel<str>) needs { host.Crew, std.tasks.Tasks } {
+    defer host.Crew.close()
+    let p = Wire { said, heard }
+    let _ = p.hear()
+    for i: u64 in 1..=20_000 { p.call(i, "egg.nothing") }
+    pause(3000)
+    say("asked 20000 times, the program has yet to read ${said.len()} of them")
+    let got: u64 = 0
+    while p.hear(500) != "(silence)" { got += 1 }
+    say("answers that were waiting in memory: $got")
+    said.close()
+}
+
+fn flood_all() needs { host.Crew, host.Apps, host.Guard, host.Guests, std.tasks.Tasks } {
+    let said = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move said)
+    let heard = std.sync.Channel.new<str>(2)
+    defer std.sync.Channel.release(move heard)
+    let _ = all { deaf(agent(), said, heard), flood_part(said, heard) }
+}
+
+test "E1 a client that asks and never reads" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, Count, egg.engine.Live, errands.engine.Live, Minis, host.Crew.Live(mini_list()), host.Switches.Live(mini_list()), host.Guard.Live, host.Devices.Live, host.Guests.Live, NoWindow, app.engine.Live, Every } {
+        let _ = all { host.run_crew(), flood_all() }
+    }
+}
+
+fn same_words() needs { host.Crew, host.Apps, host.Guard, host.Guests, std.tasks.Tasks } {
+    defer host.Crew.close()
+    as_client(window()) { w =>
+        let _ = w.ask(1, "errands.add", r#"{"text":"milk"}"#)
+        as_client(agent()) { a =>
+            say(a.ask(1, "errands.remove", r#"{"id":1}"#))
+            say("person: ${w.ask(2, "app.answer", answer_text(first_ask(), "once"))}")
+            say("the same call with a space: ${a.ask(2, "errands.remove", r#"{"id": 1}"#)}")
+            say("the very same: ${a.ask(3, "errands.remove", r#"{"id":1}"#)}")
+            say("gone: ${a.ask(4, "errands.remove", r#"{"id":1}"#)}")
+            say("switched off by an agent: ${a.ask(5, "app.switch_off", r#"{"app":"egg"}"#)}")
+        }
+        let _ = w.ask(3, "egg.boil", r#"{"minutes":30}"#)
+        let _ = w.ask(4, "app.switch_off", r#"{"app":"egg"}"#)
+        w.call(5, "app.switch_on", r#"{"app":"egg","undo":true}"#)
+        w.call(6, "app.switch_on", r#"{"app":"egg","undo":true}"#)
+        say("Undo pressed twice: ${w.hear()} ${w.hear()}")
+        say("egg: ${w.ask(7, "egg.now")}")
+    }
+}
+
+test "E2 the same call in other words, and Undo pressed twice" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, Count, egg.engine.Live, errands.engine.Live, Minis, host.Crew.Live(mini_list()), host.Switches.Live(mini_list()), host.Guard.Live, host.Devices.Live, host.Guests.Live, NoWindow, app.engine.Live, Every } {
+        let _ = all { host.run_crew(), same_words() }
+    }
+}
+
+fn toggle(n: u64) needs { host.Crew, host.Apps, host.Guard, host.Guests, std.tasks.Tasks } {
+    as_client(window()) { w =>
+        for i: u64 in 1..=40 {
+            match (i + n) % 4 {
+                0 => { let _ = w.ask(i, "app.switch_off", r#"{"app":"egg"}"#) }
+                1 => { let _ = w.ask(i, "app.switch_on", r#"{"app":"egg","undo":true}"#) }
+                2 => { let _ = w.ask(i, "egg.boil", r#"{"minutes":30}"#) }
+                _ => { let _ = w.ask(i, "egg.cancel") }
+            }
+        }
+    }
+}
+
+fn storm() needs { host.Crew, host.Apps, host.Guard, host.Guests, host.Switches, action.Host, egg.Actions, std.tasks.Tasks } {
+    defer host.Crew.close()
+    let wrong: u64 = 0
+    for _ in 0..15 {
+        let _ = all { toggle(0), toggle(1), toggle(2), toggle(3) }
+        pause(100)
+        let is_on = host.Switches.list()[0].is_on
+        let cooks = egg.Actions.now().ready is .Some(_)
+        let shown = action.Host.statuses().len() == 1
+        if cooks != shown || (!is_on && cooks) { wrong += 1; say("on $is_on, cooks $cooks, shown $shown") }
+        let _ = try host.Switches.on("egg", false)
+    }
+    say("storms that ended out of step: $wrong of 15")
+}
+
+test "E3 four windows switch, undo, boil and cancel at once" {
+    provide { std.tasks.PoolTasks, action.Host.Live, store.Store.Memory, std.sys.Clock.Live, std.Log.Null, Count, egg.engine.Live, errands.engine.Live, Minis, host.Crew.Live(mini_list()), host.Switches.Live(mini_list()), host.Guard.Live, host.Devices.Live, host.Guests.Live, NoWindow, app.engine.Live, Every } {
+        let _ = all { host.run_crew(), storm() }
+    }
+}
+
+const MATCH: action.Topic<bool> = action.Topic { name: "league.match", keeps: true }
+
+fn heed(stop: std.tasks.CancelSource, seen: std.sync.Mutex<str>) needs { action.Host, std.tasks.Tasks } {
+    MATCH.each(action.Stop.of(stop)) { m => seen.with { mut s => s.push(if m { "match " } else { "none " }) } }
+}
+
+fn league_goes(stop: std.tasks.CancelSource) needs { action.Host, action.Orders, std.tasks.Tasks } {
+    MATCH.publish(true)
+    pause(100)
+    // What the host does when the mini app is switched off.
+    action.Orders.forget("league")
+    pause(300)
+    stop.cancel()
+}
+
+test "E4 a listener of a mini app that is switched off" {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let seen = std.sync.Mutex.new<str>("")
+    provide { std.tasks.PoolTasks, action.Host.Live } { let _ = all { heed(stop, seen), league_goes(stop) } }
+    say("Screen has heard: ${std.sync.Mutex.into_inner(move seen)}")
+}
