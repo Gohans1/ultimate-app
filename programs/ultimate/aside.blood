@@ -1,0 +1,124 @@
+/// The alarms over other programs: a process like the window, which is there only while an alarm stands and the window is
+/// closed or behind something. It never takes the keyboard.
+namespace ultimate
+
+priv const ASIDE_TITLE: str = "Ultimate alarm"
+/// As high as it is at first. It cannot be seen before it has the height of its alarms.
+priv const FIRST_HEIGHT: f32 = 400.0
+/// It looks so often whether the window has come to the front.
+priv const BEHIND_MS: f64 = 300.0
+/// So long it waits for the program at the other end.
+priv const LOST_MS: f64 = 3000.0
+
+// In the background part
+
+/// How long after an alarm that was closed by itself the next look comes, and after a small window that failed.
+priv const NEXT_LOOK_NS: u64 = 500_000_000
+priv const FAILED_NS: u64 = 10_000_000_000
+
+/// Starts the small window whenever it is needed, until `end`.
+priv fn stand_by(key: WindowKey, end: std.tasks.CancelSource) needs { DeskApi, action.Host, std.Log, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let heard = std.sync.Channel.unbounded<action.Message>()
+    defer std.sync.Channel.release(move heard)
+    let _ = all { watch_alarms(key, end, heard), close_at(end, heard) }
+}
+
+priv fn close_at(end: std.tasks.CancelSource, heard: std.sync.Channel<action.Message>) needs { std.tasks.Tasks } {
+    end.token().wait()
+    heard.close()
+}
+
+priv fn watch_alarms(key: WindowKey, end: std.tasks.CancelSource, heard: std.sync.Channel<action.Message>) needs { DeskApi, action.Host, std.Log, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let line = action.Line.new(NEWS, heard.sink(), std.tasks.CancelSource.new())
+    defer action.Line.close(move line)
+    let followed = action.Host.follow(action.STATUSES.name, line)
+    defer action.Host.unfollow(followed)
+    action.Host.begin(followed)
+    let wait = TRAY_RESTS_NS
+    loop {
+        while heard.recv_timeout(wait) is .Ok(_) { wait = 0 }
+        if heard.is_closed() { return }
+        wait = TRAY_RESTS_NS
+        if !action.Host.statuses().any({ one => one.alarm is .Some(_) && !one.is_seen }) { continue }
+        wait = NEXT_LOOK_NS
+        if is_large_window(DeskApi.front()) { continue }
+        let began = std.sys.Clock.now()
+        if (try run_small_window(key, end)) is .Err(e) {
+            let why = "${e.kind}"
+            std.Log.log(.Warn, "host", "an alarm cannot be shown over other programs", [.Str("why", why)])
+        }
+        if std.sys.Clock.now() - began < NEXT_LOOK_NS { wait = FAILED_NS }
+    }
+}
+
+/// Until it has ended by itself.
+priv fn run_small_window(key: WindowKey, end: std.tasks.CancelSource) needs { std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let command = std.sys.argv_command([std.sys.Process.self_path()?, WINDOW_ROLE])
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: false })?
+    defer child.abort()
+    child.write_all(std.json.encode(WindowKey { is_aside: true, ..key.clone() }))?
+    child.close_stdin()
+    let said = std.bytes.Bytes.new()
+    while !end.token().is_cancelled() {
+        let more = child.read_stdout_within(mut said, NEXT_LOOK_NS) catch {
+            e => if e.kind is .TimedOut { continue } else { fail e }
+        }
+        if more == 0 { return }
+    }
+}
+
+// In the process of the small window
+
+fn run_aside(out: std.sync.Channel<(u64, str)>) -> u8 needs { Around } {
+    let sh = ui.Window.open(shell.ASIDE_WIDTH, FIRST_HEIGHT, ASIDE_TITLE, .Dark, .OverlayHud { start_hidden: true })
+    defer sh.close()
+    if !sh.is_open() { return 1 }
+    load_fonts(mut sh)
+    let window = window_titled(ASIDE_TITLE)
+    Inbox.wake(window)
+    defer Inbox.wake(0)
+    let behind = large_window()
+    if behind != 0 { flash(behind) }
+
+    let scene = ui.Scene.open<shell.Msg>(1024, shell.ASIDE_WIDTH, FIRST_HEIGHT)
+    let around = client.Client.new(pages.all(), host.now_ms(), utc_offset(), true, system_language())
+    around.only_around()
+    let state = shell.Shell.new(move around, kit.Look.new(theme.Theme.standard(true).colours()), Map.new())
+    let events: [ui.engine.HostEvent; 32] = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 32]
+    let (high, is_shown, was_needed) = (0.0f32, false, now_ms())
+    loop {
+        let kind = scene.step_host_with_deferred(state, mut sh, shell.draw_aside)
+        let moving = scene.wants_frame_now()
+        if !(kind is .Idle) { sh.encode(scene, kind) }
+        if !(kind is .Idle) || sh.needs_active_disarm(moving) { let _ = sh.present(mut scene, kind, moving) }
+        let now = now_ms()
+        if state.has_alarms() && state.client.facts.lost is .None {
+            was_needed = now
+            if scene.rect_of(shell.aside_id()) is .Some(rect) && std.f32.ceil(rect.h) != high {
+                high = std.f32.ceil(rect.h)
+                sh.set_logical_size(shell.ASIDE_WIDTH.to_u32(), high.to_u32())
+                let size = ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0, a: (shell.ASIDE_WIDTH * 16.0).to_i32(), b: (high * 16.0).to_i32(), t_ns: ui.WindowHost.now_ns() }
+                let _ = sh.route_event_with(size, mut scene, mut state, shell.draw_aside, shell.on)
+                let (right, bottom) = corner_for(window)
+                let _ = sh.set_panel_origin(right - shell.ASIDE_WIDTH, bottom - high)
+                continue
+            }
+            if !is_shown {
+                is_shown = true
+                sh.set_visible(true)
+            }
+        } else if now - was_needed > (if is_shown && state.client.facts.lost is .None { 0.0 } else { LOST_MS }) { return 0 }
+        if is_large_window(DeskApi.front()) { return 0 }
+        let many = sh.poll(std.num.min(wait_ms(scene, moving, .Some(BEHIND_MS)), BEHIND_MS.to_u64()), mut events)
+        for i in 0..many { if !sh.route_event_with(events[i], mut scene, mut state, shell.draw_aside, shell.on) { return 0 } }
+        while Inbox.take() is .Some(news) {
+            let msg: shell.Msg = match move news { .Heard(text) => .Heard(text), .Closed => .Closed }
+            ui.dispatch_with(mut scene, mut state, move msg, shell.draw_aside, shell.on)
+        }
+        let wall = host.now_ms()
+        if state.client.tick(wall) || state.wait(wall) == .Some(0) { ui.dispatch_with(mut scene, mut state, .Tick(wall), shell.draw_aside, shell.on) }
+        let _ = sh.route_event_with(ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0, a: 0, b: 0, t_ns: ui.WindowHost.now_ns() }, mut scene, mut state, shell.draw_aside, shell.on)
+        for (lane, text) in state.client.take_out() { let _ = out.try_send((lane, text.clone())) }
+        let _ = state.take_orders()
+    }
+}
