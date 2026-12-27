@@ -85,6 +85,7 @@ pub fn Sitting.tell(mut s: Sitting, mut o: OpenNote, word: str, id: str, now: i6
             o.show_at(at)
             s.asks.push(.ToText)
         }
+        "write" => s.asks.push(.ToText)
         "line" => if number(more) is .Some(line) {
             let at = notes.rules.Lines.new(o.note.text()).start_of(line - 1)
             o.select(at, at)
@@ -352,24 +353,27 @@ priv fn differences(joining: notes.rules.Joining) -> Vec<face.Piece> {
         let piece = joining.pieces[i]
         if piece.kind == .Same { continue }
         let rows: Vec<face.PassageLine> = []
-        if i > 0 && joining.pieces[i - 1].kind == .Same { push_around(mut rows, joining.pieces[i - 1].mine, true) }
+        // Two texts may differ in the middle of a line, and nobody can read half a line.
+        let (before, start) = ahead_of(joining.pieces, i)
+        let (after, end) = behind(joining.pieces, i)
+        for line in before { rows.push(face.PassageLine { side: .Both, parts: [(line.clone(), false)] }) }
         let waits = piece.kind == .Open
         let (mine, pc) = (piece.mine, piece.pc)
         match piece.kind {
             .Open => {
-                push_side(mut rows, mine, if piece.answer == .Some(.Pc) { .Removed } else if piece.answer is .None { .Open } else { .Added })
-                push_side(mut rows, pc, if piece.answer == .Some(.Mine) { .Removed } else if piece.answer is .None { .Open } else { .Added })
+                push_side(mut rows, start, mine, end, if piece.answer == .Some(.Pc) { .Removed } else if piece.answer is .None { .Open } else { .Added })
+                push_side(mut rows, start, pc, end, if piece.answer == .Some(.Mine) { .Removed } else if piece.answer is .None { .Open } else { .Added })
             }
             .Pc => {
-                push_side(mut rows, piece.base, .Removed)
-                push_side(mut rows, pc, .Added)
+                push_side(mut rows, start, piece.base, end, .Removed)
+                push_side(mut rows, start, pc, end, .Added)
             }
             _ => {
-                push_side(mut rows, piece.base, .Removed)
-                push_side(mut rows, mine, .Added)
+                push_side(mut rows, start, piece.base, end, .Removed)
+                push_side(mut rows, start, mine, end, .Added)
             }
         }
-        if i + 1 < joining.pieces.len() && joining.pieces[i + 1].kind == .Same { push_around(mut rows, joining.pieces[i + 1].mine, false) }
+        for line in after { rows.push(face.PassageLine { side: .Both, parts: [(line.clone(), false)] }) }
         let head = match piece.kind {
             .Open => if piece.answer is .Some(_) { face.words("Chosen", "Đã chọn") } else { face.words("Both changed this. Choose which text stays here.", "Cả hai đều sửa chỗ này. Chọn chữ nào ở lại.") }
             .Pc => face.words("Only the computer's text changed this. It is joined.", "Chỉ bản trên máy sửa chỗ này. Đã ghép.")
@@ -392,17 +396,44 @@ priv fn choice(side: str, move words: action.Words, is_chosen: bool) -> face.But
     face.Button { words, does: face.tell("answer $side"), look: if is_chosen { .Main } else { .Plain } }
 }
 
-priv fn push_side(mut rows: Vec<face.PassageLine>, text: Option<Vec<u16>>, side: face.Side) {
-    if text is .Some(words) { for line in js.split(words, '\n') { rows.push(face.PassageLine { side, parts: [(js.to_utf8(line), side != .Both)] }) } }
+/// One side of a difference in whole lines: `start` and `end` are what both texts have before and after it on its lines.
+priv fn push_side(mut rows: Vec<face.PassageLine>, start: str, text: Option<Vec<u16>>, end: str, side: face.Side) {
+    let words = text ?? return
+    let lines = js.split(words, '\n')
+    for i in 0..lines.len() {
+        let parts: Vec<(str, bool)> = []
+        if i == 0 && start != "" { parts.push((start.clone(), false)) }
+        parts.push((js.to_utf8(lines[i]), true))
+        if i + 1 == lines.len() && end != "" { parts.push((end.clone(), false)) }
+        rows.push(face.PassageLine { side, parts })
+    }
 }
 
-/// The lines next to a difference, at the end or the start of what both texts have.
-priv fn push_around(mut rows: Vec<face.PassageLine>, text: Option<Vec<u16>>, is_end: bool) {
-    let words = text ?? return
-    let all = js.split(words, '\n')
-    let from = if is_end { all.len().saturating_sub(AROUND) } else { 0 }
-    let to = if is_end { all.len() } else { std.num.min(all.len(), AROUND) }
-    for i in from..to { rows.push(face.PassageLine { side: .Both, parts: [(js.to_utf8(all[i]), false)] }) }
+/// The lines before the difference `i` that both texts have, and the start of its own line if it does not begin one.
+priv fn ahead_of(pieces: [notes.rules.JoinPiece], i: u64) -> (Vec<str>, str) {
+    let all: Vec<str> = if i > 0 { shared(pieces[i - 1]) } else { [] }
+    let is_part = !pieces[i].starts_line && !all.is_empty()
+    let count = if is_part { all.len() - 1 } else { all.len() }
+    let start = if is_part { all[count].clone() } else { "" }
+    if is_part && count == 0 && !pieces[i - 1].starts_line { start = "…$start" }
+    (all[count.saturating_sub(AROUND)..count].to_vec(), start)
+}
+
+/// The same behind it.
+priv fn behind(pieces: [notes.rules.JoinPiece], i: u64) -> (Vec<str>, str) {
+    let all: Vec<str> = if i + 1 < pieces.len() { shared(pieces[i + 1]) } else { [] }
+    let is_part = !all.is_empty() && !pieces[i + 1].starts_line
+    let from = if is_part { 1u64 } else { 0u64 }
+    let end = if is_part { all[0].clone() } else { "" }
+    if is_part && all.len() == 1 && i + 2 < pieces.len() && !pieces[i + 2].starts_line { end.push("…") }
+    (all[from..std.num.min(all.len(), from + AROUND)].to_vec(), end)
+}
+
+/// The lines of a piece that both texts have.
+priv fn shared(piece: notes.rules.JoinPiece) -> Vec<str> {
+    if piece.kind != .Same { return [] }
+    let words = piece.mine ?? return []
+    [js.to_utf8(line) for line in js.split(words, '\n')]
 }
 
 /// What stands beside the text.
