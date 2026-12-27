@@ -6,6 +6,8 @@ pub shareable service Desktop {
     /// Opens a web page in the user's browser. Any address but `http://` and `https://` is refused, since
     /// Windows would start programs with it too.
     fn open_page(url: str) fails { win.sys.OsError };
+    /// Moves a file to the Recycle Bin. Code 50: its drive has none, and nothing was done.
+    fn to_bin(path: str) fails { win.sys.OsError };
 }
 
 priv shareable extern service DesktopApi {
@@ -13,12 +15,23 @@ priv shareable extern service DesktopApi {
     fn execute(window: u64, operation: u64, @ptr file: [u16], arguments: u64, folder: u64, show: i32) -> u64 = "ShellExecuteW";
     fn start_com(reserved: u64, how: u32) -> i32 = "CoInitializeEx";
     fn end_com() = "CoUninitialize";
+    fn drive_kind(@ptr root: [u16]) -> u32 = "GetDriveTypeW";
+    fn move_files(operation: u64) -> i32 = "SHFileOperationW";
 }
+
+/// The longest path that `SHFileOperationW` takes, with its zero.
+priv const PATH_MOST: u64 = 260
 
 priv fn check_page(url: str) fails { win.sys.OsError } {
     if !url.starts_with("https://") && !url.starts_with("http://") {
         fail win.sys.OsError { code: 87, message: "This is not the address of a web page" } // ERROR_INVALID_PARAMETER
     }
+}
+
+priv fn bytes_of(units: [u16]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(units.len * 2)
+    for unit in units { out.push((unit & 0xFF).to_u8()); out.push((unit >> 8).to_u8()) }
+    out
 }
 
 /// The answers of `ShellExecuteW` up to 32. They look like Windows errors, and only some are.
@@ -48,15 +61,36 @@ pub layer Desktop.Live: Desktop needs { DesktopApi, win.sys.Kernel } {
         let result = DesktopApi.execute(0, 0, win.sys.wide(url), 0, 0, 1)
         check_opened(result)?
     }
+    fn to_bin(path: str) fails { win.sys.OsError } {
+        // Elsewhere Windows would delete the file for good without a word. DRIVE_FIXED
+        if path.len() < 4 || !path[1..].starts_with(":\\") || DesktopApi.drive_kind(win.sys.wide(path[..3])) != 3 { fail win.sys.OsError { code: 50, message: "This drive has no Recycle Bin" } }
+        let files = win.sys.wide(path)
+        if files.len() > PATH_MOST { fail win.sys.OsError { code: 206, message: "The path is too long for the Recycle Bin" } }
+        // A list of files ends with an empty name.
+        files.push(0)
+        let names = win.sys.Block.of_bytes(bytes_of(files))
+        defer names.free()
+        // SHFILEOPSTRUCTW: FO_DELETE; FOF_SILENT, FOF_NOCONFIRMATION, FOF_ALLOWUNDO, FOF_NOERRORUI
+        let operation = win.sys.Block.new(56)
+        defer operation.free()
+        win.sys.Kernel.store_word(operation.address + 8, [3u64, names.address], 16)
+        win.sys.Kernel.store_word(operation.address + 32, [0x0454u64], 8)
+        let has_com = DesktopApi.start_com(0, 6) >= 0
+        defer if has_com { DesktopApi.end_com() }
+        let result = DesktopApi.move_files(operation.address)
+        if result != 0 { fail win.sys.OsError { code: result.to_u32(), message: "Windows did not move the file to the Recycle Bin" } }
+        // fAnyOperationsAborted
+        if win.sys.load_u32(operation.address + 36) != 0 { fail win.sys.OsError { code: 1223, message: "Windows did not move the file to the Recycle Bin" } }
+    }
 }
 
 /// Reads back what was asked of a [[win.desktop.Desktop.Test]].
 pub shareable service Desktop.TestControl {
-    /// Every call that worked, as `alert` or `open https://..`.
+    /// Every call that worked, as `alert`, `open https://..` or `bin C:\..`.
     fn calls() -> Vec<str>;
 }
 
-/// Plays and opens nothing.
+/// Plays, opens and moves nothing.
 pub layer Desktop.Test: Desktop, Desktop.TestControl {
     let state: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
 
@@ -65,5 +99,6 @@ pub layer Desktop.Test: Desktop, Desktop.TestControl {
         check_page(url)?
         state.with { mut s => s.push("open $url") }
     }
+    fn to_bin(path: str) fails { win.sys.OsError } { state.with { mut s => s.push("bin $path") } }
     fn calls() -> Vec<str> { state.with { mut s => s.clone() } }
 }

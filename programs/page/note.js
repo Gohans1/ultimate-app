@@ -316,7 +316,7 @@ for (const what of ['pointerdown', 'wheel', 'keydown']) addEventListener(what, (
 // These work wherever the keys are on the page of a note.
 addEventListener('keydown', e => {
   if (!host || !(e.ctrlKey || e.metaKey) || e.altKey) return
-  const words = { f: 'find', 1: 'view page', 2: 'view source' }[e.key.toLowerCase()]
+  const words = { f: 'find', h: 'swap', 1: 'view page', 2: 'view source' }[e.key.toLowerCase()]
   if (words) { e.preventDefault(); deed('word', { words }) }
 })
 

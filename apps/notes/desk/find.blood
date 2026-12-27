@@ -1,0 +1,201 @@
+/// Finding words in the open note, and putting others in their place.
+namespace notes.desk
+
+/// The words that are looked for in the note, and where they are.
+@derive(std.Default)
+pub struct Find {
+    pub typed: str = ""
+    /// The search begins here: at the top of what was on the screen.
+    from: u64 = 0
+    pub places: Vec<(u64, u64)> = []
+    /// The one that is shown.
+    pub at: Option<u64> = .None
+    /// What is to stand there instead. None: only finding.
+    pub swap: Option<str> = .None
+    /// The same letters only, with their case and accents.
+    pub is_exact: bool = false
+    /// `typed` is a regular expression, and `$1` in `swap` is what its first group found.
+    pub is_pattern: bool = false
+    /// The regular expression is not finished, or wrong.
+    pub is_broken: bool = false
+    /// The words for each of `places`.
+    priv swaps: Vec<Vec<u16>> = []
+}
+
+/// "2 of 14".
+pub fn Find.says(f: Find) -> action.Words {
+    if f.typed == "" { return face.same("") }
+    if f.is_broken { return face.words("Not finished", "Chưa đúng mẫu") }
+    let .Some(at) = f.at else { return face.words("No results", "Không thấy") }
+    face.words("${at + 1} of ${f.places.len()}", "${at + 1} trên ${f.places.len()}")
+}
+
+pub fn Find.tools(f: Find) -> Vec<face.Button> {
+    let using = f.using()
+    [
+        face.Button { words: face.words("Previous", "Trước"), does: face.tell("previous"), icon: .Some(.ChevronUp), look: .Quiet, is_bare: true, using: using.clone() },
+        face.Button { words: face.words("Next", "Sau"), does: face.tell("next"), icon: .Some(.ChevronDown), look: .Quiet, is_bare: true, using },
+        face.Button { words: face.words("Case and accents count", "Phân biệt hoa thường và dấu"), does: face.tell("exact"), icon: .Some(.CaseSensitive), look: if f.is_exact { .Plain } else { .Quiet }, is_bare: true },
+        face.Button { words: face.words("Regular expression", "Biểu thức chính quy"), does: face.tell("pattern"), icon: .Some(.Regex), look: if f.is_pattern { .Plain } else { .Quiet }, is_bare: true },
+        face.Button { words: face.words("Replace", "Thay"), does: face.tell("swap"), icon: .Some(.Replace), look: if f.swap is .Some(_) { .Plain } else { .Quiet }, is_bare: true },
+        face.Button { words: face.words("Close", "Đóng"), does: face.tell("done"), icon: .Some(.X), look: .Quiet, is_bare: true },
+    ]
+}
+
+/// Beside what is to stand there instead.
+pub fn Find.swap_buttons(f: Find) -> Vec<face.Button> {
+    [
+        face.Button { words: face.words("Replace", "Thay"), does: face.tell("swap-one"), using: f.using() },
+        face.Button { words: face.words("Replace all", "Thay hết"), does: face.tell("swap-all"), using: f.using() },
+    ]
+}
+
+priv fn Find.using(f: Find) -> face.Use { if f.places.is_empty() { .Off(face.words("Nothing found", "Không thấy gì")) } else { .Ready } }
+
+/// Looks for the selected words, else for those of the last time.
+fn Sitting.open_find(mut s: Sitting, mut o: OpenNote) {
+    if s.find is .None {
+        s.has_list = false
+        let find = Find { from: o.editor.top.at, ..std.mem.take(mut s.last_find) }
+        let (from, to) = o.editor.selection()
+        let words = js.to_utf8(o.note.text()[from..to])
+        if words != "" && !words.contains("\n") && !find.is_pattern { find.typed = words }
+        s.search(mut o, move find)
+    }
+    s.asks.push(.ToFind)
+}
+
+fn Sitting.close_find(mut s: Sitting, mut o: OpenNote) {
+    let find = std.mem.take(mut s.find) ?? return
+    if find.at is .Some(at) { o.select(find.places[at].1, find.places[at].1) }
+    s.last_find = Find { typed: find.typed.clone(), swap: .None, is_exact: find.is_exact, is_pattern: find.is_pattern }
+    s.asks.push(.ToText)
+    o.redraw()
+}
+
+fn Sitting.find_word(mut s: Sitting, mut o: OpenNote, what: str, more: str, now: i64) {
+    if what == "find" { return s.open_find(mut o) }
+    if what == "swap" && s.find is .None { s.open_find(mut o) }
+    let find = std.mem.take(mut s.find) ?? return
+    match what {
+        "for" => find.typed = more.clone()
+        "exact" => find.is_exact = !find.is_exact
+        "pattern" => find.is_pattern = !find.is_pattern
+        "swap" => { find.swap = if find.swap is .Some(_) { .None } else { .Some("") }; s.find = .Some(find); s.follow(o); return }
+        "into" => { find.swap = .Some(more.clone()); s.find = .Some(find); s.follow(o); return }
+        "next" | "previous" => {
+            let count = find.places.len()
+            if count > 0 { find.at = .Some(if find.at is .Some(at) { if what == "previous" { (at + count - 1) % count } else { (at + 1) % count } } else { 0 }) }
+            s.find = .Some(find)
+            return s.show_found(mut o)
+        }
+        "swap-one" => {
+            let .Some(at) = find.at else { s.find = .Some(find); return }
+            let (from, to) = find.places[at]
+            let put = o.editor.swap_all(o.note.text(), [editor.NewWords { from, to, words: find.swaps[at].clone() }])
+            if put.1 > 0 || !o.put(put.0, now) {
+                s.asks.push(.Say(refused()))
+                s.find = .Some(find)
+                return
+            }
+            // On to the next one, and never into what was just written.
+            find.from = o.editor.ends().1
+        }
+        "swap-all" => {
+            let swaps: Vec<editor.NewWords> = []
+            for i in 0..find.places.len() { swaps.push(editor.NewWords { from: find.places[i].0, to: find.places[i].1, words: find.swaps[i].clone() }) }
+            let count = swaps.len()
+            let (put, left) = o.editor.swap_all(o.note.text(), swaps)
+            if count > left && !o.put(put, now) { left = count }
+            s.asks.push(.Say(if left == count { refused() } else if left > 0 {
+                face.words("${count - left} replaced. $left cannot be changed in this view.", "Đã thay ${count - left} chỗ. $left chỗ không sửa được ở chế độ này.")
+            } else { face.words("$count replaced", "Đã thay $count chỗ") }))
+        }
+        _ => {}
+    }
+    s.search(mut o, move find)
+}
+
+priv fn refused() -> action.Words { face.words("This cannot be changed here. Use the Source view.", "Không sửa được ở đây. Hãy dùng chế độ Nguồn.") }
+
+/// Looks anew, from where the search began.
+priv fn Sitting.search(mut s: Sitting, mut o: OpenNote, move find: Find) {
+    find.look(o)
+    find.at = if find.places.is_empty() { .None } else { .Some(find.places.find_index { one => one.0 >= find.from } ?? 0) }
+    s.find = .Some(find)
+    s.show_found(mut o)
+}
+
+priv fn Sitting.show_found(s: Sitting, mut o: OpenNote) {
+    if s.find is .Some(find) && find.at is .Some(at) {
+        let (from, to) = find.places[at]
+        o.editor.select(o.note.text(), from, to)
+        o.show_at(from)
+    }
+    o.redraw()
+}
+
+/// The text is another one now, so what was found stands elsewhere.
+pub fn Sitting.follow(mut s: Sitting, o: OpenNote) {
+    let find = std.mem.take(mut s.find) ?? return
+    find.look(o)
+    find.at = if find.at is .Some(at) && !find.places.is_empty() { .Some(std.num.min(at, find.places.len() - 1)) } else { .None }
+    s.find = .Some(find)
+}
+
+priv fn Find.look(mut f: Find, o: OpenNote) {
+    f.places = []
+    f.swaps = []
+    f.is_broken = false
+    if f.typed == "" { return }
+    let shown = o.editor.shown_text(o.note.text())
+    let found = if f.is_pattern { by_pattern(shown.text, f) catch { _ => { f.is_broken = true; return } } } else { by_words(shown.text, f) }
+    for (from, to, words) in found {
+        f.places.push(o.editor.place_of(shown, from, to))
+        f.swaps.push(words.clone())
+    }
+}
+
+priv fn by_words(text: [u16], f: Find) -> Vec<(u64, u64, Vec<u16>)> {
+    let wanted = js.units(f.typed)
+    let swap = js.units(f.swap ?? "")
+    if !f.is_exact { return [(one.start, one.end, swap.clone()) for one in notes.rules.Folded.new(text).find(wanted)] }
+    let out: Vec<(u64, u64, Vec<u16>)> = []
+    let from: u64 = 0
+    while js.index_of(text, wanted, from) is .Some(at) {
+        from = at + wanted.len()
+        out.push((at, from, swap.clone()))
+    }
+    out
+}
+
+priv fn by_pattern(text: [u16], f: Find) -> Vec<(u64, u64, Vec<u16>)> fails { regex.Refused } {
+    let pattern = regex.pike_unicode("(?m${if f.is_exact { "" } else { "i" }})${f.typed}")?
+    let bytes = std.bytes.of_str(js.to_utf8(text))
+    let work = pattern.work()
+    let all = regex.captures_all_bytes(pattern, mut work, bytes)
+    let out: Vec<(u64, u64, Vec<u16>)> = []
+    let way = Way {}
+    for i in 0..all.len() {
+        let caught = all.get(i)
+        let (from, to) = caught.group(0) ?? continue
+        if from == to { continue }
+        let words = if f.swap is .Some(swap) { js.units(std.text.from_utf8_lossy(regex.expand_template(swap, bytes, caught).view_of())) } else { [] }
+        let start = way.reach(text, from)
+        out.push((start, way.reach(text, to), words))
+    }
+    out
+}
+
+/// From places in UTF-8 to places in UTF-16, one after the other.
+priv struct Way { bytes: u64 = 0, units: u64 = 0 }
+
+priv fn Way.reach(mut w: Way, text: [u16], bytes: u64) -> u64 {
+    while w.bytes < bytes {
+        let unit = text[w.units]
+        // Each half of a pair is two of its four bytes.
+        w.bytes += if unit < 0x80 { 1 } else if unit < 0x800 { 2 } else if unit >= 0xD800 && unit < 0xE000 { 2 } else { 3 }
+        w.units += 1
+    }
+    w.units
+}
