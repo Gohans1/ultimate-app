@@ -71,9 +71,8 @@ pub fn converse(version: str, who: || -> Result<Client, action.Error>, receive: 
     defer std.tasks.CancelSource.close(move greeted)
     let _ = all {
         listen(client, open, out, gone, greeted, askings, askers, receive),
-        ask_aside(client, askings, askers, gone),
+        ask_aside(client, askings, askers, gone, open, out, silent, close),
         speak(client, first, is_welcome, open, out, gone, greeted, silent, send),
-        send_away(open, out, gone, silent, close),
     }
 }
 
@@ -88,18 +87,6 @@ priv fn close_one(move o: Open) -> Option<str> {
     let Open { line, place } = move o
     line.close()
     place
-}
-
-/// Waits until the client is to go, for whatever reason, and ends the connection without its help.
-priv fn send_away(open: std.sync.Mutex<Vec<Open>>, out: std.sync.Channel<action.Message>, gone: std.tasks.CancelSource, silent: std.tasks.CancelSource, close: || -> ())
-    needs { std.tasks.Tasks }
-{
-    gone.token().wait()
-    // `begin` looks at `gone` under the same lock, so no call can come after this.
-    open.with { mut o => for i in 0..o.len() { o[i].line.stop() } }
-    out.close()
-    let _ = silent.token().wait_timeout(LAST_WORDS_MS * 1_000_000)
-    close()
 }
 
 priv fn listen(client: Client, open: std.sync.Mutex<Vec<Open>>, out: std.sync.Channel<action.Message>, gone: std.tasks.CancelSource, greeted: std.tasks.CancelSource, askings: std.sync.Channel<Asking>, askers: hands.Hands, receive: || -> Option<str>)
@@ -163,22 +150,39 @@ priv fn asking_drop(move a: Asking) {
 }
 
 /// Each question on a task of its own, so that no mini app waits for another one. [[Guests.take]] bounds them.
-priv fn ask_aside(client: Client, askings: std.sync.Channel<Asking>, askers: hands.Hands, gone: std.tasks.CancelSource) needs { Crew, Apps, Guard, std.tasks.Tasks } {
+/// When the client is to go, this ends the connection without its help.
+priv fn ask_aside(client: Client, askings: std.sync.Channel<Asking>, askers: hands.Hands, gone: std.tasks.CancelSource, open: std.sync.Mutex<Vec<Open>>, out: std.sync.Channel<action.Message>, silent: std.tasks.CancelSource, close: || -> ())
+    needs { Crew, Apps, Guard, std.tasks.Tasks }
+{
+    ask_loop(client, askings, askers, gone)
+    // `begin` looks at `gone` under the same lock, so no call can come after this.
+    open.with { mut o => for i in 0..o.len() { o[i].line.stop() } }
+    out.close()
+    let _ = silent.token().wait_timeout(LAST_WORDS_MS * 1_000_000)
+    close()
+}
+
+priv fn ask_loop(client: Client, askings: std.sync.Channel<Asking>, askers: hands.Hands, gone: std.tasks.CancelSource) needs { Crew, Apps, Guard, std.tasks.Tasks } {
     scope {
         let team = hands.Team.new()
         defer team.join()
-        while askers.wanted() is .Some(number) {
-            team.let_go(askers.gone())
-            team.add(number, fork {
-                defer askers.leave(number)
-                ask_waiting(client, askings, askers, gone)
-            })
+        loop {
+            if gone.is_cancelled() { break }
+            if askers.try_wanted() is .Some(number) {
+                team.let_go(askers.gone())
+                team.add(number, fork {
+                    defer askers.leave(number)
+                    ask_waiting(client, askings, askers, gone)
+                })
+                continue
+            }
+            if gone.token().wait_timeout(25_000_000) { break }
         }
     }
 }
 
 priv fn ask_waiting(client: Client, askings: std.sync.Channel<Asking>, askers: hands.Hands, gone: std.tasks.CancelSource) needs { Crew, Apps, Guard } {
-    while move askers.next(askings) is .Some(a) {
+    while move askers.next_until(askings, gone) is .Some(a) {
         if gone.is_cancelled() { asking_drop(move a) } else {
             let Asking { name, input, confirm, line } = move a
             run(client, name, input, confirm, move line)
@@ -261,8 +265,10 @@ priv fn admit(client: Client, name: str, input: str, confirm: str, line: action.
     let about = Crew.about(name) ?? fail action.Error { reason: .NotFound, message: "there is no action `$name`", next: "look at the list of actions" }
     Crew.check_on(name)?
     Guard.admit(about, input, confirm, client, || {
-        let subject = try subject_of(about, input, client.kind, line)
-        Crew.check_on(name)?
+        let subject = try {
+            Crew.check_on(name)?
+            subject_of(about, input, client.kind, line)?
+        }
         if line.is_stopped() { .Err(cancelled()) } else { subject }
     })?
 }
