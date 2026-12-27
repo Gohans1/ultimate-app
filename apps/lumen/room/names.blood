@@ -1,0 +1,222 @@
+/// The names of the lamps over the studio: beside their lamp, easing to a new place, and held where a hand let go of them.
+namespace lumen.room
+
+/// One name, with the buttons that open beside it.
+@derive(Eq, Show, std.Json)
+pub struct Pin {
+    pub id: u32
+    pub name: str
+    /// The middle of the name, and how wide it and its buttons are.
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub tools: f64
+    pub opens_left: bool
+    /// The line to its lamp, in radians and points.
+    pub angle: f64
+    pub leader: f64
+    pub tint: str
+    pub is_on: bool
+    pub is_open: bool
+    pub is_alone: bool
+    pub is_board: bool
+    /// In a lesson its number, or 0.
+    pub step: u32
+    /// Angle and distance while a hand moves it, and where that stands.
+    pub measure: str
+    pub measure_x: f64
+    pub measure_y: f64
+}
+
+struct Names {
+    /// Where the solver wants them, where they are shown, and the lamps they were placed for.
+    priv wanted: Vec<lumen.client.Label> = []
+    priv shown: Vec<lumen.client.Label> = []
+    priv anchors: Vec<Anchor> = []
+    priv ids: Vec<u32> = []
+    priv last_ms: i64 = 0
+    priv is_easing: bool = false
+    priv grip: Option<Held> = .None
+    priv readout: Option<lumen.client.Label> = .None
+}
+
+/// Where a name was put by hand, as long as its lamp stays there.
+struct Held { lamp: lumen.Lamp, grip: lumen.client.Grip }
+
+/// A lamp on the screen. `shift`: from the middle of the name to the middle of the name with its buttons.
+@derive(Copy)
+priv struct Anchor { at: lumen.client.Label, name: f64, tools: f64, shift: f64 }
+
+fn Names.forget(mut n: Names) { n = Names {} }
+
+fn Names.forget_grip(mut n: Names) { n.grip = .None }
+
+/// The middle of the name of a lamp, where a hand takes it.
+fn Names.middle_of(n: Names, id: u32) -> Option<lumen.client.Spot> {
+    for i in 0..n.ids.len() { if n.ids[i] == id && i < n.shown.len() { return .Some(lumen.client.Spot { x: n.shown[i].x - n.anchors[i].shift, y: n.shown[i].y }) } }
+    .None
+}
+
+fn Names.grip_at(mut n: Names, lamp: lumen.Lamp, at: lumen.client.Spot) {
+    match std.mem.take(mut n.grip) {
+        .Some(held) if held.lamp.id == lamp.id => {
+            let grip = held.grip
+            grip.at = at
+            n.grip = .Some(Held { lamp, grip })
+        }
+        _ => { n.grip = .Some(Held { lamp, grip: lumen.client.Grip.new(at) }) }
+    }
+}
+
+/// The room a name takes in the font of both pictures, so that nobody has to measure it.
+priv fn width_of(name: str) -> f64 {
+    let letters = 0u32
+    for _ in name.chars() { letters += 1 }
+    26.0 + letters.to_f64() * 6.6
+}
+
+priv const BUTTON: f64 = 28.0
+
+priv fn on_screen(view: lumen.client.View, p: math.Vec3) -> lumen.client.Spot {
+    let s = view.project(p)
+    lumen.client.Spot { x: (s.x * 0.5 + 0.5) * view.frame.width, y: (0.5 - s.y * 0.5) * view.frame.height }
+}
+
+/// Places the names for the studio as it stands.
+fn Room.place_names(mut r: Room, language: app.Language, now: i64) {
+    let view = r.studio.view()
+    let frame = view.frame
+    let lamps = r.standing(now)
+    let ids = [l.id for l in lamps]
+    if ids != r.names.ids {
+        let grip = std.mem.take(mut r.names.grip)
+        r.names = Names { ids: ids.clone(), grip: move grip }
+    }
+    let is_lesson = r.desk.lesson is .Some(_)
+    let open = r.opened()
+    let hardware: Vec<lumen.client.Spot> = [on_screen(view, lumen.camera_position_at(r.desk.session.set.tripod))]
+    let anchors: Vec<Anchor> = []
+    let chosen = lamps.len()
+    for i in 0..lamps.len() {
+        let l = lamps[i]
+        if l.id == open { chosen = i }
+        let back = back_of(l)
+        let mount = l.mount_depth().to_f32()
+        let head = l.position().add(back.scale(mount * 0.58))
+        // A low lamp for the paper often stands right behind a large box: then the name points to its stand.
+        let is_behind = !view.from_top && l.aim == .Backdrop
+        if is_behind { hardware.push(on_screen(view, head)) }
+        let axle = l.position().add(back.scale(mount))
+        let s = on_screen(view, if is_behind { math.Vec3.new(axle.x, (axle.y - 0.2).max(0.17) * 0.5, axle.z) } else { head })
+        let name = width_of(language.pick(l.name.words()))
+        let tools = if l.id != open { 0.0 } else if is_lesson { BUTTON } else if l.fixture.is_board() { BUTTON * 2.0 } else { BUTTON * 3.0 }
+        let shift = tools / 2.0
+        if tools > 0.0 {
+            let old: Option<f64> = if i < r.names.anchors.len() && r.names.anchors[i].shift != 0.0 { .Some(r.names.anchors[i].shift) } else { .None }
+            if old is .Some(before) { if before < 0.0 { shift = -shift } } else {
+                let x = if i < r.names.shown.len() { r.names.shown[i].x } else { frame.width / 2.0 }
+                let need = name / 2.0 + tools + 6.0
+                if frame.width - x < need && x >= need { shift = -shift }
+            }
+        }
+        anchors.push(Anchor { at: lumen.client.Label { x: s.x, y: s.y, width: name + tools }, name, tools, shift })
+    }
+    let subject = view.area_of(bust(), math.Mat4.from_rotation_y(lumen.radians(r.desk.session.set.rig.turn)))
+    let fixed = r.held_name(lamps, anchors, chosen, frame, subject)
+    let is_dragged = r.is_dragging()
+    r.names.readout = if is_dragged && fixed is .Some(pin) {
+        let others = [r.names.wanted[i] for i in 0..r.names.wanted.len() if i != chosen]
+        pin.readout(if r.is_lifting() { 82.0 } else { 103.0 }, frame, subject, others, r.names.readout)
+    } else { .None }
+    // Seen from their lamps, so that a lamp that moves does not lose its place to one that stands.
+    let previous: Vec<lumen.client.Label> = []
+    if r.names.wanted.len() == anchors.len() && !(is_lesson && !is_dragged) {
+        for i in 0..anchors.len() {
+            let (a, b) = (anchors[i], r.names.anchors[i])
+            previous.push(lumen.client.Label { x: r.names.wanted[i].x + a.at.x - b.at.x + a.shift - b.shift, y: r.names.wanted[i].y + a.at.y - b.at.y, width: a.at.width })
+        }
+    }
+    let wanted = lumen.client.layout([a.at for a in anchors], frame, chosen, fixed, lumen.client.Crowd { subject, readout: r.names.readout, hardware: move hardware, previous: move previous })
+    r.ease(move wanted, move anchors, if fixed is .Some(_) { .Some(chosen) } else { .None }, frame, subject, is_dragged, now)
+}
+
+/// Where the chosen name is kept because a hand put it there.
+priv fn Room.held_name(mut r: Room, lamps: Vec<lumen.Lamp>, anchors: Vec<Anchor>, chosen: u64, frame: lumen.client.Frame, subject: Option<lumen.client.Area>) -> Option<lumen.client.Label> {
+    let held = std.mem.take(mut r.names.grip)?
+    if chosen >= lamps.len() { return .None }
+    let l = lamps[chosen]
+    let is_there = l.id == held.lamp.id && lumen.wrapped(l.azimuth - held.lamp.azimuth).abs() < 0.001 && (l.distance - held.lamp.distance).abs() < 0.0001 && (l.height - held.lamp.height).abs() < 0.0001
+    if !is_there { return .None }
+    let grip = held.grip
+    let previous: Option<lumen.client.Label> = if chosen < r.names.wanted.len() { .Some(r.names.wanted[chosen]) } else { .None }
+    let label = grip.held(anchors[chosen].at, frame, subject, previous, anchors[chosen].shift)
+    r.names.grip = .Some(Held { lamp: held.lamp, grip })
+    .Some(label)
+}
+
+/// Goes a step from where the names are to where they belong.
+priv fn Room.ease(mut r: Room, move wanted: Vec<lumen.client.Label>, move anchors: Vec<Anchor>, fixed: Option<u64>, frame: lumen.client.Frame, subject: Option<lumen.client.Area>, is_dragged: bool, now: i64) {
+    let elapsed = (now - r.names.last_ms).to_f64()
+    if elapsed > 80.0 { elapsed = 16.0 }
+    r.names.last_ms = now
+    let is_new = r.names.shown.len() != wanted.len() || r.desk.is_still
+    let shown: Vec<lumen.client.Label> = []
+    r.names.is_easing = false
+    for i in 0..wanted.len() {
+        let to = wanted[i]
+        if is_new || (is_dragged && fixed == .Some(i)) {
+            shown.push(to)
+            continue
+        }
+        let (last, before, anchor) = (r.names.shown[i], r.names.anchors[i], anchors[i])
+        let from = lumen.client.Label { x: last.x + anchor.shift - before.shift, y: last.y, width: to.width }
+        let others: Vec<lumen.client.Label> = if fixed is .Some(at) && at != i { [wanted[at]] } else { [] }
+        let next = lumen.client.Label.tracked(from, to, anchor.at, before.at, elapsed, subject, others)
+        if next != to {
+            r.names.is_easing = true
+            next = lumen.client.Label { x: next.x.max(next.width / 2.0 + 5.0).min(frame.width - next.width / 2.0 - 5.0), y: next.y.max(16.0).min(frame.height - 16.0), ..next }
+        }
+        shown.push(next)
+    }
+    r.names.wanted = wanted
+    r.names.shown = shown
+    r.names.anchors = anchors
+}
+
+/// The lamp whose buttons are open.
+fn Room.opened(r: Room) -> u32 { if r.desk.lesson is .Some(lesson) { lesson.lamps[lesson.index].id } else { r.desk.open } }
+
+fn Room.pins(r: Room, language: app.Language, now: i64) -> Vec<Pin> {
+    let lamps = r.standing(now)
+    let mono = r.desk.mono.amount(now)
+    let open = r.opened()
+    let out: Vec<Pin> = []
+    for i in 0..std.num.min(lamps.len(), r.names.shown.len()) {
+        let (l, at, anchor) = (lamps[i], r.names.shown[i], r.names.anchors[i])
+        let (x, y) = (at.x - anchor.shift, at.y)
+        let (dx, dy) = (anchor.at.x - x, anchor.at.y - y)
+        let own = r.desk.lamp(l.id)
+        let readout: Option<lumen.client.Label> = if l.id == open { r.names.readout } else { .None }
+        out.push(Pin {
+            id: l.id, name: language.pick(l.name.words()), x, y, width: anchor.name, tools: anchor.tools, opens_left: anchor.shift < 0.0
+            angle: std.f64.atan2(dy, dx), leader: (dx.hypot(dy) - 8.0).max(0.0).min(150.0)
+            tint: l.colour.greyer(mono).text(), is_on: if l.id == open && own is .Some(one) { one.on } else { l.on }, is_open: l.id == open
+            is_alone: r.desk.solo == l.id, is_board: l.fixture.is_board(), step: if r.desk.lesson is .Some(_) { i.to_u32() + 1 } else { 0 }
+            measure: if readout is .Some(_) { r.measure(l) } else { "" }
+            measure_x: if readout is .Some(m) { m.x } else { 0.0 }, measure_y: if readout is .Some(m) { m.y } else { 0.0 }
+        })
+    }
+    out
+}
+
+fn Room.is_dragging(r: Room) -> bool { if r.hands.hold is .Lamp { drag, .. } { drag.has_moved } else { false } }
+
+priv fn Room.is_lifting(r: Room) -> bool { if r.hands.hold is .Lamp { drag, .. } { drag.is_lifted() } else { false } }
+
+/// `-45° · 1.14 m`, or the height while that is what changes.
+fn Room.measure(r: Room, standing: lumen.Lamp) -> str {
+    if r.is_lifting() { return "${metres(standing.height)} m" }
+    "${standing.in_set().azimuth.round().to_i32()}° · ${metres(standing.distance)} m"
+}
+
+fn metres(length: f32) -> str { face.written((length * 100.0).round().to_i32(), 2) }

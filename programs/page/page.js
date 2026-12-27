@@ -6,6 +6,7 @@ const SVG = 'http://www.w3.org/2000/svg'
 const nodes = new Map([[0, document.body]])
 const encoder = new TextEncoder(), decoder = new TextDecoder()
 const scrolled = new Map(), games = new Map()
+let studio
 let blood, page, socket, wait = 0, visiting = false, asleep = 0
 
 // Texts and bytes go as their place in Blood's memory and their length.
@@ -61,6 +62,8 @@ function obey(orders) {
   for (const made of layers) {
     const root = made.querySelector?.('[data-game]')
     if (root) open(root)
+    const lamps = made.querySelector?.('[data-studio]')
+    if (lamps) light(lamps)
     if (made.localName === 'dialog') made.showModal()
     else if (made.popover) made.showPopover()
   }
@@ -73,6 +76,7 @@ function obey(orders) {
   }
   for (const [key, value] of orders.keep) keep(`note:${key}`, value)
   note.follow(orders.note)
+  if (orders.studio) studio?.follow(orders)
   if (orders.focus === 'note') note.focus()
   else if (orders.focus === 'none') document.activeElement?.blur()
   else if (orders.focus) { const field = document.getElementById(orders.focus); field?.focus(); field?.select?.() }
@@ -119,7 +123,7 @@ function remove(node, id) {
   // Closed first, so that the focus goes back to where it was.
   if (node.localName === 'dialog') node.close()
   else if (node.popover) node.hidePopover()
-  for (const one of node.querySelectorAll('*')) { nodes.delete(one.blood); shut(one) }
+  for (const one of node.querySelectorAll('*')) { nodes.delete(one.blood); shut(one); if ('studio' in one.dataset) { studio?.close(); studio = null } }
   nodes.delete(id)
   node.remove()
 }
@@ -132,6 +136,23 @@ async function shut(root) {
   const game = games.get(root)
   games.delete(root);
   (await game)?.close()
+}
+
+// So is Lumen, `apps/lumen/web`. `last`: what it has to show once it is there.
+async function light(root) {
+  const mine = studio = { last: null, follow(orders) { this.last = orders }, close() {} }
+  const { mount } = await import('/studio/lumen/lumen.js')
+  if (studio !== mine) return
+  const room = mount(root, deed => tell('page_touch', deed, Date.now()), (purpose, jpeg) => tell('page_captured', purpose, jpeg))
+  studio = {
+    root, close: room.close,
+    follow(orders) {
+      room.show(orders.studio)
+      for (const one of orders.capture) room.capture(one)
+      if (orders.export) room.export(orders.export)
+    },
+  }
+  if (mine.last) studio.follow(mine.last)
 }
 
 // What the person does. `data-…` holds the number that `tell` hands back.

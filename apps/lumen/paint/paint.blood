@@ -1,0 +1,96 @@
+namespace lumen.paint
+
+/// What the pictures are made from, by the numbers of `lumen.model.Files`. The portrait needs the first three, the studio
+/// the others and the last.
+pub const FILES: [str; 7] = ["models/david-hd.glb", "models/david.sdf", "studio/stand-in.glb", "studio/reflections.rgb9e5", "studio/split-sum.f32", "studio/prints.rgba", "agx.bin"]
+priv const PORTRAIT: lumen.scene.Downloads = lumen.scene.Downloads { scan: 0, field: 1, display: 6 }
+priv const STUDIO: lumen.scene.StudioDownloads = lumen.scene.StudioDownloads { stand_in: 2, reflections: 3, split_sum: 4, prints: 5, display: 6 }
+
+pub enum Painter {
+    Loading(lumen.scene.Loader),
+    Portrait(lumen.scene.Portrait),
+    Compiling(lumen.scene.StudioShaders),
+    Studio(lumen.scene.Studio),
+    /// This graphics card cannot do it.
+    Refused,
+}
+
+pub fn Painter.open(of: lumen.room.Stage) -> Painter needs { lumen.gl.Gl, lumen.model.Files } {
+    match of {
+        .Portrait => try { Painter.Loading(lumen.scene.Loader.open(PORTRAIT)?) } catch { lumen.scene.Refused { .. } => Painter.Refused }
+        .Studio => .Compiling(lumen.scene.StudioShaders.compile())
+    }
+}
+
+/// One step of getting ready, which is short enough to keep a page alive. False when there is none left.
+pub fn Painter.step(move p: Painter) -> (Painter, bool) needs { lumen.gl.Gl, lumen.model.Files } {
+    try {
+        match move p {
+            .Loading(loader) => if loader.step()? { (Painter.Loading(move loader), true) } else { (Painter.Portrait(loader.finish()?), false) }
+            .Compiling(shaders) => (Painter.Studio(shaders.open(STUDIO)?), false)
+            other => (move other, false)
+        }
+    } catch { lumen.scene.Refused { .. } => (Painter.Refused, false) }
+}
+
+/// For a surface of this many points. Returns how many dots it needs.
+pub fn Painter.resize(move p: Painter, width: f32, height: f32, ratio: f32) -> (Painter, lumen.Size) needs { lumen.gl.Gl } {
+    match move p {
+        .Portrait(portrait) => match try portrait.resize(width, height, ratio) {
+            .Ok(size) => (.Portrait(move portrait), size)
+            .Err(_) => {
+                portrait.close()
+                (.Refused, NONE)
+            }
+        }
+        .Studio(studio) => {
+            let size = lumen.Size { width: (width * ratio).round().max(1.0).to_u32(), height: (height * ratio).round().max(1.0).to_u32() }
+            match try studio.resize(size) {
+                .Ok(_) => (.Studio(move studio), size)
+                .Err(_) => {
+                    studio.close()
+                    (.Refused, NONE)
+                }
+            }
+        }
+        other => (move other, NONE)
+    }
+}
+
+priv const NONE: lumen.Size = lumen.Size { width: 0, height: 0 }
+
+/// `is_before`: the set that the order compares with, instead of its own.
+pub fn Painter.draw(move p: Painter, order: lumen.room.Order, is_before: bool = false) -> Painter needs { lumen.gl.Gl } {
+    let setup = if is_before && order.before is .Some(still) && still.setup is .Some(kept) { kept.clone() } else { order.setup.clone() }
+    let .Ok(rig) = try setup.rig() else { return p }
+    match move p {
+        .Portrait(portrait) => {
+            portrait.draw(rig, order.monochrome)
+            .Portrait(move portrait)
+        }
+        .Studio(studio) => {
+            studio.draw(lumen.scene.Scenery {
+                rig: lumen.Rig { scene_turn: order.studio_turn, camera_turn: order.tripod, ..rig }.in_room(), eye: eye_of(order.eye), from_top: order.from_top, monochrome: order.monochrome
+                selected: order.selected, hovered: order.hovered, is_dragged: order.is_dragged, camera: match order.camera { .Away => .Away, .Over => .Over, .Moves => .Moves }
+            })
+            .Studio(move studio)
+        }
+        other => move other
+    }
+}
+
+priv fn eye_of(n: Vec<f32>) -> lumen.scene.Eye { lumen.scene.Eye { position: math.Vec3.new(n[0], n[1], n[2]), projection: matrix(n, 3), view: matrix(n, 19) } }
+
+priv fn matrix(n: Vec<f32>, at: u64) -> math.Mat4 { math.Mat4.from_cols(column(n, at), column(n, at + 4), column(n, at + 8), column(n, at + 12)) }
+
+priv fn column(n: Vec<f32>, at: u64) -> math.Vec4 { math.Vec4.new(n[at], n[at + 1], n[at + 2], n[at + 3]) }
+
+pub fn Painter.close(move p: Painter) needs { lumen.gl.Gl } {
+    match move p {
+        .Loading(loader) => loader.close()
+        .Portrait(portrait) => portrait.close()
+        .Compiling(shaders) => shaders.close()
+        .Studio(studio) => studio.close()
+        .Refused => {}
+    }
+}
