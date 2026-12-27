@@ -1,0 +1,376 @@
+/// The state of one client, and all that changes it.
+namespace client
+
+pub const HOME: str = "home"
+/// A gap shorter than this shows nothing.
+pub const PATIENCE_MS: i64 = 3_000
+/// So many pages one can go back.
+priv const MAX_BACK: u64 = 50
+/// Answers of pages that are closed stay, so that a page is whole at once when it is opened again. Not more than these.
+priv const MAX_KEPT: u64 = 64
+
+pub struct Client {
+    pub facts: face.Facts
+    pub faces: Vec<face.Face>
+    pub statuses: Vec<action.Status> = []
+    pub asks: Vec<app.Ask> = []
+    pub apps: Vec<app.MiniApp> = []
+    pub settings: app.Settings = app.Settings {}
+    /// The program wants to know whether the person is sure.
+    pub question: Option<Question> = .None
+    /// The page at the address, made anew by [[Client.refresh]].
+    pub page: face.Page = face.Page {}
+    priv link: wire.Link
+    priv followed: Vec<Followed> = []
+    priv pressed: Vec<Pressed> = []
+    priv before: Vec<str> = []
+    priv after: Vec<str> = []
+    /// The connection went then, and nobody was told yet.
+    priv gone_at: Option<i64> = .None
+    /// There is something new to draw.
+    priv is_stale: bool = true
+    /// What to send, with the number of its call.
+    priv out: Vec<(u64, str)> = []
+    priv news: Vec<News> = []
+}
+
+priv struct Followed { priv id: u64, priv follow: face.Follow }
+
+/// `words` are those of the button.
+priv struct Pressed { priv id: u64, priv request: action.Request<action.Nothing>, priv words: action.Words, priv then: Vec<face.Does> }
+
+pub struct Question {
+    pub title: action.Words
+    pub says: action.Words
+    /// The button that does it.
+    pub deed: action.Words
+    pub is_danger: bool
+    priv request: action.Request<action.Nothing>
+    priv confirm: str
+}
+
+/// What is not a state: whoever draws does it once.
+pub enum News {
+    Said(face.Said),
+    Failed(action.Words),
+    Copy(str),
+    /// Somebody asked for the window.
+    ToFront,
+    /// Another page is open.
+    Moved,
+    /// The program at the other end is another version than this client.
+    Changed,
+}
+
+pub fn Client.new(move faces: Vec<face.Face>, now: i64, offset: i32, is_here: bool) -> Client {
+    Client { facts: face.Facts { place: [HOME], now, offset, is_here }, faces: move faces, link: wire.Link.new(), gone_at: .Some(now) }
+}
+
+/// The mini app of the open page.
+pub fn Client.face(c: Client) -> Option<view face.Face> from { c } { c.find(c.facts.place[0]) }
+
+pub fn Client.find(c: Client, name: str) -> Option<view face.Face> from { c } {
+    for i in 0..c.faces.len() { if c.faces[i].name == name { return .Some(c.faces[i]) } }
+    .None
+}
+
+pub fn Client.is_on(c: Client, name: str) -> bool {
+    for one in c.apps { if one.name == name { return one.is_on } }
+    true
+}
+
+/// What there is to send since the last time.
+pub fn Client.take_out(mut c: Client) -> Vec<(u64, str)> { std.mem.take(mut c.out) }
+
+pub fn Client.take_news(mut c: Client) -> Vec<News> { std.mem.take(mut c.news) }
+
+// The person
+
+/// A press. `words` are those on the button, for the question that may come.
+pub fn Client.act(mut c: Client, does: face.Does, words: action.Words) {
+    match does {
+        .Nothing => {}
+        .Call(request) => c.run(request, words, "", [])
+        .Keep { key, value } => {
+            c.facts.kept.insert(key.clone(), value.clone())
+            c.is_stale = true
+        }
+        .Go { place } => c.go(place)
+        .Copy { text } => c.news.push(.Copy(text.clone()))
+        .Several(all) => {
+            let steps = all.clone()
+            c.several(steps, words)
+        }
+    }
+}
+
+/// What follows a call waits for its answer.
+priv fn Client.several(mut c: Client, all: Vec<face.Does>, words: action.Words) {
+    for i in 0..all.len() {
+        if all[i] is .Call(request) && i + 1 < all.len() { return c.run(request, words, "", all[i + 1..].to_vec()) }
+        c.act(all[i], words)
+    }
+}
+
+priv fn Client.run(mut c: Client, request: action.Request<action.Nothing>, words: action.Words, confirm: str, then: Vec<face.Does>) {
+    // A second press while the first waits does nothing.
+    for one in c.facts.sent { if one == request { return } }
+    let (id, asks) = c.link.call(request, confirm) catch { e => { c.fail_with(e); return } }
+    c.send(id, asks)
+    c.pressed.push(Pressed { id, request: request.clone(), words: words.clone(), then: then.clone() })
+    c.facts.sent.push(request.clone())
+    c.is_stale = true
+}
+
+pub fn Client.answer(mut c: Client, yes: bool) {
+    c.is_stale = true
+    let asked = std.mem.take(mut c.question) ?? return
+    if yes { c.run(asked.request, asked.deed, asked.confirm, []) }
+}
+
+/// Opens the page at `place`, `/system/processes`.
+pub fn Client.go(mut c: Client, place: str) {
+    let next = parts(place)
+    if next == c.facts.place { return }
+    c.before.push(c.address())
+    if c.before.len() > MAX_BACK { let _ = c.before.try_remove(0) }
+    c.after = []
+    c.move_to(move next)
+}
+
+pub fn Client.back(mut c: Client) {
+    if c.before.try_pop() is .Some(place) {
+        c.after.push(c.address())
+        c.move_to(parts(place))
+    }
+}
+
+pub fn Client.forward(mut c: Client) {
+    if c.after.try_pop() is .Some(place) {
+        c.before.push(c.address())
+        c.move_to(parts(place))
+    }
+}
+
+pub fn Client.can_go_back(c: Client) -> bool { !c.before.is_empty() }
+
+pub fn Client.can_go_forward(c: Client) -> bool { !c.after.is_empty() }
+
+pub fn Client.address(c: Client) -> str { "/${std.text.join(c.facts.place, "/")}" }
+
+priv fn parts(place: str) -> Vec<str> {
+    let out: Vec<str> = [part.clone() for part in place.split("/") if part != ""]
+    if out.is_empty() { [HOME] } else { out }
+}
+
+priv fn Client.move_to(mut c: Client, move next: Vec<str>) {
+    c.facts.place = next
+    // A mini app with sections has no page of its own.
+    if c.facts.place.len() == 1 && c.face() is .Some(shown) && shown.sections.len() > 0 { c.facts.place.push(shown.sections[0].name.clone()) }
+    c.is_stale = true
+    c.news.push(.Moved)
+}
+
+// The other end
+
+pub fn Client.receive(mut c: Client, text: str) {
+    let (events, asks) = c.link.receive(text)
+    c.send(0, asks)
+    for event in events { c.hear(event) }
+}
+
+pub fn Client.closed(mut c: Client) {
+    if c.gone_at is .None { c.gone_at = .Some(c.facts.now) }
+    for event in c.link.closed() { c.hear(event) }
+    // The program forgets a question with the connection.
+    c.question = .None
+}
+
+/// How long to wait before the next try to connect.
+pub fn Client.delay(c: Client) -> std.time.Duration { c.link.delay() }
+
+/// The time, by the clock here. True when there is something new to draw.
+pub fn Client.tick(mut c: Client, now: i64) -> bool {
+    let is_new_second = now / 1000 != c.facts.now / 1000
+    c.facts.now = now
+    if c.gone_at is .Some(at) && c.facts.lost is .None && now - at >= PATIENCE_MS {
+        c.facts.lost = .Some(at)
+        c.is_stale = true
+    }
+    if is_new_second && c.facts.lost is .None && (c.page.ticks || c.counts_down()) { c.is_stale = true }
+    c.is_stale
+}
+
+priv fn Client.counts_down(c: Client) -> bool {
+    for status in c.statuses { if status.until is .Some(_) { return true } }
+    !c.asks.is_empty()
+}
+
+/// Asks for what the open page needs and lets go of the rest, and makes the page anew. Call it before drawing. False when
+/// nothing has changed.
+pub fn Client.refresh(mut c: Client) -> bool {
+    if !c.is_stale { return false }
+    c.is_stale = false
+    c.follow_all()
+    c.page = if c.face() is .Some(shown) { shown.page_of(c.facts) } else { face.Page {} }
+    true
+}
+
+priv fn Client.follow_all(mut c: Client) {
+    let wanted: Vec<face.Follow> = [
+        face.follow(app.Actions.Api.settings()), face.follow(app.Actions.Api.apps()), face.follow(app.Actions.Api.statuses()), face.follow(app.Actions.Api.notices()),
+        face.follow(app.Actions.Api.asks()),
+    ]
+    if c.facts.is_here { wanted.push(face.follow(app.Actions.Api.window_calls())) }
+    if c.facts.place[0] == HOME {
+        for i in 0..c.faces.len() { if c.is_on(c.faces[i].name) {
+            for one in c.faces[i].glance_follows_of(c.facts) { wanted.push(one.clone()) }
+        } }
+    } else if c.face() is .Some(shown) && c.is_on(shown.name) {
+        for one in shown.follows_of(c.facts) { wanted.push(one.clone()) }
+    }
+
+    let kept: Vec<Followed> = []
+    for old in std.mem.take(mut c.followed) {
+        let still = for one in wanted { if one.request == old.follow.request { break true } } else { false }
+        if still { kept.push(Followed { id: old.id, follow: old.follow.clone() }) } else { c.send(old.id, c.link.cancel(old.id)) }
+    }
+    for one in wanted {
+        let there = for old in kept { if one.request == old.follow.request { break true } } else { false }
+        if there { continue }
+        // It is a look, which waits for the connection and never fails here.
+        if (try c.link.call(one.request)) is .Ok((id, asks)) {
+            c.send(id, asks)
+            kept.push(Followed { id, follow: one.clone() })
+        }
+    }
+    c.followed = kept
+}
+
+priv fn Client.send(mut c: Client, id: u64, asks: Vec<str>) { for ask in asks { c.out.push((id, ask.clone())) } }
+
+priv fn Client.hear(mut c: Client, event: wire.Event) {
+    match event {
+        .Open { changed, .. } => {
+            c.gone_at = .None
+            c.facts.lost = .None
+            c.is_stale = true
+            if changed { c.news.push(.Changed) }
+        }
+        .Item { id, item } => c.take_in(id, item)
+        .Done { id, output } => if c.pressed_at(id) is .Some(at) { c.finish(at, output) } else if output != "{}" { c.take_in(id, output) }
+        .Failed { id, error } => {
+            if c.pressed_at(id) is .Some(at) { c.refused(at, error) } else if c.followed_at(id) is .Some(at) {
+                let key = face.key_of(c.followed[at].follow.request)
+                c.facts.failed.insert(key, error.clone())
+                c.is_stale = true
+            }
+        }
+        .Refused { error } => c.fail_with(error)
+    }
+}
+
+priv fn Client.pressed_at(c: Client, id: u64) -> Option<u64> {
+    for i in 0..c.pressed.len() { if c.pressed[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Client.followed_at(c: Client, id: u64) -> Option<u64> {
+    for i in 0..c.followed.len() { if c.followed[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Client.take_in(mut c: Client, id: u64, item: str) {
+    let at = c.followed_at(id) ?? return
+    let follow = c.followed[at].follow.clone()
+    // What the program itself tells has a place of its own.
+    match follow.request.action {
+        "app.settings" => if (try std.json.decode<app.Settings>(item)) is .Ok(settings) {
+            c.facts.language = settings.language
+            c.settings = settings
+        }
+        "app.apps" => if (try std.json.decode<Vec<app.MiniApp>>(item)) is .Ok(apps) { c.apps = apps }
+        "app.statuses" => if (try std.json.decode<Vec<action.Status>>(item)) is .Ok(statuses) { c.statuses = statuses }
+        "app.asks" => if (try std.json.decode<Vec<app.Ask>>(item)) is .Ok(asks) { c.asks = asks }
+        "app.notices" => {
+            if (try std.json.decode<action.Notice>(item)) is .Ok(notice) { c.news.push(.Said(face.Said { words: notice.text })) }
+            return
+        }
+        "app.window_calls" => {
+            c.news.push(.ToFront)
+            return
+        }
+        _ => {}
+    }
+    let key = face.key_of(follow.request)
+    let _ = c.facts.failed.remove(key)
+    if c.facts.heard.len() > MAX_KEPT { c.forget_old() }
+    let all = c.facts.heard.remove(key) ?? []
+    while all.len() >= std.num.max(follow.trail, 1).to_u64() { let _ = all.try_remove(0) }
+    all.push(item.clone())
+    c.facts.heard.insert(key, all)
+    c.is_stale = true
+}
+
+priv fn Client.forget_old(mut c: Client) {
+    let used: Vec<str> = [face.key_of(one.follow.request) for one in c.followed]
+    for key in c.facts.heard.keys() { if !used.contains(key) { let _ = c.facts.heard.remove(key) } }
+}
+
+priv fn Client.take_pressed(mut c: Client, at: u64) -> Option<Pressed> {
+    let one = c.pressed.try_remove(at)?
+    for i in 0..c.facts.sent.len() {
+        if c.facts.sent[i] == one.request {
+            let _ = c.facts.sent.try_remove(i)
+            break
+        }
+    }
+    c.is_stale = true
+    .Some(one)
+}
+
+priv fn Client.finish(mut c: Client, at: u64, output: str) {
+    let one = c.take_pressed(at) ?? return
+    let name = action.app_of(one.request.action)
+    if c.find(name) is .Some(shown) {
+        if shown.said_of(c.facts, face.Done { action: one.request.action.clone(), input: one.request.input.clone(), output: output.clone() }) is .Some(said) { c.news.push(.Said(said)) }
+    }
+    c.several(one.then, one.words)
+}
+
+priv fn Client.refused(mut c: Client, at: u64, error: action.Error) {
+    let one = c.take_pressed(at) ?? return
+    if error.reason == .Unconfirmed && error.confirm != "" {
+        c.question = .Some(c.question_about(one, error))
+        return
+    }
+    if error.reason == .Cancelled { return }
+    let own: Option<action.Words> = if c.find(action.app_of(one.request.action)) is .Some(shown) { shown.wrong_of(error) } else { .None }
+    c.news.push(.Failed(own ?? wrong_words(error)))
+}
+
+priv fn Client.question_about(c: Client, one: view Pressed, error: action.Error) -> Question {
+    let own: Option<action.Words> = if c.find(action.app_of(one.request.action)) is .Some(shown) && shown.actions().find(one.request.action) is .Some(about) {
+        about.question.clone()
+    } else { .None }
+    let asked = own ?? one.words.clone()
+    let (en, en_more) = cut(asked.en.replace("{subject}", error.subject))
+    let (vi, vi_more) = cut(asked.vi.replace("{subject}", error.subject))
+    Question {
+        title: action.Words { en, vi }, says: action.Words { en: en_more, vi: vi_more }, deed: action.Words { en: bare(one.words.en), vi: bare(one.words.vi) },
+        is_danger: one.request.danger is .Dangerous, request: one.request.clone(), confirm: error.confirm.clone(),
+    }
+}
+
+/// The question, and what is said about it.
+priv fn cut(text: str) -> (str, str) {
+    match try text.find("? ") {
+        .Ok(at) => (text[..at + 1].clone(), text[at + 2..].clone())
+        .Err(_) => (text.clone(), "")
+    }
+}
+
+/// "Shut down now…" asks, and "Shut down now" does it.
+priv fn bare(words: str) -> str { if words.ends_with("…") { words[..words.len() - 3].clone() } else { words.clone() } }
+
+priv fn Client.fail_with(mut c: Client, error: action.Error) { c.news.push(.Failed(wrong_words(error))) }
