@@ -15,17 +15,21 @@ priv const QUIET_TRIES: u32 = 20
 /// How long a window that was started has before another one is started.
 priv const WINDOW_NS: u64 = 5_000_000_000
 
-priv layer ProgramLive(end: std.tasks.CancelSource, key: WindowKey): host.Program needs { action.Host, win.shell.Front, std.Log, std.sys.Clock, std.sys.Process } {
+priv layer ProgramLive(end: std.tasks.CancelSource, key: WindowKey): host.Program needs { action.Host, win.shell.Front, win.startup.Startup, std.Log, std.sys.Clock, std.sys.Process } {
     let started: std.sync.Mutex<Option<u64>> = std.sync.Mutex.new(.None)
 
-    fn open_window() {
-        if action.Host.is_followed(app.WINDOW.name) { app.WINDOW.publish(1); return }
+    fn open_window(place: app.OpenAt) {
+        if action.Host.is_followed(app.WINDOW.name) {
+            win.shell.Front.hand_to(win.shell.ANYBODY)
+            app.WINDOW.publish(place)
+            return
+        }
         started.with { mut at =>
             let now = std.sys.Clock.now()
             // It is on its way and has not connected yet.
             if at is .Some(before) && now - before < WINDOW_NS { return }
             at = .Some(now)
-            start_window(key) catch {
+            start_window(WindowKey { place: place.place.clone(), ..key.clone() }) catch {
                 std.sys.IoError { kind, .. } => {
                     at = .None
                     std.Log.log(.Error, "host", "the window cannot be opened: $kind", [])
@@ -34,7 +38,20 @@ priv layer ProgramLive(end: std.tasks.CancelSource, key: WindowKey): host.Progra
         }
     }
     fn quit() { end.cancel() }
+    fn at_sign_in() -> app.AtSignIn fails { action.Error } {
+        match win.startup.Startup.state(STARTUP_NAME) catch { e => fail no_startup(e) } { .Off => .Off, .On => .On, .OffInWindows => .OffInWindows }
+    }
+    fn start_at_sign_in(on: bool) fails { action.Error } {
+        if !on { return win.startup.Startup.turn_off(STARTUP_NAME) catch { e => fail no_startup(e) } }
+        let path = std.sys.Process.self_path() catch { _ => fail action.Error { reason: .Unavailable, message: "the program does not know where it is", next: "try again" } }
+        win.startup.Startup.turn_on(STARTUP_NAME, win.startup.startup_command(path, "start")) catch { e => fail no_startup(e) }
+    }
 }
+
+/// Task Manager lists the program under it.
+priv const STARTUP_NAME: str = "Ultimate"
+
+priv fn no_startup(e: win.sys.OsError) -> action.Error { action.Error { reason: .Unavailable, message: "Windows does not let the program into its startup: ${e.message}", next: "look at Startup apps in Task Manager" } }
 
 priv fn start_window(key: WindowKey) needs { win.shell.Front, std.sys.Process } fails { std.sys.IoError } {
     let command = std.sys.command(std.sys.Process.self_path()?)
@@ -94,7 +111,7 @@ priv fn serve_alone(home: str, role: Option<str>)
     defer handle.release()
     let port = bound.port()
     if move handed.try_send(move bound) is .Err(.Full { item } | .Closed { item }) { item.close() }
-    let card = Card { port, version: VERSION, contract: own_contract(), command_line: keys.command_line.clone(), mcp: keys.mcp.clone() }
+    let card = Card { port, version: app.VERSION, contract: own_contract(), command_line: keys.command_line.clone(), mcp: keys.mcp.clone() }
     std.Log.log(.Info, "host", "started", [.Uint("port", port.to_u64())])
     let end = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move end)
@@ -105,13 +122,13 @@ priv fn serve_alone(home: str, role: Option<str>)
         host.Guests.Live, host.Guard.Live, host.Devices.Live, PushLive, SecretsLive, host.Notify.Live, host.Crew.Live(all_apps()), host.Switches.Live(all_apps()),
         http.LiteralLookup, http.ClientFetch(system.engine.THIS_COMPUTER), action.Role.Is(role), Engines, AllApps, MiniApps, Site(keys, beside("web")),
     } {
-        let _ = all { run_all(handed, end, handle, ended), last_resort(end, ended, home), show_card(card, home, end) }
+        let _ = all { run_all(handed, end, handle, ended), last_resort(end, ended, home), show_card(card, home, end), run_tray() }
     }
     std.Log.log(.Info, "host", "ended", [])
 }
 
 priv fn run_all(handed: std.sync.Channel<http.BoundServer>, end: std.tasks.CancelSource, handle: http.ServerHandle, ended: std.tasks.CancelSource)
-    needs { host.Crew, host.Apps, host.MiniApps, host.Switches, host.Guests, host.Program, action.Orders, server.Site, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    needs { win.shell.Shell, host.Crew, host.Apps, host.MiniApps, host.Switches, host.Guests, host.Program, action.Orders, server.Site, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
 {
     defer ended.cancel()
     let _ = all { host.run_crew(), answer_all(handed), end_all(end, handle) }
@@ -174,9 +191,10 @@ priv fn answer_all(handed: std.sync.Channel<http.BoundServer>)
     }
 }
 
-priv fn end_all(end: std.tasks.CancelSource, handle: http.ServerHandle) needs { host.Crew, host.Guests, std.sys.Clock, std.tasks.Tasks } {
+priv fn end_all(end: std.tasks.CancelSource, handle: http.ServerHandle) needs { win.shell.Shell, host.Crew, host.Guests, std.sys.Clock, std.tasks.Tasks } {
     end.token().wait()
     std.time.sleep(std.time.millis(LAST_WORDS_MS))
+    win.shell.Shell.close()
     host.Guests.dismiss("", host.closing())
     host.Crew.close()
     handle.shutdown()

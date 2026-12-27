@@ -12,17 +12,15 @@ One program, `ultimate.exe`, plays several roles. The **host** stays resident, o
 | `core/hands` | tasks that come with the work and go when there is none |
 | `core/egg/api`, `core/egg/engine` | an egg timer: the example below, and what the tests of the program run on |
 
-A mini app has up to five packages.
+A mini app has up to three packages, and a line in `apps/catalogue/apps.blood` with its name, icon, group and words. That one list makes the sidebar, the search, the page Apps, the engines and the pages: `blood run catalogue.main` writes it into the programs. By default a mini app is in the window, on the web page and on the phone; `is_public` only says that it may also be on the public page (`docs/games.md`).
 
 | Package | Namespace | Holds | Uses |
 |---|---|---|---|
 | `apps/power/api` | `power` | the service that lists its actions, with their inputs and outputs | nothing of the mini app |
 | `apps/power/engine` | `power.engine` | the work behind them: a layer that implements the service | `api` |
-| `apps/power/client` | `power.client` | what is on the screen, as one state and one `update` | `api` |
-| `apps/power/view` | `power.view` | how the window on the computer draws it | `client`, `api` |
-| `apps/power/page` | `power.page` | how the page on the phone draws it | `client`, `api` |
+| `apps/power/face` | `power.face` | its pages, as data | `api` |
 
-Nobody uses `engine` except the program, and `client` knows neither of the two that draw.
+Nobody uses `engine` except the program.
 
 `api` stands alone because the client is also compiled for the phone's browser: it needs the types of the actions, and must not pull in files, Windows or network.
 
@@ -265,7 +263,28 @@ The program decides by **who calls**, and knows that from how the caller connect
 - **The limit**: all programs of the same Windows user can read each other's files and memory. So an agent that is out to cheat could take the window's secret, and it could as well turn the computer off without this program. These rules hold back mistakes and hasty agents. They are no wall against malware.
 - **Not dangerous**: turning the computer off in an hour, because everybody sees the countdown and can cancel it. Turning it off now is.
 
+## The faces
+
+What a page shows is data: a pure function from `face.Facts` (what was heard, the clock, the language) to a `face.Page` (a list of `face.Piece`: a setting, a table, rows, a graph). It asks nobody and draws nothing, so its test calls it and looks at the answer. What a press does is data too (`face.Does`).
+
+| Package | What |
+|---|---|
+| `core/face` | facts, pieces, and what a press does |
+| `core/client` | the state of one client: which streams the open page needs, questions, search, the way back. The same for all |
+| `ui/shell`, `ui/kit` | draw it in the window, with Blood's `ui` |
+| `ui/web`, `core/dom` | draw it in a browser, as elements of the page |
+| `ui/theme`, `ui/icons` | colours, sizes, times and signs of both |
+| `programs/page` | the program for the browser, with `page.js` as its hands |
+
+So a mini app is written once and looks the same in the window, in a browser on another computer and on a phone. The style sheet decides the rest by width: a sidebar from 1008 px, only its icons below that, and a bar at the bottom up to 640 px.
+
+**A private answer** (`@action.private`) on another device waits for a yes. The page then says so on top, with a button, and remembers the yes until it is closed.
+
+**A page that nobody sees** closes its connection after a minute, or at once when the browser puts it aside.
+
 ## Decisions
 
 - **Typed services, not a list built at run time.** Blood has no values that hold "any action". The derive reads the service at compile time, so a wrong input type is a compile error and calling by name costs one `match`.
-- **Adding a mini app** is its folder and its lines in `programs/ultimate/apps.blood`: the list, the engine, and one arm for calls by name.
+- **Adding a mini app** is its folder and one entry in `apps/catalogue/apps.blood`. The lists of the programs are written from it, so none can be forgotten, and a test compares them.
+- **The web page is made of elements, not drawn on a canvas.** Blood's `ui` also runs in a browser, on a canvas with WebGPU. A phone needs what elements bring by themselves: scrolling that feels right, selecting and copying, links that open in a new tab, finding in the page, the keyboard of the phone and its screen reader. The page is Blood all the same: it makes the tree, `core/dom` finds what changed, and 250 lines of script carry that out.
+- **Two builds from one repository.** The app is for its owner: window, web page and phone, behind pairing. The public page holds public games only. It is separated when it is built, not when it runs: it is made from the folders of those games and from nothing else, and the build looks for private words in the result.

@@ -3,7 +3,7 @@
 const SVG = 'http://www.w3.org/2000/svg'
 const nodes = new Map([[0, document.body]])
 const encoder = new TextEncoder(), decoder = new TextDecoder()
-const scrolled = new Map()
+const scrolled = new Map(), games = new Map()
 let blood, page, socket, wait = 0, visiting = false, asleep = 0
 
 // Texts and bytes go as their place in Blood's memory and their length.
@@ -57,6 +57,8 @@ function obey(orders) {
     else nodes.get(a).insertBefore(node, nodes.get(b || -1) ?? null)
   }
   for (const made of layers) {
+    const root = made.querySelector?.('[data-game]')
+    if (root) open(root)
     if (made.localName === 'dialog') made.showModal()
     else if (made.popover) made.showPopover()
   }
@@ -96,9 +98,19 @@ function remove(node, id) {
   // Closed first, so that the focus goes back to where it was.
   if (node.localName === 'dialog') node.close()
   else if (node.popover) node.hidePopover()
-  for (const one of node.querySelectorAll('*')) nodes.delete(one.blood)
+  for (const one of node.querySelectorAll('*')) { nodes.delete(one.blood); shut(one) }
   nodes.delete(id)
   node.remove()
+}
+
+// A game is loaded when its page opens and gives everything back when it closes.
+
+function open(root) { games.set(root, import(`/games/${root.dataset.game}/game.js`).then(game => game.mount(root))) }
+
+async function shut(root) {
+  const game = games.get(root)
+  games.delete(root);
+  (await game)?.close()
 }
 
 // What the person does. `data-…` holds the number that `tell` hands back.
@@ -212,6 +224,6 @@ addEventListener('visibilitychange', () => {
   else connect()
 })
 // A page that the browser keeps for the way back, or freezes, would hold its connection open for nothing.
-addEventListener('pagehide', () => socket?.close())
+addEventListener('pagehide', () => { socket?.close(); for (const root of games.keys()) shut(root) })
 document.addEventListener('freeze', () => socket?.close())
-addEventListener('pageshow', e => { if (e.persisted) connect() })
+addEventListener('pageshow', e => { if (e.persisted) { connect(); document.querySelectorAll('[data-game]').forEach(open) } })

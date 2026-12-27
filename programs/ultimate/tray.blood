@@ -1,0 +1,194 @@
+/// The icon beside the clock with its menu, and the shortcuts that work in every program. The background part shows them
+/// itself, so they are there at once although no window runs.
+namespace ultimate
+
+/// What a press on an entry of the menu does, by its number, and the shortcuts with those of them that Windows took.
+priv struct Tray { priv presses: Vec<Press> = [], priv shortcuts: Vec<face.Shortcut> = [], priv held: Vec<Held> = [], priv shown: str = "", priv language: Option<app.Language> = .None }
+
+@derive(Eq, Show)
+priv struct Held { priv name: str, priv keys: str, priv state: app.KeysState }
+
+@derive(Eq)
+priv enum Press { Nothing, Open(str), Run { action: str, input: str }, Quit }
+
+/// The list may have changed while the menu stood open.
+priv fn Tray.press_at(t: Tray, i: u64) -> Press { if i < t.presses.len() { t.presses[i].clone() } else { .Nothing } }
+
+priv fn Tray.held_at(t: Tray, i: u64) -> Press { if i < t.shortcuts.len() { run_of(t.shortcuts[i]) } else { .Nothing } }
+
+priv fn run_of(one: face.Shortcut) -> Press { .Run { action: one.request.action.clone(), input: one.request.input.clone() } }
+
+/// Who speaks to [[watch_tray]]. An answer to a press has another number.
+priv const NEWS: u64 = 1
+priv const PRESSED: u64 = 2
+/// Right after the sign-in the taskbar may take no icon yet.
+priv const TRAY_AGAIN_NS: u64 = 3_000_000_000
+/// One wake-up an hour is what waiting without an end costs here.
+priv const TRAY_RESTS_NS: u64 = 3_600_000_000_000
+/// More would hide the rest of the menu.
+priv const MOST_RUNNING: u64 = 6
+
+pub bundle TrayParts = { win.shell.Shell, win.shell.Front, host.Crew, host.Program, store.Store, action.Host, std.Log, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+
+/// Ends when [[win.shell.Shell]] is closed.
+fn run_tray() needs { TrayParts } {
+    let heard = std.sync.Channel.unbounded<action.Message>()
+    defer std.sync.Channel.release(move heard)
+    // A channel closes with its last sink.
+    let open = heard.sink()
+    defer std.sync.Sink.release(move open)
+    let tray: std.sync.Mutex<Tray> = std.sync.Mutex.new(Tray {})
+    defer drop_tray(move tray)
+    let _ = all { watch_tray(tray, heard), take_presses(tray, heard) }
+}
+
+priv fn drop_tray(move tray: std.sync.Mutex<Tray>) { let _ = std.sync.Mutex.into_inner(move tray) }
+
+/// Shows what is true now, whenever something changes.
+priv fn watch_tray(tray: std.sync.Mutex<Tray>, heard: std.sync.Channel<action.Message>) needs { TrayParts } {
+    let line = action.Line.new(NEWS, heard.sink(), std.tasks.CancelSource.new())
+    defer action.Line.close(move line)
+    let followed: Vec<u64> = [action.Host.follow(topic, line) for topic in [action.STATUSES.name.clone(), app.APPS.name.clone(), host.SETTINGS.name.clone()]]
+    defer { for one in followed { action.Host.unfollow(one) } }
+    for one in followed { action.Host.begin(one) }
+    let faces = pages.all()
+    let was_told = false
+    loop {
+        // Many pieces of news may wait, and only what is true now counts.
+        let why = match try show_tray(tray, faces) { .Ok(_) => "", .Err(e) => e.message }
+        if why != "" && !was_told { std.Log.log(.Warn, "host", "the icon beside the clock is not there yet", [.Str("why", why)]) }
+        was_told = why != ""
+        match move heard.recv_timeout(if was_told { TRAY_AGAIN_NS } else { TRAY_RESTS_NS }) {
+            .Ok(.Failed { error, .. }) => tell_failure(faces, error)
+            .Ok(_) => {}
+            .Err(_) => if heard.is_closed() { return }
+        }
+    }
+}
+
+/// `shown` is all that the icon and its menu depend on, so nothing is told to Windows twice.
+priv fn show_tray(tray: std.sync.Mutex<Tray>, faces: Vec<face.Face>) needs { TrayParts } fails { win.sys.OsError } {
+    let settings = host.SETTINGS.or_default()
+    let language = settings.language
+    let statuses: Vec<action.Status> = [one.clone() for one in action.Host.statuses() if !(one.mood is .Quiet)]
+    let shortcuts: Vec<face.Shortcut> = []
+    for one in faces { if (try host.Crew.check_on(one.about.name)).is_ok() { for s in one.shortcuts_of(language) { shortcuts.push(s.clone()) } } }
+    hold_keys(tray, shortcuts, settings.keys, language)
+    let held = tray.with { mut t => t.held.clone() }
+    let shown = "$language ${std.json.encode(statuses)} $held"
+    if tray.with({ mut t => t.shown == shown }) { return }
+    let (items, presses) = menu_of(language, statuses, shortcuts, held)
+    win.shell.Shell.show(look_of(language, statuses))?
+    // First, so that no press of the new menu finds the old list.
+    tray.with { mut t => t.presses = presses.clone() }
+    win.shell.Shell.set_menu(items)?
+    tray.with { mut t => t.shown = shown.clone() }
+}
+
+/// The lamp of the icon: red while something needs the person, blue while something goes on.
+priv fn look_of(language: app.Language, statuses: Vec<action.Status>) -> win.shell.Look needs { std.sys.Fs, std.sys.Process } {
+    let picture = for one in statuses { if one.mood is .Alert { break "alarm" } } else { if statuses.is_empty() { "quiet" } else { "live" } }
+    let tip = "Ultimate"
+    for one in statuses { tip.push("\n${client.halves(language.pick(one.text)).0}") }
+    win.shell.Look { png: std.sys.Fs.read(beside("mark/tray-$picture.png")) ?? [], tip }
+}
+
+priv fn menu_of(language: app.Language, statuses: Vec<action.Status>, shortcuts: Vec<face.Shortcut>, held: Vec<Held>) -> (Vec<win.shell.MenuItem>, Vec<Press>) {
+    let presses: Vec<Press> = []
+    let items: Vec<win.shell.MenuItem> = [item(mut presses, face.words("Open Ultimate", "Mở Ultimate"), language, .Open("")), .Line]
+    for i in 0..std.num.min(statuses.len(), MOST_RUNNING) {
+        let one = statuses[i]
+        let text = client.halves(language.pick(one.text)).0
+        if one.offers.is_empty() {
+            items.push(item(mut presses, face.same(text), language, .Open("/${action.app_of(one.name)}")))
+            continue
+        }
+        let inside: Vec<win.shell.MenuItem> = [item(mut presses, offer.label, language, .Run { action: offer.action.clone(), input: offer.input.clone() }) for offer in one.offers]
+        items.push(.Group { text, items: inside })
+    }
+    if !statuses.is_empty() { items.push(.Line) }
+    for i in 0..shortcuts.len() {
+        let one = shortcuts[i]
+        // Windows sets what stands after a tab at the right end.
+        let keys = if held[i].state is .Working { "\t${held[i].keys}" } else { "" }
+        items.push(item(mut presses, face.words("${one.words.en}$keys", "${one.words.vi}$keys"), language, run_of(one)))
+    }
+    items.push(.Line)
+    let stops = [language.pick(one.text) for one in statuses if one.mood is .Working | .Waiting | .Alert && !one.name.starts_with("app.")]
+    if stops.is_empty() { items.push(item(mut presses, face.words("Quit", "Thoát"), language, .Quit)) } else {
+        items.push(.Group { text: language.pick(face.words("Quit", "Thoát")), items: [item(mut presses, face.words("Quit, and stop what runs", "Thoát và dừng mọi thứ đang chạy"), language, .Quit)] })
+    }
+    (items, presses)
+}
+
+priv fn item(mut presses: Vec<Press>, words: action.Words, language: app.Language, move press: Press) -> win.shell.MenuItem {
+    presses.push(move press)
+    win.shell.MenuItem.action((presses.len() - 1).to_u16(), language.pick(words))
+}
+
+/// Takes the keys that are wanted now, and tells everybody what became of them.
+priv fn hold_keys(tray: std.sync.Mutex<Tray>, shortcuts: Vec<face.Shortcut>, chosen: Vec<app.KeysOf>, language: app.Language) needs { win.shell.Shell, action.Host } {
+    let (before, language_before) = tray.with { mut t => (t.held.clone(), t.language) }
+    let wanted: Vec<(str, str)> = [(one.request.action.clone(), keys_of(one, chosen)) for one in shortcuts]
+    if language_before == .Some(language) && [(one.name.clone(), one.keys.clone()) for one in before] == wanted { return }
+    // The old ones go first, because two may have changed places.
+    for i in 0..std.num.max(before.len(), wanted.len()) {
+        if i >= wanted.len() || i >= before.len() || before[i].keys != wanted[i].1 { let _ = try win.shell.Shell.set_hotkey(i.to_u8(), .None) }
+    }
+    let held: Vec<Held> = []
+    for i in 0..wanted.len() {
+        let (name, keys) = wanted[i].clone()
+        let state: app.KeysState = if keys == "" { .Off } else if win.shell.Hotkey.parse(keys) is .Some(hotkey) {
+            if (try win.shell.Shell.set_hotkey(i.to_u8(), .Some(hotkey))).is_ok() { .Working } else { .Taken }
+        } else { .Wrong }
+        held.push(Held { name, keys, state })
+    }
+    tray.with { mut t => { t.held = held.clone(); t.shortcuts = shortcuts.clone(); t.language = .Some(language) } }
+    app.SHORTCUTS.publish([app.Shortcut { name: held[i].name.clone(), words: shortcuts[i].words.clone(), keys: held[i].keys.clone(), first: shortcuts[i].keys.clone(), state: held[i].state } for i in 0..held.len()])
+}
+
+priv fn keys_of(one: face.Shortcut, chosen: Vec<app.KeysOf>) -> str {
+    for other in chosen { if other.name == one.request.action { return other.keys.trim().clone() } }
+    one.keys.clone()
+}
+
+priv fn take_presses(tray: std.sync.Mutex<Tray>, heard: std.sync.Channel<action.Message>) needs { TrayParts } {
+    while win.shell.Shell.next() is .Some(event) {
+        match event {
+            .Clicked => host.Program.open_window(app.OpenAt {})
+            .Chosen { id } => do_press(tray.with { mut t => t.press_at(id.to_u64()) }, heard)
+            .Pressed { hotkey } => do_press(tray.with { mut t => t.held_at(hotkey.to_u64()) }, heard)
+            .QuitAsked => host.Program.quit()
+            .SignOut => {
+                // Everything is on the disk already.
+                host.Program.quit()
+                win.shell.Shell.let_go()
+            }
+        }
+    }
+    heard.close()
+}
+
+priv fn do_press(press: Press, heard: std.sync.Channel<action.Message>) needs { TrayParts } {
+    match press {
+        .Nothing => {}
+        .Open(place) => host.Program.open_window(app.OpenAt { place: place.clone() })
+        .Quit => host.Program.quit()
+        .Run { action: name, input } => {
+            // What has to ask first does so in the window.
+            if host.Crew.about(name) is .Some(about) && about.danger is .Dangerous {
+                host.Program.open_window(app.OpenAt { place: "/${action.app_of(name)}" })
+                return
+            }
+            if (try host.Crew.check_on(name)) is .Err(e) { let _ = heard.try_send(.Failed { call: PRESSED, error: e }); return }
+            host.Crew.call(name, input, .Window, action.Line.new(PRESSED, heard.sink(), std.tasks.CancelSource.new()))
+        }
+    }
+}
+
+/// The same words as in the window, for everybody who looks.
+priv fn tell_failure(faces: Vec<face.Face>, error: action.Error) needs { action.Host } {
+    let words = face.same(error.message)
+    for one in faces { if one.wrong_of(error) is .Some(better) { words = better.clone() } }
+    action.NOTICES.publish(action.Notice { app: "app", text: words, mood: .Alert })
+}
