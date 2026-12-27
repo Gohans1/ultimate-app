@@ -44,7 +44,7 @@ priv fn is_text(value: js.Json, text: [u16]) -> bool {
     }
 }
 
-/// The addresses of the pinned notes and folders, the oldest pin first.
+/// The addresses of the pinned notes and folders, in the owner's order.
 pub fn NoteFiles.pins(files: NoteFiles) -> Vec<str> needs { Disk } fails { NoteError } {
     let pins = read_pins(files) catch { error => fail state_error(error) }
     let found: Vec<str> = []
@@ -52,21 +52,69 @@ pub fn NoteFiles.pins(files: NoteFiles) -> Vec<str> needs { Disk } fails { NoteE
     found
 }
 
-/// Pins a note or folder, or takes its pin away.
-/// Each call changes one pin instead of sending the whole list, so a tab left open can't undo another device's pins.
-pub fn NoteFiles.set_pin(files: NoteFiles, address: str, pinned: bool) needs { Disk } fails { NoteError } {
-    if !is_pin_address(files, address) { fail .BadPin }
-    change_pin(files, js.units(address), pinned) catch { error => fail state_error(error) }
+/// One change of the pins, as the HTTP layer sends it.
+@derive(Eq)
+pub enum PinChange {
+    /// A new pin goes to the end. One that is there already keeps its place.
+    Pin(str)
+    Unpin(str)
+    MoveFirst(str)
+    /// The first one goes right behind the second one.
+    MoveBehind(str, str)
 }
 
-priv fn change_pin(files: NoteFiles, pin: [u16], pinned: bool)
+/// The addresses a change names, each of which has to be a pin of an allowed folder.
+priv fn PinChange.addresses(change: PinChange) -> Vec<str> {
+    match change {
+        .Pin(href) | .Unpin(href) | .MoveFirst(href) => [href.clone()],
+        .MoveBehind(href, other) => [href.clone(), other.clone()],
+    }
+}
+
+/// Makes the change in the list of pins.
+priv fn PinChange.apply(change: PinChange, mut hrefs: Vec<str>) {
+    match change {
+        .Pin(href) => { if !hrefs.contains(href) { hrefs.push(href.clone()) } }
+        .Unpin(href) => hrefs.retain { known => known != href }
+        .MoveFirst(href) => move_pin(mut hrefs, href, .None)
+        .MoveBehind(href, other) => { if href != other && hrefs.contains(other) { move_pin(mut hrefs, href, .Some(other.clone())) } }
+    }
+}
+
+priv fn move_pin(mut hrefs: Vec<str>, href: str, behind: Option<str>) {
+    if !hrefs.contains(href) { return }
+    let moved: Vec<str> = []
+    if behind is .None { moved.push(href.clone()) }
+    for known in hrefs {
+        if known != href { moved.push(known.clone()) }
+        if behind == Option.Some(known.clone()) { moved.push(href.clone()) }
+    }
+    hrefs = moved
+}
+
+/// Makes one change in the pins on the disk. A move whose pin is gone meanwhile does nothing and succeeds.
+pub fn NoteFiles.change_pin(files: NoteFiles, change: PinChange) needs { Disk } fails { NoteError } {
+    let addresses = change.addresses()
+    for address in addresses { if !is_pin_address(files, address) { fail .BadPin } }
+    apply_pin_change(files, change) catch { error => fail state_error(error) }
+}
+
+/// Pins a note or folder, or takes its pin away. Pinning again keeps its place.
+/// Each call changes one pin instead of sending the whole list, so a tab left open can't undo another device's pins.
+pub fn NoteFiles.set_pin(files: NoteFiles, address: str, pinned: bool) needs { Disk } fails { NoteError } {
+    files.change_pin(if pinned { PinChange.Pin(address.clone()) } else { PinChange.Unpin(address.clone()) })
+}
+
+priv fn apply_pin_change(files: NoteFiles, change: PinChange)
     needs { Windows, std.sys.Random, std.sys.Clock } fails { DiskError }
 {
     let held = take(files.locks, [files.pins_path.view_of()])
     defer give(files.locks, held)
     let pins = read_pins(files)?
-    let kept: Vec<js.Json> = [saved.clone() for saved in pins.all if !is_text(saved, pin)]
-    if pinned { kept.push(.String(pin.to_vec())) }
+    let hrefs: Vec<str> = []
+    for saved in pins.all { if saved is .String(address) { hrefs.push(js.to_utf8(address)) } }
+    change.apply(mut hrefs)
+    let kept: Vec<js.Json> = [js.Json.String(js.units(href)) for href in hrefs]
     write_pins(files, pins, kept)?
 }
 
