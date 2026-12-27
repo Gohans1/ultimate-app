@@ -1,0 +1,119 @@
+namespace system.face
+
+priv fn glance_follows(move _facts: face.Facts) -> Vec<face.Follow> { [face.follow(system.Actions.Api.overview(), MINUTE)] }
+
+/// Three small graphs for the first page.
+priv fn glance(move facts: face.Facts) -> Vec<face.Piece> {
+    let trail = facts.trail(system.Actions.Api.overview())
+    let now = facts.heard(system.Actions.Api.overview()) ?? system.Overview {}
+    let out: Vec<face.Piece> = [
+        .Heading { words: face.words("This PC", "Máy này"), note: face.same("") },
+        small(facts, face.words("Processor", "Bộ xử lý"), now.processor, curve([one.processor for one in trail], 100.0, MINUTE), "/system/performance/processor"),
+        small(facts, face.words("Memory", "Bộ nhớ"), memory_part(now), curve([memory_part(one) for one in trail], 100.0, MINUTE), "/system/performance/memory"),
+    ]
+    if now.graphics is .Some(_) { out.push(small(facts, face.words("Graphics", "Đồ hoạ"), now.graphics, curve([one.graphics for one in trail], 100.0, MINUTE), "/system/performance/graphics0")) }
+    if now.slow is .Some(slow) { out.push(slow_note(facts, slow)) }
+    out
+}
+
+priv fn small(facts: face.Facts, name: action.Words, value: Option<f64>, line: face.Curve, place: str) -> face.Piece {
+    .Small { name: name.clone(), value: facts.percent(value), curve: line.clone(), does: face.go(place) }
+}
+
+/// Percent of the memory in use.
+fn memory_part(one: system.Overview) -> Option<f64> { .Some(one.memory_used?.to_f64() * 100.0 / std.f64.max(one.memory_total?.to_f64(), 1.0)) }
+
+fn slow_note(facts: face.Facts, slow: system.Slow) -> face.Piece {
+    let minutes = facts.count(std.num.max(10i64, (facts.now - slow.since) / 60_000).to_u64())
+    .Note {
+        tone: .Warn, words: face.words("The processor has been full for $minutes minutes. “${slow.name}” does ${slow.share} % of it. That makes the PC slow and warm.", "Bộ xử lý đã chạy hết mức $minutes phút. “${slow.name}” chiếm ${slow.share} %. Vì vậy máy chậm và nóng."),
+        buttons: [face.Button { words: face.words("Show it", "Xem"), does: .Several([face.keep(FIND, slow.name), face.go("/system/processes")]) }],
+    }
+}
+
+priv fn overview(facts: face.Facts) -> face.Page {
+    let trail = facts.trail(system.Actions.Api.overview())
+    let now = facts.heard(system.Actions.Api.overview()) ?? system.Overview {}
+    let body: Vec<face.Piece> = []
+    if now.slow is .Some(slow) { body.push(slow_note(facts, slow)) }
+    let full: Vec<action.Words> = [warning_words(facts, one) for one in now.warnings if one.kind is .DriveFull]
+    if !full.is_empty() { body.push(.Note { tone: .Warn, words: face.words(std.text.join([one.en.clone() for one in full], " "), std.text.join([one.vi.clone() for one in full], " ")), buttons: [] }) }
+    for one in now.warnings { if !(one.kind is .DriveFull) { body.push(.Note { tone: .Warn, words: warning_words(facts, one), buttons: warning_buttons(one) }) } }
+    let details: Vec<str> = []
+    if now.processor_mhz is .Some(mhz) { details.push("${facts.number(mhz.to_f64() / 1000.0, 2)} GHz") }
+    if now.processor_watts is .Some(watts) { details.push("${facts.number(watts, 0)} W") }
+    body.push(lane(facts, "processor", face.words("Processor", "Bộ xử lý"), now.processor, details, [curve([one.processor for one in trail], 100.0, MINUTE)], "processor"))
+    let details: Vec<str> = []
+    if now.memory_used is .Some(used) && now.memory_total is .Some(total) { details.push(of_words(facts, used, total)) }
+    body.push(lane(facts, "memory", face.words("Memory", "Bộ nhớ"), memory_part(now), details, [curve([memory_part(one) for one in trail], 100.0, MINUTE)], "memory"))
+    let parts = facts.heard(system.Actions.Api.parts())
+    if parts is .Some(all) && all.cards.len() > 0 {
+        let details: Vec<str> = []
+        if now.graphics_celsius is .Some(heat) { details.push("${facts.number(heat, 0)} °C") }
+        if now.graphics_memory_used is .Some(used) && now.graphics_memory_total is .Some(total) { details.push(of_words(facts, used, total)) }
+        body.push(lane(facts, "graphics", face.words("Graphics", "Đồ hoạ"), now.graphics, details, [curve([one.graphics for one in trail], 100.0, MINUTE)], "graphics0"))
+    }
+    let details: Vec<str> = []
+    if now.disk_read is .Some(read) && now.disk_written is .Some(written) { details.push(facts.say(face.words("reads ${facts.speed(read)}, writes ${facts.speed(written)}", "đọc ${facts.speed(read)}, ghi ${facts.speed(written)}"))) }
+    body.push(lane(facts, "disk", face.words("Busiest disk", "Ổ bận nhất"), now.disk, details, [curve([one.disk for one in trail], 100.0, MINUTE)], "disk"))
+    body.push(network_lane(facts, now, trail))
+    if now.busiest.len() > 0 {
+        body.push(.Heading { words: face.words("Uses the processor most", "Dùng bộ xử lý nhiều nhất"), note: face.same("") })
+        body.push(.Rows([heavy_row("busy", one, facts.percent(one.processor)) for one in now.busiest]))
+    }
+    if now.largest.len() > 0 {
+        body.push(.Heading { words: face.words("Uses memory most", "Dùng bộ nhớ nhiều nhất"), note: face.same("") })
+        body.push(.Rows([heavy_row("large", one, facts.size(one.memory)) for one in now.largest]))
+    }
+    let up: Vec<(action.Words, str)> = [(face.words("Running for", "Đã chạy được"), if now.up == 0 { face.NOTHING.clone() } else { facts.span(now.up) })]
+    if now.fullest is .Some(drive) { up.push((face.words("Fullest drive", "Ổ đầy nhất"), "${drive.letter} ${facts.say(free_words(facts, drive))}")) }
+    body.push(.Heading { words: face.words("Also", "Thêm"), note: face.same("") })
+    body.push(.Values(up))
+    face.Page { body, width: .Whole, is_live: true }
+}
+
+fn free_words(facts: face.Facts, drive: system.Drive) -> action.Words {
+    let (free, total) = (facts.size(drive.free), facts.size(drive.total))
+    face.words("$free of $total free", "còn trống $free trên $total")
+}
+
+fn of_words(facts: face.Facts, used: u64, total: u64) -> str { facts.say(face.words("${facts.size(used)} of ${facts.size(total)}", "${facts.size(used)} trên ${facts.size(total)}")) }
+
+priv fn lane(facts: face.Facts, key: str, name: action.Words, value: Option<f64>, details: Vec<str>, curves: Vec<face.Curve>, page: str) -> face.Piece {
+    let shown = if value is .Some(part) { facts.number(part, 0) } else { face.NOTHING.clone() }
+    .Lane { key: key.clone(), name: name.clone(), kind: "", value: shown, unit: "%", details: face.same(std.text.join(details, ", ")), curves: curves.clone(), does: face.go("/system/performance/$page") }
+}
+
+priv fn network_lane(facts: face.Facts, now: system.Overview, trail: Vec<system.Overview>) -> face.Piece {
+    let down: Vec<Option<f64>> = [bits(one.received) for one in trail]
+    let up: Vec<Option<f64>> = [bits(one.sent) for one in trail]
+    let most = scale_for(std.f64.max(most_of(down), most_of(up)), 1e6)
+    let (value, unit) = halves(if now.received is .Some(speed) { facts.line_speed(speed) } else { "${face.NOTHING} Mbit/s" })
+    let sent = if now.sent is .Some(speed) { facts.line_speed(speed) } else { face.NOTHING.clone() }
+    .Lane {
+        key: "network", name: face.words("Network", "Mạng"), kind: "", value, unit, details: face.words("down, and up $sent", "tải xuống, và tải lên $sent"), curves: [curve(down, most, MINUTE), curve(up, most, MINUTE)], does: face.go("/system/performance/network"),
+    }
+}
+
+fn bits(speed: Option<u64>) -> Option<f64> { .Some(speed?.to_f64()) }
+
+/// A number and its unit.
+fn halves(text: str) -> (str, str) { match try text.find(" ") { .Ok(at) => (text[..at].clone(), text[at + 1..].clone()), .Err(_) => (text.clone(), "") } }
+
+priv fn heavy_row(part: str, one: system.Heavy, value: str) -> face.Row {
+    face.Row { key: "$part ${one.program}", words: face.same(one.name), note: face.same(value), does: .Several([face.keep(FIND, one.name), face.go("/system/processes")]) }
+}
+
+priv fn warning_words(facts: face.Facts, one: system.Warning) -> action.Words {
+    match one.kind {
+        .MemoryPromised => face.words("${one.value} % of the memory that can be promised is promised. Programs may fail soon. Close one.", "Đã hứa cấp ${one.value} % bộ nhớ có thể cấp. Chương trình có thể sắp lỗi. Hãy đóng bớt.")
+        .DriveFull => face.words("${one.what}: is ${one.value} % full.", "${one.what}: đã đầy ${one.value} %.")
+        .HandlesLeak => face.words("${one.what} holds ${facts.count(one.value)} handles and most likely never gives them back. Restarting it helps.", "${one.what} đang giữ ${facts.count(one.value)} handle và có lẽ không trả lại. Khởi động lại nó sẽ hết.")
+    }
+}
+
+priv fn warning_buttons(one: system.Warning) -> Vec<face.Button> {
+    if one.process is .Some(id) { return [face.Button { words: face.words("Show it", "Xem"), does: face.go("/system/processes/$id") }] }
+    if one.kind is .MemoryPromised { return [face.Button { words: face.words("Show the largest", "Xem chương trình lớn nhất"), does: .Several([face.keep(BY, "memory"), face.keep(FIND, ""), face.go("/system/processes")]) }] }
+    []
+}
