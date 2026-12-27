@@ -1,0 +1,271 @@
+namespace power.client
+
+/// The spans to press, in minutes.
+pub const PRESETS: [u32; 6] = [15, 30, 60, 90, 120, 180]
+
+pub struct State {
+    /// None until the program has answered.
+    pub news: Option<power.State> = .None,
+    /// How far the clock of the computer is ahead of the one here, in milliseconds.
+    pub ahead: i64 = 0,
+    /// The computer does not answer: whether the plan still holds is not known.
+    pub is_lost: bool = false,
+    pub settings: Option<power.Settings> = .None,
+    /// What to plan next.
+    pub what: power.What = .ShutDown,
+    /// A pressed span. It and a typed time never stand there together.
+    pub preset: Option<u32> = .None,
+    pub typed: str = "",
+    /// The reading that the person picked among several.
+    pub meant: Option<power.When> = .None,
+    /// The main button was pressed without a time that can be read. The field says what is missing.
+    pub is_missing: bool = false,
+    /// The order that has no answer yet. While there is one, no other is sent.
+    pub sent: Option<Sent> = .None,
+    /// The program wants to know whether the person is sure.
+    pub question: Option<Question> = .None,
+    /// What the last order took away and can be planned again, until its words are gone from the screen.
+    pub undo: Option<power.Plan> = .None,
+    /// The plan that "Cancel" was pressed for had ended by itself.
+    pub came_late: Option<power.Ended> = .None,
+    /// It was moved on, and neither cancelled nor replaced.
+    pub was_delayed: bool = false,
+    /// Until something else happens.
+    pub error: Option<action.Error> = .None,
+}
+
+/// `at` is when it was sent, by the clock here.
+pub struct Sent { pub ask: Ask, pub at: i64 }
+
+/// `subject`: what stands for `{subject}` in its words.
+pub struct Question { pub ask: Ask, pub confirm: str, pub subject: str }
+
+/// `clock` is always the clock here, in milliseconds since 1970.
+pub enum Message {
+    // From the program.
+    News { news: power.State, clock: i64 },
+    Settings { settings: power.Settings },
+    Planned { planned: power.Planned },
+    Cancelled { state: power.State, clock: i64 },
+    PutAway { state: power.State, clock: i64 },
+    /// An order without an answer worth telling was carried out.
+    Done,
+    /// `ask` is what failed. The watches go on beside an order.
+    Failed { ask: Ask, error: action.Error },
+    /// The connection is gone, or back.
+    Lost,
+    Back,
+    // From the person.
+    Choose { what: power.What },
+    Preset { minutes: u32 },
+    Type { text: str },
+    Mean { when: power.When },
+    /// The main button.
+    Submit { clock: i64 },
+    Cancel { clock: i64 },
+    Later { clock: i64 },
+    /// The person has read why the computer stayed on, or that a plan was lost.
+    Dismiss { clock: i64 },
+    /// The person stopped Windows at its own screen.
+    Settle { clock: i64 },
+    RunNow { what: power.What, clock: i64 },
+    /// The answers to a question.
+    Agree { clock: i64 },
+    Refuse,
+    /// Plans what the last order took away.
+    Undo { clock: i64 },
+    /// The words about it are gone from the screen.
+    UndoOver,
+    /// Plans the last ended plan again, from Activity.
+    PlanAgain { clock: i64 },
+    SetClosesUnsaved { is_on: bool, clock: i64 },
+}
+
+/// What the client asks of the program. The answer comes back as the message named here, or as
+/// [[power.client.Message.Failed]].
+@derive(Eq, Show)
+pub enum Ask {
+    /// Again and again [[power.client.Message.News]].
+    Watch { call: action.Request<power.State> },
+    /// Again and again [[power.client.Message.Settings]].
+    Follow { call: action.Request<power.Settings> },
+    /// [[power.client.Message.Planned]]
+    Plan { call: action.Request<power.Planned> },
+    /// [[power.client.Message.Cancelled]]
+    Cancel { call: action.Request<power.State> },
+    /// [[power.client.Message.PutAway]]
+    PutAway { call: action.Request<power.State> },
+    /// [[power.client.Message.Done]]
+    RunNow { call: action.Request<action.Nothing> },
+    /// [[power.client.Message.Settings]]
+    Set { call: action.Request<power.Settings> },
+}
+
+/// What to send now. `confirm` goes with the call when the person agreed, and is empty otherwise.
+@derive(Eq, Show)
+pub struct Send { pub ask: Ask, pub confirm: str = "" }
+
+/// The first calls, when the page opens.
+pub fn open() -> Vec<Ask> {
+    [.Watch { call: power.Actions.Api.watch() }, .Follow { call: power.Actions.Api.settings() }]
+}
+
+pub fn update(mut s: State, message: Message) -> Option<Send> {
+    match message {
+        .News { news, clock } => {
+            s.hear(news, clock)
+            return .None
+        },
+        .Settings { settings } => {
+            s.settings = .Some(settings)
+            if s.sent is .Some(sent) && sent.ask is .Set { .. } { s.sent = .None }
+            return .None
+        },
+        .UndoOver => {
+            s.undo = .None
+            return .None
+        },
+        .Lost => {
+            s.is_lost = true
+            // The program forgets a question and a request with the connection.
+            s.question = .None
+            s.sent = .None
+            return .None
+        },
+        .Back => {
+            s.is_lost = false
+            return .None
+        },
+        _ => {},
+    }
+    s.error = .None
+    s.is_missing = false
+    s.came_late = .None
+    match message {
+        .Planned { planned } => {
+            s.was_delayed = asked(std.mem.take(mut s.sent)).0 == "power.later"
+            s.undo = planned.before
+            if !s.was_delayed {
+                s.preset = .None
+                s.typed = ""
+                s.meant = .None
+            }
+        },
+        .Cancelled { state, clock } => {
+            let shown: Option<power.Shown> = try std.json.decode<power.Shown>(asked(std.mem.take(mut s.sent)).1)
+            // Only what this very press took away: the last end may be an old one.
+            s.undo = .None
+            s.was_delayed = false
+            if state.ended is .Some(ended) && shown is .Some(it) && it.since == .Some(ended.plan.since) {
+                if ended.how == .Cancelled { s.undo = .Some(ended.plan) } else { s.came_late = .Some(ended) }
+            }
+            s.hear(state, clock)
+        },
+        .PutAway { state, clock } => {
+            s.sent = .None
+            s.hear(state, clock)
+        },
+        .Done => s.sent = .None,
+        .Failed { ask, error } => {
+            let is_order = if s.sent is .Some(sent) { sent.ask == ask } else { false }
+            if is_order { s.sent = .None }
+            if is_order && error.reason == .Unconfirmed && error.confirm != "" {
+                s.question = .Some(Question { ask: ask.clone(), confirm: error.confirm.clone(), subject: error.subject.clone() })
+            } else { s.error = .Some(error.clone()) }
+        },
+        .Choose { what } => s.what = what,
+        .Preset { minutes } => {
+            s.preset = .Some(minutes)
+            s.typed = ""
+            s.meant = .None
+        },
+        .Type { text } => {
+            s.typed = text.clone()
+            s.preset = .None
+            s.meant = .None
+        },
+        .Mean { when } => s.meant = .Some(when),
+        .Submit { clock } => {
+            // The program asks Windows again.
+            if s.choice(clock) is .NoZone { return s.send(.Plan { call: power.Actions.Api.plan(power.Order { what: s.what, time: s.typed.clone() }) }, clock) }
+            let .Ready { when, .. } = s.choice(clock) else {
+                s.is_missing = true
+                return .None
+            }
+            let time = if s.preset is .Some(minutes) { "$minutes min" } else { s.typed.clone() }
+            return s.order(power.Order { what: s.what, time, at: .Some(when.at) }, clock)
+        },
+        .Cancel { clock } => return s.send(.Cancel { call: power.Actions.Api.cancel(s.shown()) }, clock),
+        .Later { clock } => return s.send(.Plan { call: power.Actions.Api.later(s.shown()) }, clock),
+        .Dismiss { clock } => return s.send(.PutAway { call: power.Actions.Api.dismiss() }, clock),
+        .Settle { clock } => return s.send(.PutAway { call: power.Actions.Api.settle() }, clock),
+        .RunNow { what, clock } => return s.send(.RunNow { call: now_call(what) }, clock),
+        .Agree { clock } => if std.mem.take(mut s.question) is .Some(question) {
+            let send = s.send(question.ask, clock) ?? return .None
+            return .Some(Send { confirm: question.confirm.clone(), ..send })
+        },
+        .Refuse => s.question = .None,
+        .Undo { clock } => if std.mem.take(mut s.undo) is .Some(plan) { return s.again(plan, clock) },
+        .PlanAgain { clock } => if s.ended() is .Some(ended) { return s.again(ended.plan, clock) },
+        .SetClosesUnsaved { is_on, clock } => {
+            let change = action.Patch<power.Settings> { fields: std.json.encode(power.Settings { closes_unsaved: is_on }) }
+            return s.send(.Set { call: power.Actions.Api.set(change) }, clock)
+        },
+        _ => {},
+    }
+    .None
+}
+
+priv fn State.hear(mut s: State, news: power.State, clock: i64) {
+    s.ahead = news.now - clock
+    s.is_lost = false
+    s.news = .Some(news.clone())
+}
+
+/// The plan that the person sees and means.
+priv fn State.shown(s: State) -> power.Shown {
+    if s.plan() is .Some(plan) { power.Shown { at: .Some(plan.at), since: .Some(plan.since) } } else { power.Shown {} }
+}
+
+/// Name and input of an order.
+priv fn asked(sent: Option<Sent>) -> (str, str) {
+    match (sent ?? return ("", "")).ask {
+        .Plan { call } => (call.action.clone(), call.input.clone()),
+        .Cancel { call } => (call.action.clone(), call.input.clone()),
+        _ => ("", ""),
+    }
+}
+
+priv fn State.send(mut s: State, ask: Ask, clock: i64) -> Option<Send> {
+    if s.sent is .Some(_) { return .None }
+    s.question = .None
+    s.sent = .Some(Sent { ask: ask.clone(), at: clock })
+    .Some(Send { ask: ask.clone() })
+}
+
+/// The program refuses a plan that is too near, so such a one goes the way that asks first.
+priv fn State.order(mut s: State, order: power.Order, clock: i64) -> Option<Send> {
+    let is_soon = (order.at ?? 0) < s.now(clock) + power.SOON_MS
+    s.send(.Plan { call: if is_soon { soon_call(order) } else { power.Actions.Api.plan(order) } }, clock)
+}
+
+priv fn soon_call(order: power.Order) -> action.Request<power.Planned> {
+    let soon = power.Soon { time: order.time.clone(), at: order.at, kind: order.kind }
+    match order.what {
+        .ShutDown => power.Actions.Api.shut_down_soon(soon),
+        .Restart => power.Actions.Api.restart_soon(soon),
+        .Sleep => power.Actions.Api.sleep_soon(soon),
+    }
+}
+
+priv fn now_call(what: power.What) -> action.Request<action.Nothing> {
+    match what {
+        .ShutDown => power.Actions.Api.shut_down_now(),
+        .Restart => power.Actions.Api.restart_now(),
+        .Sleep => power.Actions.Api.sleep_now(),
+    }
+}
+
+priv fn State.again(mut s: State, plan: power.Plan, clock: i64) -> Option<Send> {
+    s.order(power.Order { what: plan.what, at: .Some(plan.at), kind: .Some(plan.kind) }, clock)
+}
