@@ -23,6 +23,9 @@ pub struct Pane {
     /// What an input method is putting together.
     composing: str = ""
     has_focus: bool = false
+    /// When the keys left the text. A press in the bar beside it takes them only for a moment, and `ui` forgets a press whose
+    /// button is gone at the next draw: the note is told after [[LEFT_MS]].
+    left_at: Option<i64> = .None
     looked_at: i64 = 0
     ids: u32 = 0
     /// What a note is told as soon as it is open: its address, and the words.
@@ -46,6 +49,7 @@ enum Drag {
 }
 
 priv const COPIED_FOR_MS: i64 = 1500
+priv const LEFT_MS: i64 = 150
 
 /// What reaches the pane from outside; places count from its upper left corner.
 pub enum At {
@@ -70,6 +74,8 @@ priv const THUMB_REACH: f32 = 14.0
 priv const THUMB_LEAST: f32 = 36.0
 /// So often somebody who reads is looked at.
 priv const LOOK_EVERY_MS: i64 = 200
+/// Between the text and what floats beside it.
+const BESIDE: f32 = 8.0
 priv const BLINK_MS: i64 = 530
 /// Ten turns, so that it ends shown.
 priv const BLINKS_FOR_MS: i64 = 5300
@@ -112,6 +118,7 @@ pub fn Pane.open(mut p: Pane, address: str, now: i64) {
 
 pub fn Pane.close(mut p: Pane, now: i64) {
     if !p.is_open() { return }
+    p.left_at = .None
     p.desk.leave(p.sitting.address, now)
     p.sitting.address = ""
     p.around = .None
@@ -158,6 +165,7 @@ priv fn Pane.lay_all(mut p: Pane) {
 priv fn Pane.settle(mut p: Pane, is_own: bool) {
     for ask in p.sitting.take_asks() { p.asks.push(ask.clone()) }
     let i = p.at() ?? return
+    p.sitting.look(p.desk.notes[i])
     if !p.is_ready() { return }
     let drawn = p.desk.notes[i].take_drawn()
     if drawn.is_empty() { return }
@@ -249,6 +257,7 @@ pub fn Pane.tick(mut p: Pane, is_looking: bool, now: i64) {
     p.has_caret = p.caret_shows(now)
     if p.copied is .Some((_, until)) && now >= until { p.copied = .None }
     if p.pull() != 0.0 { p.drag_to(p.pointer_x, p.pointer_y) }
+    if p.left_at is .Some(at) && now - at >= LEFT_MS { p.let_go() }
     if now - p.looked_at >= LOOK_EVERY_MS {
         p.looked_at = now
         p.look(is_looking, now)
@@ -261,6 +270,7 @@ pub fn Pane.wait(p: Pane, now: i64) -> Option<i64> {
     if p.pull() != 0.0 { return .Some(0) }
     let next: Option<i64> = if p.desk.due() is .Some(at) { .Some(std.num.max(0i64, at - now)) } else { .None }
     if p.copied is .Some((_, until)) { next = .Some(std.num.min(next ?? until - now, std.num.max(0i64, until - now))) }
+    if p.left_at is .Some(at) { next = .Some(std.num.min(next ?? LEFT_MS, std.num.max(0i64, at + LEFT_MS - now))) }
     let quiet = now - p.touched_at
     if p.has_focus && quiet <= BLINKS_FOR_MS {
         let turn = if p.caret_shows(now) != p.has_caret { 0 } else { BLINK_MS - quiet % BLINK_MS }
@@ -325,6 +335,29 @@ pub fn Pane.tell(mut p: Pane, word: str, now: i64) {
     p.sheet.goal = .None
     p.settle(false)
     p.arrange()
+    // A press beside the text took the keys away from it.
+    if match parts[0] { "format" | "turn" | "insert" | "panel" | "slash" => true, _ => false } { p.asks.push(.ToText) }
+}
+
+/// Where something of this size stands beside the selection: above it, or below the caret. None while that is out of sight or
+/// still grows under the pointer. Its corner counts from that of the pane. `bar` is the height of what must not cover the
+/// selection: a list under that may, so that the bar stays under the pointer when the list opens.
+pub fn Pane.beside(p: Pane, wide: f32, bar: f32, high: f32, is_above: bool) -> Option<(f32, f32)> {
+    let i = p.at() ?? return .None
+    if !p.is_ready() || (is_above && p.drag is .Text { .. }) { return .None }
+    let .Some(w) = p.widths else { return .None }
+    let (from, to) = p.desk.notes[i].editor.selection()
+    // The menu stays where it opened, below the `/`.
+    if !is_above && p.sitting.slash is .Some(slash) { from = slash.from }
+    let first = p.sheet.spot(p.desk.notes[i].editor, p.desk.notes[i].note.text(), from, p.ghosts, w)
+    let last = p.sheet.spot(p.desk.notes[i].editor, p.desk.notes[i].note.text(), to, p.ghosts, w)
+    let top = p.sheet.top(first.line) + first.y - p.sheet.offset()
+    let bottom = p.sheet.top(last.line) + last.y + last.high - p.sheet.offset()
+    if bottom < 0.0 || top > p.sheet.high() { return .None }
+    let above = top - bar - BESIDE
+    let below = bottom + BESIDE
+    let y = if is_above { std.num.max(0.0f32, std.num.min(if above >= 0.0 { above } else { below }, p.sheet.high() - high - BESIDE)) } else if below + high <= p.sheet.high() { below } else { std.num.max(above, BESIDE) }
+    .Some((std.num.max(BESIDE, std.num.min(p.left() + first.x - 12.0, p.across - wide - BESIDE)), y))
 }
 
 priv fn Pane.tell_early(mut p: Pane, now: i64) {
@@ -362,12 +395,24 @@ pub fn on(mut p: Pane, move at: At, now: i64) {
         .Compose(words) => p.compose(words, now)
         .Focus(is_here) => {
             p.has_focus = is_here
-            if !is_here { p.compose("", now) }
-            p.desk.notes[i].write(is_here)
+            if is_here {
+                p.left_at = .None
+                p.desk.notes[i].write(true)
+            } else {
+                p.compose("", now)
+                p.left_at = .Some(now)
+            }
         }
         .Paste(words) => p.put(p.desk.notes[i].editor.paste(p.desk.notes[i].note.text(), js.units(words.replace("\r\n", "\n"))), now)
     }
     p.settle(false)
+}
+
+/// Tells the note that nobody writes in it any more.
+priv fn Pane.let_go(mut p: Pane) {
+    p.left_at = .None
+    if p.at() is .Some(i) { p.desk.notes[i].write(false) }
+    p.arrange()
 }
 
 priv fn Pane.compose(mut p: Pane, words: str, now: i64) {
@@ -518,7 +563,7 @@ fn is_ours(key: ui.KeyIn, mods: ui.Mods) -> bool {
     let has_ctrl = mods.ctrl || mods.cmd
     match key {
         .Escape | .Insert | .F { .. } | .Hotkey { .. } => false
-        .Char { ch } => has_ctrl && !mods.opt && (ch == 'a' || ch == 'c' || ch == 'v' || ch == 'x' || ch == 'y' || ch == 'z')
+        .Char { ch } => has_ctrl && !mods.opt && (ch == 'a' || ch == 'c' || ch == 'v' || ch == 'x' || ch == 'y' || ch == 'z' || ch == 'b' || ch == 'i' || ch == 'e' || (mods.shift && ch == 'h'))
         _ => !mods.opt
     }
 }
@@ -529,6 +574,14 @@ priv fn Pane.key(mut p: Pane, key: ui.KeyIn, mods: ui.Mods, now: i64) {
     if p.composing != "" { return }
     p.desk.notes[i].unlight()
     let has_ctrl = mods.ctrl || mods.cmd
+    if p.sitting.slash is .Some(_) && !has_ctrl && !mods.shift {
+        match key {
+            .Up => return p.tell("slash up", now)
+            .Down => return p.tell("slash down", now)
+            .Enter | .Tab => return p.tell("slash take", now)
+            _ => {}
+        }
+    }
     match key {
         .Space => p.put(p.desk.notes[i].editor.type_text(p.desk.notes[i].note.text(), [' ']), now)
         .Enter => p.put(p.desk.notes[i].editor.line_break(p.desk.notes[i].note.text(), if mods.shift { .Line } else { .Paragraph }), now)
@@ -554,6 +607,7 @@ priv fn Pane.letter(mut p: Pane, ch: u32, has_shift: bool, now: i64) {
             if !copied.markdown.is_empty() { p.asks.push(.Copy(js.to_utf8(copied.markdown))) }
         }
         'x' => {
+            if has_shift { return p.tell("format strike", now) }
             let (copied, put) = p.desk.notes[i].editor.cut(p.desk.notes[i].note.text())
             if copied.markdown.is_empty() { return }
             p.asks.push(.Copy(js.to_utf8(copied.markdown)))
@@ -562,6 +616,10 @@ priv fn Pane.letter(mut p: Pane, ch: u32, has_shift: bool, now: i64) {
         'v' => p.asks.push(.Paste)
         'z' => p.tell(if has_shift { "redo" } else { "undo" }, now)
         'y' => p.tell("redo", now)
+        'b' => p.tell("format bold", now)
+        'i' => p.tell("format italic", now)
+        'e' => p.tell("format code", now)
+        'h' => p.tell("format highlight", now)
         _ => {}
     }
 }

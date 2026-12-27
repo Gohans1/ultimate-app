@@ -74,6 +74,7 @@ function obey(orders) {
   for (const [key, value] of orders.keep) keep(`note:${key}`, value)
   note.follow(orders.note)
   if (orders.focus === 'note') note.focus()
+  else if (orders.focus === 'none') document.activeElement?.blur()
   else if (orders.focus) { const field = document.getElementById(orders.focus); field?.focus(); field?.select?.() }
   if (orders.copy) copy(orders.copy)
   if (orders.open) window.open(orders.open, '_blank', 'noopener,noreferrer')

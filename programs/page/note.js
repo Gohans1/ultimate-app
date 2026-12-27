@@ -3,7 +3,7 @@
 // itself, and the line is made anew when the word is done. For the orders see `paper.Paper.take_orders`.
 
 let host, scroller, say
-let lines = [], known = '', caret = null, composing = false, seeing = 0, waiting = 0, reading = 0, glow = null, wasWriting = false
+let lines = [], known = '', caret = null, composing = false, seeing = 0, waiting = 0, reading = 0, glow = null, wasWriting = false, slash = false, dragging = false, pressed = null
 
 const plain = { what: '', a: 0, b: 0, c: 0, d: 0, words: '' }
 const deed = (what, more) => say(JSON.stringify({ ...plain, what, ...more }))
@@ -19,6 +19,7 @@ export function follow(orders) {
     if (host && orders?.lines[0]?.slice(0, 2).join() !== '0,0') return deed('again')
   }
   if (!orders || !host) return
+  slash = orders.slash
   caret = orders.caret ?? caret
   for (const [from, gone, added] of orders.lines) lines.splice(from, gone, ...added)
   if (!composing) {
@@ -29,6 +30,7 @@ export function follow(orders) {
     if (orders.read) read(...orders.read)
     if (orders.show) show(orders.show)
   }
+  float()
   clearInterval(seeing)
   if (orders.see) seeing = setInterval(see, 200)
   clearTimeout(waiting)
@@ -46,7 +48,7 @@ function open(next) {
   clearTimeout(waiting)
   if (!host) return
   scroller = host.closest('.text-of-note')
-  scroller.addEventListener('scroll', () => { reading ||= setTimeout(scrolled, 150) }, { passive: true })
+  scroller.addEventListener('scroll', () => { float(); reading ||= setTimeout(scrolled, 150) }, { passive: true })
   host.addEventListener('beforeinput', before)
   host.addEventListener('compositionstart', () => { composing = true })
   host.addEventListener('compositionend', e => {
@@ -56,7 +58,8 @@ function open(next) {
     for (const one of lineOf(getSelection().focusNode) ? [lineOf(getSelection().focusNode)] : host.children) one.spec = null
     deed('composed')
   })
-  host.addEventListener('pointerdown', () => { wasWriting = document.activeElement === host })
+  host.addEventListener('pointerdown', e => { wasWriting = document.activeElement === host; dragging = e.pointerType === 'mouse'; pressed = e.target.closest('.link') })
+  host.addEventListener('mousedown', come)
   host.addEventListener('keydown', key)
   host.addEventListener('copy', e => { e.preventDefault(); clip(e, 'copy') })
   host.addEventListener('cut', e => { e.preventDefault(); clip(e, 'cut') })
@@ -72,7 +75,7 @@ function open(next) {
       return setTimeout(() => take.classList.remove('done'), 1500)
     }
     // While somebody writes on a phone, a tap on a link only puts the caret there.
-    if (e.target.closest('.link') && (e.ctrlKey || e.metaKey || (e.pointerType === 'touch' && !wasWriting))) {
+    if ((pressed || e.target.closest('.link')) && (e.ctrlKey || e.metaKey || (e.pointerType === 'touch' && !wasWriting))) {
       const now = getSelection(), place = now.focusNode && host.contains(now.focusNode) && placeOf(now.focusNode, now.focusOffset)
       if (e.pointerType === 'touch') host.blur()
       if (place) deed('follow', { a: place[0], b: place[1] })
@@ -161,6 +164,24 @@ function put([anchor, caret]) {
   now.setBaseAndExtent(...a, ...b)
 }
 
+// Shown changes go away when somebody comes to write, and the text moves under the pointer: the caret goes to what was
+// pressed, not to what is there then.
+function come(e) {
+  if (e.button || document.activeElement === host || !host.querySelector('del')) return
+  if (e.target.closest('.box, .take')) return e.preventDefault()
+  const at = document.caretPositionFromPoint(e.clientX, e.clientY)
+  const place = at && host.contains(at.offsetNode) && placeOf(at.offsetNode, at.offset)
+  if (!place) return
+  e.preventDefault()
+  const top = () => { const range = new Range(); range.setStart(...spot(place)); return (range.getClientRects()[0] ?? host.children[place[0]].getBoundingClientRect()).top }
+  const before = top()
+  host.focus({ preventScroll: true })
+  const [a, b] = place
+  deed('select', { a, b, c: a, d: b })
+  put([place, place])
+  scroller.scrollTop += top() - before
+}
+
 function moved() {
   const now = getSelection()
   if (composing || !host || document.activeElement !== host || !host.contains(now.anchorNode) || !host.contains(now.focusNode)) return
@@ -171,6 +192,7 @@ function moved() {
   deed('select', { a, b, c, d })
 }
 document.addEventListener('selectionchange', moved)
+for (const what of ['pointerup', 'pointercancel']) addEventListener(what, () => { if (dragging) { dragging = false; float() } })
 
 // A phone corrects words that are not selected.
 function aim(e) {
@@ -203,7 +225,7 @@ function before(e) {
       if (e.inputType !== 'insertFromPaste') aim(e)
       return deed(e.inputType === 'insertFromPaste' || e.inputType === 'insertFromDrop' ? 'paste' : 'type', { words })
     }
-    case 'insertParagraph': return deed('break')
+    case 'insertParagraph': return slash ? deed('word', { words: 'slash take' }) : deed('break')
     case 'insertLineBreak': return deed('break', { a: 1 })
     case 'deleteContentBackward': return deed('back')
     case 'deleteWordBackward': return deed('back', { a: 1 })
@@ -212,20 +234,26 @@ function before(e) {
     case 'deleteSoftLineBackward': case 'deleteHardLineBackward': case 'deleteSoftLineForward': case 'deleteHardLineForward': case 'deleteContent': case 'deleteByDrag':
       aim(e)
       return deed('back')
+    case 'formatBold': case 'formatItalic': case 'formatStrikeThrough': return deed('word', { words: `format ${{ B: 'bold', I: 'italic', S: 'strike' }[e.inputType[6]]}` })
     case 'historyUndo': return deed('word', { words: 'undo' })
     case 'historyRedo': return deed('word', { words: 'redo' })
   }
 }
 addEventListener('compositionend', () => { word = null }, true)
 
+const shapes = { b: 'format bold', i: 'format italic', e: 'format code', k: 'link', X: 'format strike', H: 'format highlight' }
+
 function key(e) {
   if (e.isComposing || e.altKey) return
+  const step = slash && { ArrowUp: 'up', ArrowDown: 'down', Enter: 'take', Tab: 'take', Escape: 'shut' }[e.key]
+  if (step) { e.preventDefault(); return deed('word', { words: `slash ${step}` }) }
   if (e.key === 'Escape') return deed('word', { words: 'done' })
   const has = e.ctrlKey || e.metaKey, letter = e.key.toLowerCase()
   if (e.key === 'Tab' && !has) { e.preventDefault(); return deed('tab', { a: e.shiftKey ? 1 : 0 }) }
   if (!has) return
-  const words = letter === 'z' ? (e.shiftKey ? 'redo' : 'undo') : letter === 'y' ? 'redo' : letter === 'm' ? 'mark' : ''
-  if (words) { e.preventDefault(); return deed('word', { words }) }
+  const words = letter === 'z' ? (e.shiftKey ? 'redo' : 'undo') : letter === 'y' ? 'redo' : letter === 'm' ? 'mark' : shapes[e.shiftKey ? letter.toUpperCase() : letter] ?? ''
+  // Without words for a link the key searches the whole app.
+  if (words && (words !== 'link' || !getSelection().isCollapsed)) { e.preventDefault(); e.stopPropagation(); return deed('word', { words }) }
   if (letter === 'a') { e.preventDefault(); return deed('all') }
 }
 // What undo did stays lit until the next tap, wheel or key.
@@ -244,6 +272,33 @@ function clip(e, what) {
   clipboard = e.clipboardData
   deed(what)
   clipboard = null
+}
+
+// The bar stands above what is selected, and the menu below the caret: where there is no room, on the other side.
+function float() {
+  const all = scroller?.parentNode.querySelectorAll('[data-float]')
+  if (!all?.length || !(known || caret)) return
+  const [a, b] = (known ? JSON.parse(known) : caret).map(spot)
+  if (!a || !b) return
+  const range = new Range(), edge = scroller.getBoundingClientRect(), from = scroller.parentNode.getBoundingClientRect()
+  range.setStart(...a)
+  range.setEnd(...b)
+  // Set from its end it was empty: the caret stood before the other end.
+  if (range.collapsed) range.setStart(...b), range.setEnd(...a)
+  const rects = [...range.getClientRects()].filter(one => one.height)
+  const first = rects[0] ?? lineOf(a[0])?.getBoundingClientRect() ?? edge, last = rects.at(-1) ?? first
+  for (const one of all) {
+    // Its list opens downwards, so that the bar stays under the pointer.
+    const isAbove = one.dataset.float === 'above', high = one.offsetHeight, bar = one.querySelector('.row-of-marks')?.parentNode === one ? high - (one.querySelector('.choices')?.offsetHeight ?? 0) : high
+    const above = first.top - bar - 8, below = last.bottom + 8
+    const top = isAbove ? Math.min(above >= edge.top ? above : below, edge.bottom - high - 8) : (below + high <= edge.bottom ? below : Math.max(above, edge.top + 8))
+    one.style.top = `${Math.round(top - from.top)}px`
+    // The menu stays where it opened, below the `/`, which begins its line.
+    if (!isAbove && a[0].nodeType === 3) range.setStart(a[0], 0)
+    const start = isAbove ? first : range.getClientRects()[0] ?? first
+    one.style.left = `${Math.round(Math.max(8, Math.min(start.left - from.left - (isAbove ? 8 : 12), from.width - one.offsetWidth - 8)))}px`
+    one.classList.toggle('away', (isAbove && dragging) || last.bottom < edge.top || first.top > edge.bottom)
+  }
 }
 
 // What is on the screen
