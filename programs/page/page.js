@@ -141,9 +141,16 @@ async function shut(root) {
 // So is Lumen, `apps/lumen/web`. `last`: what it has to show once it is there.
 async function light(root) {
   const mine = studio = { last: null, follow(orders) { this.last = orders }, close() {} }
-  const { mount } = await import('/studio/lumen/lumen.js')
+  const lumen = await import('/studio/lumen/lumen.js').catch(() => null)
   if (studio !== mine) return
-  const room = mount(root, deed => tell('page_touch', deed, Date.now()), (purpose, jpeg) => tell('page_captured', purpose, jpeg))
+  if (!lumen) {
+    const says = document.createElement('p')
+    says.className = 'waits-for'
+    says.setAttribute('role', 'status')
+    says.textContent = root.dataset.missing
+    return root.querySelector('[data-stage]').append(says)
+  }
+  const room = lumen.mount(root, deed => tell('page_touch', deed, Date.now()), (purpose, jpeg) => tell('page_captured', purpose, jpeg))
   studio = {
     root, close: room.close,
     follow(orders) {
@@ -167,6 +174,8 @@ addEventListener('click', e => {
   event(node, 'press')
   if (node.dataset.hold) document.getElementById(node.dataset.hold)?.focus()
 })
+// A small picture that did not arrive is only its ground.
+addEventListener('error', e => { if (e.target.matches?.('.thumb img')) e.target.src = 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=' }, true)
 // A press in a list keeps the focus in the field it belongs to.
 addEventListener('pointerdown', e => { if (numbered(e, 'hold')) e.preventDefault() })
 addEventListener('mousedown', e => { if (numbered(e, 'hold')) e.preventDefault() })
