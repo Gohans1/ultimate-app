@@ -1,0 +1,451 @@
+/// The guard around every key of the Visual view. An edit can be right by its letters and still change what the signs
+/// around it mean: words become a list, an item falls into the words above, the rest of the note turns into code. So
+/// before an edit leaves this package, the note around it is read as it would be then, and has to keep the promise of
+/// the key. If it does not, the next way of writing the same thing is tried.
+namespace editor
+
+@derive(Copy, Eq)
+enum Check {
+    /// The line stays what it is and reads as promised.
+    Line
+    /// The words read as promised, and the lines they are in may become others.
+    Words
+    /// What was pasted may read as anything, between the words around it.
+    Around
+    /// A sign was typed, which may change its own line in any way, as long as that still shows something. In a row of a
+    /// table and below a line break it is only a sign.
+    Others
+}
+
+/// What may happen to a formula beside an edit, as its signs count only beside something other than a letter.
+@derive(Copy, Eq)
+enum Formula {
+    Stays
+    /// A blank keeps it apart from the new words.
+    Apart
+    /// It becomes plain text with its signs.
+    Gone
+}
+
+/// What a key does for the person: `words` come to stand in the place of `from..to`, with the caret behind them.
+struct Promise {
+    from: u64
+    to: u64
+    words: Vec<u16>
+    check: Check
+    /// The caret comes to the start of a line of its own.
+    starts_line: bool = false
+    formula: Formula = .Stays
+    /// The lines that move as a whole, if there are such.
+    first: u64 = std.u64.MAX
+    last: u64 = 0
+}
+
+/// Part of a note: whole parts of it, with a line break before them if they are not its start, as only there a line of
+/// `---` starts the properties.
+@derive(Copy)
+priv struct Window { from: u64, to: u64, first: u64, behind: u64 }
+
+priv fn Window.cut(w: Window, text: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = if w.from > 0 { ['\n'] } else { [] }
+    js.push(mut out, text[w.from..w.to])
+    out
+}
+
+/// Where the place `at` of the note is in the window.
+priv fn Window.inner(w: Window, at: u64) -> u64 { at - w.from + if w.from > 0 { 1 } else { 0 } }
+
+/// Does what `raw` says for `from..to` of the promise, in the first way that keeps it.
+fn Editor.sure(e: Editor, text: [u16], p: Promise, raw: |Editor, [u16], u64, u64| -> Put) -> Put {
+    let first = raw(e, text, p.from, p.to)
+    if e.view == .Source || (first.is_still(text) && !first.is_refused) { return first }
+    if e.keeps(text, first, p) { return e.with_plain_signs(text, first, p) }
+    if e.merged_marks(text, first, p) is .Some(put) && e.keeps(text, put, p) { return put }
+    for look in [Signs.Star, Signs.Tag, Signs.Fence] {
+        let .Some(other) = e.other_signs(text, p.from, p.to, look) else { continue }
+        let middle = other.put.on(text)
+        let next = Editor.new(middle, .Visual)
+        // With other signs the line can be code, in which the place means nothing.
+        if !(look is .Fence) && next.lines[next.line_at(other.from)].kind != e.lines[e.line_at(p.from)].kind { continue }
+        next.select(middle, if e.anchor == e.caret { other.to } else { other.from }, other.to)
+        let put = both(text, middle, raw(next, middle, other.from, other.to))
+        // Fences change all lines of the code.
+        let q = Promise { check: if look is .Fence { .Words } else { p.check }, ..p.clone() }
+        if e.keeps(text, put, q) { return put }
+    }
+    if e.has_open_top(text) {
+        // The rule at the start cannot open anything as `***`, which is as long.
+        let middle = edits.replace_range(text, 0, 3, ['*', '*', '*'])
+        let next = Editor.new(middle, .Visual)
+        next.select(middle, e.anchor, e.caret)
+        let put = next.sure(middle, p, raw)
+        return if put.is_refused { e.refuse() } else { both(text, middle, put) }
+    }
+    if e.repaired(text, first, { put => e.keeps(text, put, p) }) is .Some(put) { return put }
+    if e.is_beside_formula(p) {
+        let apart = Promise { formula: .Apart, ..p.clone() }
+        if e.repaired(text, first, { put => e.keeps(text, put, apart) }) is .Some(put) { return put }
+        if e.keeps(text, first, Promise { formula: .Gone, ..p.clone() }) { return first }
+    }
+    e.refuse()
+}
+
+fn Editor.refuse(e: Editor) -> Put { Put { from: e.caret, to: e.caret, text: [], caret: e.caret, anchor: .Some(e.anchor), is_refused: true } }
+
+/// Whether the text stays the same.
+fn Put.is_still(put: Put, text: [u16]) -> bool { text[put.from..put.to] == put.text.view_of() }
+
+/// The text with the change in it.
+fn Put.on(put: Put, text: [u16]) -> Vec<u16> { edits.replace_range(text, put.from, put.to, put.text) }
+
+/// The change from `text` to `middle` and then `second` as one.
+fn both(text: [u16], middle: [u16], second: Put) -> Put {
+    let edit = edits.Edit.between(text, second.on(middle))
+    Put { from: edit.start, to: edit.start + edit.removed.len(), text: edit.inserted.clone(), caret: second.caret, anchor: second.anchor, is_refused: second.is_refused }
+}
+
+/// The parts of the note around `from..to`, and on both sides the next one that shows something. What goes on further
+/// than it should has to go through that first, but for what `runs_on`.
+priv fn Editor.window(e: Editor, text: [u16], from: u64, to: u64, last_line: u64) -> Window {
+    let count = e.doc.parts.len()
+    let first = e.part_behind(from)
+    // The part around `from`, and those above it.
+    if first > 0 { first -= 1 }
+    while first > 0 {
+        first -= 1
+        if e.has_words(first) { break }
+    }
+    let last = e.part_behind(to)
+    while last < count {
+        last += 1
+        if e.has_words(last - 1) { break }
+    }
+    let start = if first == 0 { 0 } else { e.doc.parts[first].from }
+    let w = Window { from: start, to: text.len(), first: e.lines_before(start), behind: e.lines.len() }
+    if last == count { return w }
+    // Blank lines at the end of the window would show as an empty paragraph there.
+    w.to = e.doc.parts[last].from
+    while w.to > to && (is_blank(text[w.to - 1]) || text[w.to - 1] == '\n') { w.to -= 1 }
+    w.behind = e.lines_before(e.doc.parts[last].from)
+    while w.behind > last_line + 1 && is_gap(e.lines[w.behind - 1]) { w.behind -= 1 }
+    w
+}
+
+/// Whether a part shows more than empty paragraphs.
+priv fn Editor.has_words(e: Editor, part: u64) -> bool {
+    e.counts[part + 1] > 0 && !is_gap(e.lines[e.lines_before(e.doc.parts[part].from)])
+}
+
+/// The first part that starts behind `at`.
+fn Editor.part_behind(e: Editor, at: u64) -> u64 { if e.doc.part_at(at) is .Some(part) { part + 1 } else { 0 } }
+
+/// How many lines start before `at`.
+priv fn Editor.lines_before(e: Editor, at: u64) -> u64 { std.slice.partition_point(e.lines, { line => line.from < at }) }
+
+/// Whether the note reads after `put` as `p` says, and all other lines as before.
+fn Editor.keeps(e: Editor, text: [u16], put: Put, p: Promise) -> bool {
+    if put.is_refused { return false }
+    let (first, last) = e.touched(put, p)
+    let w = e.window(text, std.num.min(e.lines[first].from, put.from), std.num.max(e.lines[last].whole_end(), put.to), last)
+    if w.from > 0 || w.to < text.len() {
+        let old_text = w.cut(text)
+        let old = Editor.new(old_text, .Visual)
+        // Otherwise the part reads as something else without the rest of the note.
+        if e.is_like(old, w) && !e.takes_definition(put) {
+            let new_text = edits.replace_range(old_text, w.inner(put.from), w.inner(put.to), put.text)
+            let new = Editor.new(new_text, .Visual)
+            let q = Promise { from: w.inner(p.from), to: w.inner(p.to), ..p.clone() }
+            if !old.becomes(old_text, new, new_text, (first - w.first, last - w.first), w.inner(put.caret), q) { return false }
+            let names = new.new_names(new_text, old, old_text)
+            if names.is_empty() && !e.has_open_top(text) && !runs_on(old_text) && !runs_on(new_text) && !new.ends_open() && !(w.from == 0 && new.has_open_top(new_text)) { return true }
+        }
+    }
+    let new_text = put.on(text)
+    let new = Editor.new(new_text, .Visual)
+    e.becomes(text, new, new_text, (first, last), put.caret, p) && !new.new_names(new_text, e, text).any({ name => name.is_taken })
+}
+
+/// Whether `new` shows what `old` did, with the lines `was` as `p` says and all others the same.
+priv fn Editor.becomes(old: Editor, old_text: [u16], new: Editor, new_text: [u16], was: (u64, u64), caret: u64, p: Promise) -> bool {
+    let from: u64 = 0
+    for i in 0..was.0 {
+        if is_gap(old.lines[i]) { continue }
+        while from < new.lines.len() && is_gap(new.lines[from]) { from += 1 }
+        if from == new.lines.len() || !same_line(old.lines[i], old_text, new.lines[from], new_text, false) { return false }
+        from += 1
+    }
+    // A selection over several blocks can take some of those away that are around the lines behind it.
+    let loose = was.1 + 1
+    if old.line_at(p.to) > old.line_at(p.from) + 1 { while loose < old.lines.len() && old.lines[loose].frames.len() > old.lines[loose].opens { loose += 1 } }
+    let to = new.lines.len()
+    let end = old.lines.len()
+    while end > was.1 + 1 {
+        end -= 1
+        if is_gap(old.lines[end]) { continue }
+        while to > from && is_gap(new.lines[to - 1]) { to -= 1 }
+        if to == from || !same_line(old.lines[end], old_text, new.lines[to - 1], new_text, end < loose) { return false }
+        to -= 1
+    }
+    new.reads_as(new_text, from, to, caret, old, old_text, was, p)
+}
+
+/// Whether the text has a sign of what ends anywhere further down: a comment, details, a table of tags or a formula.
+priv fn runs_on(text: [u16]) -> bool {
+    for i in 0..text.len() {
+        let is_one = match text[i] {
+            '$' => i + 1 < text.len() && text[i + 1] == '$'
+            '-' => js.starts_with(text[i..text.len()], ['-', '-', '>'])
+            '<' => is_far_tag(text[i + 1..std.num.min(i + 10, text.len())])
+            _ => false
+        }
+        if is_one { return true }
+    }
+    false
+}
+
+/// Whether `<` before `words` starts such a sign.
+fn is_far_tag(words: [u16]) -> bool {
+    let name = js.to_lower_case(if !words.is_empty() && words[0] == '/' { words[1..words.len()] } else { words })
+    js.starts_with(words, ['!', '-', '-']) || js.starts_with(name, js.units("details")) || js.starts_with(name, js.units("table"))
+}
+
+/// Whether the note starts with a `---` that has no end yet: any other one below would make properties of all between.
+priv fn Editor.has_open_top(e: Editor, text: [u16]) -> bool { js.is(js.trim_end(text[0..line_end(text, 0)]), "---") && !(e.lines[0].kind is .Properties) }
+
+/// Whether the text ends in code whose closing fence is missing.
+fn Editor.ends_open(e: Editor) -> bool {
+    let last = e.lines.len() - 1
+    e.lines[last].kind is .Code && e.is_fenced(last) && e.lines[last].whole_end() == e.lines[last].end()
+}
+
+/// Whether the window alone reads as it does in the note. A link can have its target anywhere.
+priv fn Editor.is_like(e: Editor, old: Editor, w: Window) -> bool {
+    if old.lines.len() != w.behind - w.first { return false }
+    for i in 0..old.lines.len() { if old.lines[i].fields != e.lines[w.first + i].fields { return false } }
+    true
+}
+
+/// Whether the target of links goes, which can stand anywhere.
+priv fn Editor.takes_definition(e: Editor, put: Put) -> bool {
+    let first = e.part_behind(put.from).saturating_sub(1)
+    for part in e.doc.parts.view_of()[first..e.part_behind(put.to)] {
+        if part.block.kind is .Definition | .Footnote(_) && part.from >= put.from && part.from + part.block.to.to_u64() <= put.to { return true }
+    }
+    false
+}
+
+/// The lines whose words or kind may change: those of the promise, and those that the edit goes through, such as all
+/// rows of an item that moves.
+priv fn Editor.touched(e: Editor, put: Put, p: Promise) -> (u64, u64) {
+    let first = std.num.min(e.line_at(p.from), p.first)
+    let last = std.num.max(e.line_at(p.to), p.last)
+    // What a sign makes of its own line is not looked at, so no other line may count as that.
+    if p.check == .Others { return (first, last) }
+    let a = e.line_at(put.from)
+    if put.from >= e.lines[a].whole_end() { a += 1 }
+    let b = e.line_at(put.to)
+    if put.to <= e.lines[b].from && b > 0 { b -= 1 }
+    if put.from < put.to && a <= b {
+        first = std.num.min(first, a)
+        last = std.num.max(last, b)
+    }
+    (first, last)
+}
+
+/// An empty paragraph between others is only a pair of blank lines, and those come and go.
+priv fn is_gap(line: Line) -> bool { line.kind is .Empty && line.opens == 0 }
+
+/// Whether two lines are of one kind and read the same. `is_loose` leaves out the blocks around them, of which a
+/// selection over several can take some away.
+fn same_line(a: Line, a_text: [u16], b: Line, b_text: [u16], is_loose: bool) -> bool {
+    if a.kind != b.kind || a.fields.len() != b.fields.len() || (!is_loose && !same_frames(a, b)) { return false }
+    for i in 0..a.fields.len() { if plain(a.shown(i, a_text)) != plain(b.shown(i, b_text)) { return false } }
+    true
+}
+
+priv fn same_frames(a: Line, b: Line) -> bool {
+    if a.frames.len() != b.frames.len() || a.opens != b.opens { return false }
+    for i in 0..a.frames.len() {
+        let is_same = match a.frames[i] {
+            // Another item can become the one around it, whose own line shows its marker.
+            .Item(marker) => b.frames[i] is .Item(other) && (i < a.frames.len() - a.opens || marker.is_done == other.is_done && marker.number.is_some() == other.number.is_some())
+            _ => a.frames[i] == b.frames[i]
+        }
+        if !is_same { return false }
+    }
+    true
+}
+
+/// The words with one blank for all white space between two of them, and none at the ends.
+priv fn plain(words: [u16]) -> Vec<u16> { js.trim(spaced(words)).to_vec() }
+
+priv fn spaced(words: [u16]) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(words.len())
+    for unit in words { if !js.is_space(unit) { out.push(unit) } else if out.is_empty() || out[out.len() - 1] != ' ' { out.push(' ') } }
+    out
+}
+
+/// The words of the lines `from..to` before the place `at`, with a blank between two lines or cells.
+priv fn Editor.words_before(e: Editor, text: [u16], from: u64, to: u64, at: u64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let last = e.line_at(at)
+    for i in from..std.num.min(to, last + 1) {
+        let line = e.lines[i]
+        let field = if i < last { line.fields.len() } else { line.field_at(at) }
+        for k in 0..field {
+            js.push(mut out, line.shown(k, text))
+            out.push(' ')
+        }
+        if i == last {
+            let words = line.shown(field, text)
+            js.push(mut out, words.view_of()[0..std.num.min(line.fields[field].to_shown((at.saturating_sub(line.from)).to_u32()), words.len())])
+        }
+    }
+    out
+}
+
+/// Whether the lines `from..to`, which stand where the lines `was` of `old` did, keep the promise.
+priv fn Editor.reads_as(e: Editor, text: [u16], from: u64, to: u64, caret: u64, old: Editor, old_text: [u16], was: (u64, u64), p: Promise) -> bool {
+    let shown: Vec<u64> = []
+    for i in from..to { if !is_gap(e.lines[i]) { shown.push(i) } }
+    let place = e.settle(text, caret)
+    let at = e.line_at(place)
+    if p.check == .Others {
+        if shown.is_empty() || at < from || at >= to || e.has_more_hidden(text, (from, to), old, old_text, was) { return false }
+        let line = old.lines[was.0]
+        let now = e.lines[shown[0]]
+        // On a later row of a paragraph a sign would take the rows above with it: `-` makes a heading of them.
+        if line.has_row_above(p.from) { return shown.len() == 1 && now.kind is .Paragraph && same_frames(line, now) }
+        if !(line.kind is .Row { .. }) { return true }
+        return shown.len() == 1 && now.kind == line.kind && line.has_same_others(old_text, now, text, p.from)
+    }
+    let all = old.words_before(old_text, was.0, was.1 + 1, std.u64.MAX)
+    let head = old.words_before(old_text, was.0, was.1 + 1, p.from)
+    let behind = all.view_of()[old.words_before(old_text, was.0, was.1 + 1, p.to).len()..all.len()].to_vec()
+    let words = e.words_before(text, from, to, std.u64.MAX)
+    let seen = e.words_before(text, from, to, caret)
+    // Beside something like a rule new words get a paragraph of their own.
+    let is_apart = p.formula == .Apart || old.lines[was.0].kind.is_thing()
+    if is_apart || p.formula == .Gone {
+        head = without(head, is_apart)
+        behind = without(behind, is_apart)
+        words = without(words, is_apart)
+        seen = without(seen, is_apart)
+    }
+    if p.check == .Around {
+        let (start, end) = (spaced(js.trim_start(head)), spaced(js.trim_end(behind)))
+        let read = plain(words)
+        // Nothing of the pasted can be seen, such as of a comment.
+        if read == plain(joined(head, [], behind)) { return true }
+        return js.starts_with(read, start) && js.ends_with(read, end) && read.len() >= start.len() + end.len()
+    }
+    let before = joined(head, if is_apart { without(p.words, true) } else { p.words.clone() }, [])
+    if plain(seen) != plain(before) { return false }
+    let read = plain(words)
+    // Where a line is parted, or some that go were between two that stay, a blank more is seen.
+    let may_part = was.0 < was.1 || (p.words.is_empty() && p.from == p.to)
+    if read != plain(joined(before, [], behind)) && !(may_part && read == plain(joined(before, [' '], behind))) { return false }
+    // Where words only go, the caret may end up at the end of the line above.
+    let is_above = at + 1 == from && p.words.is_empty() && !p.starts_line && place == e.lines[at].last_place()
+    if (at < from && !is_above) || at >= std.num.max(to, from + 1) { return false }
+    if p.starts_line && !plain(head).is_empty() && (at == from || e.lines[at].fields[0].to_shown((caret - e.lines[at].from).to_u32()) > 0) { return false }
+    if p.check != .Line { return true }
+    let line = old.lines[was.0]
+    if line.kind is .Empty && !p.words.is_empty() {
+        // Blank rows around it can become empty paragraphs of their own.
+        shown.retain { i => !(e.lines[i].kind is .Empty) }
+        return shown.len() == 1 && is_words(e.lines[shown[0]].kind) && e.lines[shown[0]].frames.len() == line.frames.len()
+    }
+    // Without an empty paragraph in its place the caret would go into the next block.
+    if shown.is_empty() { return read.is_empty() && line.opens == 0 && (from < to || is_above || e.lines.len() == 1) }
+    let now = e.lines[shown[0]]
+    if shown.len() != 1 || !same_frames(line, now) { return false }
+    // What has lost its last word can be an empty paragraph.
+    if now.kind != line.kind && !(is_words(now.kind) && is_words(line.kind)) && !(now.kind is .Empty && read.is_empty()) { return false }
+    line.has_same_others(old_text, now, text, p.from)
+}
+
+/// Whether a paragraph has a line break somewhere before `at`.
+fn Line.has_row_above(line: Line, at: u64) -> bool {
+    line.kind is .Paragraph && line.fields[0].runs.any({ run => run.kind is .SoftBreak | .HardBreak && line.from + run.to.to_u64() <= at })
+}
+
+/// Whether the lines hide more than before in comments.
+priv fn Editor.has_more_hidden(e: Editor, text: [u16], now: (u64, u64), old: Editor, old_text: [u16], was: (u64, u64)) -> bool {
+    e.hidden_in(text, now.0, now.1) > old.hidden_in(old_text, was.0, was.1 + 1)
+}
+
+priv fn Editor.hidden_in(e: Editor, text: [u16], from: u64, to: u64) -> u64 {
+    let count: u64 = 0
+    for line in e.lines.view_of()[from..to] { for field in line.fields { for run in field.runs { if is_comment(run, line.from, text) { count += (run.to - run.from).to_u64() } } } }
+    count
+}
+
+priv fn joined(a: [u16], b: [u16], c: [u16]) -> Vec<u16> {
+    let out = a.to_vec()
+    js.push(mut out, b)
+    js.push(mut out, c)
+    out
+}
+
+/// `words` without their blanks, or without the signs of formulas.
+priv fn without(words: [u16], is_blanks: bool) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for unit in words { if if is_blanks { !js.is_space(unit) } else { unit != '$' } { out.push(unit) } }
+    out
+}
+
+/// Whether the promise is in or right beside a formula.
+priv fn Editor.is_beside_formula(e: Editor, p: Promise) -> bool {
+    for at in [e.line_at(p.from), e.line_at(p.to)] {
+        let line = e.lines[at]
+        for field in line.fields { for run in field.runs {
+            let is_near = line.from + run.from.to_u64() <= p.to && p.from <= line.from + run.to.to_u64()
+            if is_near && (run.style.has(MATH) || run.kind is .Open(.Math) | .Close(.Math)) { return true }
+        } }
+    }
+    false
+}
+
+/// Whether all cells but the one at `at` read as before.
+priv fn Line.has_same_others(line: Line, old_text: [u16], now: Line, text: [u16], at: u64) -> bool {
+    if now.fields.len() != line.fields.len() { return false }
+    let field = line.field_at(at)
+    for i in 0..line.fields.len() { if i != field && plain(line.shown(i, old_text)) != plain(now.shown(i, text)) { return false } }
+    true
+}
+
+priv fn is_words(kind: Line.Kind) -> bool { kind is .Paragraph | .Empty }
+
+/// Whether an edit inside a line cannot change what anything means, so that it needs no check: letters among letters.
+fn Editor.is_harmless(e: Editor, text: [u16], from: u64, to: u64, words: [u16]) -> bool {
+    let line = e.lines[e.line_at(from)]
+    if line.kind is .Code { return to <= line.end() && e.is_fenced(e.line_at(from)) && e.stays_code(text, Put { from, to, text: words.to_vec(), caret: from }) }
+    if !(line.kind is .Paragraph | .Heading(_) | .Summary | .Row { .. }) { return false }
+    let field = line.fields[line.field_at(from)]
+    if to > line.from + field.to.to_u64() { return false }
+    for i in 0..field.runs.len() {
+        let run = field.runs[i]
+        // The words of `[label]` are the name of its target as well.
+        if run.kind == .Close(.Link) && run.to - run.from < 4 { return false }
+        if run.kind != .Text || line.from + run.from.to_u64() >= from || from > line.from + run.to.to_u64() { continue }
+        let end = line.from + run.to.to_u64()
+        if to > end || !is_letter(text[from - 1]) { return false }
+        for k in 0..words.len() { if !is_letter(words[k]) && !(words[k] == ' ' && (if k > 0 { is_letter(words[k - 1]) } else { true })) { return false } }
+        if to < end { return is_letter(text[to]) || (text[to] == ' ' && !(words.len() > 0 && words[words.len() - 1] == ' ')) }
+        let is_blank_end = !words.is_empty() && words[words.len() - 1] == ' '
+        let is_marked = i + 1 < field.runs.len()
+        return !is_marked || (field.runs[i + 1].kind is .Close(_) && !is_blank_end)
+    }
+    false
+}
+
+/// Whether an edit of code between fences leaves nothing on its rows that means something even there: the rest of a
+/// comment, of details or of properties that started far above.
+fn Editor.stays_code(e: Editor, text: [u16], put: Put) -> bool {
+    let rows = joined(text[line_start(text, put.from)..put.from], put.text, text[put.to..line_end(text, put.to)])
+    !runs_on(rows) && !(e.has_open_top(text) && js.index_of(rows, ['-', '-', '-']).is_some())
+}
+
+/// A letter that is no part of any sign of Markdown.
+priv fn is_letter(unit: u16) -> bool { (unit >= 'a' && unit <= 'z') || (unit >= 'A' && unit <= 'Z') || (unit >= 0xC0 && unit < 0x2000) || (unit >= 0x3040 && unit < 0xD800) }

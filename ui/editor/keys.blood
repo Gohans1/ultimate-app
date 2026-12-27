@@ -1,0 +1,318 @@
+/// What typing, Backspace, Delete and Tab do. Nothing here changes the editor: a `Put` goes to the owner of the text.
+namespace editor
+
+/// Words from the keyboard, in the place of the selection if there is one.
+pub fn Editor.type_text(e: Editor, text: [u16], words: [u16]) -> Put {
+    if js.is(words, "\n") { return e.line_break(text, .Paragraph) }
+    if js.index_of_unit(words, '\n').is_some() { return e.paste(text, words) }
+    let (from, to) = e.place_for_words()
+    e.type_at(text, from, to, words)
+}
+
+/// The selection. Properties are only properties at the start of the note, so nothing is written above them.
+fn Editor.place_for_words(e: Editor) -> (u64, u64) {
+    let (from, to) = e.selection()
+    let line = e.lines[e.line_at(from)]
+    if from == to && line.kind is .Properties { (line.end(), line.end()) } else { (from, to) }
+}
+
+/// `words` have no line break.
+fn Editor.type_at(e: Editor, text: [u16], from: u64, to: u64, words: [u16]) -> Put {
+    let at = e.line_at(from)
+    let line = e.lines[at]
+    if from == to && e.close_fence(text, line, from, words) is .Some(put) { return put }
+    if e.view == .Source { return e.put_words(text, from, to, words) }
+    let is_only_blanks = !words.is_empty() && !words.any({ unit => !is_blank(unit) })
+    if from == to && line.kind.is_prose() && is_only_blanks {
+        if e.deeper_heading(text, at, from) is .Some(put) { return put }
+        if hidden_blank(line, from) is .Some(caret) { return go(caret) }
+    }
+    if e.is_harmless(text, from, to, words) { return e.put_words(text, from, to, words) }
+    // With a sign, or the blank behind one, a person can start a list or close a mark.
+    let is_one_field = at == e.line_at(to) && line.field_at(from) == line.field_at(to) && !line.kind.is_thing()
+    let is_sign = words.any({ unit => !is_blank(unit) && (unit < 0x80 && sort_of(unit) == .Sign || unit == '_') })
+        || (is_only_blanks && from == to && from > 0 && sort_of(text[from - 1]) == .Sign)
+    let check = if is_sign && !(line.kind is .Code) && (is_one_field || !(line.kind is .Row { .. })) { Check.Others } else if is_one_field { Check.Line } else { Check.Words }
+    e.sure(text, Promise { from, to, words: words.to_vec(), check }, { e, text, from, to =>
+        let is_row = e.lines[e.line_at(from)].kind is .Row { .. }
+        if is_row { e.put_words(text, from, to, cell_words(words, to < text.len() && text[to] == '|')) } else { e.put_words(text, from, to, words) }
+    })
+}
+
+/// A blank behind signs at the start of a heading makes it one of a lower level: `# ## a` is what a person types who
+/// wants `### a`.
+priv fn Editor.deeper_heading(e: Editor, text: [u16], at: u64, from: u64) -> Option<Put> {
+    let line = e.lines[at]
+    let .Heading(level) = line.kind else { return .None }
+    let count = from - line.start()
+    let start = e.block_start(at)
+    if count == 0 || level.to_u64() + count > 6 || text[start] != '#' || text[line.start()..from].any({ unit => unit != '#' }) { return .None }
+    let signs: Vec<u16> = Vec.filled(count + level.to_u64(), '#')
+    signs.push(' ')
+    let caret = start + signs.len()
+    .Some(Put { from: start, to: from, text: signs, caret })
+}
+
+/// Where the caret goes instead of a blank that nobody would see: at the start of a paragraph, where four of them would
+/// even make it code, and beside a line break, which shows as a blank already.
+priv fn hidden_blank(line: Line, at: u64) -> Option<u64> {
+    let field = line.fields[0]
+    if field.to_shown((at - line.from).to_u32()) == 0 { return .Some(at) }
+    for run in field.runs {
+        if !(run.kind is .SoftBreak | .HardBreak) { continue }
+        let start = line.from + run.from.to_u64()
+        let end = line.from + run.to.to_u64()
+        if start <= at && at <= end { return .Some(end) }
+    }
+    .None
+}
+
+/// The third sign of a fence brings the closing one with it. Without that the rest of the note would turn into code.
+priv fn Editor.close_fence(e: Editor, text: [u16], line: Line, at: u64, words: [u16]) -> Option<Put> {
+    if !(line.kind is .Paragraph || line.kind is .Empty && line.fields[0].room is .None) || words.is_empty() || (at < text.len() && text[at] != '\n') { return .None }
+    if e.view == .Visual && line.has_row_above(at) { return .None }
+    let sign = words[0]
+    if (sign != '`' && sign != '~') || words.len() > 3 || words.any({ unit => unit != sign }) { return .None }
+    let from = at
+    while from > 0 && text[from - 1] == sign { from -= 1 }
+    if at - from + words.len() != 3 { return .None }
+    let start = line_start(text, from)
+    for i in start..from { if !is_blank(text[i]) && text[i] != '>' { return .None } }
+    let fence = if sign == '`' { "```" } else { "~~~" }
+    let out = words.to_vec()
+    if e.view == .Source {
+        js.push_str(mut out, "\n${quote_of(text, at)}$fence")
+        return .Some(Put { from: at, to: at, text: out, caret: at + words.len() })
+    }
+    let prefix = prefix_of(line.frames)
+    js.push_str(mut out, "\n$prefix")
+    let caret = at + out.len()
+    js.push_str(mut out, "\n$prefix$fence")
+    js.push_str(mut out, blank_below(text, at, line.frames))
+    .Some(Put { from: at, to: at, text: out, caret })
+}
+
+/// The signs of quotes at the start of the line `at` is in, with their blanks.
+priv fn quote_of(text: [u16], at: u64) -> str {
+    let start = line_start(text, at)
+    let to = start
+    while to < at && (is_blank(text[to]) || text[to] == '>') { to += 1 }
+    js.to_utf8(text[start..to])
+}
+
+fn line_start(text: [u16], at: u64) -> u64 {
+    let start = at
+    while start > 0 && text[start - 1] != '\n' { start -= 1 }
+    start
+}
+
+fn line_end(text: [u16], at: u64) -> u64 { js.index_of_unit(text, '\n', at) ?? text.len() }
+
+/// `words` as a cell of a table can hold them: on one line, with a `\` before each bar.
+fn cell_words(words: [u16], is_before_bar: bool) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for i in 0..words.len() {
+        if words[i] == '|' && !(i > 0 && words[i - 1] == '\\') { out.push('\\') }
+        if words[i] == '\n' { js.push_str(mut out, "<br>") } else { out.push(words[i]) }
+    }
+    // Right before the bar it would make a letter of that.
+    if is_before_bar && !words.is_empty() && words[words.len() - 1] == '\\' { out.push(' ') }
+    out
+}
+
+/// A `Put` that only moves the caret.
+fn go(at: u64) -> Put { Put { from: at, to: at, text: [], caret: at } }
+
+/// Takes away the selection, or what stands before the caret.
+pub fn Editor.backspace(e: Editor, text: [u16], to_word: bool = false) -> Put {
+    let (from, to) = e.selection()
+    if from < to { return e.take_away(text, from, to) }
+    if e.view == .Source {
+        let start = if to_word { word_before(text, from) } else { letter_before(text, from) }
+        return Put { from: start, to: from, text: [], caret: start }
+    }
+    let at = e.line_at(from)
+    let line = e.lines[at]
+    let index = line.field_at(from)
+    let field = line.fields[index]
+    let shown = field.to_shown((from - line.from).to_u32())
+    if shown == 0 { return e.backspace_at_start(text, at, index) }
+    let words = line.shown(index, text)
+    let start = if to_word { word_before(words, shown) } else { letter_before(words, shown) }
+    let a = line.from + field.before_next(field.to_source(start)).to_u64()
+    let b = line.from + field.to_source(shown).to_u64()
+    e.take_away(text, std.num.min(a, b), b)
+}
+
+/// Takes away the selection, or what stands behind the caret.
+pub fn Editor.delete(e: Editor, text: [u16], to_word: bool = false) -> Put {
+    let (from, to) = e.selection()
+    if from < to { return e.take_away(text, from, to) }
+    if e.view == .Source {
+        let end = if to_word { word_behind(text, from) } else { letter_behind(text, from) }
+        return Put { from, to: end, text: [], caret: from }
+    }
+    let at = e.line_at(from)
+    let line = e.lines[at]
+    let index = line.field_at(from)
+    let field = line.fields[index]
+    let shown = field.to_shown((from - line.from).to_u32())
+    let words = line.shown(index, text)
+    if shown < words.len() {
+        let end = field.behind(words, shown, to_word)
+        let a = line.from + field.before_next(field.to_source(shown)).to_u64()
+        let b = line.from + field.to_source(end).to_u64()
+        return e.take_away(text, std.num.min(a, b), b)
+    }
+    if line.kind is .Row { .. } || at + 1 == e.lines.len() { return go(from) }
+    let next = e.lines[at + 1]
+    if line.kind is .Empty && line.opens == 0 && !(next.kind is .Empty) { return e.drop_empty(text, at, from) }
+    if next.kind.is_thing() { return e.drop_thing(text, at + 1, from) }
+    let is_code = next.block_from is .None
+    if !is_code && (e.hides_something(text, at) || !line.kind.is_prose() || !next.kind.is_prose()) { return go(next.start()) }
+    e.take_away(text, line.end(), next.start())
+}
+
+/// Takes `from..to` away.
+fn Editor.take_away(e: Editor, text: [u16], from: u64, to: u64) -> Put {
+    if e.is_harmless(text, from, to, []) { return e.put_words(text, from, to, []) }
+    let line = e.lines[e.line_at(from)]
+    let is_one_field = e.line_at(from) == e.line_at(to) && line.field_at(from) == line.field_at(to) && !line.kind.is_thing()
+    let p = Promise { from, to, words: [], check: if is_one_field { .Line } else { .Words } }
+    let put = e.sure(text, p, { e, text, from, to => e.put_words(text, from, to, []) })
+    if put.is_refused && is_one_field && from == line.start() && to == line.end() && e.continues(e.line_at(from), line.frames.len()) {
+        // Where no empty paragraph can stand, such as above others in a footnote, the next one comes up.
+        let next = e.lines[e.line_at(from) + 1]
+        return e.sure(text, Promise { check: .Words, last: e.line_at(from) + 1, ..p }, { _, _, from, _ => Put { from, to: next.start(), text: [], caret: from } })
+    }
+    if !put.is_refused || is_one_field { return put }
+    e.sure(text, p, { e, text, from, to => e.empty_lines(text, from, to) })
+}
+
+/// At the start of a line the first press takes away what the line is, and the next one joins it to the line above.
+priv fn Editor.backspace_at_start(e: Editor, text: [u16], at: u64, field: u64) -> Put {
+    let line = e.lines[at]
+    let here = line.start()
+    let p = Promise { from: here, to: here, words: [], check: .Words }
+    if line.kind is .Row { .. } && (field > 0 || line.block_from is .None) { return go(line.from + line.fields[field].from.to_u64()) }
+    if line.kind is .Summary { return go(here) }
+    if line.kind is .Heading(_) {
+        return e.sure(text, p, { e, text, from, _ =>
+            let line = e.lines[e.line_at(from)]
+            let start = line.from + (line.block_from ?? 0).to_u64()
+            let words = text[from..line.end()].to_vec()
+            js.push_str(mut words, blank_below(text, line.whole_end(), line.frames))
+            Put { from: start, to: line.whole_end(), text: words, caret: start }
+        })
+    }
+    if line.kind is .Code {
+        if line.block_from is .None { return e.take_away(text, e.lines[at - 1].end(), here) }
+        if line.block_to is .Some(_) && line.fields[0].is_empty() {
+            let start = e.block_start(at)
+            return Put { from: start, to: e.block_end(at), text: [], caret: start }
+        }
+    }
+    if line.opens > 0 { return e.lift(text, at) }
+    if at == 0 { return go(here) }
+    if line.kind is .Empty { return e.drop_empty(text, at, e.lines[at - 1].last_place()) }
+    if e.lines[at - 1].kind.is_thing() { return e.drop_thing(text, at - 1, here) }
+    // Into code or a table nothing is joined, and a comment that nobody sees is not deleted: the caret goes there.
+    if !line.kind.is_prose() || !e.lines[at - 1].kind.is_prose() || e.hides_something(text, at - 1) { return go(e.lines[at - 1].last_place()) }
+    e.take_away(text, e.lines[at - 1].end(), here)
+}
+
+/// Whether the text between a line and the next holds more than blanks and the signs of blocks, such as a comment.
+priv fn Editor.hides_something(e: Editor, text: [u16], line: u64) -> bool {
+    let from = e.lines[line].whole_end()
+    let to = std.num.max(e.lines[line + 1].from, from)
+    text[from..to].any({ unit => !is_blank(unit) && unit != '\n' && unit != '>' })
+}
+
+/// Takes an empty paragraph away with the line break before it. `caret` is a place above it, or its own.
+priv fn Editor.drop_empty(e: Editor, text: [u16], at: u64, caret: u64) -> Put {
+    e.sure(text, Promise { from: e.lines[at].start(), to: e.lines[at].start(), words: [], check: .Words }, { e, text, here, _ =>
+        // Two line breaks make an empty paragraph, and the first of them follows the line above, or a comment below that.
+        let above = if at > 0 { e.lines[at - 1].whole_end() } else { 0 }
+        if text[std.num.min(above, here)..here].any({ unit => !is_blank(unit) && unit != '\n' && unit != '>' }) { above = js.trim_end(text[0..here]).len() }
+        let first = js.index_of_unit(text[0..here], '\n', above)
+        let to = line_end(text, here)
+        if first is .Some(found) && at > 0 {
+            let place = std.num.min(caret, e.lines[at - 1].last_place())
+            if e.parts_items(at) && is_blank_line_from(text, to + 1) {
+                let tight = Put { from: found, to: line_end(text, to + 1), text: [], caret: place }
+                if Editor.new(tight.on(text), .Visual).lines[at].is_in_tight_list() { return tight }
+            }
+            return Put { from: found, to, text: [], caret: place }
+        }
+        for _ in 0..2u64 { if to < text.len() && text[to] == '\n' { to += 1 } }
+        Put { from: line_start(text, here), to, text: [], caret: line_start(text, here) }
+    })
+}
+
+/// Whether the lines above and below are items of lists of the same kind, which the one that stood here may have parted.
+priv fn Editor.parts_items(e: Editor, at: u64) -> bool {
+    if at + 1 >= e.lines.len() { return false }
+    let depth = e.lines[at].frames.len()
+    let above = e.lines[at - 1].frames.view_of()
+    let below = e.lines[at + 1]
+    if above.len() <= depth || below.frames.len() != depth + 1 || below.opens != 1 { return false }
+    above[depth] is .Item(a) && below.frames[depth] is .Item(b) && a.number.is_some() == b.number.is_some()
+}
+
+priv fn Line.is_in_tight_list(line: Line) -> bool { !line.frames.is_empty() && line.frames[line.frames.len() - 1] is .Item(marker) && marker.is_tight }
+
+/// A rule goes with one press. Of other things there is more to lose, so the first press only selects them.
+priv fn Editor.drop_thing(e: Editor, text: [u16], at: u64, caret: u64) -> Put {
+    let from = e.block_start(at)
+    let end = e.block_end(at)
+    if !(e.lines[at].kind is .Rule) { return Put { from: caret, to: caret, text: [], caret: end, anchor: .Some(from) } }
+    e.sure(text, Promise { from, to: end, words: [], check: .Words }, { _, text, from, end =>
+        let to = end
+        while to < text.len() && to - end < 2 && text[to] == '\n' { to += 1 }
+        Put { from, to, text: [], caret: if caret >= to { caret - (to - from) } else { std.num.min(caret, from) } }
+    })
+}
+
+/// Tab goes to the next cell, and moves items of a list, lines of the source or code one step to the right. What was
+/// selected stays so.
+pub fn Editor.tab(e: Editor, text: [u16], is_back: bool = false) -> Put {
+    let (from, to) = e.selection()
+    let at = e.line_at(from)
+    let line = e.lines[at]
+    if e.view == .Visual {
+        if line.kind is .Row { .. } { return e.next_cell(text, at, line.field_at(from), is_back) }
+        if !(line.kind is .Code) { return e.move_items(text, at, e.line_at(to), is_back) }
+        if e.first_of_block(e.line_at(to)) > at { return go(e.caret) }
+    }
+    let width: u64 = 4
+    if e.view == .Source {
+        if marker_of(text, line_start(text, from)) is .Some(marker) {
+            // As far as the words of the item above go.
+            width = marker.number_to - marker.from + 2
+        } else if from == to && !is_back { return e.put_words(text, from, to, js.units("    ")) }
+    } else if from == to && !is_back { return e.put_words(text, from, to, js.units("    ")) }
+    let put = e.shift_lines(text, from, to, is_back, width)
+    if e.view == .Source || e.stays_code(text, put) { return put }
+    e.sure(text, Promise { from: e.caret, to: e.caret, words: [], check: .Words, first: at, last: e.line_at(to) }, { e, text, _, _ => e.shift_lines(text, from, to, is_back, width) })
+}
+
+/// Moves whole lines of the source, or of code, by up to `width` blanks.
+priv fn Editor.shift_lines(e: Editor, text: [u16], from: u64, to: u64, is_back: bool, width: u64) -> Put {
+    let row = e.line_at(from)
+    let last = e.line_at(to)
+    // A selection that ends at the start of a line does not show it as selected.
+    if last > row && to == e.lines[last].start() { last -= 1 }
+    let swaps: Vec<Swap> = []
+    for i in row..last + 1 {
+        let start = e.lines[i].start()
+        let end = e.lines[i].end()
+        if is_back {
+            let gone = start
+            while gone < end && gone - start < width && text[gone] == ' ' { gone += 1 }
+            swaps.push(Swap { from: start, to: gone, text: [] })
+        } else if start < end || from == to {
+            swaps.push(Swap { from: start, to: start, text: Vec.filled(width, ' ') })
+        }
+    }
+    e.change(text, swaps)
+}
