@@ -1,0 +1,114 @@
+namespace markdown
+
+/// Cells that short rows may leave out, over a whole table, so that a wide heading cannot fill the memory.
+priv const MAX_MISSING: i64 = 65536
+
+priv const LONG_CELL: u64 = 30
+priv const LONGER_CELL: u64 = 100
+
+/// The alignments of the table whose heading is `line`, if one starts there.
+pub fn Blocks.table_aligns(mut b: Blocks, text: [u16], line: u64, end: u64) -> Option<Vec<Align>> {
+    b.look(line + 1)
+    if line + 2 > end || b.lines[line + 1].indent < b.indent || b.is_deep(line + 1) || b.is_deep(line) { return .None }
+    let from = b.start_of(line + 1)
+    let to = b.lines[line + 1].to
+    if to - from < 2 || (text[from] == '-' && is_blank_unit(text[from + 1])) { return .None }
+    for unit in text[from..to] {
+        if unit != '|' && unit != '-' && unit != ':' && !is_blank_unit(unit) { return .None }
+    }
+    let aligns: Vec<Align> = []
+    let columns = js.split(text[from..to], '|')
+    for i in 0..columns.len() {
+        let dashes = js.trim(columns[i])
+        if dashes.is_empty() {
+            if i == 0 || i == columns.len() - 1 { continue }
+            return .None
+        }
+        let is_left = dashes[0] == ':'
+        let is_right = dashes[dashes.len() - 1] == ':'
+        let first: u64 = if is_left { 1 } else { 0 }
+        let last = if is_right { dashes.len() - 1 } else { dashes.len() }
+        if first >= last || dashes[first..last].any({ unit => unit != '-' }) { return .None }
+        aligns.push(if is_left && is_right { Align.Center } else if is_right { Align.Right } else if is_left { Align.Left } else { Align.Unset })
+    }
+    if js.index_of_unit(text[b.start_of(line)..b.lines[line].to], '|').is_none() { return .None }
+    if aligns.is_empty() || b.cells_of(text, line).len() != aligns.len() { return .None }
+    .Some(aligns)
+}
+
+/// The cells of a row, without the empty ones that a `|` at either end makes. `\|` is a `|` in the text.
+priv fn Blocks.cells_of(b: Blocks, text: [u16], line: u64) -> Vec<Content> {
+    let row = js.trim_start(text[b.start_of(line)..b.lines[line].to])
+    let from = b.lines[line].to - row.len()
+    let end = from + js.trim_end(row).len()
+    let cells: Vec<Content> = []
+    let start = from
+    let has_escapes = false
+    for at in from..end + 1 {
+        if at < end && text[at] != '|' { continue }
+        if at < end && at > from && text[at - 1] == '\\' {
+            has_escapes = true
+            continue
+        }
+        // Only a `|` at an end of the row leaves nothing at all beside it.
+        if start < at || (start > from && at < end) { cells.push(cell_of(text, start, at, has_escapes)) }
+        start = at + 1
+        has_escapes = false
+    }
+    cells
+}
+
+/// The cell between two `|`, trimmed.
+priv fn cell_of(text: [u16], start: u64, end: u64, has_escapes: bool) -> Content {
+    let from = end - js.trim_start(text[start..end]).len()
+    if from == end { return Content.new(std.num.min(start + 1, end)) }
+    let to = from + js.trim_end(text[from..end]).len()
+    let cell = Content.new(from)
+    let last = from
+    if has_escapes {
+        for at in from + 1..to {
+            if text[at] != '|' { continue }
+            cell.add(text, last, at - 1)
+            last = at
+        }
+    }
+    cell.add(text, last, to)
+    cell
+}
+
+pub fn Blocks.read_table(mut b: Blocks, text: [u16], line: u64, end: u64) -> bool {
+    let .Some(aligns) = b.table_aligns(text, line, end) else { return false }
+    b.enter(.Table, line, b.start_of(line))
+    b.add_row(b.cells_of(text, line), line, line, aligns)
+    let missing: i64 = 0
+    let next = line + 2
+    loop {
+        b.look(next)
+        if next >= end || b.lines[next].indent < b.indent || b.ends(text, next, end, .Quote) { break }
+        if js.trim(text[b.start_of(next)..b.lines[next].to]).is_empty() || b.is_deep(next) { break }
+        let cells = b.cells_of(text, next)
+        missing += aligns.len().to_i64() - cells.len().to_i64()
+        if missing > MAX_MISSING { break }
+        b.add_row(move cells, next, line, aligns)
+        next += 1
+    }
+    b.close(next, b.lines[next - 1].to)
+    b.line = next
+    true
+}
+
+/// The row at `line`, which has `cells`, of the table that starts at `head`. One cell for each of the table's columns; what a row has beyond them is not shown.
+priv fn Blocks.add_row(mut b: Blocks, move cells: Vec<Content>, line: u64, head: u64, aligns: Vec<Align>) {
+    b.enter(.Row, line, b.start_of(line))
+    for i in 0..aligns.len() {
+        let content = if i < cells.len() { std.mem.replace(mut cells[i], Content.new(0)) } else { Content.new(b.lines[line].to) }
+        let (from, to) = content.source_range()
+        let size = cell_size(content.text.len())
+        b.enter(.Cell(Cell { align: aligns[i], size, is_head: line == head, is_html: false, column: i.to_u32(), columns: 1, rows: 1 }), line, from)
+        b.close(line + 1, to)
+        b.keep(content)
+    }
+    b.close(line + 1, b.lines[line].to)
+}
+
+priv fn cell_size(len: u64) -> CellSize { if len > LONGER_CELL { .Longer } else if len > LONG_CELL { .Long } else { .Normal } }

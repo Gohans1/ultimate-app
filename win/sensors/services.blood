@@ -1,0 +1,99 @@
+namespace win.sensors
+
+@derive(Eq, Show)
+pub struct Service {
+    /// Its short name, by which Windows knows it.
+    pub name: str
+    pub title: str
+    pub state: ServiceState
+    /// None while it does not run.
+    pub process: Option<u32>
+    /// It listens to an order to stop. Some parts of Windows do not.
+    pub can_stop: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum ServiceState { Stopped, Starting, Stopping, Running, Paused }
+
+/// From Windows' number for it.
+pub fn service_state(number: u32) -> ServiceState { match number { 2 => .Starting, 3 => .Stopping, 4 => .Running, 5 | 6 | 7 => .Paused, _ => .Stopped } }
+
+/// `ENUM_SERVICE_STATUS_PROCESSW`, 56 bytes each.
+pub fn parse_services(count: u32, a: Answer) -> Vec<Service> {
+    let list: Vec<Service> = []
+    for i in 0..count.to_u64() {
+        let at = i * 56
+        if !holds(a.data, at, 56) { break }
+        let process = u32_at(a.data, at + 44)
+        list.push(Service {
+            name: a.text(u64_at(a.data, at), 256), title: without_addresses(a.text(u64_at(a.data, at + 8), 256))
+            state: service_state(u32_at(a.data, at + 20))
+            process: if process == 0 { .None } else { .Some(process) }
+            can_stop: u32_at(a.data, at + 24) & 1 != 0
+        })
+    }
+    list
+}
+
+pub fn services() -> Option<Vec<Service>> needs { Raw } {
+    let (count, answer) = Raw.services() ?? return .None
+    .Some(parse_services(count, answer))
+}
+
+@derive(Copy, Eq, Show)
+pub enum ServiceStart { Automatic, AutomaticLater, ByHand, Never }
+
+@derive(Eq, Show)
+pub struct ServiceFacts {
+    pub start: ServiceStart
+    /// Short names of the services it cannot run without.
+    pub needs: Vec<str>
+    pub description: str
+    /// Services of Windows that may share a process. Empty for one with a program of its own.
+    pub group: str
+}
+
+/// `QUERY_SERVICE_CONFIGW`.
+pub fn parse_service_facts(a: Answer, description: str, is_later: bool) -> Option<ServiceFacts> {
+    if !holds(a.data, 0, 64) { return .None }
+    let start: ServiceStart = match u32_at(a.data, 4) { 2 => if is_later { .AutomaticLater } else { .Automatic }, 3 => .ByHand, 4 => .Never, _ => .Automatic }
+    .Some(ServiceFacts { start, needs: name_list(a, u64_at(a.data, 40)), description: description.clone(), group: group_of(a.text(u64_at(a.data, 16), 1024)) })
+}
+
+/// `svchost.exe -k netsvcs -p` starts the group `netsvcs`.
+priv fn group_of(command: str) -> str {
+    let words = command.split(" ")
+    if !std.text.lower(words[0]).ends_with("svchost.exe") { return "" }
+    for i in 1..words.len() { if words[i] == "-k" && i + 1 < words.len() { break words[i + 1].clone() } } else { "" }
+}
+
+pub fn service_group(name: str) -> str needs { Raw } {
+    match Raw.service_config(name) { .Some(a) => group_of(a.text(u64_at(a.data, 16), 1024)), .None => "" }
+}
+
+/// Names one after the other with an empty one at the end. Those with a plus are groups, not services.
+priv fn name_list(a: Answer, address: u64) -> Vec<str> {
+    let list: Vec<str> = []
+    let next = address
+    for _ in 0..64 {
+        let start = a.place(next) ?? break
+        let units: u64 = 0
+        while u16_at(a.data, start + units * 2) != 0 { units += 1 }
+        if units == 0 { break }
+        let name = text_at(a.data, start, units)
+        if !name.starts_with("+") { list.push(name) }
+        next = plus(next, units * 2 + 2)
+    }
+    list
+}
+
+pub fn service_facts(name: str) -> Option<ServiceFacts> needs { Raw } {
+    let config = Raw.service_config(name) ?? return .None
+    let description = match Raw.service_more(name, 1) { .Some(d) => without_addresses(d.text(u64_at(d.data, 0), 4096)), .None => "" }
+    let is_later = match Raw.service_more(name, 3) { .Some(d) => u32_at(d.data, 0) != 0, .None => false }
+    parse_service_facts(config, description, is_later)
+}
+
+/// Whether Windows guards a service, as it does with its virus scanner: then not even an administrator may
+/// stop it. One that does not tell counts as guarded.
+pub fn service_guarded(name: str) -> bool needs { Raw } { match Raw.service_more(name, 12) { .Some(d) => u32_at(d.data, 0) != 0, .None => true } }

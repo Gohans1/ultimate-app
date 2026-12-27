@@ -1,0 +1,127 @@
+/// One reading of each group, as the actions give it. Rates are missing until there are two: see
+/// [[Meters.is_whole]].
+namespace system.engine
+
+pub fn Meters.processor(mut m: Meters) -> system.ProcessorLoad needs { win.sensors.Raw, std.sys.Clock } {
+    if !m.chip_opened {
+        m.chip_opened = true
+        match win.sensors.Counters.open(win.sensors.chip_counters()) { .Some(c) => m.chip.push_linear(c), .None => {} }
+    }
+    let is_whole = m.seconds(.Processor) is .Some(_)
+    let threads = win.sensors.thread_times() ?? []
+    let counters: Vec<win.sensors.Reading> = if m.chip.len() > 0 { m.chip[0].read() } else { [] }
+    let load = system.ProcessorLoad { up: win.sensors.Raw.up_ms() / 1000 }
+    if win.sensors.performance() is .Some((_, counts)) {
+        load.running = .Some(system.Running { processes: counts.processes, threads: counts.threads, handles: counts.handles })
+    }
+    if is_whole {
+        if win.sensors.load_between(m.threads, threads) is .Some(l) {
+            load.used = .Some(short(l.total))
+            load.kernel = .Some(short(l.kernel))
+            load.threads = [short(t) for t in l.threads]
+        }
+        let chip = win.sensors.chip_between(m.chip_before, counters)
+        load.mhz = whole_mhz(chip.speed_mhz)
+        load.utility = short_or_none(chip.utility)
+        load.watts = short_or_none(chip.power)
+        load.cores_watts = short_or_none(chip.cores_power)
+    }
+    m.threads = threads
+    m.chip_before = counters
+    load
+}
+
+/// Windows' own counter says 0 now and then.
+priv fn whole_mhz(speed: Option<f64>) -> Option<u32> { match speed { .Some(x) if x >= 1.0 => .Some(x.round().to_u32()), _ => .None } }
+
+/// `with_compressed` reads the list of processes now and then: only there Windows tells it.
+pub fn Meters.memory(mut m: Meters, with_compressed: bool) -> system.MemoryLoad needs { win.sensors.Raw, std.sys.Clock } {
+    let seconds = m.seconds(.Memory)
+    let load = system.MemoryLoad {}
+    if win.sensors.performance() is .Some((now, _)) {
+        load.total = now.total
+        load.available = now.available
+        load.promised = now.committed
+        load.promised_limit = now.commit_limit
+        load.cached = now.cached
+        load.paged_pool = now.paged_pool
+        load.nonpaged_pool = now.nonpaged_pool
+    }
+    if win.sensors.page_lists() is .Some(lists) {
+        load.modified = .Some(lists.modified)
+        load.standby = .Some(lists.standby)
+        load.free = .Some(lists.free)
+    }
+    if win.sensors.page_files() is .Some(file) {
+        load.page_file_used = .Some(file.used)
+        load.page_file_total = .Some(file.total)
+    }
+    if with_compressed && m.is_older(.Compressed, 4.9) { m.note_compressed(win.sensors.processes_into(mut m.process_rows) ?? []) }
+    load.compressed = m.compressed
+    let faults = win.sensors.hard_faults()
+    if seconds is .Some(s) && faults is .Some(now) && m.faults is .Some(before) {
+        load.hard_faults = .Some((now.wrapping_sub(before).to_f64() / s).to_u64())
+    }
+    m.faults = faults
+    load
+}
+
+priv fn read_disks(mut m: Meters, found: Found) -> Vec<system.DiskLoad> needs { win.sensors.Raw, std.sys.Clock } {
+    if !open_disks(mut m, found) { return [] }
+    let is_whole = m.seconds(.Disks) is .Some(_)
+    let list: Vec<system.DiskLoad> = []
+    for i in 0..m.disks.len() {
+        let number = m.disks[i].number()
+        let row = system.DiskLoad { disk: number, name: m.disk_names[i].clone(), drives: drives_on(found.drives, .Some(number)) }
+        for d in row.drives {
+            if d.letter == found.system { row.is_system = true }
+            if found.page_files.contains(d.letter) { row.has_page_file = true }
+        }
+        let totals = m.disks[i].totals()
+        if is_whole && totals is .Some(now) && m.disk_totals[i] is .Some(before) && win.sensors.disk_load(before, now) is .Some(l) {
+            row.busy = .Some(short(l.busy))
+            row.read = .Some(l.read.to_u64())
+            row.written = .Some(l.written.to_u64())
+            row.reads = .Some(short(l.reads))
+            row.writes = .Some(short(l.writes))
+            row.answer_ms = match l.answer_ms { .Some(ms) => .Some((ms * 100.0).round() / 100.0), .None => .None }
+            row.waiting = .Some(l.queue)
+        }
+        m.disk_totals[i] = totals
+        list.push(row)
+    }
+    list
+}
+
+/// Those on one disk, or on none.
+priv fn drives_on(drives: [win.sensors.Drive], disk: Option<u32>) -> Vec<system.Drive> {
+    [system.Drive { letter: d.letter.clone(), name: d.name.clone(), format: d.format.clone(), free: d.free, total: d.total } for d in drives if d.disk == disk]
+}
+
+/// `with_signal` takes one more question for each wireless connection.
+pub fn Meters.network(mut m: Meters, with_signal: bool) -> Vec<system.WireLoad> needs { win.sensors.Raw, std.sys.Clock } {
+    let seconds = m.seconds(.Network)
+    let list: Vec<system.WireLoad> = []
+    let totals: Map<u32, (u64, u64)> = Map.new()
+    for w in win.sensors.wires() ?? [] {
+        let row = system.WireLoad {
+            wire: w.index, name: w.name.clone(), device: w.device.clone(), kind: wire_kind(w.kind), is_virtual: !w.is_real, is_up: w.is_up
+            speed: w.receive_speed, received_total: w.received, sent_total: w.sent, errors: w.errors, dropped: w.dropped
+        }
+        if seconds is .Some(s) && m.wires.lookup(w.index) is .Some((received, sent)) {
+            row.received = bits(rate(w.received, received, s))
+            row.sent = bits(rate(w.sent, sent, s))
+        }
+        if with_signal { row.signal = win.sensors.signal_of(w) }
+        totals.insert(w.index, (w.received, w.sent))
+        list.push(row)
+    }
+    m.wires = totals
+    list
+}
+
+priv fn bits(bytes: Option<u64>) -> Option<u64> { match bytes { .Some(b) => .Some(win.sensors.times(b, 8)), .None => .None } }
+
+priv fn wire_kind(kind: win.sensors.WireKind) -> system.WireKind {
+    match kind { .Cable => .Cable, .Wireless => .Wireless, .Mobile => .Mobile, .Bluetooth => .Bluetooth, .Other => .Other }
+}

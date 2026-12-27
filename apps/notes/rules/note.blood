@@ -1,0 +1,593 @@
+namespace notes.rules
+
+/// An open note: its text with everything that must follow the text. Each function is one thing that can happen to it,
+/// and `unsent` says afterwards whether the PC has to hear of it.
+pub struct Note {
+    /// The text is `history.text`.
+    pub history: edits.History
+    pub marks: Vec<Mark>
+    pub removed_marks: Vec<Vec<u16>>
+    /// The text as far as the reader has seen it. Unread changes are where it differs from the text.
+    pub reviewed: Vec<u16>
+    pub review_confirmed: bool
+    /// The PC has another text than the one the user typed on, and the user has not picked yet. See `start_conflict`.
+    pub in_conflict: bool
+    pub synced: Option<Synced>
+    /// Something here is not on the PC yet, apart from the text.
+    pub unsent: bool
+    /// The steps of this device as the PC last had them; other devices may have put theirs in the place since.
+    priv on_pc: Option<SavedSteps>
+    /// While in conflict, the last text that both had, if it is known.
+    priv common: Option<Vec<u16>>
+    priv answered: Option<Answered>
+    /// While in a conflict that `undo` brought back.
+    priv returned: Option<Returned>
+}
+
+priv struct Returned {
+    pc_text: Vec<u16>
+    /// The answers that were undone. The file may hold one of them, and then it says nothing about the PC's text.
+    answers: Vec<Vec<u16>>
+}
+
+/// How the note was before the last answer to a conflict.
+priv struct Answered {
+    mine: Vec<u16>
+    reviewed: Vec<u16>
+    review_confirmed: bool
+    pc_text: Vec<u16>
+    common: Option<Vec<u16>>
+    earlier_answers: Vec<Vec<u16>>
+    /// The text and the number of steps right after the answer.
+    text: Vec<u16>
+    steps: u64
+}
+
+/// Opens a note that reads `text`: what the file has, `file_text`, or the user's own unsent text.
+/// `remote` is the state from the PC, `pending` what this device could not send last time, `now` the time in ms.
+pub fn Note.open(
+    text: [u16]
+    file_text: [u16]
+    remote: Option<NoteState>
+    pending: Option<Pending>
+    in_conflict: bool
+    now: i64
+) -> Note {
+    let hash = hash_text(text)
+    let held_back: Option<NoteState> = .None
+    let merged = remote.clone()
+    if pending is .Some(kept) {
+        if in_conflict && fits(kept.mine.steps, hash) { held_back = .Some(kept.mine.clone()) }
+        merged = .Some(merge_pending(kept, remote, hash, in_conflict))
+    }
+
+    let note = Note {
+        history: edits.History.new(text)
+        marks: []
+        removed_marks: []
+        reviewed: []
+        review_confirmed: false
+        in_conflict
+        synced: .None
+        unsent: remote.is_none() || merged != remote
+        on_pc: if remote is .Some(there) { there.steps.clone() } else { .None }
+        common: .None
+        answered: .None
+        returned: .None
+    }
+    let reviewed: Option<Vec<u16>> = .None
+    let has_steps = false
+    if merged is .Some(state) {
+        note.marks = relocate(state.marks, text)
+        note.removed_marks = state.removed_marks.clone()
+        note.review_confirmed = state.review_confirmed
+        reviewed = state.reviewed.clone()
+        if fits(state.steps, hash) { has_steps = note.take_steps(text, state.steps) }
+    }
+    if held_back is .Some(mine) {
+        has_steps = note.take_steps(text, mine.steps)
+        if mine.reviewed is .Some(own) { reviewed = .Some(own.clone()) }
+    }
+    // The user's own unsent text is no change to review.
+    note.reviewed = if reviewed is .Some(seen) { if seen.view_of() == file_text { text.to_vec() } else { seen.clone() } } else { text.to_vec() }
+
+    if remote is .Some(saved) {
+        if merged is .Some(state) { note.synced = .Some(note.agree(saved, state, hash)) }
+    }
+    if in_conflict { note.common = note.find_common(pending) }
+    // Changes made while no device had the note open come with no undo step, and reading them accepts them. One step on
+    // top of the older ones, or from the last read text, lets Undo bring back anything they removed.
+    if !has_steps && !in_conflict {
+        if !note.take_older_steps(remote, pending) { note.history.text = note.reviewed.clone() }
+        if note.history.text.view_of() != text || !note.history.done.is_empty() { note.unsent = true }
+        note.history.record(text, now, .Outside)
+        note.lead()
+    }
+    note
+}
+
+pub fn Note.text(note: Note) -> [u16] { note.history.text }
+
+pub fn Note.has_changes(note: Note) -> bool { note.reviewed != note.history.text }
+
+/// What goes to the PC as this device's state.
+pub fn Note.state(note: Note) -> NoteState {
+    NoteState {
+        marks: note.marks.clone()
+        removed_marks: note.removed_marks.clone()
+        reviewed: .Some(note.reviewed.clone())
+        review_confirmed: note.review_confirmed
+        steps: .Some(SavedSteps {
+            done: note.history.done.clone()
+            undone: note.history.undone.clone()
+            hash: hash_text(note.history.text)
+        })
+        unread: edit_between(note.reviewed, note.history.text)
+    }
+}
+
+/// `.None` when nothing changed.
+priv fn edit_between(before: [u16], after: [u16]) -> Option<edits.Edit> {
+    if before == after { .None } else { .Some(edits.Edit.between(before, after)) }
+}
+
+/// The PC refused the text here, as it has another one by now. `common` is the last text that both had: `NoteFile.saved`
+/// before the PC's new text comes in.
+pub fn Note.start_conflict(mut note: Note, common: [u16]) {
+    if note.in_conflict { return }
+    note.in_conflict = true
+    note.common = .Some(common.to_vec())
+}
+
+/// The user typed, and the note reads `next` now.
+pub fn Note.type_text(mut note: Note, next: [u16], now: i64) {
+    let edit = edits.Edit.between(note.history.text, next)
+    note.move_marks(edit, next)
+    note.review_own_edit(edit, next)
+    note.history.record(next, now, .Typed)
+    note.unsent = true
+}
+
+/// The PC saved the text of this note.
+pub fn Note.text_saved(mut note: Note) {
+    let .Some(last) = note.synced else { return }
+    if !is_behind(last) { return }
+    // The PC's steps are for a text that somebody never saved.
+    note.synced = .Some(Synced { reviewed: .Changed, review_confirmed: .Changed, steps: .Changed, ..last.clone() })
+    note.unsent = true
+}
+
+/// Someone else changed the file, and nothing here was unsaved. It becomes one undo step and unread changes.
+pub fn Note.take_from_pc(mut note: Note, next: [u16], now: i64) {
+    note.move_marks(edits.Edit.between(note.history.text, next), next)
+    note.catch_up()
+    note.history.record(next, now, .Outside)
+    note.lead()
+    note.unsent = true
+}
+
+/// Goes on from the text for which the PC has the steps, when that one never came here.
+priv fn Note.catch_up(mut note: Note) {
+    let .Some(last) = note.synced else { return }
+    if !is_behind(last) { return }
+    let there = last.remote.clone()
+    let .Some(text) = there.text() else { return }
+    if !note.keeps_steps(there.steps) && note.adopt_steps(text, there.steps) { note.take_review(there) }
+}
+
+/// The text here is the newest one, so the steps here are the ones for the PC.
+priv fn Note.lead(mut note: Note) {
+    if note.synced is .Some(last) { note.synced = .Some(Synced { steps: .Changed, ..last.clone() }) }
+}
+
+/// Whether the PC's text `next` was typed on another device of the user: then the state there was made for exactly that
+/// text, and it is no change to review. Only certain while nothing here is unsent.
+pub fn Note.is_from_device(note: Note, next: [u16], remote: NoteState) -> bool {
+    !note.unsent && fits(remote.steps, hash_text(next))
+}
+
+/// Takes the PC's text `next` together with the state another device made for it. That device's undo steps replace the
+/// ones here, unless text typed here would go with these: then `next` becomes one more step on top of them.
+pub fn Note.take_from_device(mut note: Note, next: [u16], move remote: NoteState, now: i64) {
+    let is_unsent = note.has_unsent_steps(remote.steps)
+    let is_for_next = fits(remote.steps, hash_text(next))
+    if !is_for_next || note.keeps_steps(remote.steps) || !note.adopt_steps(next, remote.steps) { note.history.record(next, now, .Outside) }
+    note.marks = relocate(remote.marks, note.history.text)
+    if is_for_next { note.take_review(remote) }
+    note.unsent = is_unsent
+    note.synced = .Some(Synced.new(note.state(), remote))
+}
+
+/// `.None` when there is nothing to undo. Right after an answer to a conflict it brings the conflict back: `in_conflict`
+/// is true again, with the own text here.
+pub fn Note.undo(mut note: Note) -> Option<edits.Change> {
+    if note.return_to_conflict() is .Some(change) { return .Some(change) }
+    let before = note.history.text.clone()
+    let .Some(change) = note.history.undo() else { return .None }
+    note.follow_step(before, change)
+    .Some(change)
+}
+
+pub fn Note.redo(mut note: Note) -> Option<edits.Change> {
+    let before = note.history.text.clone()
+    let .Some(change) = note.history.redo() else { return .None }
+    note.follow_step(before, change)
+    .Some(change)
+}
+
+/// The user accepts all that is on screen.
+pub fn Note.mark_reviewed(mut note: Note) {
+    note.reviewed = note.history.text.clone()
+    note.review_confirmed = true
+    note.unsent = true
+}
+
+/// The reader has read some changes, and the reviewed copy is `reviewed` now.
+pub fn Note.take_read(mut note: Note, move reviewed: Vec<u16>) {
+    note.reviewed = reviewed
+    note.review_confirmed = true
+    note.unsent = true
+}
+
+/// Puts the reviewed copy back as the text. Undo brings the changes back, unread.
+pub fn Note.discard_changes(mut note: Note, now: i64) {
+    let next = note.reviewed.clone()
+    note.move_marks(edits.Edit.between(note.history.text, next), next)
+    note.history.record(next, now, .PutBack)
+    note.unsent = true
+}
+
+/// Sets a mark at `offset`, or takes away the one that is there. True when there is one now.
+/// `id` must differ from every other mark's, on every device.
+pub fn Note.toggle_mark(mut note: Note, offset: u64, move id: Vec<u16>) -> bool {
+    if note.remove_mark(offset) { return false }
+    note.marks.push(Mark.new(note.history.text, offset, id))
+    note.marks = relocate(note.marks, note.history.text)
+    note.unsent = true
+    true
+}
+
+/// False when there is no mark at `offset`.
+pub fn Note.remove_mark(mut note: Note, offset: u64) -> bool {
+    if !note.marks.any({ mark => mark.offset == offset }) { return false }
+    note.remember_removed(offset)
+    note.marks.retain { mark => mark.offset != offset }
+    note.unsent = true
+    true
+}
+
+/// What to show for a conflict with the PC, whose file has `file_text` now.
+pub fn Note.join(note: Note, file_text: [u16]) -> Joining {
+    Joining.new(note.common, note.history.text, note.pc_text(file_text))
+}
+
+/// The other side of the conflict: the file, unless it only holds an answer that was undone.
+priv fn Note.pc_text(note: Note, file_text: [u16]) -> Vec<u16> {
+    if note.returned is .Some(back) {
+        if back.answers.any({ answer => answer.view_of() == file_text }) { return back.pc_text.clone() }
+    }
+    file_text.to_vec()
+}
+
+/// For a note that opens in conflict: the text for which the PC last had the state of this device, if it is still among
+/// the undo steps.
+priv fn Note.find_common(note: Note, pending: Option<Pending>) -> Option<Vec<u16>> {
+    if pending is .Some(kept) { if note.earlier_text(kept.synced) is .Some(text) { return .Some(text) } }
+    note.earlier_text(note.synced)
+}
+
+priv fn Note.earlier_text(note: Note, synced: Option<Synced>) -> Option<Vec<u16>> {
+    let .Some(last) = synced else { return .None }
+    let .Some(steps) = last.remote.steps else { return .None }
+    let earlier = edits.History { text: note.history.text.clone(), done: note.history.done.clone(), undone: [] }
+    loop {
+        if hash_text(earlier.text) == steps.hash { return .Some(earlier.text) }
+        // An answer that was undone is no common text, or what it took from the PC would count as taken out here.
+        if !earlier.done.is_empty() && earlier.done[earlier.done.len() - 1].origin == .PutBack { return .None }
+        if earlier.undo() is .None { return .None }
+    }
+}
+
+/// The user keeps the own text over the PC's `file_text`.
+pub fn Note.keep_mine(mut note: Note, file_text: [u16], now: i64) {
+    let mine = note.history.text.clone()
+    note.answer_with(mine, file_text, now)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Joined {
+    /// The note has the joined text, and the conflict is over.
+    Done
+    /// Nothing happened, as a place still waits for an answer.
+    HasOpenPlaces
+    /// Nothing happened, as the text here or the PC's is not the one that was joined. `join` them again.
+    IsOutdated
+}
+
+/// Ends a conflict with the text of `joining`, unless it no longer belongs to the text here and `file_text`, the PC's.
+/// What came from the PC is a change not yet read.
+pub fn Note.save_joined(mut note: Note, joining: Joining, file_text: [u16], now: i64) -> Joined {
+    if !note.in_conflict || !joining.is_of(note.history.text, note.pc_text(file_text)) { return .IsOutdated }
+    let .Some(text) = joining.text() else { return .HasOpenPlaces }
+    note.answer_with(text, file_text, now)
+    .Done
+}
+
+/// The PC's `file_text` goes into Undo first: one step to it, then one to the `answer`.
+priv fn Note.answer_with(mut note: Note, answer: [u16], file_text: [u16], now: i64) {
+    let pc_text = note.pc_text(file_text)
+    let before = note.before_answer(pc_text)
+    note.in_conflict = false
+    note.move_marks(edits.Edit.between(note.history.text, answer), answer)
+    note.history.record(pc_text, now, .Outside)
+    note.history.record(answer, now, .PutBack)
+    let has_steps = !note.history.done.is_empty() || !note.history.undone.is_empty()
+    let steps = note.state().steps
+    if note.synced is .Some(last) {
+        let next = last.clone()
+        next.reviewed = .Changed
+        next.review_confirmed = .Changed
+        // No steps means they stayed with the other text, and sending none would wipe the PC's.
+        next.steps = if has_steps { .Changed } else { .Was(steps) }
+        note.synced = .Some(next)
+    }
+    note.unsent = true
+    note.keep_answer(before)
+}
+
+/// The user takes the PC's `file_text` instead of the own text, which Undo still brings back. `remote` is the state from
+/// the PC, when it could be read.
+pub fn Note.use_pc(mut note: Note, file_text: [u16], remote: Option<NoteState>, now: i64) {
+    let pc_text = note.pc_text(file_text)
+    let before = note.before_answer(pc_text)
+    note.in_conflict = false
+    note.move_to_pc(pc_text, remote, now)
+    note.keep_answer(before)
+}
+
+priv fn Note.move_to_pc(mut note: Note, file_text: [u16], remote: Option<NoteState>, now: i64) {
+    let mine = note.history.text.clone()
+    if remote is .Some(state) {
+        if note.is_from_device(file_text, state) {
+            let stays = note.keeps_steps(state.steps)
+            note.take_from_device(file_text, state.clone(), now)
+            // That device's steps replaced this one's, so this device's text goes on top of them.
+            if !stays && mine.view_of() != file_text {
+                note.history.record(mine, now, .PutBack)
+                note.history.record(file_text, now, .Outside)
+                note.unsent = true
+            }
+            return
+        }
+    }
+    // The PC's review never had the text that goes now replayed into it.
+    if note.synced is .Some(last) {
+        if last.remote.reviewed is .Some(seen) { note.reviewed = seen.clone() }
+    }
+    note.move_marks(edits.Edit.between(mine, file_text), file_text)
+    note.history.record(file_text, now, .Outside)
+    note.lead()
+    note.unsent = true
+}
+
+priv fn Note.before_answer(note: Note, pc_text: [u16]) -> Answered {
+    let earlier_answers: Vec<Vec<u16>> = if note.returned is .Some(back) { back.answers.clone() } else { [] }
+    Answered {
+        mine: note.history.text.clone(), reviewed: note.reviewed.clone(), review_confirmed: note.review_confirmed,
+        pc_text: pc_text.to_vec(), common: note.common.clone(), earlier_answers, text: [], steps: 0,
+    }
+}
+
+priv fn Note.keep_answer(mut note: Note, move before: Answered) {
+    note.returned = .None
+    note.common = .None
+    note.answered = .Some(Answered { text: note.history.text.clone(), steps: note.history.done.len(), ..before })
+}
+
+/// Undoes the answer to a conflict. Not when something was typed since: then the steps lead back, so that nothing typed
+/// is lost. The steps of the answer stay below, as the file may hold the answer already and the PC's text be only here.
+priv fn Note.return_to_conflict(mut note: Note) -> Option<edits.Change> {
+    let .Some(before) = std.mem.take(mut note.answered) else { return .None }
+    if note.history.text != before.text || note.history.done.len() != before.steps || !note.history.undone.is_empty() {
+        note.answered = .Some(before)
+        return .None
+    }
+    let edit = edits.Edit.between(note.history.text, before.mine)
+    note.move_marks(edit, before.mine)
+    note.history.record(before.mine, 0, .PutBack)
+    note.reviewed = before.reviewed
+    note.review_confirmed = before.review_confirmed
+    note.in_conflict = true
+    let answers = before.earlier_answers
+    answers.push(before.text)
+    note.returned = .Some(Returned { pc_text: before.pc_text, answers })
+    note.common = before.common
+    note.unsent = true
+    let end = edit.start + edit.removed.len()
+    let caret = edit.start + edit.inserted.len()
+    .Some(edits.Change { start: edit.start, end, text: edit.inserted, caret, origin: .PutBack })
+}
+
+/// The state to send: this device's together with what the PC had last.
+pub fn Note.make_upload(note: Note) -> NoteState {
+    let remote: Option<NoteState> = if note.synced is .Some(last) { .Some(last.remote.clone()) } else { .None }
+    note.merge(remote)
+}
+
+/// This device's state together with `remote`.
+priv fn Note.merge(note: Note, remote: Option<NoteState>) -> NoteState {
+    let merged = merge_state(note.synced, note.state(), remote, note.in_conflict)
+    // The review and the steps may come from different sides.
+    if fits(merged.steps, hash_text(note.history.text)) {
+        let unread: Option<edits.Edit> = if merged.reviewed is .Some(reviewed) { edit_between(reviewed, note.history.text) } else { .None }
+        merged.unread = unread
+    }
+    merged
+}
+
+/// What the device keeps when the note is closed, for the next `Note.open`: all that is not on the PC. Also steps that
+/// had to stay here because the PC has those of another device's text.
+pub fn Note.pending(note: Note) -> Option<Pending> {
+    let on_pc: Option<SavedSteps> = if note.synced is .Some(last) { last.remote.steps.clone() } else { .None }
+    if !note.unsent && !note.in_conflict && !note.has_unsent_steps(on_pc) { return .None }
+    .Some(Pending { synced: note.synced.clone(), mine: note.state() })
+}
+
+/// The PC has another state by now, `fresh`. Takes in what is new there, and gives what to send instead.
+pub fn Note.meet(mut note: Note, fresh: Option<NoteState>) -> NoteState {
+    let body = note.merge(fresh)
+    note.apply_merged(body)
+    body
+}
+
+/// The PC took `body`, made while the state here was `mine`.
+pub fn Note.sent(mut note: Note, mine: NoteState, move body: NoteState) {
+    if body.steps == mine.steps { note.on_pc = mine.steps.clone() }
+    note.synced = .Some(Synced.new(mine, body))
+}
+
+/// The text is the same here and on the PC, and another device changed the state. False when the state is for a text
+/// that has not arrived here yet: then the next check tries again.
+pub fn Note.pull(mut note: Note, move remote: NoteState) -> bool {
+    if fits(remote.steps, hash_text(note.history.text)) {
+        let is_unsent = note.has_unsent_steps(remote.steps)
+        note.apply_merged(remote)
+        note.unsent = is_unsent
+        note.synced = .Some(Synced.new(note.state(), remote))
+        return true
+    }
+    if !note.is_known_text(remote) { return false }
+    let merged = note.merge(.Some(remote.clone()))
+    note.marks = relocate(merged.marks, note.history.text)
+    note.take_review(merged)
+    note.synced = .Some(Synced.new(note.state(), remote))
+    note.lead()
+    true
+}
+
+/// Steps and review only make sense for their own text. For another text they wait until that text is here.
+priv fn Note.apply_merged(mut note: Note, merged: NoteState) {
+    note.marks = relocate(merged.marks, note.history.text)
+    if fits(merged.steps, hash_text(note.history.text)) {
+        if !note.keeps_steps(merged.steps) { let _ = note.adopt_steps(note.history.text.clone(), merged.steps) }
+        note.history.at = 0
+    } else if !note.is_known_text(merged) { return }
+    note.take_review(merged)
+}
+
+/// The state belongs to the text the PC had when both last agreed, so the text did not move.
+priv fn Note.is_known_text(note: Note, state: NoteState) -> bool {
+    let .Some(last) = note.synced else { return false }
+    let .Some(steps) = last.remote.steps else { return false }
+    fits(state.steps, steps.hash)
+}
+
+priv fn Note.take_review(mut note: Note, state: NoteState) {
+    if state.reviewed is .Some(reviewed) { note.reviewed = reviewed.clone() }
+    note.review_confirmed = state.review_confirmed
+}
+
+/// False, and nothing changed, when there are none or they are damaged.
+priv fn Note.take_steps(mut note: Note, text: [u16], steps: Option<SavedSteps>) -> bool {
+    let .Some(saved) = steps else { return false }
+    if !note.history.load(text, saved.done, saved.undone) { return false }
+    note.answered = .None
+    true
+}
+
+/// Puts the note back to the text of the stored steps, and takes them: this device's own ones when they have typing that
+/// never was on the PC, or those of the PC. False when neither can be used.
+priv fn Note.take_older_steps(mut note: Note, remote: Option<NoteState>, pending: Option<Pending>) -> bool {
+    let on_pc: Option<SavedSteps> = if remote is .Some(there) { there.steps.clone() } else { .None }
+    if pending is .Some(kept) {
+        let last: Option<SavedSteps> = if kept.synced is .Some(synced) { synced.remote.steps.clone() } else { .None }
+        if kept.mine.steps is .Some(own) {
+            if has_unsent_typing(own, on_pc, last) && note.take_steps_of(kept.mine) { return true }
+        }
+    }
+    if remote is .Some(there) { note.take_steps_of(there) } else { false }
+}
+
+priv fn Note.take_steps_of(mut note: Note, state: NoteState) -> bool {
+    if state.text() is .Some(text) { note.take_steps(text, state.steps) } else { false }
+}
+
+/// Takes the steps that are on the PC.
+priv fn Note.adopt_steps(mut note: Note, text: [u16], steps: Option<SavedSteps>) -> bool {
+    if !note.take_steps(text, steps) { return false }
+    note.on_pc = steps.clone()
+    true
+}
+
+/// Whether the undo steps stay when `theirs` arrive, as text typed here would go with them.
+priv fn Note.keeps_steps(note: Note, theirs: Option<SavedSteps>) -> bool {
+    would_lose(note.history.done, note.history.undone, theirs, note.on_pc, false)
+}
+
+/// Whether some of that text was never on the PC. Only then this device sends its steps by itself: two devices that both
+/// did it for all they keep would never stop.
+priv fn Note.has_unsent_steps(note: Note, theirs: Option<SavedSteps>) -> bool {
+    would_lose(note.history.done, note.history.undone, theirs, note.on_pc, true)
+}
+
+priv fn Note.move_marks(mut note: Note, edit: edits.Edit, next: [u16]) {
+    if follow_edit(note.marks, edit, next) is .Some(moved) { note.marks = moved.clone() }
+}
+
+priv fn Note.review_own_edit(mut note: Note, edit: edits.Edit, next: [u16]) {
+    note.reviewed = if note.has_changes() { apply_own_edit(note.reviewed, note.history.text, edit) } else { next.to_vec() }
+}
+
+/// Undoing the own typing is typing, and undoing someone else's write takes it into the review.
+priv fn Note.follow_step(mut note: Note, before: [u16], change: edits.Change) {
+    let edit = edits.Edit.between(before, note.history.text)
+    note.marks = follow_edit(note.marks, edit, note.history.text) ?? note.marks.clone()
+    note.unsent = true
+    // Undoing "Discard" or an answer to a conflict leaves the review alone.
+    if change.origin == .PutBack { return }
+    note.reviewed = if change.origin == .Outside {
+        undo_into_review(note.reviewed, before, note.history.text)
+    } else if note.reviewed.view_of() == before {
+        note.history.text.clone()
+    } else {
+        apply_own_edit(note.reviewed, before, edit)
+    }
+}
+
+/// The PC's marks have places in the text it last saw, so each is found in this text before comparing.
+priv fn Note.remember_removed(mut note: Note, offset: u64) {
+    let known = note.marks.clone()
+    if note.synced is .Some(last) { known.append_cloned(last.remote.marks) }
+    for mark in known {
+        if relocate([mark.clone()], note.history.text)[0].offset == offset { note.removed_marks.push(mark.key()) }
+    }
+}
+
+/// What this device and the PC agree on after opening. A part that merging changed is this device's own.
+priv fn Note.agree(note: Note, saved: NoteState, merged: NoteState, hash: str) -> Synced {
+    let now = note.state()
+    Synced {
+        marks: saved.marks.clone()
+        reviewed: if merged.reviewed == saved.reviewed { .Was(now.reviewed) } else { .Changed }
+        review_confirmed: if merged.review_confirmed == saved.review_confirmed { .Was(now.review_confirmed) } else { .Changed }
+        steps: if fits(merged.steps, hash) && merged.steps != saved.steps { .Changed } else { .Was(now.steps) }
+        remote: saved.clone()
+    }
+}
+
+priv fn merge_pending(pending: Pending, remote: Option<NoteState>, hash: str, in_conflict: bool) -> NoteState {
+    let mine = pending.mine.clone()
+    if !fits(mine.steps, hash) {
+        // Steps for a text that is no longer here would restore into the wrong place.
+        mine.steps = .None
+        if remote is .Some(there) { mine.steps = there.steps.clone() }
+        if pending.synced is .Some(last) {
+            if last.steps is .Was(steps) { if steps.is_some() { mine.steps = steps.clone() } }
+        }
+    }
+    merge_state(pending.synced, mine, remote, in_conflict)
+}
+
+priv fn fits(steps: Option<SavedSteps>, hash: str) -> bool {
+    if steps is .Some(saved) { saved.hash == hash } else { false }
+}

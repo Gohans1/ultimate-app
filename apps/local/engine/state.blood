@@ -1,0 +1,156 @@
+/// What the calls and the work in the background share.
+namespace local.engine
+
+priv struct State {
+    /// Numbers for looks, in the order they began. Only a newer one than `shown` is news.
+    pub begun: u64 = 0
+    pub shown: u64 = 0
+    pub known: Vec<Known> = []
+    /// Ports and programs of the last look at which Windows told both.
+    pub told: Option<(Vec<Listener>, Vec<Known>)> = .None
+    pub checks: Vec<Check> = []
+    /// Our records as they were read last, for the time when they cannot be.
+    pub made: Option<Vec<Made>> = .None
+    pub tail: Option<Tail> = .None
+    /// Numbers for questions to Tailscale, the one that `tail` answers, and when it came.
+    pub asked: u64 = 0
+    pub tail_from: u64 = 0
+    pub tail_at: u64 = 0
+    pub last: Option<local.Overview> = .None
+}
+
+priv fn drop_state(move state: std.sync.Mutex<State>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+/// What Tailscale said longer ago than this counts for nothing. While somebody follows, it is asked more often.
+priv const TAIL_COUNTS_NS: u64 = 20_000_000_000
+
+/// Asking Tailscale starts two programs, and takes ten seconds when it hangs.
+@derive(Copy)
+priv enum Asking {
+    /// Whoever decides something by the answer waits for it.
+    Now,
+    /// Only when its last answer is too old.
+    IfOld,
+    /// The ports do not wait for it.
+    Never,
+}
+
+/// Reads everything, tells whoever follows when something changed, and answers it.
+priv fn renew(state: std.sync.Mutex<State>, asking: Asking) -> local.Overview needs { Machine, win.tailscale.Tailscale, store.Store, action.Host, std.sys.Clock } {
+    if asking is .Now || (asking is .IfOld && last_tail(state) is .None) { ask_tailscale(state) }
+    let number = state.with { mut s =>
+        s.begun += 1
+        s.begun
+    }
+    let tail = last_tail(state) ?? Tail { status: win.tailscale.Status { state: .Silent, me: .None }, mappings: .None, is_pending: true }
+    let (made, records) = read_made()
+    let (listeners, known) = (Machine.listeners(), read_known(state))
+    let look = Look { is_old: listeners is .None || known is .None, listeners, known: known ?? [], own_process: Machine.own_process(), own: Machine.addresses(), forwards: Machine.forwards(), tail, made, records, checks: [] }
+    state.with { mut s =>
+        if look.is_old {
+            if s.told is .Some((ports, programs)) {
+                look.listeners = .Some(ports.clone())
+                look.known = programs.clone()
+            } else { look.listeners = .None }
+        } else if number > s.shown && look.listeners is .Some(ports) { s.told = .Some((ports.clone(), look.known.clone())) }
+        if look.made is .None { look.made = s.made.clone() } else if number > s.shown { s.made = look.made.clone() }
+        let now = std.sys.Clock.now()
+        s.checks.retain { c => look.known.any({ k => k.process.id == c.which.process && k.process.started == c.which.started }) && is_current(c, now) }
+        look.checks = s.checks.clone()
+        let overview = overview_of(look)
+        if number > s.shown {
+            s.shown = number
+            if s.last != .Some(overview.clone()) {
+                local.CHANGES.publish(overview)
+                s.last = .Some(overview.clone())
+            }
+        }
+        overview
+    }
+}
+
+priv fn ask_tailscale(state: std.sync.Mutex<State>) needs { win.tailscale.Tailscale, std.sys.Clock } {
+    let number = state.with { mut s =>
+        s.asked += 1
+        s.asked
+    }
+    let tail = read_tail()
+    state.with { mut s =>
+        if number > s.tail_from {
+            s.tail = .Some(tail.clone())
+            s.tail_from = number
+            s.tail_at = std.sys.Clock.now()
+        }
+    }
+}
+
+priv fn last_tail(state: std.sync.Mutex<State>) -> Option<Tail> needs { std.sys.Clock } {
+    state.with { mut s => if s.tail_at + TAIL_COUNTS_NS > std.sys.Clock.now() { s.tail.clone() } else { .None } }
+}
+
+priv fn read_tail() -> Tail needs { win.tailscale.Tailscale } {
+    let status = win.tailscale.Tailscale.status()
+    if status.state is .Silent { return Tail { status, mappings: .None } }
+    if status.state is .Missing { return Tail { status, mappings: .Some([]) } }
+    Tail { status, mappings: (try win.tailscale.Tailscale.mappings()).ok() }
+}
+
+/// Every process with its facts, None when Windows does not say. A command line never changes, so each is read once, and the folders of its script are looked at once.
+priv fn read_known(state: std.sync.Mutex<State>) -> Option<Vec<Known>> needs { Machine } {
+    let processes = Machine.processes() ?? return .None
+    let before = state.with { mut s => s.known.clone() }
+    let known: Vec<Known> = []
+    for p in processes {
+        let facts = match before.find_index({ k => k.process == p }) {
+            .Some(i) => before[i].facts.clone()
+            .None => {
+                let (told, script) = read_line(p.name, Machine.command_line(p.id))
+                match script { .Some(there) => settle(told, there), .None => with_rules(told) }
+            }
+        }
+        known.push(Known { process: p.clone(), facts })
+    }
+    state.with { mut s => s.known = known.clone() }
+    .Some(known)
+}
+
+/// Rules in a file that cloudflared finds by itself win over the address in its command line, and it reads the file
+/// when it starts (`ParseIngressFromConfigAndCLI` and `FindDefaultConfigPath` in its source).
+priv fn with_rules(facts: Facts) -> Facts needs { Machine } {
+    let better = facts.clone()
+    if facts.name == "cloudflared" && facts.tunnel is .Some(tunnel) && !tunnel.is_hidden && has_rules() { better.tunnel = .Some(Tunnel { targets: tunnel.targets.clone(), is_hidden: true }) }
+    better
+}
+
+priv fn has_rules() -> bool needs { Machine } {
+    let home = Machine.home()
+    if home == "" { return false }
+    for folder in [".cloudflared", ".cloudflare-warp", "cloudflare-warp"] {
+        for file in ["config.yml", "config.yaml"] { if Machine.exists("$home\\$folder\\$file") { return true } }
+    }
+    false
+}
+
+priv fn is_wanted(state: std.sync.Mutex<State>) -> bool needs { action.Host } {
+    let is_followed = action.Host.is_followed(local.CHANGES.name)
+    if !is_followed { state.with { mut s => s.last = .None } }
+    is_followed
+}
+
+priv const LOOK_EVERY: std.time.Duration = std.time.seconds(2)
+priv const ASK_EVERY: std.time.Duration = std.time.seconds(6)
+
+priv fn look_often(state: std.sync.Mutex<State>, stop: action.Stop) needs { Machine, win.tailscale.Tailscale, store.Store, action.Host, std.sys.Clock, std.tasks.Tasks } {
+    while is_wanted(state) {
+        // Whoever follows has read the ports a moment ago.
+        if !stop.wait(LOOK_EVERY) { return }
+        if is_wanted(state) { let _ = renew(state, .Never) }
+    }
+}
+
+priv fn ask_often(state: std.sync.Mutex<State>, stop: action.Stop) needs { Machine, win.tailscale.Tailscale, store.Store, action.Host, std.sys.Clock, std.tasks.Tasks } {
+    while is_wanted(state) {
+        let _ = renew(state, .Now)
+        if !stop.wait(ASK_EVERY) { return }
+    }
+}

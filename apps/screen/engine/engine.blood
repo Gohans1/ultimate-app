@@ -1,0 +1,222 @@
+namespace screen.engine
+
+pub const SETTINGS: store.Kept<screen.Settings> = store.Kept { name: "screen.settings" }
+
+/// How the screen was before it was darkened, until giving it back has been seen to work: also after a power
+/// cut, when no guard could give it back.
+@derive(Eq, std.Json, std.Default)
+priv struct Held { originals: Vec<win.screen.Original> = [] }
+
+priv const HELD: store.Kept<Held> = store.Kept { name: "screen.held" }
+
+/// Not [[store.Kept.get]]: of a record that is JSON and does not fit it gives the defaults, which say that nothing is owed.
+priv fn load_held() -> Vec<win.screen.Original> needs { store.Store } fails { action.Error } {
+    let entry = store.Store.load(HELD.name)? ?? return []
+    let held = std.json.decode<Held>(entry.text) catch {
+        _ => fail action.Error { reason: .Broken, message: "`${HELD.name}` does not fit", next: "set the brightness of the screen by hand", code: store.DAMAGED }
+    }
+    held.originals
+}
+
+/// For a damaged record: nobody knows any more what the screen is owed. True once a new record has begun.
+priv fn begin_anew(mut tries_left: u32) -> bool needs { store.Store, win.screen.Display, std.Log } {
+    // A dark ramp would pass for the original from now on.
+    match win.screen.undo_unknown_ramp() {
+        .Plain => {},
+        .Unread => return false,
+        // Windows may refuse for good, and the backlight works without it.
+        .Dark => if tries_left > 0 {
+            tries_left -= 1
+            return false
+        },
+    }
+    // `edit` leaves alone what is JSON and does not fit.
+    let old: Option<Option<store.Entry>> = try store.Store.load(HELD.name)
+    let seen: u64 = if old is .Some(.Some(entry)) { entry.version } else { 0 }
+    let is_new: Option<bool> = try store.Store.save(HELD.name, std.json.encode(Held {}), seen)
+    if is_new == .Some(true) { std.Log.log(.Warn, "screen", "the record of the old brightness was damaged, a new one begins", []) }
+    is_new == .Some(true)
+}
+
+/// False when it could not be saved.
+priv fn save_held(originals: Vec<win.screen.Original>) -> bool needs { store.Store, action.Host, std.Log } {
+    try { let _ = HELD.edit { mut h => h.originals = originals.clone() }? } catch { e => {
+        std.Log.log(.Warn, "screen", "cannot keep the old brightness", [.Str("error", e.message)])
+        return false
+    } }
+    true
+}
+
+priv fn release_pokes(move pokes: std.sync.Channel<()>) { std.sync.Channel.release(move pokes) }
+/// Says to look again: a setting changed, a match began or ended, or the work is to end.
+priv fn poke(pokes: std.sync.Channel<()>) { let _ = pokes.try_send(()) }
+
+priv bundle Around = { action.Host, store.Store, win.screen.Display, Guard, std.sys.Clock, std.tasks.Tasks, std.Log }
+
+/// A file that another program holds, or a monitor that sleeps, is tried again after this time.
+priv const RETRY_NS: u64 = 5_000_000_000
+/// A screen that did not take its brightness back is asked again after this time.
+priv const OWED_NS: u64 = 60_000_000_000
+/// A monitor that is silent for longer does not just sleep for a moment.
+priv const PATIENCE_NS: u64 = 180_000_000_000
+
+/// A dragged level stays this long after the last word of it: whoever dragged may be gone.
+priv const PREVIEW_NS: u64 = 2_000_000_000
+
+/// What the screen is to show. In memory, since a file that cannot be read for a moment would read as full
+/// brightness, and since a person who drags changes it many times a second.
+@derive(Copy)
+priv struct Wanted {
+    settings: screen.Settings = screen.Settings {},
+    preview: Option<screen.Level> = .None,
+    /// When the preview is over.
+    until: u64 = 0,
+    /// The [[screen.engine.number_of]] what the person has given up.
+    forget: Option<u64> = .None,
+    /// Whether a person has chosen the mode since matches are followed.
+    is_chosen: bool = false,
+}
+
+/// The part of a change that says whether the mode was chosen, also when it stays the same.
+@derive(std.Json, std.Default)
+priv struct Choice { mode: Option<screen.Mode> = .None }
+
+priv fn names_mode(input: action.Patch<screen.Settings>) -> bool {
+    match try std.json.decode<Choice>(input.fields) { .Ok(c) => c.mode is .Some(_), .Err(_) => false }
+}
+
+pub layer Live: screen.Actions needs { Around } {
+    // One is enough, since whoever hears it looks at everything.
+    let pokes: std.sync.Channel<()> = std.sync.Channel.new<()>(1)
+    defer release_pokes(move pokes)
+    let wanted: std.sync.Mutex<Wanted> = std.sync.Mutex.new(Wanted {})
+    // What League said since it was last read, and nothing while it is not followed.
+    let matches: std.sync.Mutex<Vec<league.Match>> = std.sync.Mutex.new([])
+
+    fn settings(out: action.Stream<screen.Settings>) fails { action.Error } { SETTINGS.watch(out)? }
+    fn set(input: action.Patch<screen.Settings>) -> screen.Settings fails { action.Error } {
+        wanted.with { mut w =>
+            let settings = SETTINGS.change(input)?
+            let goes_on = follows(w.settings) && follows(settings)
+            w = Wanted { settings, forget: w.forget, is_chosen: goes_on && (w.is_chosen || names_mode(input)) }
+            let work = screen.Actions.Api.dim()
+            // Off starts it again too, for a screen that did not take its brightness back.
+            if !w.settings.is_on { action.Host.stop(work) }
+            action.Host.start(work)
+            let following = screen.Actions.Api.follow()
+            if follows(w.settings) { action.Host.start(following) } else { action.Host.stop(following) }
+            poke(pokes)
+            action.Host.clear(FORGOTTEN.name)
+            w.settings
+        }
+    }
+    fn preview(input: screen.Preview) fails { action.Error } {
+        wanted.with { mut w =>
+            if !w.settings.is_on {
+                fail action.Error { reason: .Conflict, message: "the dimmer is off", next: "switch it on with `screen.set` and `is_on`", code: "screen.off" }
+            }
+            w.preview = .Some(input.level)
+            w.until = std.sys.Clock.now() + PREVIEW_NS
+        }
+        poke(pokes)
+    }
+    fn forget(input: screen.Forget) fails { action.Error } {
+        if ![number_of(o) == input.monitor for o in load_held()?].contains(true) {
+            fail action.Error { reason: .NotFound, message: "nothing is known of a monitor with this number", next: "take the number from the status `$DARK`; without that status nothing is left to forget", code: "screen.forgotten" }
+        }
+        wanted.with { mut w => w.forget = .Some(input.monitor) }
+        action.Host.start(screen.Actions.Api.dim())
+        poke(pokes)
+    }
+    fn dim(stop: action.Stop) {
+        defer say(UNKEPT, false)
+        // What changed until now is read below.
+        let _ = pokes.try_recv()
+        let (is_read, tries_left, is_retry) = (false, 2u32, false)
+        let end = std.sys.Clock.now() + PATIENCE_NS
+        while stop.wait(std.time.seconds(0)) {
+            // While the dimmer is off nothing goes on for ever. What is owed stays in the record for the next start.
+            let is_last = is_read && !is_on(wanted) && std.sys.Clock.now() >= end
+            if !is_read { is_read = read_settings(wanted) }
+            let known = load_held() catch { e => {
+                if e.code == store.DAMAGED && begin_anew(mut tries_left) {
+                    say(FORGOTTEN, true)
+                    continue
+                }
+                std.Log.log(.Warn, "screen", "cannot read the old brightness", [.Str("error", e.message)])
+                say(UNKEPT, is_on(wanted))
+                if is_last || !rest(stop, pokes, RETRY_NS) { return }
+                continue
+            } }
+            say(UNKEPT, false)
+            if take_forget(wanted) is .Some(number) {
+                let kept = [o.clone() for o in known if number_of(o) != number]
+                if save_held(kept) { known = kept }
+            }
+            if is_on(wanted) {
+                // At the start of the program nobody else knows the settings yet.
+                if is_following(wanted) { action.Host.start(screen.Actions.Api.follow()) }
+                let _ = all { wake_at(stop, pokes), keep_dark(stop, wanted, matches, pokes, known) }
+                return
+            }
+            let left = win.screen.give_back(known)
+            if left != known { let _ = save_held(left) }
+            if left.is_empty() { say_dark(.None) } else if is_retry { say_dark(.Some(left[0].clone())) }
+            is_retry = true
+            if is_read && (left.is_empty() || is_last) { return }
+            if !rest(stop, pokes, RETRY_NS) { return }
+        }
+    }
+    fn follow(stop: action.Stop) {
+        if !is_following(wanted) { return }
+        league.MATCH.each(stop) { news =>
+            // By now it counts as followed, so League goes on once it is awake.
+            if news.is_on is .None { action.Host.start(league.Actions.Api.follow()) }
+            matches.with { mut m => m.push(news) }
+            poke(pokes)
+        }
+        matches.with { mut m => m = [] }
+    }
+}
+
+priv fn follows(settings: screen.Settings) -> bool { settings.is_on && settings.follows_matches }
+
+priv fn is_following(wanted: std.sync.Mutex<Wanted>) -> bool { wanted.with { mut w => follows(w.settings) } }
+
+priv fn is_on(wanted: std.sync.Mutex<Wanted>) -> bool { wanted.with { mut w => w.settings.is_on } }
+
+priv fn take_forget(wanted: std.sync.Mutex<Wanted>) -> Option<u64> {
+    wanted.with { mut w =>
+        let number = w.forget
+        w.forget = .None
+        number
+    }
+}
+
+/// Only reads: a full disk must not keep the screen dark. False when it cannot be read now.
+priv fn read_settings(wanted: std.sync.Mutex<Wanted>) -> bool needs { store.Store, std.Log } {
+    wanted.with { mut w =>
+        w.settings = SETTINGS.get() catch { e => {
+            std.Log.log(.Warn, "screen", "cannot read the settings", [.Str("error", e.message)])
+            // Nothing brings a damaged file back but the next change, and until then the dimmer is as good as off.
+            return e.code == store.DAMAGED
+        } }
+        true
+    }
+}
+
+/// Until `time` is over or a setting changes. False when the work is to end.
+// Not a `race` of the two: a `stop.wait` that lost would still wait to its end, since only `stop` ends it.
+priv fn rest(stop: action.Stop, pokes: std.sync.Channel<()>, time: u64) -> bool needs { std.tasks.Tasks, std.sys.Clock } {
+    let end = std.sys.Clock.now() + time
+    while std.sys.Clock.now() < end {
+        if !stop.wait(std.time.millis(100)) { return false }
+        if pokes.try_recv() is .Ok(_) { return true }
+    }
+    true
+}
+
+priv fn wake_at(stop: action.Stop, pokes: std.sync.Channel<()>) needs { std.tasks.Tasks } {
+    while stop.wait(std.time.seconds(3600)) {}
+    poke(pokes)
+}

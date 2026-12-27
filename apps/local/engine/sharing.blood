@@ -1,0 +1,160 @@
+/// Making and taking back Tailscale addresses.
+namespace local.engine
+
+priv fn gone() -> action.Error {
+    action.Error { reason: .Conflict, message: "this server is not running any more", next: "look at `local.servers` again", code: "local.gone" }
+}
+
+/// An older list is good to look at, but nothing is done by it.
+priv fn unread() -> action.Error {
+    action.Error { reason: .Unavailable, message: "Windows did not say which ports are in use", next: "try again", code: "local.unread" }
+}
+
+priv fn find(overview: local.Overview, which: local.Which) -> local.Server fails { action.Error } {
+    if overview.unread { fail unread() }
+    for s in overview.servers { if s.which == which { return s.clone() } }
+    fail gone()
+}
+
+priv fn blocked(why: local.Obstacle) -> action.Error {
+    action.Error { reason: .Invalid, message: "this server cannot be shared: ${why.words().en}", next: "look at its `obstacle` in `local.servers`", code: "local.obstacle" }
+}
+
+/// Fails unless Tailscale can take a new address now.
+priv fn check_ready(t: local.Tailscale) fails { action.Error } {
+    if !(t.state is .On) {
+        fail action.Error { reason: .Unavailable, message: t.state.words().en, next: if t.state is .Off { "a person can turn it on at this computer" } else { "a person has to see to it" }, code: "local.tailscale" }
+    }
+    if t.unread { fail action.Error { reason: .Unavailable, message: "the addresses of Tailscale could not be read", next: "try again", code: "local.tailscale" } }
+    if !t.https { fail action.Error { reason: .Unavailable, message: local.NO_HTTPS.en.clone(), next: "a person has to allow HTTPS in the Tailscale admin console", code: "local.no_https" } }
+}
+
+priv fn failed(said: str) -> action.Error {
+    action.Error { reason: .Unavailable, message: "Tailscale could not do it: $said", next: "look at `local.tailscale`", code: "local.failed" }
+}
+
+/// What holds a port, for people and agents: of a target only computer and port, for its path can hold a password.
+priv fn holder(m: win.tailscale.Mapping) -> str {
+    match m.target {
+        .Served { what } | .Unknown { what } => what.clone()
+        _ => match target_in(m.target) { .Some(t) => "${t.own}:${t.port}", .None => "something else" }
+    }
+}
+
+priv fn unsure(at: u32) -> action.Error {
+    action.Error { reason: .Unavailable, message: "the server may be shared at port $at, but Tailscale could not confirm it", next: "look at `local.servers`: an address that is there can be stopped", code: "local.unsure" }
+}
+
+priv fn taken_at(at: u32) -> action.Error {
+    action.Error { reason: .Conflict, message: "port $at of Tailscale is used already", next: "look at the `offer` of the server again", code: "local.taken" }
+}
+
+priv fn taken(by: win.tailscale.Mapping) -> action.Error {
+    action.Error { reason: .Conflict, message: "port ${by.port} of Tailscale leads to ${holder(by)} already", next: "look at the `offer` of the server again", code: "local.taken" }
+}
+
+priv fn share_server(state: std.sync.Mutex<State>, input: local.Share) -> local.Shared needs { Machine, win.tailscale.Tailscale, store.Store, action.Host, std.sys.Clock } fails { action.Error } {
+    let now = renew(state, .Now)
+    let server = find(now, input.which)?
+    check_ready(now.tailscale)?
+    if server.obstacle is .Some(why) { fail blocked(why) }
+    let .Some(place) = server.offer else { fail action.Error { reason: .Conflict, message: "this server is shared already, or no port is free", next: "look at its `shares`", code: "local.taken" } }
+    if local.number(place.port) != input.at {
+        for m in all_addresses(now) { if m.port == input.at { fail taken_at(input.at) } }
+        fail action.Error { reason: .Conflict, message: "port ${local.number(input.at)} is not the one that is offered, which is ${local.number(place.port)}", next: "look at the `offer` of the server again", code: "local.taken" }
+    }
+    let name = for k in read_known(state) ?? [] { if k.process.id == input.which.process { break k.facts.name.clone() } } else { server.name.clone() }
+    let made = made_for(server, name, input.at, now.tailscale.name.clone() ?? "")
+    let link = make(made)?
+    let after = renew(state, .Now)
+    if link is .Some(url) { return .AllowFirst { url } }
+    for a in all_addresses(after) { if a.port == input.at && a.ours && !(a.state is .Unconfirmed) { return .Done { address: a.clone() } } }
+    fail unsure(input.at)
+}
+
+/// Makes an address, and remembers it as ours. Answers a link when a person has to allow HTTPS first.
+priv fn make(made: Made) -> Option<str> needs { win.tailscale.Tailscale, store.Store, action.Host } fails { action.Error } {
+    let there = try { win.tailscale.Tailscale.mappings()? } catch { win.tailscale.TailError { message } => fail failed(message) }
+    for m in there { if m.port == made.at { fail taken(m) } }
+    let (at, to) = (port(made.at)?, port(made.to)?)
+    // First, so that an address is never made that nobody can stop here when the disk refuses or the program ends.
+    remember(made)?
+    try {
+        let _ = win.tailscale.Tailscale.share(at, own_side(made), to)?
+        .None
+    } catch {
+        // Nothing was written.
+        win.tailscale.Taken { by } => {
+            forget_made(made)?
+            fail taken(by)
+        }
+        win.tailscale.NeedsConsent { url } => {
+            forget_if_gone(made)?
+            .Some(url)
+        }
+        win.tailscale.Unsure {} => fail unsure(made.at)
+        win.tailscale.TailError { message } => {
+            forget_if_gone(made)?
+            fail failed(message)
+        }
+    }
+}
+
+priv fn port(number: u32) -> local.Port fails { action.Error } {
+    local.Port.check(number) ?? { fail action.Error { reason: .Invalid, message: "$number is no port", code: "local.no_address" } }
+}
+
+priv fn all_addresses(o: local.Overview) -> Vec<local.Address> {
+    let list = o.loose.clone()
+    for s in o.servers { for a in s.shares { list.push(a.clone()) } }
+    list
+}
+
+priv fn stop_sharing(state: std.sync.Mutex<State>, input: local.Stop) needs { Machine, win.tailscale.Tailscale, store.Store, action.Host, std.sys.Clock } fails { action.Error } {
+    unmake(local.number(input.port), input.since)?
+    let _ = renew(state, .Now)
+}
+
+/// Takes one address back, if it is ours, still as we made it, and the one that was made at `since`.
+priv fn unmake(at: u32, since: i64) needs { win.tailscale.Tailscale, store.Store, action.Host } fails { action.Error } {
+    let status = win.tailscale.Tailscale.status()
+    // In any other state it does not show what it keeps, and then nothing can be said about it.
+    if !(status.state is .On | .Off) { fail action.Error { reason: .Unavailable, message: "Tailscale does not show its addresses now", next: "look at `local.tailscale`", code: "local.tailscale" } }
+    let name: str = match status.me { .Some(me) => me.name.clone(), .None => "" }
+    let there = try { win.tailscale.Tailscale.mappings()? } catch { win.tailscale.TailError { message } => fail failed(message) }
+    let all = records()?
+    let known = all.find { old => old.at == at && old.tail == name }
+    let mapping = there.find({ m => m.port == at && m.path == "/" }) ?? {
+        if known is .Some(old) { forget_if_gone(old)? }
+        fail action.Error { reason: .NotFound, message: "Tailscale has no address at port $at", next: "look at `local.servers` again", code: "local.no_address" }
+    }
+    let made = made_as(all, mapping) ?? {
+        if known is .Some(_) { fail changed(at) }
+        fail action.Error { reason: .Denied, message: "the address at port $at was made outside this program", next: "it can be stopped where it was made", code: "local.not_ours" }
+    }
+    if made.since != since { fail action.Error { reason: .Conflict, message: "the address at port $at was made later than the one to stop", next: "look at `local.servers` again", code: "local.replaced" } }
+    // Tailscale refuses every change while it is off.
+    if status.state is .Off { fail action.Error { reason: .Unavailable, message: local.KEPT_WHILE_OFF.en.clone(), next: "turn Tailscale on first, a person can do that at this computer", code: "local.tailscale_off" } }
+    // Tailscale ends an address by the name that the computer has now, and finds this one no more.
+    if made.tail != name { fail action.Error { reason: .Conflict, message: local.END_OLD_NAME.en.clone(), next: "a person has to do it", code: "local.old_name" } }
+    try { let _ = win.tailscale.Tailscale.unshare(mapping)? } catch {
+        win.tailscale.Changed {} => fail changed(at)
+        win.tailscale.TailError { message } => fail failed(message)
+    }
+    forget_if_gone(made)?
+}
+
+priv fn changed(at: u32) -> action.Error {
+    action.Error { reason: .Conflict, message: "the address at port $at was changed outside this program, so it was left alone", next: "look at `local.servers` again", code: "local.changed" }
+}
+
+priv fn turn_on(state: std.sync.Mutex<State>) needs { Machine, win.tailscale.Tailscale, store.Store, action.Host, std.sys.Clock } fails { action.Error } {
+    let now = win.tailscale.Tailscale.status().state
+    if now is .Off {
+        try { win.tailscale.Tailscale.turn_on()? } catch { win.tailscale.TailError { message } => {
+            let _ = renew(state, .Now)
+            fail failed(message)
+        } }
+    } else if !(now is .On | .Starting) { check_ready(renew(state, .Now).tailscale)? }
+    let _ = renew(state, .Now)
+}

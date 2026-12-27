@@ -1,0 +1,81 @@
+/// Services and connections: the whole list as it is read, and the part of it that a caller asked for.
+namespace system.engine
+
+/// What is known of the services, and never changes: who asks Windows for it keeps it.
+priv struct ServiceBook {
+    pub hosts: win.control.Hosts
+    /// The groups of the services by their names.
+    pub groups: Map<str, str>
+}
+
+pub fn ServiceBook.new() -> ServiceBook { ServiceBook { hosts: win.control.Hosts.new(), groups: Map.new() } }
+
+/// Every service by its title, or none when Windows does not answer.
+priv fn read_services(mut hosts: win.control.Hosts, mut groups: Map<str, str>) -> Option<Vec<system.Service>> needs { win.sensors.Raw, win.control.Power } {
+    let list: Vec<system.Service> = []
+    for s in hosts.look() ?? return .None {
+        let group = groups.lookup(s.name) ?? {
+            let answer = win.sensors.service_group(s.name)
+            groups.insert(s.name.clone(), answer.clone())
+            answer
+        }
+        list.push(service_row(s, hosts.offers_stop(s), group))
+    }
+    list.sort_by_key { s => std.text.lower(s.title) }
+    .Some(list)
+}
+
+priv fn service_row(s: win.sensors.Service, may_stop: bool, group: str) -> system.Service {
+    let stopping: system.Right = if may_stop { .Administrator } else { .Never }
+    let state: system.ServiceState = match s.state { .Stopped => .Stopped, .Starting => .Starting, .Stopping => .Stopping, .Running => .Running, .Paused => .Paused }
+    system.Service { name: s.name.clone(), title: s.title.clone(), group: group.clone(), state, process: s.process, stopping }
+}
+
+priv fn new_services(state: std.sync.Mutex<State>, seen: u64, ask: system.ServiceListing) -> Option<(u64, system.Services)> {
+    state.with { mut s =>
+        let looks = s.looks[place_of(.Services)]
+        if looks == seen { .None } else { .Some((looks, listed_services(s.services, ask))) }
+    }
+}
+
+priv fn listed_services(all: [system.Service], ask: system.ServiceListing) -> system.Services {
+    let find = std.text.lower(ask.find.trim())
+    let hits: Vec<u64> = [i for i in 0..all.len if (!ask.only_running || all[i].state == .Running) && (std.text.lower(all[i].title).contains(find) || std.text.lower(all[i].name).contains(find))]
+    system.Services { total: all.len.to_u32(), found: hits.len().to_u32(), services: [all[i].clone() for i in cut(hits, ask.skip, ask.count)] }
+}
+
+/// None when Windows does not answer.
+priv fn read_connections(mut rows: win.sensors.Answer) -> Option<Vec<system.Connection>> needs { win.sensors.Raw } {
+    let names: Map<u32, str> = Map.new()
+    for p in win.sensors.processes_into(mut rows) ?? [] { names.insert(p.id, p.name.clone()) }
+    let list: Vec<system.Connection> = []
+    for c in win.sensors.connections() ?? return .None {
+        let state: system.ConnectionState = match c.state { .Listening => .Listening, .Opening => .Opening, .Open => .Open, .Closing => .Closing }
+        let row = system.Connection { process: c.process, file: names.lookup(c.process) ?? "", is_tcp: c.is_tcp, address: c.own.clone(), port: c.port.to_u32(), state }
+        if c.far is .Some(far) {
+            row.far_address = far.address.clone()
+            row.far_port = .Some(far.port.to_u32())
+        }
+        list.push(row)
+    }
+    .Some(list)
+}
+
+priv fn new_connections(state: std.sync.Mutex<State>, seen: u64, ask: system.ConnectionListing) -> Option<(u64, system.Connections)> {
+    state.with { mut s =>
+        let looks = s.looks[place_of(.Connections)]
+        if looks == seen { .None } else { .Some((looks, listed_connections(s.connections, ask))) }
+    }
+}
+
+priv fn listed_connections(all: [system.Connection], ask: system.ConnectionListing) -> system.Connections {
+    let hits: Vec<u64> = [i for i in 0..all.len if ask.processes.is_empty() || is_named(ask.processes, all[i].process)]
+    system.Connections { found: hits.len().to_u32(), connections: [all[i].clone() for i in cut(hits, ask.skip, ask.count)] }
+}
+
+/// `count` of them behind the first `skip`.
+priv fn cut(hits: [u64], skip: u32, count: system.Rows) -> Vec<u64> {
+    let rows: u32 = count
+    let from = std.num.min(skip.to_u64(), hits.len)
+    hits[from..std.num.min(from + rows.to_u64(), hits.len)].to_vec()
+}
