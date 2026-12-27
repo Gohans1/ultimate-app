@@ -53,9 +53,10 @@ class Stage {
     wasm.blood_free(at, bytes.length)
   }
 
-  show(order) {
-    if (!this.ready || order === this.drawn || !this.paint.clientWidth) return
-    this.drawn = order
+  // The same `key` is the same picture.
+  show(order, key = order) {
+    if (!this.ready || key === this.drawn || !this.paint.clientWidth) return
+    this.drawn = key
     this.draw(order)
   }
 
@@ -272,7 +273,7 @@ export function mount(root, tell, sent) {
     studio.paint.style.cursor = picture.cursor
     reveal()
     compare(picture.order)
-    portrait.show(picture.order)
+    portrait.show(picture.order, picture.portrait)
     studio.show(picture.order)
     cancelAnimationFrame(asked)
     if (picture.is_moving) asked = requestAnimationFrame(() => tell(''))
@@ -284,7 +285,7 @@ export function mount(root, tell, sent) {
     async capture({ purpose, width, height }) {
       if (!portrait.ready) return
       portrait.drawn = ''
-      portrait.show(picture.order)
+      portrait.show(picture.order, picture.portrait)
       const { canvas } = portrait, out = element('canvas', '')
       out.width = width
       out.height = height

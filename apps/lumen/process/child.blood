@@ -1,0 +1,232 @@
+/// The process that draws. Its windows lie in a window of the program, and Windows ties the input of both together: whoever owns
+/// a window has to answer Windows at any time. So one thread only answers, and another one draws.
+namespace lumen.process
+
+/// The first word of the program that draws. The window's number and the folder of the files follow.
+pub const ROLE: str = "lumen-draws"
+
+/// `MSG`.
+@repr(C) @derive(Copy)
+priv struct Message {
+    window: u64 = 0
+    kind: u32 = 0
+    w: u64 = 0
+    l: u64 = 0
+    time: u32 = 0
+    x: i32 = 0
+    y: i32 = 0
+    private: u32 = 0
+}
+
+pub shareable extern service Thread {
+    priv fn dpi_awareness(context: u64) -> i32 = "SetProcessDpiAwarenessContext";
+    priv fn next(mut message: Message, window: u64, first: u32, last: u32) -> i32 = "GetMessageW";
+    priv fn dispatch(message: Message) -> u64 = "DispatchMessageW";
+    fn post(window: u64, kind: u32, w: u64, l: u64) -> i32 = "PostMessageW";
+    priv fn post_to(thread: u32, kind: u32, w: u64, l: u64) -> i32 = "PostThreadMessageW";
+    priv fn this() -> u32 = "GetCurrentThreadId";
+}
+
+/// The window of the program asks whether this one still answers. Its number comes back.
+const ASK: u32 = 0x8000
+priv const QUIT: u32 = 0x12
+
+/// What a program provides for this role. It takes `std.Unsafe` around it.
+pub bundle Around = { Thread, lumen.gl.windows.Driver }
+
+pub bundle Drawing = { Thread, lumen.gl.windows.Driver, lumen.gl.Gl, lumen.model.Files, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+
+/// Both pictures in the window of another process, ready to be drawn.
+pub struct Easels {
+    parent: u64
+    window: u64
+    portrait: Easel
+    studio: Easel
+    /// For [[lumen.gl.Gl.Desktop]] and [[lumen.model.Files.Disk]]: only `main` may provide them.
+    pub functions: lumen.gl.windows.Functions
+    pub now: std.sync.Atomic<u32>
+    pub files: Files
+}
+
+/// `words`: the window, and the folder with the files.
+pub fn open(words: [str]) -> Option<Easels> needs { Thread, lumen.gl.windows.Driver, std.sys.Fs, std.sys.Stdio } {
+    if words.len() != 2 { return .None }
+    let parent = std.num.parse_u64(words[0]) ?? return .None
+    let _ = Thread.dpi_awareness(0xffff_ffff_ffff_fffc) // per monitor, as the program's window: Windows ties no others
+    try {
+        let files = Files.open(words[1])?
+        let window = lumen.gl.windows.child_window(parent)?
+        let (portrait, studio) = (easel(.Portrait, window)?, easel(.Studio, lumen.gl.windows.child_window(parent)?)?)
+        lumen.gl.windows.rest()
+        .Some(Easels { parent, window, functions: portrait.canvas.functions, portrait, studio, now: std.sync.Atomic.new<u32>(0), files })
+    } catch {
+        _ => {
+            tell(.Refused, parent)
+            .None
+        }
+    }
+}
+
+/// Draws until the program closes the pipe or is gone.
+pub fn draw(move easels: Easels) -> u8 needs { Drawing } {
+    let (thread, parent) = (Thread.this(), easels.parent)
+    tell(.Window { handle: easels.window }, parent)
+    let way = std.sync.Channel.unbounded<Easels>()
+    defer way.release()
+    let _ = way.try_send(move easels)
+    scope {
+        let drawing = fork {
+            if way.try_recv() is .Ok(both) { follow(move both) }
+            let _ = Thread.post_to(thread, QUIT, 0, 0)
+        }
+        let m = Message {}
+        while Thread.next(mut m, 0, 0, 0) > 0 { if m.kind == ASK { tell(.Here { number: m.w }, parent) } else { let _ = Thread.dispatch(m) } }
+        drawing.join()
+    }
+    0
+}
+
+/// Says it, and wakes the program with an empty message.
+priv fn tell(a: Answer, parent: u64) needs { Thread, std.sys.Stdio } {
+    // Nobody reads any more when the program is gone: then the pipe for the orders ends too.
+    std.sys.Stdio.write_out(line_of(a)) catch { std.sys.IoError { .. } => {} }
+    let _ = Thread.post(parent, 0, 0, 0)
+}
+
+/// One of the pictures.
+priv struct Easel {
+    of: lumen.room.Stage
+    canvas: lumen.gl.windows.Canvas
+    painter: lumen.paint.Painter
+    is_ready: bool = false
+    place: lumen.gl.windows.Place = lumen.gl.windows.Place { x: 0, y: 0, width: 0, height: 0 }
+    scale: f32 = 0.0
+    /// What it shows, see [[Scene.shows]].
+    shows: str = ""
+    /// The number of the picture from before that the canvas keeps, or 0.
+    held: u32 = 0
+}
+
+priv fn follow(move easels: Easels) needs { Drawing } {
+    let Easels { parent, portrait: first, studio: second, now, .. } = move easels
+    let (bytes, text) = (std.bytes.Bytes.new(), "")
+    loop {
+        bytes.clear()
+        let count = std.sys.Stdio.read_in(mut bytes) catch { std.sys.IoError { .. } => 0 }
+        if count == 0 { return }
+        text = "$text${std.text.from_utf8_lossy(bytes.view_of())}"
+        for line in take_lines(mut text) {
+            let order = std.json.decode<Order>(line) catch { std.json.Bad { .. } => return }
+            match order {
+                .Paint(scene) => {
+                    if scene.portrait is .Some(place) { first = first.paint(scene, place, now, parent) }
+                    if scene.studio is .Some(place) { second = second.paint(scene, place, now, parent) }
+                }
+                .Capture { purpose, width, height } => {
+                    first.canvas.use(now)
+                    tell(.Captured { purpose: purpose.clone(), jpeg: small(first.canvas, width, height) }, parent)
+                }
+                .Save { path } => {
+                    first.canvas.use(now)
+                    tell(.Saved { path: path.clone(), is_there: save(first.canvas, path) }, parent)
+                }
+            }
+            tell(.Done, parent)
+        }
+    }
+}
+
+priv fn easel(of: lumen.room.Stage, window: u64) -> Easel needs { lumen.gl.windows.Driver } fails { lumen.gl.windows.Missing } { Easel { of, canvas: lumen.gl.windows.Canvas.open(window)?, painter: .Refused } }
+
+priv fn Easel.paint(move e: Easel, scene: Scene, place: lumen.gl.windows.Place, now: std.sync.Atomic<u32>, parent: u64) -> Easel needs { Drawing } {
+    let .Ok(order) = try std.json.decode<lumen.room.Order>(scene.order) else { return e }
+    let Easel { of, canvas, painter, is_ready, place: before, scale, shows, held } = move e
+    canvas.use(now)
+    let is_first = !is_ready
+    if is_first {
+        painter = lumen.paint.Painter.open(of)
+        loop {
+            let (next, is_more) = lumen.paint.Painter.step(move painter)
+            painter = move next
+            if !is_more { break }
+        }
+    }
+    canvas.move_to(place)
+    if place.width != before.width || place.height != before.height || scene.scale != scale {
+        let (next, size) = lumen.paint.Painter.resize(move painter, place.width.to_f32() / scene.scale, place.height.to_f32() / scene.scale, std.num.min(scene.scale, 2.0f32))
+        painter = move next
+        if size.width > 0 { canvas.resize(size.width, size.height) }
+        shows = ""
+    }
+    if of == .Portrait {
+        if order.before is .Some(still) {
+            if still.number != held && (still.setup is .Some(_) || shows != "") {
+                if still.setup is .Some(_) { painter = lumen.paint.Painter.draw(move painter, order, true) }
+                canvas.keep()
+                held = still.number
+                shows = ""
+            }
+        } else if held != 0 {
+            canvas.forget()
+            held = 0
+        }
+    }
+    let wanted = if of == .Portrait { scene.shows.clone() } else { scene.order.clone() }
+    if wanted != shows {
+        painter = lumen.paint.Painter.draw(move painter, order)
+        shows = wanted
+    }
+    canvas.show(if of == .Portrait { scene.split } else { .None })
+    if painter is .Refused { tell(.Refused, parent) } else if is_first { tell(.Shown { stage: of }, parent) }
+    Easel { of, canvas, painter: move painter, is_ready: true, place, scale: scene.scale, shows, held }
+}
+
+/// So good that nobody sees what was left out.
+priv const QUALITY: u32 = 86
+/// How much of what is cut away lies above.
+priv const ABOVE: f32 = 0.33
+
+/// The part of the portrait in the middle that has the shape asked for, as JPEG in Base64. Empty when it did not work.
+priv fn small(canvas: lumen.gl.windows.Canvas, width: u32, height: u32) -> str needs { lumen.gl.windows.Driver } {
+    let whole = picture_of(canvas)
+    let across = std.num.min(whole.w, (whole.h.to_f32() * width.to_f32() / height.to_f32()).round().to_u32())
+    let high = std.num.min(whole.h, (across.to_f32() * height.to_f32() / width.to_f32()).round().to_u32())
+    if across == 0 || high == 0 { return "" }
+    let (left, top) = ((whole.w - across) / 2, ((whole.h - high).to_f32() * ABOVE).to_u32())
+    let part = image.Image { w: across, h: high, pixels: rows(whole.pixels, whole.w, left, across, top, high, false) }
+    try { std.enc.base64_str(image.jpeg_encode_420(image.resample(part, width, height, .Lanczos)?, QUALITY)?, .Standard) } catch { _ => "" }
+}
+
+priv fn save(canvas: lumen.gl.windows.Canvas, path: str) -> bool needs { lumen.gl.windows.Driver, std.sys.Fs } {
+    let bytes = (try image.png_encode(picture_of(canvas))).ok() ?? return false
+    let file = (try std.sys.Fs.open(path, .CreateNew)).ok() ?? return false
+    let written = try std.sys.Fs.write_all(file, bytes)
+    let closed = try std.sys.Fs.close(move file)
+    written is .Ok(_) && closed is .Ok(_)
+}
+
+/// The card has its lowest row first, and what shows through means nothing here.
+priv fn picture_of(canvas: lumen.gl.windows.Canvas) -> image.Image needs { lumen.gl.windows.Driver } {
+    let (w, h) = canvas.size()
+    let pixels = rows(canvas.read(), w, 0, w, 0, h, true)
+    for i in 0..pixels.len() / 4 { pixels[i * 4 + 3] = 255 }
+    image.Image { w, h, pixels }
+}
+
+priv fn rows(pixels: Vec<u8>, whole: u32, left: u32, width: u32, top: u32, height: u32, is_turned: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(width.to_u64() * height.to_u64() * 4)
+    for i in 0..height {
+        let row = top + if is_turned { height - 1 - i } else { i }
+        let from = (row.to_u64() * whole.to_u64() + left.to_u64()) * 4
+        out.push_bytes(pixels[from..from + width.to_u64() * 4])
+    }
+    out
+}
+
+test "a part is taken row by row, and turned when the lowest row came first" {
+    let pixels: Vec<u8> = []
+    for n in 0..6u8 { for _ in 0..4 { pixels.push(n) } }
+    // Two wide, three high: 0 1 / 2 3 / 4 5
+    assert [one for one in rows(pixels, 2, 1, 1, 0, 3, true)] == [5, 5, 5, 5, 3, 3, 3, 3, 1, 1, 1, 1]
+    assert [one for one in rows(pixels, 2, 0, 2, 1, 1, false)] == [2, 2, 2, 2, 3, 3, 3, 3]
+}
