@@ -13,23 +13,31 @@ priv const COOKIE_AGE: u64 = 34_560_000
 
 /// Areas of their own, so that pairing never waits for a call.
 priv const CALL: server.Route = server.Route { area: 0, number: 0 }
+priv const PAGE: server.Route = server.Route { area: 2, number: 0 }
 priv const PAIR: server.Route = server.Route { area: 1, number: 0 }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct PairWith { priv code: str, priv name: str = "" }
 
-pub layer Site(move keys: Keys): server.Site needs { host.Crew, host.Apps, host.Guard, host.Notify, host.Guests, host.Devices, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+/// The page may load nothing from elsewhere, and nobody may put it into a page of theirs.
+priv const MAY: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+
+/// `web` is the folder of the web page.
+pub layer Site(move keys: Keys, move web: str): server.Site needs { std.sys.Fs, host.Crew, host.Apps, host.Guard, host.Notify, host.Guests, host.Devices, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     fn routes(mut b: server.Routes) {
         server.add_socket(mut b, "/api/socket")
         // Every call of a mini app that hangs may wait here, and those of the others still find a thread.
         server.add_area(mut b, CALL.area, (all_apps().len() + 1) * host.MAX_CALLS_ALONE)
         server.add_route(mut b, CALL, .Post, "/api/call", MAX_CALL)
         server.add_route(mut b, PAIR, .Post, "/api/pair", 4096)
+        server.add_route(mut b, PAGE, .Get, "/")
+        server.add_route(mut b, PAGE, .Get, "/*place")
     }
     fn public_names() -> Vec<str> { host.Devices.addresses() }
     fn refuse(_request: http.Request) -> Option<http.Response> { .None }
     fn answer(route: server.Route, request: http.Request, body: [u8]) -> http.Response {
+        if route == PAGE { return page(web, std.text.from_utf8_lossy(request.path()), request) }
         if !server.takes_json(request) { return failed(415, action.Error { reason: .Invalid, message: "send JSON, with the content type application/json" }) }
         let text = std.text.from_utf8_lossy(body)
         if route == PAIR { return pair(text) }
@@ -41,6 +49,13 @@ pub layer Site(move keys: Keys): server.Site needs { host.Crew, host.Apps, host.
     fn talk(end: socket.Socket, request: http.Request) {
         host.converse(VERSION, || client_of(keys, request), || end.receive(), { lane, text => end.send(lane, text) }, || end.end())
     }
+}
+
+/// Every address without a dot is a place inside the page, which finds out by itself what to show there.
+priv fn page(web: str, path: str, request: http.Request) -> http.Response needs { std.sys.Fs } {
+    let is_file = path.contains(".")
+    let found = server.file(web, if is_file { path[1..].clone() } else { "index.html" }, request)
+    found.with_header("Content-Security-Policy", MAY).with_header("X-Content-Type-Options", "nosniff")
 }
 
 /// Known by the key that came with the connection, whatever else it says.

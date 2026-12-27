@@ -15,9 +15,9 @@ pub struct Shell {
     /// What the button of the notice does.
     undo: Option<(action.Words, face.Does)> = .None
     command: kit.Shown<kit.Command>
-    found: Vec<Found> = []
+    found: Vec<client.Found> = []
     /// The state of the fields that choose a name, by their key.
-    combos: Map<str, kit.Combo> = Map.new()
+    combos: Map<str, choose.Combo> = Map.new()
     slid: Option<Slid> = .None
     /// The mini apps whose pages the sidebar shows.
     opened: Vec<str> = []
@@ -31,9 +31,6 @@ pub struct Shell {
 struct Slid { name: str, set: face.Takes, value: i32, round: u32, rests: bool }
 
 priv const SLIDER_RESTS: i64 = 250
-
-/// A line of the command field, and what Enter does.
-priv struct Found { shown: kit.Found, words: action.Words, does: face.Does }
 
 pub enum Order {
     Copy(str),
@@ -52,7 +49,7 @@ pub enum Msg {
     /// It has not moved since this round.
     Rests(u32)
     /// The field `key`, in which `chosen` holds.
-    Names { key: str, chosen: str, takes: face.Takes, from: face.Names, choosing: kit.Choosing }
+    Names { key: str, chosen: str, takes: face.Takes, from: face.Names, choosing: choose.Choosing }
     Menu(kit.Menu, Vec<face.Entry>)
     InMenu(kit.InMenu)
     Answer(bool)
@@ -81,10 +78,9 @@ pub fn Shell.new(move client: client.Client, move look: kit.Look) -> Shell {
 
 pub fn Shell.take_orders(mut s: Shell) -> Vec<Order> { std.mem.take(mut s.orders) }
 
-fn Shell.say(s: Shell, words: action.Words) -> str { s.client.facts.language.pick(words) }
+fn Shell.say(s: Shell, words: action.Words) -> str { s.client.say(words) }
 
-/// Words of the window itself.
-fn Shell.own(s: Shell, en: str, vi: str) -> str { if s.client.facts.language is .Vi { vi.clone() } else { en.clone() } }
+fn Shell.own(s: Shell, en: str, vi: str) -> str { s.client.own(en, vi) }
 
 fn window() -> ui.Id { ui.Id.root().child("window") }
 
@@ -174,7 +170,8 @@ fn Shell.settle(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
                 let name = s.client.facts.place[0].clone()
                 if !s.opened.contains(name) { s.opened.push(name) }
             }
-            .Changed => s.orders.push(.Restart)
+            // The window has the key of this start; another one means another program.
+            .Changed | .Stranger => s.orders.push(.Restart)
         }
     }
     let _ = s.client.refresh()
@@ -200,36 +197,26 @@ fn Shell.menu_entries(s: Shell) -> Vec<kit.Entry> {
     out
 }
 
-/// Waiting while its call has no answer, and pale when nobody answers.
 fn Shell.using(s: Shell, using: face.Use, does: face.Does) -> kit.Use {
-    match using {
-        .Off(why) => return .Off(s.say(why))
-        .Waiting(why) => return .Waiting(s.say(why))
-        .Ready => {}
-    }
-    if does is .Call(request) {
-        for sent in s.client.facts.sent { if sent == request { return .Waiting(s.own("Sending…", "Đang gửi…")) } }
-        if s.client.facts.lost is .Some(_) { return .Unanswered }
-    }
-    .Ready
+    match move s.client.using(using, does) { .Ready => .Ready, .Off(why) => .Off(why), .Waiting(why) => .Waiting(why), .Unanswered => .Unanswered }
 }
 
-fn names_of(from: face.Names) -> kit.Names { kit.Names { all: [one.name.clone() for one in from.all], recent: from.recent.clone(), none: from.none.clone() } }
+fn names_of(from: face.Names) -> choose.Names { choose.Names { all: [one.name.clone() for one in from.all], recent: from.recent.clone(), none: from.none.clone() } }
 
 /// What was chosen elsewhere shows as soon as nothing is typed here and no answer is awaited.
 priv fn Shell.let_go(mut s: Shell) {
     if !s.client.facts.sent.is_empty() { return }
     if s.slid is .Some(slid) && slid.rests { s.slid = .None }
-    let kept: Map<str, kit.Combo> = Map.new()
+    let kept: Map<str, choose.Combo> = Map.new()
     for key in s.combos.keys() { if s.combos.get_view(key) is .Some(combo) && (combo.open || combo.is_draft()) { kept.insert(key.clone(), combo.to_owned()) } }
     s.combos = kept
 }
 
 /// The state of the field `key`, in which `chosen` holds until the person touches it.
-fn Shell.combo_at(s: Shell, key: str, chosen: str) -> kit.Combo { s.combos.get(key) ?? kit.Combo.new(chosen) }
+fn Shell.combo_at(s: Shell, key: str, chosen: str) -> choose.Combo { s.combos.get(key) ?? choose.Combo.new(chosen) }
 
-priv fn Shell.name(mut s: Shell, key: str, chosen: str, takes: face.Takes, from: face.Names, move choosing: kit.Choosing, mut cmds: ui.Cmds<Msg>) {
-    let combo = s.combos.remove(key) ?? kit.Combo.new(chosen)
+priv fn Shell.name(mut s: Shell, key: str, chosen: str, takes: face.Takes, from: face.Names, move choosing: choose.Choosing, mut cmds: ui.Cmds<Msg>) {
+    let combo = s.combos.remove(key) ?? choose.Combo.new(chosen)
     let before = combo.chosen.clone()
     let opens = choosing is .Open | .Pick(_)
     combo.update(move choosing, names_of(from))
@@ -240,42 +227,10 @@ priv fn Shell.name(mut s: Shell, key: str, chosen: str, takes: face.Takes, from:
 
 // The alarm place
 
-/// What needs the person within seconds: statuses with an alarm that nobody has seen, and questions.
 priv fn Shell.standing(s: Shell) -> Vec<kit.Alarm> {
-    let out: Vec<kit.Alarm> = []
-    for status in s.client.statuses {
-        // The questions come with more from `asks`.
-        if status.alarm is .None || status.is_seen || status.name.starts_with("app.ask.") { continue }
-        let which: icons.Icon = if s.client.find(action.app_of(status.name)) is .Some(shown) { shown.about.icon } else { .TriangleAlert }
-        let (title, says) = halves(s.say(status.text))
-        let title = if status.until is .Some(until) { "$title ${count(until - s.client.facts.now)}" } else { title }
-        out.push(kit.Alarm { key: status.name.clone(), call: if status.until is .Some(_) { .Countdown } else { .Urgent }, icon: which, title, says })
-    }
-    for ask in s.client.asks {
-        let named: Vec<(str, str)> = []
-        if ask.phone != "" { named.push((s.own("Phone", "Điện thoại"), ask.phone.clone())) }
-        if ask.subject != "" { named.push((s.own("About", "Về"), ask.subject.clone())) }
-        if ask.input != "" && ask.input != "{}" { named.push((s.own("With", "Với"), ask.input.clone())) }
-        let left = s.own("Refused by itself in", "Tự từ chối sau")
-        out.push(kit.Alarm { key: "app.ask.${ask.ask}", call: .Question, icon: .Bot, title: s.say(ask.question).replace("{subject}", s.own("this", "mục này")), says: "$left ${count(ask.until - s.client.facts.now)}", named })
-    }
-    out
-}
-
-/// The first sentence, and the others.
-priv fn halves(text: str) -> (str, str) {
-    match try text.find(". ") {
-        .Ok(at) => (text[..at].clone(), text[at + 2..].clone())
-        .Err(_) => (text.clone(), "")
-    }
-}
-
-/// `0:58`, or `1:02:03`.
-fn count(ms: i64) -> str {
-    let s = std.num.max(0i64, (ms + 999) / 1000)
-    let (h, m, sec) = (s / 3600, s / 60 % 60, s % 60)
-    let two = if sec < 10 { "0$sec" } else { "$sec" }
-    if h > 0 { "$h:${if m < 10 { "0$m" } else { "$m" }}:$two" } else { "$m:$two" }
+    [kit.Alarm {
+        key: one.key.clone(), call: match one.kind { .Countdown => .Countdown, .Urgent => .Urgent, .Question => .Question }, icon: one.icon, title: one.title.clone(), says: one.says.clone(), named: one.named.clone(),
+    } for one in s.client.alarms()]
 }
 
 // The command field
@@ -312,57 +267,4 @@ priv fn Shell.in_command(mut s: Shell, move at: kit.AtCommand) {
     }
 }
 
-/// So many lines at most, so that the field never fills the window.
-priv const MOST_FOUND: u64 = 8
-
-priv fn Shell.search(mut s: Shell) {
-    let typed = if s.command.what is .Some(command) { command.typed.clone() } else { "" }
-    let found: Vec<Found> = []
-    // What the words mean to a mini app comes first, then the pages.
-    if typed.trim() != "" {
-        for i in 0..s.client.faces.len() {
-            if !s.client.is_on(s.client.faces[i].about.name) { continue }
-            for row in s.client.faces[i].found_by(s.client.facts, typed) {
-                found.push(Found {
-                    shown: kit.Found { words: s.say(row.words), below: s.say(row.below), note: s.say(s.client.faces[i].about.title), icon: row.icon ?? s.client.faces[i].about.icon }, words: row.words.clone(), does: row.does.clone(),
-                })
-            }
-        }
-    }
-    for best in [true, false] {
-        for i in 0..s.client.faces.len() {
-            let shown = s.client.faces[i]
-            if !s.client.is_on(shown.about.name) { continue }
-            if fits(typed, "${shown.about.title.en} ${shown.about.title.vi}", shown.about.also) is .Some(rank) && rank == best {
-                found.push(Found { shown: kit.Found { words: s.say(shown.about.title), below: s.say(shown.about.says), icon: shown.about.icon }, words: shown.about.title.clone(), does: face.go("/${shown.about.name}") })
-            }
-            if typed.trim() == "" { continue }
-            for section in shown.sections {
-                if fits(typed, "${section.title.en} ${section.title.vi}", section.also) is .Some(rank) && rank == best {
-                    found.push(Found { shown: kit.Found { words: s.say(section.title), note: s.say(shown.about.title), icon: shown.about.icon }, words: section.title.clone(), does: face.go("/${shown.about.name}/${section.name}") })
-                }
-            }
-        }
-    }
-    while found.len() > MOST_FOUND { let _ = found.try_pop() }
-    s.found = move found
-}
-
-/// Whether every typed word begins a word of the name (true) or of what people call it (false). An empty field fits all names.
-priv fn fits(typed: str, name: str, also: str) -> Option<bool> {
-    let (in_name, in_all) = (true, true)
-    let names = fold.plain(name)
-    let others = fold.plain(also)
-    for word in fold.plain(typed).split(" ") {
-        if word == "" { continue }
-        let there = begins(names, word)
-        in_name = in_name && there
-        in_all = in_all && (there || begins(others, word))
-    }
-    if in_name { .Some(true) } else if in_all { .Some(false) } else { .None }
-}
-
-priv fn begins(words: str, start: str) -> bool {
-    for word in words.split(" ") { if word.starts_with(start) { return true } }
-    false
-}
+priv fn Shell.search(mut s: Shell) { s.found = s.client.search(if s.command.what is .Some(command) { command.typed.clone() } else { "" }) }
