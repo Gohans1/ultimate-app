@@ -380,7 +380,7 @@ for (const what of ['pointerdown', 'wheel', 'keydown']) addEventListener(what, (
 // These work wherever the keys are on the page of a note.
 addEventListener('keydown', e => {
   if (!main.host || !(e.ctrlKey || e.metaKey) || e.altKey) return
-  const words = { f: 'find', h: 'swap', 1: 'view visual', 2: 'view source', 3: 'view split', 4: 'view read' }[e.key.toLowerCase()]
+  const words = { f: 'find', h: 'swap', 1: 'view visual', 2: 'view source', 3: 'view split', 4: 'view read', Backslash: !e.shiftKey && 'files' }[e.code === 'Backslash' ? e.code : e.key.toLowerCase()]
   if (words) { e.preventDefault(); deed('word', { words }) }
 })
 
@@ -420,6 +420,42 @@ function float() {
   }
 }
 
+// The lines between the parts of the page
+
+// How far a point of the way moves a line, and whether the way is up and down.
+function wayOf(line) {
+  if (line.dataset.part === 'files') return [1, false]
+  const box = line.parentNode, way = getComputedStyle(box).flexDirection, isDown = way.startsWith('column')
+  return [(way.endsWith('reverse') ? -100 : 100) / (isDown ? box.clientHeight : box.clientWidth), isDown]
+}
+const within = (line, size) => Math.round(Math.min(line.ariaValueMax, Math.max(line.ariaValueMin, size)))
+const share = (line, size) => deed('word', { words: `${line.dataset.part} ${size}` })
+
+// Until the hand lets go only the page knows the size.
+addEventListener('pointerdown', e => {
+  const line = e.target.closest?.('.edge')
+  if (!line || e.button) return
+  e.preventDefault()
+  line.setPointerCapture(e.pointerId)
+  const [per, isDown] = wayOf(line), from = isDown ? e.clientY : e.clientX, was = +line.ariaValueNow, isFiles = line.dataset.part === 'files'
+  let now = was
+  line.onpointermove = e => {
+    now = within(line, was + ((isDown ? e.clientY : e.clientX) - from) * per)
+    line.parentNode.style.setProperty(isFiles ? '--files' : '--source', isFiles ? `${now}px` : now)
+  }
+  line.onpointerup = line.onpointercancel = () => {
+    line.onpointermove = line.onpointerup = line.onpointercancel = null
+    if (now !== was) share(line, now)
+  }
+})
+addEventListener('dblclick', e => { const line = e.target.closest?.('.edge'); if (line) share(line, line.dataset.usual) })
+addEventListener('keydown', e => {
+  const by = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[e.key], line = e.target.closest?.('.edge')
+  if (!line || !by) return
+  e.preventDefault()
+  share(line, within(line, +line.ariaValueNow + by * Math.sign(wayOf(line)[0]) * line.dataset.step))
+})
+
 // What is on the screen
 
 function onScreen({ host, scroller }) {
@@ -457,19 +493,25 @@ function go({ host, scroller }, line, part) {
   scroller.scrollTop = line === 0 && part === 0 ? 0 : scroller.scrollTop + box.getBoundingClientRect().top - scroller.getBoundingClientRect().top + box.offsetHeight * part / 1000
 }
 
-// Only when it is out of sight, and then a third from the top.
+// Only when it is out of sight. What is just beyond the edge, as while typing, comes in by as much as it needs; anything else
+// stands a third from the top.
 function show({ host, scroller }, place) {
   const [node, offset] = spot(place, host) ?? []
   if (!node) return
   const line = lineOf(node)
-  // A line that was never on the screen has no true height yet.
-  const aside = scroller.scrollLeft
-  line.scrollIntoView({ block: 'nearest' })
-  scroller.scrollLeft = aside
+  const edge = scroller.getBoundingClientRect(), far = line.getBoundingClientRect()
+  if (far.top > edge.bottom + 200 || far.bottom < edge.top - 200) {
+    // A line that was never on the screen has no true height yet.
+    const aside = scroller.scrollLeft
+    line.scrollIntoView({ block: 'nearest' })
+    scroller.scrollLeft = aside
+  }
   const range = document.createRange()
   range.setStart(node, offset)
-  const own = range.getClientRects()[0] ?? line.getBoundingClientRect(), edge = scroller.getBoundingClientRect()
-  if (own.top < edge.top + 12 || own.bottom > edge.bottom - 12) scroller.scrollTop += own.top - edge.top - edge.height / 3
+  // An empty line has no letters to measure, and the last one has free room below it.
+  const whole = line.getBoundingClientRect(), own = range.getClientRects()[0] ?? { left: whole.left, right: whole.left, top: whole.top, bottom: whole.top + 28 }
+  const above = edge.top + 12 - own.top, below = own.bottom - edge.bottom + 28
+  if (above > 0 || below > 0) scroller.scrollTop += Math.max(above, below) > 200 ? own.top - edge.top - edge.height / 3 : below > 0 ? below : -above
   if (own.left < edge.left + 12) scroller.scrollLeft += own.left - edge.left - 60
   else if (own.right > edge.right - 12) scroller.scrollLeft += own.right - edge.right + 60
 }

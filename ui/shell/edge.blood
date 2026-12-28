@@ -1,0 +1,82 @@
+/// The lines on the page of a note that can be dragged, see [[notes.Room]].
+namespace shell
+
+pub enum AtEdge {
+    /// The pointer came to one, or left it.
+    Over(Option<OnEdge>)
+    /// `at`: where the pointer is, in the window.
+    Hold { part: notes.Part, at: f32 }
+    /// `per`: by how much one point of the way makes the part larger.
+    Move { at: f32, per: f32 }
+    Drop
+}
+
+@derive(Copy)
+pub struct OnEdge { priv part: notes.Part, priv is_upright: bool }
+
+pub struct Edges {
+    priv over: Option<OnEdge> = .None
+    priv held: Option<Held> = .None
+}
+
+@derive(Copy)
+priv struct Held {
+    part: notes.Part
+    from: f32
+    size: u32
+    now: u32
+}
+
+/// How the room is shared out, with what a hand is just changing.
+fn Shell.shares(s: Shell) -> notes.Room {
+    let kept = notes.Room.read({ key => s.client.facts.kept(key) })
+    let .Some(held) = s.edges.held else { return kept }
+    match held.part { .Files => notes.Room { files: held.now, ..kept }, .Source => notes.Room { source: held.now, ..kept } }
+}
+
+fn Shell.at_edge(mut s: Shell, move at: AtEdge) {
+    match move at {
+        .Over(one) => if s.edges.held is .None { s.edges.over = one }
+        .Hold { part, at } => {
+            let size = s.shares().of(part)
+            s.edges.held = .Some(Held { part, from: at, size, now: size })
+        }
+        .Move { at, per } => if s.edges.held is .Some(held) { s.edges.held = .Some(Held { now: held.part.held(held.size.to_i64() + ((at - held.from) * per).round().to_i64()), ..held }) }
+        .Drop => if s.edges.held is .Some(held) {
+            s.edges.held = .None
+            if held.now == held.size { return }
+            let (key, value) = held.part.kept(held.now.to_i64())
+            s.client.act(face.stay(key, value), face.same(""))
+        }
+    }
+}
+
+/// The sign of the pointer over a line. One that is gone tells nobody that the pointer left it.
+fn Shell.edge_cursor(s: Shell) -> Option<ui.PointerCursor> {
+    let .Some(over) = s.edges.over else { return .None }
+    let is_there = match over.part { .Files => s.pane.is_open(), .Source => s.pane.is_split() }
+    if is_there { .Some(if over.is_upright { .ResizeEW } else { .ResizeNS }) } else { .None }
+}
+
+/// `whole`: how much room 100 percent are, or 0 where a part is measured in points. `turns`: the part is behind the line.
+fn edge(s: Shell, mut v: ui.View<Msg>, part: notes.Part, name: str, is_upright: bool, turns: bool, whole: f32, look: kit.Look) {
+    let size = s.shares().of(part)
+    let way: f32 = if turns { -1.0 } else { 1.0 }
+    let per = if whole > 0.0 { way * 100.0 / whole } else { way }
+    let is_held = s.edges.held is .Some(held) && held.part == part
+    let is_over = s.edges.over is .Some(over) && over.part == part
+    let looks = kit.Edge { name: name.clone(), value: if whole > 0.0 { "$size %" } else { "$size" }, is_upright, is_lit: is_held || is_over }
+    kit.edge(mut v, "${part.word()} edge", looks, look, .Nothing) { mut v =>
+        for (key, by) in [(ui.KeyIn.Left, -1i64), (.Up, -1), (.Right, 1), (.Down, 1)] { v.on_key(key, ui.Mods {}, says("${part.word()} ${part.held(size.to_i64() + by * way.to_i64() * part.step())}")) }
+        v.on_input { move event =>
+            let at = if is_upright { event.rect.x + event.x } else { event.rect.y + event.y }
+            match move event.kind {
+                .Down { button, clicks } => if button != ui.Button.Left { .Pass } else if clicks == 2 { .Send(says("${part.word()} ${part.usual()}")) } else { .Send(.Edge(.Hold { part, at })) }
+                .Move => if is_held { .Send(.Edge(.Move { at, per })) } else if is_over { .Take } else { .Send(.Edge(.Over(.Some(OnEdge { part, is_upright })))) }
+                .Up { .. } | .Cancel => if is_held { .Send(.Edge(.Drop)) } else { .Pass }
+                .Leave => .Send(.Edge(.Over(.None)))
+                _ => .Pass
+            }
+        }
+    }
+}

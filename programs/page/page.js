@@ -201,6 +201,7 @@ addEventListener('keydown', e => {
   if (e.isComposing) return
   const node = numbered(e, 'key')
   if (node?.dataset.keys.split(' ').includes(e.key)) { e.preventDefault(); return event(node, 'key', e.shiftKey && e.key === 'Enter' ? 'Shift Enter' : e.key) }
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.code === 'Backslash') { e.preventDefault(); return document.getElementById('slim')?.click() }
   if ((e.ctrlKey || e.metaKey) && e.key === 'k') { e.preventDefault(); return document.getElementById('find')?.click() }
   if (e.altKey && e.key >= '1' && e.key <= '9') {
     const place = document.querySelectorAll('.places .branch .place')[+e.key + 1]
