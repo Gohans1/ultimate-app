@@ -97,6 +97,7 @@ function listen(one) {
     const away = e.target.closest('.away')
     if (away) return deed('fetch', { ...place(away), b: away.from })
     if (e.target.matches('.shown img, .diagram img')) return zoom(e.target)
+    if (e.target.closest('.folds')) return deed('fold')
     const code = e.target.closest('.take')
     if (code) {
       deed('take', place(code))
@@ -133,7 +134,7 @@ function open() {
     deed('composed')
   })
   host.addEventListener('pointerdown', e => { wasWriting = document.activeElement === host; isTouch = e.pointerType === 'touch'; dragging = e.pointerType === 'mouse'; isFollowed = false })
-  host.addEventListener('mousedown', e => { if (e.target.closest('.shown img, .away, .diagram')) e.preventDefault(); else come(e) })
+  host.addEventListener('mousedown', e => { if (e.target.closest('.shown img, .away, .diagram, .folds')) e.preventDefault(); else come(e) })
   host.addEventListener('keydown', key)
   host.addEventListener('copy', e => { if (isLocked()) return; e.preventDefault(); clip(e, 'copy') })
   host.addEventListener('cut', e => { e.preventDefault(); clip(e, 'cut') })
@@ -268,7 +269,7 @@ function put([anchor, caret]) {
 function come(e) {
   const { host, scroller } = main
   if (e.button || isLocked() || document.activeElement === host || !host.querySelector('del')) return
-  if (e.target.closest('.box, .take')) return e.preventDefault()
+  if (e.target.closest('.box, .take, .folds')) return e.preventDefault()
   const at = document.caretPositionFromPoint(e.clientX, e.clientY)
   const place = at && host.contains(at.offsetNode) && placeOf(at.offsetNode, at.offset)
   if (!place) return
