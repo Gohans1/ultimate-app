@@ -27,6 +27,7 @@ export function follow(orders, beside) {
   if (!orders || !main.host) return
   slash = orders.slash
   isSplit = orders.split
+  showTab()
   caret = orders.caret ?? caret
   take(main, orders)
   if (!composing) {
@@ -455,6 +456,37 @@ addEventListener('keydown', e => {
   e.preventDefault()
   share(line, within(line, +line.ariaValueNow + by * Math.sign(wayOf(line)[0]) * line.dataset.step))
 })
+
+// The open notes
+
+const tabOf = e => e.target.closest?.('.open-tab')
+addEventListener('pointerdown', e => {
+  const tab = tabOf(e)
+  if (!tab || e.button || e.pointerType !== 'mouse' || e.target.closest('.bare')) return
+  // The press goes to the tab instead of the button in it, so no click comes at the end.
+  tab.setPointerCapture(e.pointerId)
+  let at = +tab.dataset.tab
+  deed('word', { words: `tabs go ${at}` })
+  tab.onpointermove = e => {
+    const all = [...tab.parentNode.children]
+    let to = all.findIndex(one => e.clientX < one.getBoundingClientRect().right)
+    if (to < 0) to = all.length - 1
+    if (to === at) return
+    deed('word', { words: `tabs move ${at} ${to}` })
+    at = to
+  }
+  tab.onpointerup = tab.onpointercancel = () => { tab.onpointermove = tab.onpointerup = tab.onpointercancel = null }
+})
+// The middle button closes one, and does not start to scroll.
+addEventListener('mousedown', e => { if (e.button === 1 && tabOf(e)) e.preventDefault() })
+addEventListener('auxclick', e => { const tab = tabOf(e); if (tab && e.button === 1) deed('word', { words: `tabs close ${tab.dataset.tab}` }) })
+
+let tabSeen = ''
+function showTab() {
+  const tab = document.querySelector('.open-tab.on'), now = tab ? tab.dataset.tab + tab.textContent : ''
+  if (now !== tabSeen) tab?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  tabSeen = now
+}
 
 // What is on the screen
 

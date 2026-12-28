@@ -1,0 +1,189 @@
+/// The notes that stand open as tabs on this device, in their order. One of them is on the page; the first alone shows no tab.
+namespace notes.desk
+
+@derive(Eq, std.Json)
+pub struct Tabs {
+    pub open: Vec<str>
+    /// The one on the page, or the last that was.
+    pub at: u64
+    /// The closed ones, the last at the end.
+    gone: Vec<str>
+    /// The next note gets a tab of its own instead of taking the place of the one at `at`.
+    is_next_new: bool
+}
+
+/// So many closed ones can be opened again.
+priv const MOST_GONE: u64 = 20
+
+fn Tabs.new() -> Tabs { Tabs { open: [], at: 0, gone: [], is_next_new: false } }
+
+/// With one there is nothing to choose.
+pub fn Tabs.shows(t: Tabs) -> bool { t.open.len() > 1 }
+
+/// The words on each. Two notes of the same name say their folders too.
+pub fn Tabs.words(t: Tabs) -> Vec<str> {
+    let names: Vec<str> = [notes.rules.without_md(notes.rules.last_name(one)) for one in t.open]
+    let out: Vec<str> = []
+    for i in 0..names.len() {
+        let has_twin = for k in 0..names.len() { if k != i && names[k] == names[i] { break true } } else { false }
+        let folder = t.open[i][..t.open[i].rfind("/") ?? 0].clone()
+        out.push(if has_twin { "${names[i]} · ${notes.rules.last_name(folder)}" } else { names[i].clone() })
+    }
+    out
+}
+
+/// What the button at the end of the line has, in both places alike.
+pub fn Tabs.menu(t: Tabs) -> Vec<face.Entry> {
+    let words = t.words()
+    let out: Vec<face.Entry> = [face.Entry { words: face.same(words[i]), does: face.tell("tabs go $i"), icon: .Some(if i == t.at { .Check } else { .FileText }) } for i in 0..words.len()]
+    let more: Vec<face.Entry> = [
+        face.Entry { words: face.words("New tab", "Thẻ mới"), does: face.tell("tabs new"), icon: .Some(.Plus), is_parted: true },
+        face.Entry { words: face.words("Open the closed tab again", "Mở lại thẻ vừa đóng"), does: face.tell("tabs again"), icon: .Some(.Undo2), using: if t.gone.is_empty() { .Off(face.words("No tab was closed yet", "Chưa đóng thẻ nào")) } else { .Ready } },
+        face.Entry { words: face.words("Close the others", "Đóng các thẻ khác"), does: face.tell("tabs only ${t.at}"), icon: .Some(.X) },
+        face.Entry { words: face.words("Close this tab", "Đóng thẻ này"), does: face.tell("tabs close ${t.at}"), icon: .Some(.X) },
+    ]
+    out.append_move(more)
+    out
+}
+
+/// This note is on the page now. `is_apart`: every note gets a tab of its own.
+fn Tabs.follow(mut t: Tabs, address: str, is_apart: bool) {
+    let is_new = std.mem.take(mut t.is_next_new) || is_apart
+    if t.find(address) is .Some(at) { t.at = at } else if t.open.is_empty() || is_new { t.put_in(address) } else { t.open[t.at] = address.clone() }
+}
+
+priv fn Tabs.find(t: Tabs, address: str) -> Option<u64> {
+    for i in 0..t.open.len() { if t.open[i] == address { return .Some(i) } }
+    .None
+}
+
+/// Behind the one on the page.
+priv fn Tabs.put_in(mut t: Tabs, address: str) {
+    if !t.open.is_empty() { t.at += 1 }
+    let _ = try t.open.insert(t.at, address.clone())
+}
+
+priv fn Tabs.take(mut t: Tabs, at: u64) -> str {
+    let address = t.open.try_remove(at) ?? ""
+    t.gone.push(address.clone())
+    if t.gone.len() > MOST_GONE { let _ = t.gone.try_remove(0) }
+    address
+}
+
+/// Does what a word behind "tabs" says. `on_page` is the note that shows, or "". Gives the note that is to be on the page
+/// instead; "" stands for no note.
+fn Tabs.tell(mut t: Tabs, words: [str], on_page: str) -> Option<str> {
+    let first = number(if words.len() > 1 { words[1] } else { "" })
+    let at = std.num.min(first ?? t.at, t.open.len())
+    match words[0] {
+        "next" => { t.is_next_new = true }
+        "new" => {
+            t.is_next_new = true
+            return .Some("")
+        }
+        "go" => if at < t.open.len() { return .Some(t.open[at].clone()) }
+        "step" => if on_page == "" && !t.open.is_empty() { return .Some(t.open[t.at].clone()) } else if t.shows() {
+            let count = t.open.len()
+            return .Some(t.open[(t.at + if words[1] == "back" { count - 1 } else { 1 }) % count].clone())
+        }
+        "move" => {
+            let to = number(if words.len() > 2 { words[2] } else { "" }) ?? return .None
+            if at >= t.open.len() || to >= t.open.len() { return .None }
+            let shown = t.open[t.at].clone()
+            let address = t.open.try_remove(at) ?? ""
+            let _ = try t.open.insert(to, address)
+            t.at = t.find(shown) ?? 0
+        }
+        "close" => if at < t.open.len() { return t.close(at, on_page) }
+        // Deleted, so it cannot be opened again.
+        "drop" => {
+            let address = if words.len() > 1 { words[1].clone() } else { return .None }
+            let next: Option<str> = if t.find(address) is .Some(at) { t.close(at, on_page) } else { .None }
+            t.gone.retain { one => one != address }
+            return if next == .Some("") { .None } else { next }
+        }
+        "only" => if at < t.open.len() {
+            let stays = t.open[at].clone()
+            for i in 0..t.open.len() { if i != at { t.gone.push(t.open[i].clone()) } }
+            while t.gone.len() > MOST_GONE { let _ = t.gone.try_remove(0) }
+            t.open = [stays.clone()].to_vec()
+            t.at = 0
+            return .Some(stays)
+        }
+        "again" => while t.gone.try_pop() is .Some(address) {
+            if t.find(address) is .Some(_) { continue }
+            t.put_in(address)
+            return .Some(address)
+        }
+        _ => {}
+    }
+    .None
+}
+
+/// The one behind takes its place, or at the end the one before.
+priv fn Tabs.close(mut t: Tabs, at: u64, on_page: str) -> Option<str> {
+    let address = t.take(at)
+    if at < t.at || (t.at > 0 && t.at == t.open.len()) { t.at -= 1 }
+    if address != on_page { return .None }
+    .Some(if t.open.is_empty() { "" } else { t.open[t.at].clone() })
+}
+
+priv fn tabs_of(open: Vec<str>, at: u64) -> Tabs { Tabs { open: open.clone(), at, ..Tabs.new() } }
+
+test "a note takes the place of the one on the page, unless it is open or a new tab was asked for" {
+    let t = Tabs.new()
+    t.follow("/a", false)
+    t.follow("/b", false)
+    std.test.assert_eq("in its place", t.open, ["/b"])
+    std.test.assert_eq("stays", t.tell(["next"], "/b"), .None)
+    t.follow("/a", false)
+    assert t.open == ["/b", "/a"] && t.at == 1 && t.shows()
+    t.follow("/b", false)
+    assert t.open == ["/b", "/a"] && t.at == 0
+    t.follow("/c", true)
+    assert t.open == ["/b", "/c", "/a"] && t.at == 1
+    t.follow("/d", false)
+    assert t.open == ["/b", "/d", "/a"]
+    std.test.assert_eq("no note", t.tell(["new"], "/d"), .Some(""))
+    t.follow("/e", false)
+    assert t.open == ["/b", "/d", "/e", "/a"] && t.at == 2
+}
+
+test "a closed tab gives way to the one behind it, and comes back" {
+    let t = tabs_of(["/a", "/b", "/c"], 1)
+    std.test.assert_eq("behind", t.tell(["close"], "/b"), .Some("/c"))
+    std.test.assert_eq("before", t.tell(["close", "1"], "/c"), .Some("/a"))
+    std.test.assert_eq("no note", t.tell(["close", "0"], "/a"), .Some(""))
+    std.test.assert_eq("nothing is there", t.tell(["close", "0"], ""), .None)
+    std.test.assert_eq("again", t.tell(["again"], ""), .Some("/a"))
+    std.test.assert_eq("and before it", t.tell(["again"], "/a"), .Some("/c"))
+    std.test.assert_eq("both", t.open, ["/a", "/c"])
+    std.test.assert_eq("another than that on the page", t.tell(["close", "0"], "/c"), .None)
+    assert t.open == ["/c"] && t.at == 0
+}
+
+test "tabs are moved, and the one on the page stays there" {
+    let t = tabs_of(["/a", "/b", "/c"], 0)
+    std.test.assert_eq("moves", t.tell(["move", "0", "2"], "/a"), .None)
+    assert t.open == ["/b", "/c", "/a"] && t.at == 2
+    std.test.assert_eq("around the end", t.tell(["step", "on"], "/a"), .Some("/b"))
+    std.test.assert_eq("back", t.tell(["step", "back"], "/a"), .Some("/c"))
+    std.test.assert_eq("from the list of notes", t.tell(["step", "back"], ""), .Some("/a"))
+    let _ = t.tell(["move", "0", "7"], "/a")
+    let _ = t.tell(["move", "9", "0"], "/a")
+    std.test.assert_eq("no such place", t.open, ["/b", "/c", "/a"])
+    std.test.assert_eq("only one", t.tell(["only", "1"], "/a"), .Some("/c"))
+    std.test.assert_eq("alone", t.open, ["/c"])
+}
+
+test "a deleted note is in no tab, and its folder shows when it was the only one" {
+    let t = tabs_of(["/a%20b", "/c"], 0)
+    std.test.assert_eq("the other", t.tell(["drop", "/a%20b"], "/a%20b"), .Some("/c"))
+    std.test.assert_eq("not again", t.tell(["again"], "/c"), .None)
+    std.test.assert_eq("the page chooses", t.tell(["drop", "/c"], "/c"), .None)
+    assert t.open.is_empty()
+}
+
+test "two notes of the same name say their folders" {
+    std.test.assert_eq("words", tabs_of(["/docs/work/Plan.md", "/docs/home/Plan.md", "/docs/List.md"], 0).words(), ["Plan · work", "Plan · home", "List"])
+}
