@@ -15,41 +15,66 @@ priv const QUIET_TRIES: u32 = 20
 /// How long a window that was started has before another one is started.
 priv const WINDOW_NS: u64 = 5_000_000_000
 
-priv layer ProgramLive(end: std.tasks.CancelSource, key: WindowKey): host.Program needs { action.Host, win.shell.Front, win.startup.Startup, std.Log, std.sys.Clock, std.sys.Process } {
+priv layer ProgramLive(end: std.tasks.CancelSource, key: WindowKey): host.Program needs { action.Host, win.shell.Front, win.startup.Startup, win.startup.Opener, std.Log, std.sys.Clock, std.sys.Process } {
     /// When the last window was started, and its process.
     let started: std.sync.Mutex<Option<(u64, u32)>> = std.sync.Mutex.new(.None)
 
     fn open_window(place: app.OpenAt) fails { action.Error } {
         check_place(place.place, pages.all())?
-        if action.Host.is_followed(app.WINDOW.name) {
-            win.shell.Front.hand_to(win.shell.ANYBODY)
-            app.WINDOW.publish(place)
-            return
-        }
-        started.with { mut at =>
+        if is_told(place) { return }
+        let is_on_its_way = started.with { mut at =>
             let now = std.sys.Clock.now()
-            // It is on its way and has not connected yet.
-            if at is .Some((before, process)) && now - before < WINDOW_NS && (try std.sys.Process.kill(process.to_u64(), 0)) is .Ok(_) { return }
-            let process = start_window(WindowKey { place: place.place.clone(), ..key.clone() }) catch {
+            if at is .Some((before, process)) && now - before < WINDOW_NS && (try std.sys.Process.kill(process.to_u64(), 0)) is .Ok(_) { return true }
+            let process = start_window(WindowKey { place: place.place.clone(), is_apart: place.is_apart, ..key.clone() }) catch {
                 std.sys.IoError { kind, .. } => {
                     at = .None
                     std.Log.log(.Error, "host", "the window cannot be opened: $kind", [])
-                    return
+                    return false
                 }
             }
             at = .Some((now, process))
+            false
         }
+        // Explorer starts the program once for each of several files.
+        let until = std.sys.Clock.now() + WINDOW_NS
+        while is_on_its_way && place.place != "" && std.sys.Clock.now() < until && !is_told(place) { std.time.sleep(std.time.millis(50)) }
     }
     fn quit() { end.cancel() }
+    fn opens_notes() -> bool fails { action.Error } {
+        let files = note_files()?
+        win.startup.Opener.is_on(files) catch { e => fail no_opener(e) }
+    }
+    fn open_notes(on: bool) fails { action.Error } {
+        let files = note_files()?
+        if on { win.startup.Opener.turn_on(files) catch { e => fail no_opener(e) } } else { win.startup.Opener.turn_off(files) catch { e => fail no_opener(e) } }
+    }
     fn at_sign_in() -> app.AtSignIn fails { action.Error } {
         match win.startup.Startup.state(STARTUP_NAME) catch { e => fail no_startup(e) } { .Off => .Off, .On => .On, .OffInWindows => .OffInWindows }
     }
     fn start_at_sign_in(on: bool) fails { action.Error } {
         if !on { return win.startup.Startup.turn_off(STARTUP_NAME) catch { e => fail no_startup(e) } }
-        let path = std.sys.Process.self_path() catch { _ => fail action.Error { reason: .Unavailable, message: "the program does not know where it is", next: "try again" } }
+        let path = own_path()?
         win.startup.Startup.turn_on(STARTUP_NAME, win.startup.startup_command(path, "start")) catch { e => fail no_startup(e) }
     }
 }
+
+/// False while there is no window.
+priv fn is_told(place: app.OpenAt) -> bool needs { action.Host, win.shell.Front } {
+    if !action.Host.is_followed(app.WINDOW.name) { return false }
+    win.shell.Front.hand_to(win.shell.ANYBODY)
+    app.WINDOW.publish(place)
+    true
+}
+
+priv fn own_path() -> str needs { std.sys.Process } fails { action.Error } {
+    std.sys.Process.self_path() catch { _ => fail action.Error { reason: .Unavailable, message: "the program does not know where it is", next: "try again" } }
+}
+
+priv fn note_files() -> win.startup.Opens needs { std.sys.Process } fails { action.Error } {
+    win.startup.Opens { id: "Ultimate.Note", title: "Markdown", endings: [one.clone() for one in notes.rules.ENDINGS], program: own_path()? }
+}
+
+priv fn no_opener(e: win.sys.OsError) -> action.Error { action.Error { reason: .Unavailable, message: "Windows does not take the entry for Open with: ${e.message}", next: "try again" } }
 
 /// Task Manager lists the program under it.
 priv const STARTUP_NAME: str = "Ultimate"

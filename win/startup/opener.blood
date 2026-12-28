@@ -1,0 +1,79 @@
+namespace win.startup
+
+/// Files that Explorer offers to open with the program, under "Open with".
+@derive(Eq, Show)
+pub struct Opens {
+    /// The name that Windows knows the kind of file by, such as `Ultimate.Note`.
+    pub id: str,
+    /// What Explorer calls such a file.
+    pub title: str,
+    /// Such as `.md`.
+    pub endings: Vec<str>,
+    /// The path of the program. It is started with the path of the file.
+    pub program: str,
+}
+
+/// The entries of the current user. Which program opens a file by itself is never changed: Windows leaves that to its user.
+pub shareable service Opener {
+    fn is_on(opens: Opens) -> bool fails { win.sys.OsError };
+    fn turn_on(opens: Opens) fails { win.sys.OsError };
+    fn turn_off(opens: Opens) fails { win.sys.OsError };
+}
+
+/// From the page "How to Include an Application on the Open With Dialog Box" of Microsoft.
+priv const CLASSES: str = r"Software\Classes"
+
+priv shareable extern service ShellApi {
+    /// Explorer reads the entries again.
+    fn changed(event: i32, flags: u32, one: u64, two: u64) = "SHChangeNotify";
+}
+
+priv const ASSOCIATIONS_CHANGED: i32 = 0x08000000
+
+priv fn command_of(opens: Opens) -> str { startup_command(opens.program, "\"%1\"") }
+
+/// Another place of the program counts as off, so that switching it on repairs it.
+priv fn is_offered(opens: Opens) -> bool needs { Registry } fails { win.sys.OsError } {
+    if Registry.read("$CLASSES\\${opens.id}\\shell\\open\\command", "")? != .Some(Value.text(command_of(opens))) { return false }
+    for ending in opens.endings { if Registry.read("$CLASSES\\$ending\\OpenWithProgids", opens.id)? is .None { return false } }
+    true
+}
+
+priv fn offer(opens: Opens) needs { Registry } fails { win.sys.OsError } {
+    let own = "$CLASSES\\${opens.id}"
+    try {
+        Registry.write(own, "", .Some(Value.text(opens.title)))?
+        Registry.write("$own\\DefaultIcon", "", .Some(Value.text("\"${opens.program}\",0")))?
+        Registry.write("$own\\shell\\open\\command", "", .Some(Value.text(command_of(opens))))?
+        for ending in opens.endings { Registry.write("$CLASSES\\$ending\\OpenWithProgids", opens.id, .Some(Value.text("")))? }
+    } catch { problem => {
+        let _ = try withdraw(opens)
+        fail problem
+    } }
+}
+
+priv fn withdraw(opens: Opens) needs { Registry } fails { win.sys.OsError } {
+    for ending in opens.endings { Registry.write("$CLASSES\\$ending\\OpenWithProgids", opens.id, .None)? }
+    Registry.remove("$CLASSES\\${opens.id}")?
+}
+
+pub layer Opener.Live: Opener needs { RegistryApi, ShellApi, win.sys.Kernel } {
+    fn is_on(opens: Opens) -> bool fails { win.sys.OsError } { provide { OpenRegistry(CURRENT_USER) } { is_offered(opens)? } }
+    fn turn_on(opens: Opens) fails { win.sys.OsError } {
+        provide { OpenRegistry(CURRENT_USER) } { offer(opens)? }
+        ShellApi.changed(ASSOCIATIONS_CHANGED, 0, 0, 0)
+    }
+    fn turn_off(opens: Opens) fails { win.sys.OsError } {
+        provide { OpenRegistry(CURRENT_USER) } { withdraw(opens)? }
+        ShellApi.changed(ASSOCIATIONS_CHANGED, 0, 0, 0)
+    }
+}
+
+/// In memory, off at first.
+pub layer Opener.Test: Opener {
+    let on: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+
+    fn is_on(_opens: Opens) -> bool fails { win.sys.OsError } { on.with { mut now => now } }
+    fn turn_on(_opens: Opens) fails { win.sys.OsError } { on.with { mut now => now = true } }
+    fn turn_off(_opens: Opens) fails { win.sys.OsError } { on.with { mut now => now = false } }
+}
