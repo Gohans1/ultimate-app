@@ -6,7 +6,7 @@ let say
 // `main` is what is written in. Beside it `half` shows how a split note reads. `lines` is what each is to show. Until `led` a
 // scroll is not the person's.
 const main = { host: null, scroller: null, lines: [], led: 0 }, half = { ...main }
-let known = '', caret = null, composing = false, seeing = 0, waiting = 0, glow = null, wasWriting = false, slash = false, dragging = false, isTouch = false, isFollowed = false, isSplit = false
+let known = '', caret = null, composing = false, seeing = 0, waiting = 0, glow = null, wasWriting = false, slash = 0, dragging = false, isTouch = false, isFollowed = false, isSplit = false
 
 const plain = { what: '', a: 0, b: 0, c: 0, d: 0, words: '', half: false }
 const deed = (what, more) => say(JSON.stringify({ ...plain, what, ...more }))
@@ -366,7 +366,8 @@ function key(e) {
     return
   }
   const step = slash && { ArrowUp: 'up', ArrowDown: 'down', Enter: 'take', Tab: 'take', Escape: 'shut' }[e.key]
-  if (step) { e.preventDefault(); return deed('word', { words: `slash ${step}` }) }
+  const side = slash === 2 && { ArrowLeft: 'left', ArrowRight: 'right' }[e.key]
+  if (step || side) { e.preventDefault(); return deed('word', { words: `slash ${step || side}` }) }
   if (e.key === 'Escape') return deed('word', { words: 'done' })
   const has = e.ctrlKey || e.metaKey, letter = e.key.toLowerCase()
   if (e.key === 'Tab' && !has) { e.preventDefault(); return deed('tab', { a: e.shiftKey ? 1 : 0 }) }
@@ -393,6 +394,11 @@ function clip(e, what) {
   deed(what)
   clipboard = null
 }
+
+addEventListener('pointerover', e => {
+  const size = e.pointerType !== 'touch' && e.target.closest?.('[data-size]')?.dataset.size
+  if (size) deed('word', { words: `slash size ${size}` })
+})
 
 // The bar stands above what is selected, and the menu below the caret: where there is no room, on the other side.
 function float() {
