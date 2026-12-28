@@ -1,0 +1,173 @@
+/// Rows and columns that come and go, and bars that stand below one another. The table is written anew each time.
+namespace editor
+
+/// What can be done to the table that the caret is in.
+@derive(Copy, Eq, Show)
+pub enum TableStep {
+    RowAbove
+    RowBelow
+    ColumnBefore
+    ColumnBehind
+    /// The whole table goes with its last row or column.
+    DropRow
+    DropColumn
+    /// Of the column, or the usual one if it has this one already.
+    Align(markdown.Align)
+    /// Only the bars move.
+    Tidy
+}
+
+/// Where the table starts that the caret is in.
+pub fn Editor.table_here(e: Editor) -> Option<u64> {
+    let at = e.line_at(e.caret)
+    if e.lines[at].kind is .Row { .. } { .Some(e.block_start(at)) } else { .None }
+}
+
+/// The table that starts at `from`, as it is written.
+pub fn Editor.table_words(e: Editor, text: [u16], from: u64) -> Option<Vec<u16>> {
+    if from >= text.len() { return .None }
+    let at = e.line_at(from)
+    if !(e.lines[at].kind is .Row { .. }) || e.block_start(at) != from { return .None }
+    .Some(text[from..e.block_end(at)].to_vec())
+}
+
+/// Puts the bars of the table that starts at `from` below one another. What is selected elsewhere stays so.
+pub fn Editor.tidy_table(e: Editor, text: [u16], from: u64) -> Put {
+    let page = e.as_page(text) ?? Editor.new(text, .Visual)
+    page.anchor = from
+    page.caret = from
+    let put = page.change_table(text, .Tidy)
+    let (anchor, caret) = e.ends()
+    Put { from: put.from, to: put.to, text: put.text.clone(), caret: put.moved(caret), anchor: .Some(put.moved(anchor)), is_refused: put.is_refused }
+}
+
+/// Where a place outside of what `put` changes stands afterwards.
+priv fn Put.moved(put: Put, at: u64) -> u64 { if at < put.to { std.num.min(at, put.from) } else { at - put.to + put.from + put.text.len() } }
+
+/// `typed` units before the caret go away.
+pub fn Editor.change_table(e: Editor, text: [u16], step: TableStep, typed: u64 = 0) -> Put {
+    if e.as_page(text) is .Some(page) { return page.change_table(text, step, typed) }
+    let at = e.line_at(e.caret)
+    let line = e.lines[at]
+    if !(line.kind is .Row { .. }) { return e.refuse() }
+    let (first, last) = (e.first_of_block(at), e.last_of_block(at))
+    let grid = e.grid_of(text, first, last)
+    let (row, column) = (at - first, line.field_at(e.caret))
+    let place = e.caret.saturating_sub(line.from + line.fields[column].from.to_u64())
+    let gone = std.num.min(typed, std.num.min(place, grid.rows[row][column].len()))
+    place -= gone
+    grid.rows[row][column] = edits.replace_range(grid.rows[row][column], place, place + gone, [])
+    let (from, to) = (e.block_start(at), e.block_end(at))
+    match step {
+        .RowAbove | .RowBelow => {
+            if step == .RowBelow { row += 1 }
+            let _ = try grid.rows.insert(row, Vec.filled(grid.aligns.len(), []))
+            let _ = try grid.rests.insert(row, [])
+            place = 0
+        }
+        .ColumnBefore | .ColumnBehind => {
+            if step == .ColumnBehind { column += 1 }
+            for one in mut grid.rows { let _ = try one.insert(column, []) }
+            let _ = try grid.aligns.insert(column, .Unset)
+            place = 0
+        }
+        .DropRow => {
+            if grid.rows.len() == 1 { return Put { from, to, text: [], caret: from } }
+            let _ = grid.rows.try_remove(row)
+            let _ = grid.rests.try_remove(row)
+            row = std.num.min(row, grid.rows.len() - 1)
+            place = 0
+        }
+        .DropColumn => {
+            if grid.aligns.len() == 1 { return Put { from, to, text: [], caret: from } }
+            for one in mut grid.rows { let _ = one.try_remove(column) }
+            let _ = grid.aligns.try_remove(column)
+            column = std.num.min(column, grid.aligns.len() - 1)
+            place = 0
+        }
+        .Align(align) => { grid.aligns[column] = if grid.aligns[column] == align { .Unset } else { align } }
+        .Tidy => {}
+    }
+    let (words, caret) = grid.written(prefix_of(line.frames), row, column, place)
+    let put = Put { from, to, text: words, caret: from + caret }
+    let next_text = put.on(text)
+    let next = Editor.new(next_text, .Visual)
+    let count = grid.rows.len()
+    // It is still one table, and what stands around it reads as before.
+    if next.lines.len() + (last + 1 - first) != e.lines.len() + count { return e.refuse() }
+    for i in first..first + count { if !(next.lines[i].kind is .Row { .. }) || next.lines[i].fields.len() != grid.aligns.len() { return e.refuse() } }
+    for i in 0..first { if !same_line(e.lines[i], text, next.lines[i], next_text, false) { return e.refuse() } }
+    for i in last + 1..e.lines.len() { if !same_line(e.lines[i], text, next.lines[i + first + count - last - 1], next_text, false) { return e.refuse() } }
+    put
+}
+
+/// The cells of a table as they are written.
+priv struct Grid {
+    rows: Vec<Vec<Vec<u16>>>
+    /// What a row has beyond the columns, which no page shows.
+    rests: Vec<Vec<u16>>
+    aligns: Vec<markdown.Align>
+}
+
+priv fn Editor.grid_of(e: Editor, text: [u16], first: u64, last: u64) -> Grid {
+    let grid = Grid { rows: [], rests: [], aligns: [field.align for field in e.lines[first].fields] }
+    for i in first..last + 1 {
+        let line = e.lines[i]
+        let cells: Vec<Vec<u16>> = []
+        for k in 0..line.fields.len() { cells.push(if line.is_missing(k) { [] } else { text[line.from + line.fields[k].from.to_u64()..line.from + line.fields[k].to.to_u64()].to_vec() }) }
+        grid.rows.push(cells)
+        let bars = e.bars_of(text, i)
+        grid.rests.push(if bars.has_last { js.trim(text[bars.behind + 1..std.num.max(bars.behind + 1, line_end(text, bars.behind))]).to_vec() } else { [] })
+    }
+    grid
+}
+
+/// No column is made wider than this for its longest cell.
+priv const WIDEST: u64 = 60
+
+/// The rows, all but the first behind `prefix`, and where the caret stands: `place` units into a cell.
+priv fn Grid.written(grid: Grid, prefix: str, row: u64, column: u64, place: u64) -> (Vec<u16>, u64) {
+    let wide: Vec<u64> = Vec.filled(grid.aligns.len(), 3)
+    for cells in grid.rows { for k in 0..cells.len() { wide[k] = std.num.max(wide[k], std.num.min(WIDEST, wide_as_code(cells[k]))) } }
+    let out: Vec<u16> = []
+    let caret: u64 = 0
+    for i in 0..grid.rows.len() {
+        if i > 0 { js.push_str(mut out, "\n$prefix") }
+        out.push('|')
+        for k in 0..grid.aligns.len() {
+            let cell = grid.rows[i][k]
+            let free = wide[k].saturating_sub(wide_as_code(cell))
+            let before = match grid.aligns[k] { .Right => free, .Center => free / 2, _ => 0 }
+            for _ in 0..before + 1 { out.push(' ') }
+            if i == row && k == column { caret = out.len() + std.num.min(place, cell.len()) }
+            js.push(mut out, cell)
+            for _ in before..free + 1 { out.push(' ') }
+            out.push('|')
+        }
+        if !grid.rests[i].is_empty() {
+            out.push(' ')
+            js.push(mut out, grid.rests[i])
+        }
+        if i > 0 { continue }
+        js.push_str(mut out, "\n$prefix|")
+        for k in 0..grid.aligns.len() {
+            let (is_left, is_right) = match grid.aligns[k] { .Left => (true, false), .Center => (true, true), .Right => (false, true), .Unset => (false, false) }
+            js.push_str(mut out, if is_left { " :" } else { " -" })
+            for _ in 2..wide[k] { out.push('-') }
+            js.push_str(mut out, if is_right { ": |" } else { "- |" })
+        }
+    }
+    (out, caret)
+}
+
+/// How many letters of one width it takes in a program for code.
+priv fn wide_as_code(words: [u16]) -> u64 {
+    let sum: u64 = 0
+    for unit in words {
+        // Marks above a letter, joiners, and the second half of a pair.
+        if (unit >= 0x300 && unit < 0x370) || (unit >= 0x200B && unit < 0x2010) || (unit >= 0xFE00 && unit < 0xFE10) || (unit >= 0xDC00 && unit < 0xE000) { continue }
+        let is_wide = (unit >= 0x1100 && unit < 0x1160) || (unit >= 0x2E80 && unit < 0xA4D0) || (unit >= 0xAC00 && unit < 0xDC00) || (unit >= 0xF900 && unit < 0xFB00) || (unit >= 0xFE30 && unit < 0xFE70) || (unit >= 0xFF00 && unit < 0xFF61)
+        sum += if is_wide { 2 } else { 1 }
+    }
+    sum
+}

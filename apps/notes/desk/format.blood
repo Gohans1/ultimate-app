@@ -7,7 +7,9 @@ pub struct Slash {
     /// Where the line starts.
     pub from: u64
     pub typed: str
-    /// Places in [[blocks]], best first.
+    /// It stands in a cell, so [[steps]] are offered and not [[blocks]].
+    is_in_table: bool = false
+    /// Their places, best first.
     offers: Vec<u64>
     pub lit: u64 = 0
 }
@@ -19,10 +21,13 @@ struct Offer {
     /// Other words that somebody may look for.
     also: str
     icon: icons.Icon
-    block: editor.Block
+    deed: Deed
 }
 
-priv fn offer(name: str, words: action.Words, also: str, icon: icons.Icon, block: editor.Block) -> Offer { Offer { name: name.clone(), words: words.clone(), also: also.clone(), icon, block } }
+@derive(Copy)
+enum Deed { Block(editor.Block), Step(editor.TableStep) }
+
+priv fn offer(name: str, words: action.Words, also: str, icon: icons.Icon, block: editor.Block) -> Offer { Offer { name: name.clone(), words: words.clone(), also: also.clone(), icon, deed: .Block(block) } }
 
 priv fn blocks() -> Vec<Offer> {
     [
@@ -44,10 +49,28 @@ priv fn blocks() -> Vec<Offer> {
     ]
 }
 
+priv fn step(name: str, words: action.Words, also: str, icon: icons.Icon, step: editor.TableStep) -> Offer { Offer { name: name.clone(), words: words.clone(), also: also.clone(), icon, deed: .Step(step) } }
+
+/// What the menu offers in a cell.
+priv fn steps() -> Vec<Offer> {
+    [
+        step("row-above", face.words("Row above", "Hàng ở trên"), "insert add thêm", .BetweenHorizontalStart, .RowAbove),
+        step("row-below", face.words("Row below", "Hàng ở dưới"), "insert add thêm", .BetweenHorizontalStart, .RowBelow),
+        step("column-before", face.words("Column before", "Cột ở trước"), "insert add left thêm trái", .BetweenVerticalStart, .ColumnBefore),
+        step("column-behind", face.words("Column after", "Cột ở sau"), "insert add right thêm phải", .BetweenVerticalStart, .ColumnBehind),
+        step("left", face.words("Align left", "Căn trái"), "column cột", .AlignLeft, .Align(.Left)),
+        step("center", face.words("Align centre", "Căn giữa"), "column center middle cột", .AlignCenter, .Align(.Center)),
+        step("right", face.words("Align right", "Căn phải"), "column cột", .AlignRight, .Align(.Right)),
+        step("tidy", face.words("Line up the bars", "Căn thẳng các vạch"), "align pipes format tidy", .Table, .Tidy),
+        step("drop-row", face.words("Remove the row", "Bỏ hàng"), "delete xoá", .Minus, .DropRow),
+        step("drop-column", face.words("Remove the column", "Bỏ cột"), "delete xoá", .Minus, .DropColumn),
+    ]
+}
+
 /// The kinds of line that words can be turned into, by the names in [[blocks]], and plain text.
 priv fn kinds() -> Vec<(str, action.Words, icons.Icon, editor.Turn)> {
     let out: Vec<(str, action.Words, icons.Icon, editor.Turn)> = [("text", face.words("Text", "Chữ thường"), .Type, .Text)]
-    for one in blocks() { if one.block is .Turned(turn) { out.push((one.name.clone(), one.words.clone(), one.icon, turn)) } }
+    for one in blocks() { if one.deed is .Block(block) && block is .Turned(turn) { out.push((one.name.clone(), one.words.clone(), one.icon, turn)) } }
     out
 }
 
@@ -66,31 +89,33 @@ pub fn Sitting.look(mut s: Sitting, o: OpenNote) {
     let is_plain = o.editor.ends().0 == o.editor.ends().1
     if s.link is .None && (!o.is_writing || (s.panel == .Some(.Kinds) && is_plain)) { s.panel = .None }
     let old = std.mem.take(mut s.slash)
-    let .Some((from, typed)) = slash_line(o) else {
+    let .Some((from, typed, is_in_table)) = slash_line(o) else {
         s.shut_at = .None
         return
     }
     if !s.taste.has_slash || s.shut_at == .Some(from) { return }
     s.shut_at = .None
-    let offers = fitting(typed)
+    let offers = fitting(if is_in_table { steps() } else { blocks() }, typed)
     if offers.is_empty() { return }
     let lit: u64 = if old is .Some(last) && last.from == from && last.typed == typed { last.lit } else { 0 }
-    s.slash = .Some(Slash { from, typed, offers, lit })
+    s.slash = .Some(Slash { from, typed, is_in_table, offers, lit })
 }
 
-/// The caret stands behind a `/` and words, and nothing else is in the line.
-priv fn slash_line(o: OpenNote) -> Option<(u64, str)> {
+/// The caret stands behind a `/` and words, and nothing else is in the line or cell.
+priv fn slash_line(o: OpenNote) -> Option<(u64, str, bool)> {
     let (anchor, caret) = o.editor.ends()
     if !o.is_here() || !o.is_writing || anchor != caret || o.editor.shown_as() == .Source { return .None }
     let line = o.editor.lines[o.editor.line_at(caret)]
-    if line.kind != .Paragraph || caret != line.end() || caret - line.start() > 24 { return .None }
-    let words = o.note.text()[line.start()..caret]
+    let is_in_table = line.kind is .Row { .. }
+    let field = line.fields[line.field_at(caret)]
+    let start = line.from + field.from.to_u64()
+    if !(is_in_table || line.kind == .Paragraph) || caret != line.from + field.to.to_u64() || caret - start > 24 { return .None }
+    let words = o.note.text()[start..caret]
     if words.is_empty() || words[0] != '/' || words.any({ unit => unit == '\n' }) { return .None }
-    .Some((line.start(), js.to_utf8(words[1..])))
+    .Some((start, js.to_utf8(words[1..]), is_in_table))
 }
 
-priv fn fitting(typed: str) -> Vec<u64> {
-    let all = blocks()
+priv fn fitting(all: Vec<Offer>, typed: str) -> Vec<u64> {
     let (first, later): (Vec<u64>, Vec<u64>) = ([], [])
     let wanted = js.units(typed.trim())
     for i in 0..all.len() {
@@ -105,14 +130,29 @@ priv fn fitting(typed: str) -> Vec<u64> {
     first
 }
 
+priv fn Slash.all(slash: Slash) -> Vec<Offer> { if slash.is_in_table { steps() } else { blocks() } }
+
 /// The lines of the menu.
 pub fn Slash.entries(slash: Slash) -> Vec<face.Entry> {
-    let all = blocks()
+    let all = slash.all()
     [face.Entry { words: all[at].words.clone(), does: face.tell("insert ${all[at].name}"), icon: .Some(all[at].icon) } for at in slash.offers]
 }
 
 /// The same for somebody who presses a button instead of typing `/`.
-pub fn insert_menu() -> Vec<face.Entry> { [face.Entry { words: one.words.clone(), does: face.tell("insert ${one.name}"), icon: .Some(one.icon) } for one in blocks()] }
+pub fn insert_menu(o: OpenNote) -> Vec<face.Entry> {
+    let out = if o.editor.table_here() is .Some(_) { entries(steps()) } else { [] }
+    out.append_move(entries(blocks()))
+    out
+}
+
+/// What can be done to the table of the caret.
+fn table_menu() -> Vec<face.Entry> {
+    let out = entries(steps())
+    for i in 0..out.len() { if out[i].does == face.tell("insert left") || out[i].does == face.tell("insert tidy") || out[i].does == face.tell("insert drop-row") { out[i].is_parted = true } }
+    out
+}
+
+priv fn entries(offers: Vec<Offer>) -> Vec<face.Entry> { [face.Entry { words: one.words.clone(), does: face.tell("insert ${one.name}"), icon: .Some(one.icon) } for one in offers] }
 
 /// What is open beside the text besides the bar itself.
 @derive(Copy, Eq, Show)
@@ -189,7 +229,7 @@ fn Sitting.shape(mut s: Sitting, mut o: OpenNote, what: str, more: str, now: i64
             let put = o.editor.turn(o.note.text(), turn)
             s.change(mut o, put, now)
         } }
-        "insert" => for one in blocks() { if one.name == more { s.insert(mut o, one.block, now) } }
+        "insert" => for all in [blocks(), steps()] { for one in all { if one.name == more { s.insert(mut o, one.deed, now) } } }
         "link" => {
             if !o.is_here() || !o.editor.takes_marks(o.note.text()) { return }
             let old = o.editor.link_at(o.editor.selection().0)
@@ -223,7 +263,7 @@ priv fn Sitting.step_slash(mut s: Sitting, mut o: OpenNote, more: str, now: i64)
     match more {
         "up" => { slash.lit = (slash.lit + count - 1) % count }
         "down" => { slash.lit = (slash.lit + 1) % count }
-        "take" => return s.insert(mut o, blocks()[slash.offers[slash.lit]].block, now)
+        "take" => return s.insert(mut o, slash.all()[slash.offers[slash.lit]].deed, now)
         _ => {
             s.shut_at = .Some(slash.from)
             return
@@ -233,9 +273,13 @@ priv fn Sitting.step_slash(mut s: Sitting, mut o: OpenNote, more: str, now: i64)
 }
 
 /// In the place of what was typed for it, or below the line of the caret.
-priv fn Sitting.insert(mut s: Sitting, mut o: OpenNote, block: editor.Block, now: i64) {
+priv fn Sitting.insert(mut s: Sitting, mut o: OpenNote, deed: Deed, now: i64) {
     let text = o.note.text()
-    let put = if slash_line(o) is .Some(_) { o.editor.insert(text, block) } else if block is .Turned(turn) { o.editor.turn(text, turn) } else { o.editor.insert_below(text, block) }
+    let typed = slash_line(o)
+    let put = match deed {
+        .Step(step) => o.editor.change_table(text, step, if typed is .Some((from, _, _)) { o.editor.ends().1 - from } else { 0 })
+        .Block(block) => if typed is .Some((_, _, false)) { o.editor.insert(text, block) } else if block is .Turned(turn) { o.editor.turn(text, turn) } else { o.editor.insert_below(text, block) }
+    }
     s.change(mut o, put, now)
     s.slash = .None
     s.panel = .None
