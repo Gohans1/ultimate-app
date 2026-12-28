@@ -98,6 +98,8 @@ function listen(one) {
     if (away) return deed('fetch', { ...place(away), b: away.from })
     if (e.target.matches('.shown img, .diagram img')) return zoom(e.target)
     if (e.target.closest('.folds')) return deed('fold')
+    const name = e.target.closest('.lang')
+    if (name) return deed('language', place(name))
     const code = e.target.closest('.take')
     if (code) {
       deed('take', place(code))
