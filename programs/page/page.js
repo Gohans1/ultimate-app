@@ -87,12 +87,22 @@ function obey(orders) {
   if (orders.file) take(orders.file)
   if (orders.pair) pair(orders.pair)
   if (orders.notify !== null) notify(orders.notify)
+  if (orders.sound) play()
+  if (orders.choose) send(orders.choose)
   wait = orders.wait
   if (orders.dress) wear(orders.dress)
   if (orders.language !== document.documentElement.lang) document.documentElement.lang = localStorage.language = orders.language
   // A page that is still another version right after that is what the computer has.
   if (orders.reload && Date.now() - (sessionStorage.reloaded ?? 0) > 60_000) { sessionStorage.reloaded = Date.now(); location.reload() }
 }
+
+// While this browser plays the music, `sound.js` has a connection of its own.
+async function play() { (await import('./sound.js')).start(browser(), is => tell('page_sounds', is)) }
+
+// Sends the files that were dropped, or that the person is asked for.
+async function send(sending, dropped) { (await import('./files.js')).send(sending, dropped, (left, action, trouble) => tell('page_sends', left, action, trouble)) }
+
+const browser = () => `${navigator.userAgentData?.platform || 'Browser'} · ${navigator.userAgentData?.brands?.at(-1)?.brand || 'web'}`
 
 // `dress.js` puts it on again before anything is drawn the next time.
 function wear(dress) {
@@ -219,6 +229,12 @@ addEventListener('contextmenu', e => {
 addEventListener('close', e => { if (e.target.isConnected && e.target.dataset?.close) event(e.target, 'close') }, true)
 addEventListener('toggle', e => { if (e.newState === 'closed' && e.target.isConnected && e.target.dataset?.close) event(e.target, 'close') }, true)
 
+addEventListener('dragover', e => { if (!e.defaultPrevented && e.dataTransfer.types.includes('Files') && e.target.closest?.('[data-drops]')) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy' } })
+addEventListener('drop', e => {
+  const page = !e.defaultPrevented && e.dataTransfer.files.length && e.target.closest?.('[data-drops]')
+  if (page) { e.preventDefault(); send(JSON.parse(page.dataset.drops), [...e.dataTransfer.files]) }
+})
+
 addEventListener('keydown', e => {
   if (e.isComposing) return
   const node = numbered(e, 'key')
@@ -261,8 +277,7 @@ function connect() {
 }
 
 async function pair(code) {
-  const name = `${navigator.userAgentData?.platform || 'Browser'} · ${navigator.userAgentData?.brands?.at(-1)?.brand || 'web'}`
-  const answer = await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, name }) }).catch(() => null)
+  const answer = await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, name: browser() }) }).catch(() => null)
   const wrong = !answer ? 'The computer does not answer. Try again.' : answer.ok ? '' : (await answer.json().catch(() => ({}))).message || 'This code is not right.'
   tell('page_paired', wrong)
   if (!wrong) connect()
