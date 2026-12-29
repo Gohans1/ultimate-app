@@ -82,6 +82,7 @@ function obey(orders) {
   else if (orders.focus) { const field = document.getElementById(orders.focus); field?.focus(); field?.select?.() }
   if (orders.copy) copy(orders.copy)
   if (orders.open) window.open(orders.open, '_blank', 'noopener,noreferrer')
+  if (orders.file) take(orders.file)
   if (orders.pair) pair(orders.pair)
   if (orders.notify !== null) notify(orders.notify)
   wait = orders.wait
@@ -100,6 +101,25 @@ function wear(dress) {
 // Text that is not on the computer yet stays in this browser.
 function keep(key, value) {
   try { if (value) localStorage[key] = value; else delete localStorage[key] } catch { /* No room: the note is still open. */ }
+}
+
+// Keeps a file of the computer in this browser's downloads, or prints it when it has no name.
+async function take({ from, name }) {
+  const answer = await fetch(from).catch(() => null)
+  if (!answer?.ok) return tell('page_untaken', answer ? await answer.text() : '')
+  if (name) {
+    const made = document.createElement('a')
+    made.href = URL.createObjectURL(await answer.blob())
+    made.download = name
+    made.click()
+    return setTimeout(() => URL.revokeObjectURL(made.href), 60_000)
+  }
+  document.getElementById('printed')?.remove()
+  const frame = document.createElement('iframe')
+  frame.id = 'printed'
+  frame.onload = () => frame.contentWindow.print()
+  frame.src = from
+  document.body.append(frame)
 }
 
 function copy(text) {

@@ -17,6 +17,7 @@ priv const PAGE: server.Route = server.Route { area: 2, number: 0 }
 priv const PAIR: server.Route = server.Route { area: 1, number: 0 }
 priv const PICTURE: server.Route = server.Route { area: 3, number: 0 }
 priv const DIAGRAM: server.Route = server.Route { area: 4, number: 0 }
+priv const EXPORT: server.Route = server.Route { area: 5, number: 0 }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -28,8 +29,17 @@ priv struct PictureAt { priv source: str }
 @derive(std.Json)
 priv struct Picture { priv kind: str, priv data: str }
 
+/// What `notes.take_out` takes. It answers a [[Picture]] too.
+@derive(std.Json)
+priv struct TakeOut { priv export: Export, priv from_web: bool }
+@derive(std.Json)
+priv struct Export { priv address: str, priv format: str, priv language: str }
+
 /// An SVG that is opened by itself must not run anything here.
 priv const PICTURE_MAY: str = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+
+/// A page of a note stands in a frame of ours while it is printed.
+priv const EXPORT_MAY: str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'"
 
 /// The page may load nothing from elsewhere, and nobody may put it into a page of theirs.
 priv const MAY: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
@@ -47,6 +57,8 @@ pub layer Site(move keys: Keys, move web: str): server.Site needs { std.sys.Fs, 
         server.add_route(mut b, PICTURE, .Get, "/api/picture")
         server.add_area(mut b, DIAGRAM.area, 2)
         server.add_route(mut b, DIAGRAM, .Get, "/api/diagram")
+        server.add_area(mut b, EXPORT.area, 2)
+        server.add_route(mut b, EXPORT, .Get, "/api/export")
         server.add_route(mut b, PAGE, .Get, "/")
         server.add_route(mut b, PAGE, .Get, "/*place")
     }
@@ -58,6 +70,9 @@ pub layer Site(move keys: Keys, move web: str): server.Site needs { std.sys.Fs, 
             return match client_of(keys, request) { .Ok(client) => picture(client, std.text.from_utf8_lossy(request.query())), .Err(_) => http.Response.status(401) }
         }
         if route == DIAGRAM { return if client_of(keys, request) is .Ok(_) { diagram_of(std.text.from_utf8_lossy(request.query())) } else { http.Response.status(401) } }
+        if route == EXPORT {
+            return match client_of(keys, request) { .Ok(client) => exported(client, std.text.from_utf8_lossy(request.query())), .Err(e) => failed(401, e) }
+        }
         if !server.takes_json(request) { return failed(415, action.Error { reason: .Invalid, message: "send JSON, with the content type application/json" }) }
         let text = std.text.from_utf8_lossy(body)
         if route == PAIR { return pair(text) }
@@ -88,6 +103,21 @@ priv fn picture(client: host.Client, query: str) -> http.Response needs { host.C
     let .Ok(bytes) = try std.enc.base64_decode_vec(std.bytes.of_str(found.data), .Standard) else { return http.Response.status(404) }
     if !found.kind.starts_with("image/") { return http.Response.status(404) }
     shown_safely(http.Response.bytes(200, bytes).with_content_type(found.kind))
+}
+
+priv fn asked(query: str, name: str) -> str { (try std.url.query_param(query, name)).ok() ?? "" }
+
+/// `?note=/docs/Plan.md&format=pdf&language=vi&web=1`: a note as a file for this device.
+priv fn exported(client: host.Client, query: str) -> http.Response needs { host.Crew, host.Apps, host.Guard, host.Notify, host.Guests } {
+    let input = TakeOut { export: Export { address: asked(query, "note"), format: asked(query, "format"), language: asked(query, "language") }, from_web: asked(query, "web") == "1" }
+    let output = match host.answer_one(client, std.json.encode(wire.Ask.Call { id: 1, action: "notes.take_out", input: std.json.encode(input), confirm: "" })) {
+        .Done { output, .. } => output
+        .Failed { error, .. } | .Refused { error } => return failed(400, error)
+        _ => return http.Response.status(400)
+    }
+    let .Ok(found) = try std.json.decode<Picture>(output) else { return http.Response.status(400) }
+    let .Ok(bytes) = try std.enc.base64_decode_vec(std.bytes.of_str(found.data), .Standard) else { return http.Response.status(400) }
+    http.Response.bytes(200, bytes).with_content_type(found.kind).with_header("Content-Security-Policy", EXPORT_MAY).with_header("X-Content-Type-Options", "nosniff").with_header("Cache-Control", "no-store")
 }
 
 /// `?look=...&text=...`: the theme as in [[colours_of]], and what [[diagram.drawn]] takes. The reason why it cannot be drawn is for the reader.

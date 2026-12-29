@@ -1,0 +1,106 @@
+namespace win.paper
+
+@derive(Copy, Eq, Show)
+pub enum PaperError {
+    /// Edge was taken off this computer.
+    NoEdge
+    /// It made nothing, or not in time.
+    Failed
+}
+
+pub shareable service Paper {
+    /// `page` is a whole page of HTML that needs no other file.
+    fn pdf(page: str) -> Vec<u8> fails { PaperError }
+    /// Puts the page into a file for the browser, and answers its path. The next one takes its place.
+    fn lay(page: str) -> str fails { PaperError }
+}
+
+/// The installed program and never one found on `PATH`, which other programs can change.
+priv const EDGES: [str; 2] = [r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"]
+
+/// A long note with many pictures takes some seconds.
+priv const PATIENCE: u64 = 45_000_000_000
+
+/// `folder` is only for this. What it holds are texts of notes, so nothing stays there for long.
+pub layer Live(folder: str): Paper needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let own: str = emptied(folder)
+
+    fn pdf(page: str) -> Vec<u8> fails { PaperError } {
+        let edge = installed() ?? fail .NoEdge
+        let place = std.path.join(own, "${std.sys.Clock.now()}")
+        defer { let _ = try std.sys.Fs.remove_tree(place) }
+        let source = std.path.join(place, "page.html")
+        write(place, source, page)?
+        let made = std.path.join(place, "page.pdf")
+        // Its own profile: with that of the person, a running Edge would take the order and print nothing.
+        run([
+            edge, "--headless", "--disable-gpu", "--no-first-run", "--disable-extensions", "--no-pdf-header-footer",
+            "--user-data-dir=${std.path.join(place, "edge")}", "--print-to-pdf=$made", address_of(source),
+        ])
+        std.sys.Fs.read(made) catch { _ => fail .Failed }
+    }
+    fn lay(page: str) -> str fails { PaperError } {
+        let path = std.path.join(own, "print.html")
+        write(own, path, page)?
+        path
+    }
+}
+
+priv fn emptied(folder: str) -> str needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(folder)
+    folder.clone()
+}
+
+priv fn installed() -> Option<str> needs { std.sys.Fs } {
+    for one in EDGES { if std.sys.Fs.exists(one) ?? false { return .Some(one.clone()) } }
+    .None
+}
+
+priv fn write(folder: str, path: str, text: str) needs { std.sys.Fs } fails { PaperError } {
+    std.sys.Fs.make_dir_all(folder) catch { _ => fail .Failed }
+    std.sys.Fs.write(path, std.bytes.of_str(text)) catch { _ => fail .Failed }
+}
+
+/// Whether it did its work, the file tells.
+priv fn run(all: Vec<str>) needs { std.sys.Process, std.sys.Clock } {
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false }
+    let .Ok(child) = try std.sys.spawn_io(std.sys.argv_command(all), options) else { return }
+    let _ = try child.wait_within(PATIENCE)
+    child.abort()
+}
+
+/// `C:\My notes\a.html` as `file:///C:/My%20notes/a.html`.
+priv fn address_of(path: str) -> str {
+    let parts: Vec<str> = []
+    for part in path.replace("\\", "/").split("/") { parts.push(if part.ends_with(":") { part.clone() } else { escaped(part) }) }
+    "file:///${std.text.join(parts, "/")}"
+}
+
+priv fn escaped(part: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, part)
+    out
+}
+
+/// For tests: what comes out is `%PDF` and the page.
+pub layer Test: Paper {
+    fn pdf(page: str) -> Vec<u8> fails { PaperError } { std.bytes.of_str("%PDF $page") }
+    fn lay(_page: str) -> str fails { PaperError } { "C:\\print.html" }
+}
+
+test "a path as the address of a file" {
+    std.test.assert_eq("spaces", address_of("C:\\My notes\\1/page.html"), "file:///C:/My%20notes/1/page.html")
+}
+
+test "without Edge there is no PDF, and a page to print takes the place of the last one" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("paper-")?.keep()
+        provide { std.sys.MemFs } {
+            provide { Live(folder) } {
+                assert (try Paper.pdf("a")) == .Err(.NoEdge)
+                let path = Paper.lay("a")?
+                assert Paper.lay("b")? == path && std.sys.Fs.read_text(path)? == "b"
+            }
+        }
+    }
+}
