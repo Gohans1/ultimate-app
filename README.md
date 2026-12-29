@@ -10,6 +10,7 @@ One light Windows program for everything I need on my computer. The same app is 
 - **Power**: shut down, restart or sleep, now or at a time.
 - **Screen**: its brightness, for browsing and for games.
 - **Localhost**: every server on this computer, with a button to share it on Tailscale.
+- **Slice Player**: your music, from YouTube links and files, with playlists, mixes and slices: parts of a song that play like songs. It plays on the computer, or on the phone or browser that asks for it.
 - **Colour** and **Draw**: take a colour from the screen, draw on it.
 - **Lumen**: a studio with a bust and lamps, to learn how a portrait is lit.
 
@@ -25,6 +26,8 @@ out/ultimate/ultimate.exe open
 `ultimate list` shows what the command line can do, and `ultimate mcp` is the server for an agent. Another device needs a code from Settings, Devices. The program listens on this computer only; Tailscale brings its page to the other devices.
 
 `blood run build.main -- public` makes the other page: only the games that are marked as public, for any web server. There are none yet.
+
+Slice Player loads links with `yt-dlp` and reads some kinds of files with `ffmpeg`, when they are on the PATH. Its Settings say whether they are.
 
 `blood test` and `blood lint` check everything. No test shuts a computer down or touches a real League: they run on fakes.
 
@@ -47,6 +50,8 @@ How it fits together: [docs/architecture.md](docs/architecture.md). Games: [docs
 | File | Why |
 |---|---|
 | `programs/page/page.js`, `note.js` | A browser hands events, sockets and its page only to JavaScript. They decide nothing: Blood says what to change. |
+| `programs/page/sound.js`, `ticker.js` | Plays the songs of Slice Player on this device. Which one, from where and how loud is decided in Blood. |
+| `programs/page/files.js` | Reads files that were chosen or dropped, and sends them in pieces. |
 | `programs/page/worker.js` | A notification reaches a closed page only through a service worker. |
 | `apps/lumen/web/lumen.js`, `bridge.js` | WebGL, pointers and the two canvases of Lumen on a page. What to draw and what a hand means is decided in Blood. |
 | `apps/lumen/scene/glsl` | The shaders. A graphics card takes only GLSL here. |
