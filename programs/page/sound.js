@@ -125,9 +125,13 @@ class Player {
     }
   }
 
-  setLevel(song) {
+  // Smoothly, unless the deck is silent: a new song would begin at the level of the one before.
+  setLevel(song, isAtOnce = false) {
     const gain = song.gain > 0 && Number.isFinite(song.gain) ? song.gain : 1
-    song.deck.level.gain.setTargetAtTime(curved(song.volume) * gain, this.context.currentTime, 0.01)
+    const level = song.deck.level.gain, now = this.context.currentTime, value = curved(song.volume) * gain
+    level.cancelScheduledValues(now)
+    if (isAtOnce) level.setValueAtTime(value, now)
+    else level.setTargetAtTime(value, now, 0.01)
   }
 
   fadeTo(deck, value, seconds) {
@@ -205,7 +209,7 @@ class Player {
     if (!isThere) return this.fail()
     await this.moveTo(song, from)
     if (this.song !== song) return
-    this.setLevel(song)
+    this.setLevel(song, true)
     song.crossing = crossing
     if (song.isPaused) song.phase = 'paused'
     else await this.start(song)
