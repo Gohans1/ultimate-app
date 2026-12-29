@@ -16,7 +16,7 @@ pub struct CheckpointStatus {
 
 /// File-level operations on the connection behind `sql.Db`. They wait for their turn like any
 /// query, so call them outside a transaction.
-pub service Sqlite {
+pub shareable service Sqlite {
     /// Writes a compact copy of the database to `path`, which must not exist or be empty. Commits
     /// still in the write-ahead log are included.
     fn vacuum_into(path: str) fails { Failure }
@@ -39,7 +39,7 @@ pub service Sqlite {
 }
 
 /// `sql.Db`'s operations with the full `Failure`, for `Session` to build on.
-pub service Statements {
+pub shareable service Statements {
     priv fn statement(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { Failure }
     priv fn script(s: str) fails { Failure }
     priv fn start(mode: sql.TxMode) -> u64 fails { Failure }
@@ -70,9 +70,14 @@ pub struct OpenOptions {
 }
 
 priv fn open_options(path: str, options: OpenOptions) -> Pool needs { Lib } fails { Failure } {
+    pool_open(path, conn_options(options)?, options.wait_ms)?
+}
+
+priv fn shut_pool(options: OpenOptions) -> Pool needs { Lib } fails { Failure } { pool_of(conn_options(options)?, options.wait_ms, .Closed) }
+
+priv fn conn_options(options: OpenOptions) -> ConnOptions fails { Failure } {
     let cache_cap = options.stmt_cache.cap() catch { _ => fail usage("use StmtCache.Off instead of a cache of 0") }
-    let conn = ConnOptions { mode: options.mode, setup: options.setup.clone(), busy_ms: options.busy_ms, cache_cap }
-    pool_open(path, move conn, options.wait_ms)?
+    ConnOptions { mode: options.mode, setup: options.setup.clone(), busy_ms: options.busy_ms, cache_cap }
 }
 
 /// Opens a database file (or `":memory:"`) on one connection that any number of tasks and threads
@@ -97,6 +102,27 @@ pub layer Open(path: str, options: OpenOptions): sql.Db, Sqlite, Statements need
     fn start(mode: sql.TxMode) -> u64 fails { Failure } { pool_begin(pool, mode)? }
     fn finish(tx_id: u64, statement: str) fails { Failure } { pool_end(pool, tx_id, statement)? }
 
+    fn vacuum_into(dest: str) fails { Failure } {
+        let _ = pool_run(pool, .Auto, .Exec, "VACUUM INTO ?1", [sql.Val.Text(dest.clone())], 0)?
+    }
+    fn checkpoint(mode: CheckpointMode) -> CheckpointStatus fails { Failure } { pool_checkpoint(pool, mode)? }
+    fn integrity_check() -> Vec<str> fails { Failure } { pool_lines(pool, "PRAGMA integrity_check")? }
+    fn quick_check() -> Vec<str> fails { Failure } { pool_lines(pool, "PRAGMA quick_check")? }
+    fn close() fails { Failure } { pool_shut(pool)? }
+    fn reopen(new_path: str) fails { Failure } { pool_reopen(pool, new_path)? }
+}
+
+/// The same without a file at first: [[Sqlite.reopen]] opens one when it is needed. Its queries go through a [[Session]].
+pub layer Shut(options: OpenOptions): Sqlite, Statements needs { Lib } fails { Failure } {
+    let pool: Pool = shut_pool(options)?
+    defer pool_close(move pool)
+
+    fn statement(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { Failure } {
+        pool_run(pool, tx, kind, s, params, stmt_id)?
+    }
+    fn script(s: str) fails { Failure } { pool_exec_script(pool, s)? }
+    fn start(mode: sql.TxMode) -> u64 fails { Failure } { pool_begin(pool, mode)? }
+    fn finish(tx_id: u64, statement: str) fails { Failure } { pool_end(pool, tx_id, statement)? }
     fn vacuum_into(dest: str) fails { Failure } {
         let _ = pool_run(pool, .Auto, .Exec, "VACUUM INTO ?1", [sql.Val.Text(dest.clone())], 0)?
     }
