@@ -70,12 +70,13 @@ priv enum ToPlaylists {
     Rename { playlist: str, name: str },
     SetSources { playlist: str, sources: Vec<str> },
     SetCover { playlist: str, song: Option<str> },
-    /// What it does not have is passed over, and what the playlist holds already keeps its place.
+    /// One at the top, several at the end. What the library does not have is passed over, and what the playlist holds already
+    /// keeps its place.
     Add { playlist: str, songs: Vec<music.model.BatchPlaylistItemInput> },
 }
 
-/// The playlist it was done to, and how many songs were added.
-priv fn done(what: ToPlaylists) -> (str, u64) needs { sql.Db, std.sys.Random, win.sqlite.LastError } fails { action.Error } {
+/// The playlist it was done to.
+priv fn done(what: ToPlaylists) -> str needs { sql.Db, std.sys.Random, win.sqlite.LastError } fails { action.Error } {
     try {
         let changed: Option<music.model.Playlist> = match what {
             .Make { name, above } => .Some(music.store.create_playlist(name, .None, above)?),
@@ -83,9 +84,12 @@ priv fn done(what: ToPlaylists) -> (str, u64) needs { sql.Db, std.sys.Random, wi
             .Rename { playlist, name } => music.store.update_playlist(playlist, name)?,
             .SetSources { playlist, sources } => music.store.set_mix_sources(playlist, sources)?,
             .SetCover { playlist, song } => music.store.set_playlist_cover(playlist, song)?,
-            .Add { playlist, songs } => return (playlist.clone(), music.store.add_playlist_items_batch(playlist, songs)?.len()),
+            .Add { playlist, songs } => {
+                if songs.len() == 1 { let _ = music.store.add_playlist_item(playlist, songs[0].track_id, songs[0].segment_id)? } else { let _ = music.store.add_playlist_items_batch(playlist, songs)? }
+                return playlist.clone()
+            }
         }
-        ((changed ?? fail no_playlist()).id.clone(), 0)
+        (changed ?? fail no_playlist()).id.clone()
     } catch {
         action.Error { .. } => fail no_playlist()
         music.store.Error.PlaylistNotFound(_) => fail no_playlist()
@@ -105,7 +109,7 @@ priv fn done(what: ToPlaylists) -> (str, u64) needs { sql.Db, std.sys.Random, wi
 
 priv fn create_playlist(input: music.CreatePlaylist) -> str needs { sql.Db, std.sys.Random, win.sqlite.LastError } fails { action.Error } {
     let songs = wanted_items(input.songs)?
-    let (id, _) = done(.Make { name: name_of(input.name)?, above: some_id(input.above) })?
+    let id = done(.Make { name: name_of(input.name)?, above: some_id(input.above) })?
     if !songs.is_empty() { let _ = done(.Add { playlist: id.clone(), songs })? }
     id
 }
@@ -116,7 +120,7 @@ priv fn create_mix(input: music.CreateMix) -> str needs { sql.Db, std.sys.Random
         for id in input.sources { sources.push(existing_playlist(id)?.name.clone()) }
         music.rules.mix_name(sources)
     }
-    done(.MakeMix { name, sources: input.sources.clone() })?.0.clone()
+    done(.MakeMix { name, sources: input.sources.clone() })?
 }
 
 priv fn delete_playlist(input: music.DeletePlaylist) needs { sql.Db, win.sqlite.LastError } fails { action.Error } {
@@ -132,9 +136,12 @@ priv fn wanted_items(songs: [music.Which]) -> Vec<music.model.BatchPlaylistItemI
 }
 
 priv fn add_to_playlist(input: music.AddTo) -> music.Changed needs { sql.Db, std.sys.Random, win.sqlite.LastError } fails { action.Error } {
-    let (_, count) = done(.Add { playlist: input.playlist.clone(), songs: wanted_items(input.songs)? })?
-    music.Changed { count: count.to_u32() }
+    let before = songs_held(input.playlist)?
+    let _ = done(.Add { playlist: input.playlist.clone(), songs: wanted_items(input.songs)? })?
+    music.Changed { count: (songs_held(input.playlist)? - before).to_u32() }
 }
+
+priv fn songs_held(playlist: str) -> u64 needs { sql.Db, win.sqlite.LastError } fails { action.Error } { (music.store.get_playlist_items(playlist) catch { e => fail off(e) }).len() }
 
 priv fn remove_from_playlist(input: music.RemoveFrom) -> music.Changed needs { sql.Db, win.sqlite.LastError } fails { action.Error } {
     let _ = existing_playlist(input.playlist)?
