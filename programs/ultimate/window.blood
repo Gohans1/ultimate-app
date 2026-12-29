@@ -27,12 +27,12 @@ priv const IDLE_WAIT_MS: u64 = 1000
 /// How fast the page catches up with the wheel.
 priv const WHEEL_EASE_MS: f64 = 45.0
 /// A notch is 24 points to `ui`, and 100 to a browser.
-priv const WHEEL_SCALE: f64 = 100.0 / 24.0
+priv const BROWSER_WHEEL: f64 = 100.0 / 24.0
 /// Longer than any answer of the program.
 priv const MAX_ANSWER: u64 = 128 << 20
 
 pub bundle Around = {
-    lumen.process.Thread, win.desktop.Pictures, win.desktop.Picker, win.desktop.Drops, Inbox, DeskApi, ui.WindowHost, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.TlsRoots, std.tasks.Tasks,
+    lumen.process.Thread, win.desktop.Pictures, win.desktop.Picker, Inbox, DeskApi, ui.WindowHost, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.TlsRoots, std.tasks.Tasks,
 }
 
 pub fn show_window(told: str, home: str) -> u8 needs { Around } {
@@ -108,10 +108,12 @@ priv struct Desk {
     wheel_mods: u32 = 0
     /// Where the caret of the open note is, as an input method was told last.
     caret: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
-    /// Where the page of Slice Player is, as it was told last.
+    /// Where Slice Player is, as it was told last.
     player: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
     /// It has its fonts.
     is_player_ready: bool = false
+    /// Files can be dropped on the window.
+    takes_files: bool = false
     covers: PlayerCovers = PlayerCovers {}
 }
 
@@ -135,7 +137,6 @@ priv fn run_window(out: std.sync.Channel<(u64, str)>, errands: std.sync.Channel<
     if is_apart { desk.shell.pane.tell(face.APART, host.now_ms()) }
     if place == app.SEARCH { ui.dispatch_with(mut scene, mut desk.shell, .Command, shell.draw, shell.on) }
     let worn = desk.shell.wears.clone()
-    let takes_files = false
     let easel = Easel {}
     defer Easel.close(move easel)
     let cabinet = Cabinet {}
@@ -150,18 +151,14 @@ priv fn run_window(out: std.sync.Channel<(u64, str)>, errands: std.sync.Channel<
         let is_new = easel.follow(mut scene, mut desk, window)
         if cabinet.follow(mut scene, mut desk) { is_new = true }
         let moving = fit_note(mut scene, mut desk, mut sh) || is_moving || is_new
-        if desk.shell.list_id() is .Some(id) && scene.rect_of(id) is .Some(rect) && desk.shell.sees(rect, scene.vp().h) is .Some(msg) { ui.dispatch_with(mut scene, mut desk.shell, move msg, shell.draw, shell.on) }
-        let _ = sh.set_cursor(if desk.shell.shows_music() { scene.cursor() ?? .Default } else { desk.shell.cursor() })
+        let cursor = desk.shell.cursor()
+        let _ = sh.set_cursor(if desk.shell.shows_music() && cursor == .Default { scene.cursor() ?? .Default } else { cursor })
         let many = sh.poll(wait_ms(scene, moving, sooner(sooner(sooner(memory.due(now_ms()), desk.shell.wait(host.now_ms())), easel.wait()), cabinet.wait())), mut events)
         desk.shell.is_front = DeskApi.front() == window
         // What is typed after a quiet while has its own time, not that of the last picture.
         let _ = desk.shell.client.tick(host.now_ms())
         for i in 0..many { if !take(mut scene, mut desk, mut sh, events[i]) { return 0 } }
         catch_up(mut scene, mut desk, mut sh)
-        let files = desk.shell.client.page.files.clone()
-        if files is .Some(_) != takes_files { takes_files = !takes_files; win.desktop.Drops.accept(window, takes_files) }
-        let dropped = win.desktop.Drops.take()
-        if files is .Some(taking) && !dropped.is_empty() { hand_over(mut scene, mut desk, taking, dropped) }
         for wanted in move desk.shell.take_wanted() { let _ = errands.try_send(Errand { wanted: move wanted, scale: scale_of(window) }) }
         for id in desk.shell.take_gone() { sh.release_image(id) }
         memory.keep(window, desk.shell, now_ms())
@@ -185,11 +182,6 @@ priv fn run_window(out: std.sync.Channel<(u64, str)>, errands: std.sync.Channel<
                 }
                 .GameToFront => cabinet.bring_to_front()
                 .GameAgain => cabinet.start_again()
-                .Choose { files, is_folder } => {
-                    let endings: Vec<str> = if is_folder { [] } else { files.endings.clone() }
-                    let paths = win.desktop.Picker.pick(window, desk.shell.client.say(files.kinds), endings) catch { e => { std.sys.Stdio.eprintln("error: no files can be chosen: $e"); [] } }
-                    if !paths.is_empty() { hand_over(mut scene, mut desk, files, paths) }
-                }
                 .Restart => {
                     start_anew()
                     return 0
@@ -197,10 +189,6 @@ priv fn run_window(out: std.sync.Channel<(u64, str)>, errands: std.sync.Channel<
             }
         }
     }
-}
-
-priv fn hand_over(mut scene: ui.Scene<shell.Msg>, mut desk: Desk, files: face.Files, paths: Vec<str>) {
-    ui.dispatch_with(mut scene, mut desk.shell, .Does(files.paths.json(std.json.encode(paths)), files.kinds.clone()), shell.draw, shell.on)
 }
 
 fn side_of(worn: shell.Worn) -> ui.tokens.Theme { if worn.is_dark { .Dark } else { .Light } }
@@ -249,16 +237,20 @@ priv fn show(mut scene: ui.Scene<shell.Msg>, mut desk: Desk, mut sh: ui.Window) 
 
 fn tell_player(mut scene: ui.Scene<shell.Msg>, mut desk: Desk, move at: shell.AtMusic) { ui.dispatch_with(mut scene, mut desk.shell, .Music(move at), shell.draw, shell.on) }
 
-/// Gives the page of Slice Player its fonts, and tells it how much room there is. True when that is new.
+/// Gives Slice Player its fonts, and tells it how much room there is. True when that is new.
 priv fn fit_player(mut scene: ui.Scene<shell.Msg>, mut desk: Desk, mut sh: ui.Window) -> bool needs { ui.WindowHost, std.sys.Stdio, std.sys.Process } {
-    let is_here = desk.shell.shows_music()
-    if is_here && !desk.is_player_ready {
+    let is_page = desk.shell.music.is_here
+    let _ = sh.set_browser_look(is_page)
+    if is_page != desk.takes_files {
+        desk.takes_files = is_page
+        let _ = sh.accept_files(is_page)
+    }
+    if !desk.shell.shows_music() { return false }
+    if !desk.is_player_ready {
         desk.is_player_ready = true
         load_player_fonts(mut sh)
     }
-    let _ = sh.set_browser_look(is_here)
-    if !is_here { return false }
-    let rect = scene.rect_of(shell.music_id()) ?? return false
+    let rect = scene.rect_of(desk.shell.music_id()) ?? return false
     if rect == desk.player { return false }
     desk.player = rect
     tell_player(mut scene, mut desk, .Placed(rect))
@@ -303,7 +295,7 @@ priv const CTRL: u32 = 1
 priv fn take(mut scene: ui.Scene<shell.Msg>, mut desk: Desk, mut sh: ui.Window, event: ui.engine.HostEvent) -> bool needs { ui.WindowHost, std.sys.Fs } {
     if event.kind == ui.engine.EV_QUIT { return false }
     if event.kind == ui.engine.EV_FILES {
-        if !desk.shell.shows_music() { return true }
+        if !desk.shell.music.is_here { return true }
         let input = sh.event_input(event, 0.0, 0.0)
         if input is .Some(.FilesDropped { paths, .. }) { tell_player(mut scene, mut desk, .Dropped(files_at(paths))) } else { tell_player(mut scene, mut desk, .FilesOver(input is .Some(.FilesOver { .. }))) }
         return true
@@ -311,7 +303,7 @@ priv fn take(mut scene: ui.Scene<shell.Msg>, mut desk: Desk, mut sh: ui.Window, 
     if event.kind == ui.engine.EV_SCROLL && event.a == 0 && event.mods & CTRL == 0 {
         if desk.wheel == 0.0 { desk.wheel_at = now_ms() }
         desk.wheel_mods = event.mods
-        desk.wheel -= event.b.to_f64() / 16.0 * WHEEL_SCALE
+        desk.wheel -= event.b.to_f64() / 16.0 * if desk.shell.music.is_here { BROWSER_WHEEL } else { 4.0 }
         return true
     }
     sh.route_event_with(event, mut scene, mut desk.shell, shell.draw, shell.on)
