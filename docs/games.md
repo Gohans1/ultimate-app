@@ -13,7 +13,7 @@ apps/<name>/
     package.blood   the program for the browser, built with --target wasm32-unknown-unknown --emit cdylib
     *.blood         its exports
     game.js         the browser: GPU, input, sound, files, what is kept
-    assets/         files beside it, all in one folder. Optional.
+    assets/         files beside it. Optional.
   <other folders>   the rest of the game, as packages of their own that `web/` depends on
 ```
 
@@ -41,22 +41,22 @@ All rules, the scene, the camera and what is to be drawn live in Blood packages 
 
 ## The window
 
-In a browser and on a phone the game draws with WebGPU. In the window of the program it draws natively, not in a web view, with [bgpu](https://github.com/Joseluk/bgpu) (MIT, written in Blood): one API and WGSL for Direct3D 12, Vulkan and the WebGPU of a browser. Its author says that the API still changes and that in a browser it needs WebAssembly JSPI. The program itself does not use bgpu: only the game's own folder depends on it.
+In a browser and on a phone the game draws with WebGPU. In the window of the program it draws natively, not in a web view, with [bgpu](https://github.com/Joseluk/bgpu) (MIT, written in Blood): one API and WGSL for Direct3D 12, Vulkan and the WebGPU of a browser. Its author says that the API still changes and that in a browser it needs WebAssembly JSPI. The program itself does not use bgpu: only the game's own folder depends on it, and a copy lies in `vendor/bgpu`.
 
 ```
 apps/<name>/
   web/       as above
-  native/    package.blood and main.blood: the same core, drawn with bgpu
+  native/    package.blood and main: the same core, drawn with bgpu in a window of its own. Optional.
+    files.py what turns the files of `web/assets` into those the window reads. Optional.
 ```
 
-- `native/` becomes a program of its own beside `ultimate.exe`. It is started when its page is opened and ended when the page is left, so nothing of it, neither code nor memory of the GPU, is there before or after. A game that crashes does not take the program with it.
-- It is started with `--window <handle> --size <wide>x<high> --language en|vi`. With `--window` it makes its window a child of that one and fills it; the program moves and sizes that place with the page. Without it, it opens a window of its own.
-- It ends by itself when the place is gone, or its standard input closes. It has five seconds to save.
+- The build makes it `games/<name>/<name>.exe` beside `ultimate.exe`, with its files beside it. `files.py` is called with the folder it reads and the folder it writes.
+- It is started when its page is opened in the window and ended when the page is left (`programs/ultimate/game.blood`), so nothing of it, neither code nor memory of the GPU, is there before or after. A game that crashes does not take the program with it. The page shows whether it runs, brings it to the front, and starts it again after it was closed (`ui/shell/game.blood`).
+- It is started with `--tied --language en|vi`. With `--tied` it ends by itself when its standard input closes, and has five seconds to save. Without it, it is a program that anybody can start.
+- The title of its window is the English title in the catalogue: that is how the program finds it.
 - Progress lies in the program's data folder, under the game's name. It is not shared with the browser.
 
-Which of the two ways is used: **a window of its own**, until the other one has been tried. `ui` has no place for foreign drawing, a child window of another process makes both wait for each other's input, and whether it lies right above what `ui` draws must be seen first. The page of the game then shows what runs and a button to bring it to the front.
-
-Not built yet: it comes with the first game. The web side above is.
+It does not lie inside the window of the program: `ui` has no place for foreign drawing, and a child window of another process makes both wait for each other's input.
 
 ## Before it is public
 

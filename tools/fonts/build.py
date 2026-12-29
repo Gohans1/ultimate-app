@@ -59,7 +59,7 @@ FILLED = {
     "server": ([0, 1], []), "lamp-desk": ([0, 1, 3], [2]), "pipette": ([2], [0, 1]), "pencil-line": ([1], [0]), "settings": ([0], []),
     "folder": ([0], []), "shield": ([0], []), "cpu": ([0], [2, 3, 4, 5, 6, 7, 8, 9]), "images": ([3], [0]), "box": ([0], []),
     "layout-grid": ([0, 1, 2, 3], []), "file-text": ([0], []), "bookmark": ([0], []), "pin": ([1], [0]), "notebook": ([4], [0, 1, 2, 3]),
-    "monitor": ([0], [1, 2]),
+    "monitor": ([0], [1, 2]), "flask-conical": ([0], [1]),
 }
 UNIT = 40
 FIRST = 0xE000

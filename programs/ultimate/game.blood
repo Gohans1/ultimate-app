@@ -1,0 +1,93 @@
+/// The game whose page is open in the window: a program of its own, from when its page is opened until it is left. See `docs/games.md`.
+namespace ultimate
+
+struct Cabinet {
+    /// The game whose page is open.
+    about: Option<face.About> = .None
+    player: Option<std.sys.IoChild> = .None
+    /// The one whose page was left last, and until when it may save.
+    leaving: Option<std.sys.IoChild> = .None
+    until_ns: u64 = 0
+    wants_again: bool = false
+}
+
+priv const TIME_TO_SAVE_NS: u64 = 5_000_000_000
+priv const LOOKS_MS: i64 = 250
+
+/// Starts and ends the game as the page wants it. True when that changed the page itself, so that there is another picture of it to draw.
+fn Cabinet.follow(mut c: Cabinet, mut scene: ui.Scene<shell.Msg>, mut desk: Desk) -> bool needs { ui.WindowHost, std.sys.Process, std.sys.Fs } {
+    let now = ui.WindowHost.now_ns()
+    c.sweep(now)
+    let open = desk.shell.game()
+    let is_other = name_of(open) != name_of(c.about)
+    let play: Option<shell.Play> = .None
+    if is_other || std.mem.take(mut c.wants_again) {
+        c.leave(now)
+        c.about = open
+        if c.about is .Some(about) { play = .Some(c.start(about.name, desk.shell.client.facts.language)) }
+    } else if std.mem.take(mut c.player) is .Some(child) {
+        if has_ended(mut child) {
+            child.abort()
+            play = .Some(.Ended)
+        } else if std.mem.replace(mut c.player, .Some(move child)) is .Some(other) { other.abort() }
+    }
+    let .Some(is) = play else { return false }
+    ui.dispatch_with(mut scene, mut desk.shell, .Game(.Is(is)), shell.draw, shell.on)
+    true
+}
+
+fn Cabinet.start_again(mut c: Cabinet) { c.wants_again = true }
+
+/// Its window has the title of the game. While it is not there yet, it will come to the front by itself.
+fn Cabinet.bring_to_front(c: Cabinet) needs { DeskApi } {
+    let .Some(child) = c.player else { return }
+    let .Some(about) = c.about else { return }
+    let window = window_of(child.pid(), about.title.en)
+    if window != 0 { bring_to_front(window) }
+}
+
+/// How long the window may sleep while a game is there: nobody wakes it when that ends.
+fn Cabinet.wait(c: Cabinet) -> Option<i64> { if c.player is .Some(_) || c.leaving is .Some(_) { .Some(LOOKS_MS) } else { .None } }
+
+/// After the window, with the same time to save as when its page is left.
+fn Cabinet.close(move c: Cabinet) needs { std.sys.Process } {
+    let Cabinet { player, leaving, .. } = move c
+    if move leaving is .Some(one) { end(move one) }
+    if move player is .Some(child) { end(move child) }
+}
+
+priv fn end(move child: std.sys.IoChild) needs { std.sys.Process } {
+    child.close_stdin()
+    let _ = try child.wait_within(TIME_TO_SAVE_NS)
+    child.abort()
+}
+
+priv fn name_of(about: Option<face.About>) -> str { if about is .Some(one) { one.name.clone() } else { "" } }
+
+priv fn Cabinet.start(mut c: Cabinet, name: str, language: app.Language) -> shell.Play needs { std.sys.Process, std.sys.Fs } {
+    let path = beside("games/$name/$name.exe")
+    if !(std.sys.Fs.exists(path) ?? false) { return .Missing }
+    let command = std.sys.command(path)
+    for word in ["--tied", "--language", match language { .En => "en", .Vi => "vi" }] { std.sys.arg(mut command, word) }
+    let .Ok(child) = try std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false }) else { return .Refused }
+    // Nothing is there: whoever starts one has let the last one go.
+    if std.mem.replace(mut c.player, .Some(move child)) is .Some(other) { other.abort() }
+    .Runs
+}
+
+/// It ends by itself once its input is closed.
+priv fn Cabinet.leave(mut c: Cabinet, now_ns: u64) needs { std.sys.Process } {
+    let .Some(child) = std.mem.take(mut c.player) else { return }
+    child.close_stdin()
+    // Whoever leaves two games in five seconds ends the first.
+    if std.mem.replace(mut c.leaving, .Some(move child)) is .Some(other) { other.abort() }
+    c.until_ns = now_ns + TIME_TO_SAVE_NS
+}
+
+/// Lets go of the one that was left once it has ended, and ends it when it did not in time.
+priv fn Cabinet.sweep(mut c: Cabinet, now_ns: u64) needs { std.sys.Process } {
+    let .Some(one) = std.mem.take(mut c.leaving) else { return }
+    if now_ns >= c.until_ns || has_ended(mut one) { one.abort() } else if std.mem.replace(mut c.leaving, .Some(move one)) is .Some(other) { other.abort() }
+}
+
+priv fn has_ended(mut child: std.sys.IoChild) -> bool { (try child.try_wait()).ok() is .Some(.Some(_)) }
