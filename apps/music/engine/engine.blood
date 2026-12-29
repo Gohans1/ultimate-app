@@ -1,0 +1,242 @@
+namespace music.engine
+
+/// What the engine works with. The program provides what is not in [[Whole]].
+pub bundle Works = {
+    music.ingest.Ingest, music.ingest.Log, music.ingest.BackupLock, music.ingest.LibraryWriters, music.model.Events, Gate, Marks, Lines,
+    win.sqlite.Statements, win.sqlite.Sqlite, win.sqlite.Lib, win.icu.Text, win.http.Web, music.sound.Player,
+    music.media.WaveformJobs, music.media.ThumbnailSlots, music.media.FileAttributes, store.Store, action.Host,
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks,
+}
+
+/// The program provides beside it: `Ingest.Memory(settings(folder))`, `win.sqlite.Shut` and `music.sound.Player`.
+pub bundle Whole = {
+    Live, Gate.Memory, Writers, Marks.Live, Lines.Memory, music.ingest.BackupLock.Memory, music.media.WaveformJobs.Memory,
+    music.media.ThumbnailSlots.Memory, win.icu.Text.Live,
+}
+
+/// Everything of the music player is in this folder, `music.db` with the library first of all.
+pub fn settings(folder: str) -> music.ingest.IngestConfig needs { std.sys.Fs } {
+    music.ingest.IngestConfig { paths: music.ingest.LibraryPaths.of(folder, std.path.join(folder, "music.db")) }
+}
+
+/// Whoever needs several takes them in this order.
+priv struct Desk {
+    opening: std.sync.Mutex<bool>,
+    /// The library as the lists show it.
+    shelf: std.sync.Mutex<Shelf>,
+    /// Held while the queue is written, so that an older one never comes last.
+    saving: std.sync.Mutex<u64>,
+    stage: std.sync.Mutex<Stage>,
+    /// Where the sound of each song is, by its id.
+    paths: std.sync.Mutex<Map<str, str>>,
+    asks: std.sync.Mutex<Asks>,
+    keeping: std.sync.Mutex<Option<Keep>>,
+    /// Songs whose cover could not be fetched, and when.
+    coverless: std.sync.Mutex<Map<str, u64>>,
+    /// Songs whose loudness nothing can measure.
+    unmeasurable: std.sync.Mutex<Set<str>>,
+}
+
+priv fn new_desk() -> Desk needs { std.sys.Clock } {
+    Desk {
+        opening: std.sync.Mutex.new(false),
+        shelf: std.sync.Mutex.new(Shelf { library: music.rules.Library.empty() }),
+        saving: std.sync.Mutex.new(0u64),
+        stage: std.sync.Mutex.new(Stage { deck: music.rules.Deck.new(std.sys.Clock.now()) }),
+        paths: std.sync.Mutex.new<Map<str, str>>(Map.new()),
+        asks: std.sync.Mutex.new(Asks {}),
+        keeping: std.sync.Mutex.new<Option<Keep>>(.None),
+        coverless: std.sync.Mutex.new<Map<str, u64>>(Map.new()),
+        unmeasurable: std.sync.Mutex.new<Set<str>>(Set.new()),
+    }
+}
+
+priv fn end_desk(move desk: Desk) {
+    let Desk { opening, shelf, saving, stage, paths, asks, keeping, coverless, unmeasurable } = desk
+    let _ = std.sync.Mutex.into_inner(move opening)
+    let _ = std.sync.Mutex.into_inner(move shelf)
+    let _ = std.sync.Mutex.into_inner(move saving)
+    let _ = std.sync.Mutex.into_inner(move stage)
+    let _ = std.sync.Mutex.into_inner(move paths)
+    let _ = std.sync.Mutex.into_inner(move asks)
+    let _ = std.sync.Mutex.into_inner(move keeping)
+    let _ = std.sync.Mutex.into_inner(move coverless)
+    let _ = std.sync.Mutex.into_inner(move unmeasurable)
+}
+
+/// A look at the library.
+@inline
+priv fn look<T>(desk: Desk, work: || -> T fails E) -> T needs { Works, sql.Db, win.sqlite.LastError } fails { action.Error, E } {
+    open(desk)?
+    work()?
+}
+
+/// A change to the library. Everybody hears of it before this answers.
+@inline
+priv fn change<T>(desk: Desk, work: || -> T fails E) -> T needs { Works, sql.Db, win.sqlite.LastError } fails { action.Error, E } {
+    open(desk)?
+    if !Gate.begin_change() { fail restoring() }
+    defer Gate.end_change()
+    let out = work()?
+    Marks.touch()
+    fresh(desk)?
+    out
+}
+
+pub layer Live: music.Actions needs { Works } {
+    let desk: Desk = new_desk()
+    defer end_desk(move desk)
+
+    fn now(out: action.Stream<music.Now>) {
+        out.follow(music.NOW) { first_now(desk) }
+    }
+    fn play(input: music.Play) fails { action.Error } { provide { win.sqlite.Session } { look(desk) { => play(desk, input)? }? }; save_queue(desk) }
+    fn resume() fails { action.Error } { provide { win.sqlite.Session } { open(desk)? }; go_on(desk)?; save_queue(desk) }
+    fn pause() { act(desk) { mut deck, _now => deck.pause() }; save_queue(desk) }
+    fn toggle() fails { action.Error } {
+        provide { win.sqlite.Session } { open(desk)? }
+        if desk.stage.with({ mut s => s.deck.is_playing() }) { act(desk) { mut deck, _now => deck.pause() } } else { go_on(desk)? }
+        save_queue(desk)
+    }
+    fn next() { act(desk) { mut deck, now => deck.next(now) }; save_queue(desk) }
+    fn previous() { act(desk) { mut deck, now => deck.previous(now) }; save_queue(desk) }
+    fn seek(input: music.Seek) { act(desk) { mut deck, _now => deck.seek(input.seconds) }; save_queue(desk) }
+    fn seek_by(input: music.SeekBy) { act(desk) { mut deck, _now => deck.seek_by(input.seconds) }; save_queue(desk) }
+    fn shuffle(input: music.Shuffle) { act_on_queue(desk) { mut deck, _now => deck.shuffle(input.on) }; save_queue(desk) }
+    fn repeat(input: music.Repeat) {
+        act(desk) { mut deck, _now => deck.set_loops(input.queue ?? deck.loops_queue, input.song ?? deck.loops_song) }
+        save_queue(desk)
+    }
+    fn set_volume(input: music.Volume) fails { action.Error } {
+        let _ = volume_of(input.percent)?
+        let now = SETTINGS.edit { mut s => s.volume = input.percent; if input.percent > 0 { s.is_muted = false } }?
+        put_settings(desk, now)
+    }
+    fn mute(input: music.Mute) fails { action.Error } { put_settings(desk, SETTINGS.edit { mut s => s.is_muted = input.on }?) }
+    fn queue(_input: music.AsOf) -> music.Queue { provide { win.sqlite.Session } { let _ = try open(desk) }; desk.stage.with { mut s => queue_of(s) } }
+    fn play_entry(input: music.AtEntry) fails { action.Error } {
+        let is_there = false
+        act(desk) { mut deck, now => is_there = deck.play_entry(input.entry, now) }
+        if !is_there { fail no_entry() }
+        save_queue(desk)
+    }
+    fn move_entry(input: music.MoveEntry) fails { action.Error } {
+        let is_there = false
+        act_on_queue(desk) { mut deck, _now => is_there = deck.move_entry(input.entry, if input.behind == 0 { .None } else { .Some(input.behind) }) }
+        if !is_there { fail no_entry() }
+        save_queue(desk)
+    }
+    fn remove_entries(input: music.Entries) -> music.Changed {
+        let count: u64 = 0
+        act_on_queue(desk) { mut deck, now => count = deck.remove(input.entries, now) }
+        save_queue(desk)
+        music.Changed { count: count.to_u32() }
+    }
+    fn clear_queue() { act_on_queue(desk) { mut deck, now => deck.clear(now) }; save_queue(desk) }
+    fn queue_songs(input: music.QueueSongs) fails { action.Error } { provide { win.sqlite.Session } { look(desk) { => queue_songs(desk, input)? }? }; save_queue(desk) }
+    fn listen(input: music.Listen) fails { action.Error } { provide { win.sqlite.Session } { look(desk) { => listen(desk, input)? }? } }
+    fn pause_listening() { act(desk) { mut deck, _now => deck.pause_listening() } }
+    fn stop_listening() { act(desk) { mut deck, _now => deck.stop_listening() } }
+    fn speaker(input: music.Speaker, out: action.Stream<music.Order>) { provide { win.sqlite.Session } { let _ = try open(desk) }; speak(desk, input, out) }
+    fn report(input: music.Report) { provide { win.sqlite.Session } { hear_device(desk, input) } }
+    fn play_at_computer() { come_back(desk) }
+
+    fn changes(out: action.Stream<music.Library>) {
+        out.follow(music.CHANGES) { first_library(desk) }
+    }
+    fn songs(input: music.Wanted) -> music.Songs fails { action.Error } { provide { win.sqlite.Session } { look(desk) { => songs(desk, input)? }? } }
+    fn home(_input: music.AsOf) -> music.Home fails { action.Error } { provide { win.sqlite.Session } { look(desk) { => home(desk)? }? } }
+    fn song(input: music.AboutWhich) -> music.About fails { action.Error } { provide { win.sqlite.Session } { look(desk) { => about(desk, input.song)? }? } }
+    fn edit_song(input: music.EditSong) fails { action.Error } { provide { win.sqlite.Session } { change(desk) { => edit_song(input)? }? } }
+    fn delete_songs(input: music.DeleteSongs) -> music.Changed fails { action.Error } { provide { win.sqlite.Session } { delete_songs(desk, input.songs)? } }
+    fn songs_subject(input: music.DeleteSongs) -> Option<str> {
+        provide { win.sqlite.Session } { let _ = try open(desk) }
+        desk.shelf.with { mut s => named([s.name_of(id) ?? id.clone() for id in input.songs]) }
+    }
+    fn picture(input: music.PictureOf) -> music.Picture fails { action.Error } { provide { win.sqlite.Session } { look(desk) { => picture(desk, input.source)? }? } }
+
+    fn playlists(_input: music.AsOf) -> music.Playlists fails { action.Error } {
+        provide { win.sqlite.Session } { open(desk)? }
+        desk.shelf.with { mut s => music.Playlists { playlists: s.in_tree() } }
+    }
+    fn create_playlist(input: music.CreatePlaylist) -> music.Playlist fails { action.Error } {
+        let id = provide { win.sqlite.Session } { change(desk) { => create_playlist(input)? }? }
+        listed(desk, id)?
+    }
+    fn create_mix(input: music.CreateMix) -> music.Playlist fails { action.Error } {
+        let id = provide { win.sqlite.Session } { change(desk) { => create_mix(input)? }? }
+        listed(desk, id)?
+    }
+    fn set_mix_sources(input: music.SetSources) fails { action.Error } { provide { win.sqlite.Session } { change(desk) { => let _ = done(.SetSources { playlist: input.playlist.clone(), sources: input.sources.clone() })? }? } }
+    fn rename_playlist(input: music.Rename) fails { action.Error } { provide { win.sqlite.Session } { change(desk) { => let _ = done(.Rename { playlist: input.playlist.clone(), name: name_of(input.name)? })? }? } }
+    fn delete_playlist(input: music.DeletePlaylist) fails { action.Error } { provide { win.sqlite.Session } { change(desk) { => delete_playlist(input)? }? } }
+    fn playlist_subject(input: music.DeletePlaylist) -> Option<str> { .Some(input.name.clone()) }
+    fn set_playlist_cover(input: music.SetCover) fails { action.Error } { provide { win.sqlite.Session } { change(desk) { => let _ = done(.SetCover { playlist: input.playlist.clone(), song: some_id(input.song) })? }? } }
+    fn add_to_playlist(input: music.AddTo) -> music.Changed fails { action.Error } { provide { win.sqlite.Session } { change(desk) { => add_to_playlist(input)? }? } }
+    fn remove_from_playlist(input: music.RemoveFrom) -> music.Changed fails { action.Error } { provide { win.sqlite.Session } { change(desk) { => remove_from_playlist(input)? }? } }
+    fn move_in_playlist(input: music.MoveIn) fails { action.Error } { provide { win.sqlite.Session } { change(desk) { => move_in_playlist(input)? }? } }
+
+    fn wave(input: music.Id) -> music.Wave fails { action.Error } { provide { win.sqlite.Session } { look(desk) { => wave(input.song)? }? } }
+    fn create_slice(input: music.CreateSlice) -> music.Slice fails { action.Error } { provide { win.sqlite.Session } { change(desk) { => create_slice(input)? }? } }
+    fn edit_slice(input: music.EditSlice) -> music.Slice fails { action.Error } { provide { win.sqlite.Session } { change(desk) { => edit_slice(input)? }? } }
+    fn delete_slices(input: music.DeleteSlices) -> music.Changed fails { action.Error } { provide { win.sqlite.Session } { change(desk) { => delete_slices(input.slices)? }? } }
+    fn slices_subject(input: music.DeleteSlices) -> Option<str> {
+        provide { win.sqlite.Session } { let _ = try open(desk) }
+        desk.shelf.with { mut s => named([s.name_of(id) ?? id.clone() for id in input.slices]) }
+    }
+
+    fn add_links(input: music.Links) -> music.Taken fails { action.Error } { provide { win.sqlite.Session } { open(desk)? }; add_links(desk, input.text)? }
+    fn add_files(input: music.Files) -> music.Taken fails { action.Error } { provide { win.sqlite.Session } { open(desk)? }; add_files(desk, input.paths)? }
+    fn downloads(_input: music.AsOf) -> music.Downloads fails { action.Error } { provide { win.sqlite.Session } { open(desk)? }; music.Downloads { coming: coming(desk) } }
+    fn stop_adding(input: music.Ids) -> music.Changed fails { action.Error } { provide { win.sqlite.Session } { stop_adding(desk, input.ids)? } }
+    fn retry(input: music.Ids) -> music.Changed fails { action.Error } { provide { win.sqlite.Session } { change(desk) { => retry(desk, input.ids)? }? } }
+    fn tools() -> music.Tools { tools() }
+
+    fn settings(out: action.Stream<music.Settings>) fails { action.Error } { SETTINGS.watch(out)? }
+    fn change_settings(input: action.Patch<music.Settings>) -> music.Settings fails { action.Error } {
+        let now = SETTINGS.change(input)?
+        put_settings(desk, now)
+        now
+    }
+    fn back_up(input: music.At) fails { action.Error } { provide { win.sqlite.Session } { open(desk)? }; keep(desk, .Write { path: input.path.clone() })? }
+    fn restore(input: music.At) fails { action.Error } { provide { win.sqlite.Session } { open(desk)? }; keep(desk, .Read { path: input.path.clone() })? }
+    fn restore_subject(input: music.At) -> Option<str> { .Some(music.media.get_cross_platform_basename(input.path)) }
+    fn find_older(input: music.Folder) -> music.Olders { find_older(input.folder) }
+    fn import_older(input: music.Folder) -> music.Imported fails { action.Error } { provide { win.sqlite.Session } { import_older(desk, input.folder)? } }
+    fn log(out: action.Stream<music.Log>) { out.follow(music.LOG) { music.Log { lines: Lines.all() } } }
+    fn clear_log() { Lines.clear() }
+
+    fn sound(stop: action.Stop) { play_sound(desk, stop) }
+    fn asking(stop: action.Stop) { ask_all(desk, stop) }
+    fn loading(stop: action.Stop) { provide { win.sqlite.Session } { load_all(desk, stop) } }
+    fn retrying(stop: action.Stop) { provide { win.sqlite.Session } { retry_all(desk, stop) } }
+    fn measuring(stop: action.Stop) { provide { win.sqlite.Session } { measure(desk, stop) } }
+    fn following(stop: action.Stop) { provide { win.sqlite.Session } { follow(desk, stop) } }
+    fn keeping(stop: action.Stop) { provide { win.sqlite.Session } { keep_all(desk, stop) } }
+    fn off() -> music.Left {
+        act(desk) { mut deck, _now => deck.pause(); deck.pause_listening() }
+        save_queue(desk)
+        for name in [PLAYING, COMING, KEEPING] { action.Host.clear(name) }
+        music.Left {}
+    }
+    fn turn_on(_left: music.Left) {}
+}
+
+priv fn first_now(desk: Desk) -> music.Now needs { Works } {
+    provide { win.sqlite.Session } { let _ = try open(desk) }
+    desk.stage.with { mut s => now_of(s) }
+}
+
+priv fn first_library(desk: Desk) -> music.Library needs { Works } {
+    let failure: Option<action.Error> = provide { win.sqlite.Session } { (try open(desk)).err() }
+    desk.shelf.with { mut s => music.Library { trouble: if failure is .Some(e) { e.message.clone() } else { "" }, ..library_of(s) } }
+}
+
+/// What a question calls those it is about.
+priv fn named(names: [str]) -> Option<str> {
+    match names.len() {
+        0 => .None,
+        1 | 2 | 3 => .Some(std.text.join(names.to_vec(), ", ")),
+        _ => .Some("${names[0]}, ${names[1]} + ${names.len() - 2}"),
+    }
+}

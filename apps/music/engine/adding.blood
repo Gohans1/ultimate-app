@@ -1,0 +1,220 @@
+/// Songs on their way in: what was asked for, what is loading, and what did not work.
+namespace music.engine
+
+priv const COMING: str = "music.coming"
+priv const MAX_LINKS_AT_ONCE: u64 = 50
+priv const MAX_FILES_AT_ONCE: u64 = 50
+priv const MAX_WAITING: u64 = 100
+
+@derive(Eq, Show)
+priv enum Ask { Link { url: str }, File { path: str } }
+
+/// The link or the path, by which it is stopped or tried again.
+priv fn Ask.id(a: Ask) -> str { match a { .Link { url } => url.clone(), .File { path } => path.clone() } }
+
+priv fn Ask.title(a: Ask) -> str { match a { .Link { url } => url.clone(), .File { path } => music.media.get_cross_platform_basename(path) } }
+
+priv struct Asks {
+    waiting: Vec<Ask> = [],
+    /// What is looked at now.
+    current: Option<Ask> = .None,
+    /// What gave no song, and why.
+    refused: Vec<(Ask, str)> = [],
+}
+
+/// Puts it in line. False when it waits already.
+priv fn Asks.add(mut a: Asks, ask: Ask) -> bool {
+    a.refused.retain { one => one.0 != ask }
+    if a.waiting.contains(ask) || a.current == .Some(ask.clone()) { return false }
+    a.waiting.push(ask.clone())
+    true
+}
+
+priv fn add_links(desk: Desk, text: str) -> music.Taken needs { Works } fails { action.Error } {
+    let links = music.rules.youtube_links(text)
+    if links.is_empty() { fail wrong("music.no_link", "there is no link of YouTube in it", "paste the links of videos or playlists") }
+    let troubles: Vec<music.Refused> = []
+    for i in MAX_LINKS_AT_ONCE..links.len() { troubles.push(music.Refused { what: links[i].clone(), trouble: "too_many_links" }) }
+    let asks: Vec<Ask> = [.Link { url: links[i].clone() } for i in 0..std.num.min(links.len(), MAX_LINKS_AT_ONCE)]
+    line_up(desk, asks, troubles)?
+}
+
+priv fn add_files(desk: Desk, raw_paths: [str]) -> music.Taken needs { Works } fails { action.Error } {
+    let paths: Vec<str> = []
+    for raw in raw_paths {
+        let path = music.ingest.clean_input(raw)
+        if without_blanks(path) != "" && !paths.contains(path) { paths.push(path) }
+    }
+    if paths.is_empty() { fail wrong("music.no_file", "no file is named", "name files or folders") }
+    if paths.len() > MAX_FILES_AT_ONCE { fail wrong("music.too_many", "more than $MAX_FILES_AT_ONCE at once", "name a folder instead") }
+    let troubles: Vec<music.Refused> = []
+    let asks: Vec<Ask> = []
+    for path in paths {
+        // Before the first look at the disk: a path of the network alone makes Windows send who the person is to that computer.
+        if (try music.media.validate_safe_local_audio_path(path)) is .Err(e) { troubles.push(music.Refused { what: path.clone(), trouble: e.message() }); continue }
+        let full = music.media.resolve_abs_path(path)
+        if (try std.sys.Fs.stat(full)) is .Err(_) { troubles.push(music.Refused { what: path.clone(), trouble: "missing" }); continue }
+        asks.push(.File { path: full })
+    }
+    line_up(desk, asks, troubles)?
+}
+
+priv fn line_up(desk: Desk, asks: [Ask], move troubles: Vec<music.Refused>) -> music.Taken needs { Works } fails { action.Error } {
+    desk.asks.with { mut a =>
+        if a.waiting.len() + asks.len() > MAX_WAITING {
+            fail action.Error { reason: .Unavailable, message: "$MAX_WAITING are waiting already", next: "wait until some of them are done", code: "music.line_full" }
+        }
+        for one in asks { let _ = a.add(one) }
+    }
+    if !asks.is_empty() {
+        desk.shelf.with { mut s => tell_change(desk, mut s) }
+        action.Host.start(music.Actions.Api.asking())
+    }
+    music.Taken { count: asks.len().to_u32(), troubles }
+}
+
+/// Runs `work` and, when it is stopped meanwhile, ends what it does.
+priv fn until_stopped(stop: action.Stop, work: || -> ()) needs { Works } {
+    let done = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move done)
+    let _ = all { run_and_tell(work, done), abort_when_stopped(stop, done) }
+}
+
+priv fn run_and_tell(work: || -> (), done: std.tasks.CancelSource) { defer done.cancel(); work() }
+
+priv fn abort_when_stopped(stop: action.Stop, done: std.tasks.CancelSource) needs { music.ingest.Ingest, std.sys.Clock, std.tasks.Tasks } {
+    while !done.is_cancelled() { if !stop.wait(std.time.millis(100)) { return music.ingest.abort() } }
+}
+
+priv fn ask_all(desk: Desk, stop: action.Stop) needs { Works } {
+    until_stopped(stop) { => ask_in_turn(desk, stop) }
+    // Nothing of what still waits is lost: it stands among what did not work.
+    if stop.is_stopped() { desk.asks.with { mut a => for one in std.mem.take(mut a.waiting) { a.refused.push((one.clone(), "interrupted")) } } }
+}
+
+priv fn ask_in_turn(desk: Desk, stop: action.Stop) needs { Works } {
+    provide { win.sqlite.Session } {
+        while !stop.is_stopped() {
+            let ask = desk.asks.with({ mut a => a.current = a.waiting.try_remove(0); a.current.clone() }) ?? return
+            let result = match ask {
+                .Link { url } => music.ingest.ingest_youtube_url(url),
+                .File { path } => if is_folder(path) { music.ingest.ingest_local_directory(path) } else { music.ingest.ingest_local_file(path, .None) },
+            }
+            let is_wanted = desk.asks.with { mut a =>
+                let is_wanted = a.current is .Some(_)
+                a.current = .None
+                if is_wanted && !result.success { a.refused.push((ask.clone(), result.message ?? "unreadable")) }
+                is_wanted
+            }
+            if is_wanted && result.success { action.Host.start(music.Actions.Api.loading()) }
+            if !result.success { desk.shelf.with { mut s => tell_change(desk, mut s) } }
+        }
+    }
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)) is .Ok(found) && found.kind is .Dir }
+
+priv fn load_in_turn(stop: action.Stop) needs { Works } { provide { win.sqlite.Session } { while !stop.is_stopped() && music.ingest.download_next() {} } }
+
+priv fn retry_in_turn(stop: action.Stop) needs { Works } { provide { win.sqlite.Session } { while !stop.is_stopped() && music.ingest.retry_next() {} } }
+
+priv fn load_all(desk: Desk, stop: action.Stop) needs { Works, sql.Db, win.sqlite.LastError } {
+    until_stopped(stop) { => load_in_turn(stop) }
+    let _ = try fresh(desk)
+}
+
+priv fn retry_all(desk: Desk, stop: action.Stop) needs { Works, sql.Db, win.sqlite.LastError } {
+    until_stopped(stop) { => retry_in_turn(stop) }
+    let _ = try fresh(desk)
+}
+
+/// Those that failed stay where they are, unless they are named.
+priv fn stop_adding(desk: Desk, ids: Vec<str>) -> music.Changed needs { Works, sql.Db, win.sqlite.LastError } fails { action.Error } {
+    open(desk)?
+    let count = desk.asks.with { mut a =>
+        let before = a.waiting.len() + a.refused.len()
+        a.waiting.retain { one => !(ids.is_empty() || ids.contains(one.id())) }
+        a.refused.retain { one => !ids.contains(one.0.id()) }
+        let count = before - a.waiting.len() - a.refused.len()
+        // What comes of it is loaded no more.
+        if a.current is .Some(one) && (ids.is_empty() || ids.contains(one.id())) { a.current = .None; count + 1 } else { count }
+    }
+    let songs = desk.shelf.with { mut s => [one.id.clone() for one in s.unready if if ids.is_empty() { !(one.status is .Error) } else { ids.contains(one.id) }] }
+    let deleted = if songs.is_empty() { 0u32 } else { delete_songs(desk, songs)?.count }
+    if songs.is_empty() { desk.shelf.with { mut s => tell_change(desk, mut s) } }
+    music.Changed { count: count.to_u32() + deleted }
+}
+
+priv fn retry(desk: Desk, ids: Vec<str>) -> music.Changed needs { Works, sql.Db, win.sqlite.LastError } fails { action.Error } {
+    let asked = desk.asks.with { mut a =>
+        let again = [one.0.clone() for one in a.refused if ids.is_empty() || ids.contains(one.0.id())]
+        for one in again { let _ = a.add(one) }
+        again.len()
+    }
+    if asked > 0 { action.Host.start(music.Actions.Api.asking()) }
+    let songs = music.ingest.requeue_error_tracks(if ids.is_empty() { .None } else { .Some(ids.clone()) }) catch { e => fail off(e) }
+    if songs > 0 {
+        action.Host.start(music.Actions.Api.loading())
+        action.Host.start(music.Actions.Api.retrying())
+    }
+    music.Changed { count: (asked + songs).to_u32() }
+}
+
+/// What is loading, then what waits in its order, then what failed.
+priv fn coming(desk: Desk) -> Vec<music.Coming> needs { music.ingest.Ingest } {
+    let order = music.ingest.download_queue_order()
+    let songs = desk.shelf.with { mut s => s.unready.clone() }
+    songs.sort_by { a, b => place_in_line(a, order).cmp(place_in_line(b, order)) }
+    let out: Vec<music.Coming> = [song_coming(one) for one in songs if !(one.status is .Error)]
+    desk.asks.with { mut a =>
+        if a.current is .Some(one) { out.push(ask_coming(one, .Asking, "")) }
+        for one in a.waiting { out.push(ask_coming(one, .Asking, "")) }
+        for (one, trouble) in a.refused { out.push(ask_coming(one, .Failed, trouble)) }
+    }
+    for one in songs { if one.status is .Error { out.push(song_coming(one)) } }
+    out
+}
+
+priv fn place_in_line(one: music.model.Track, order: Vec<str>) -> u64 {
+    match one.status {
+        .Downloading => 0,
+        .Queued => 1 + (order.find_index({ id => id == one.id }) ?? order.len()),
+        .Ready | .Error => std.u64.MAX,
+    }
+}
+
+fn song_coming(one: music.model.Track) -> music.Coming {
+    music.Coming {
+        id: one.id.clone(), title: one.title.clone(), artist: one.artist.clone(), trouble: one.error_message.clone() ?? "",
+        step: match one.status { .Downloading => .Loading, .Error => .Failed, .Queued | .Ready => .Waiting },
+    }
+}
+
+fn ask_coming(one: Ask, step: music.Step, trouble: str) -> music.Coming { music.Coming { id: one.id(), title: one.title(), artist: "", step, trouble: trouble.clone() } }
+
+/// Says how many, and no titles.
+priv fn show_coming(desk: Desk, s: Shelf) needs { action.Host, std.sys.Clock } {
+    let asks = desk.asks.with { mut a => a.waiting.len() + if a.current is .Some(_) { 1u64 } else { 0u64 } }
+    let songs = [one.id.clone() for one in s.unready if !(one.status is .Error)].len()
+    if asks + songs == 0 { return action.Host.clear(COMING) }
+    let since = std.sys.Clock.wall().ns / 1_000_000
+    for one in action.Host.statuses() { if one.name == COMING { since = one.since } }
+    let text = if songs == 0 { action.Words { en: "Looking up new songs", vi: "Đang tìm bài mới" } } else { action.Words { en: "Loading songs: $songs left", vi: "Đang tải nhạc: còn $songs bài" } }
+    action.Host.show(action.Status { name: COMING, text, mood: .Working, since })
+}
+
+priv const TOOL_SECONDS: i64 = 8
+
+priv fn tools() -> music.Tools needs { Works } {
+    let (ytdlp, ffmpeg) = all { version(music.ingest.Ingest.config().ytdlp, "--version"), version("ffmpeg", "-version") }
+    // `ffmpeg version 8.0.1-full_build Copyright ..`
+    let words = ffmpeg.split(" ")
+    music.Tools { ytdlp, ffmpeg: if words.len() > 2 { words[2].clone() } else { "" } }
+}
+
+priv fn version(program: str, flag: str) -> str needs { std.sys.Process, std.sys.Clock } {
+    let out = music.media.run_tool(program, [flag.clone()], std.time.seconds(TOOL_SECONDS), true, { => false }) catch { _ => return "" }
+    if !out.success() { return "" }
+    let lines = std.text.from_utf8_lossy(out.stdout).lines()
+    if lines.is_empty() { "" } else { lines[0].trim().clone() }
+}

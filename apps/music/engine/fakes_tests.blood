@@ -1,0 +1,70 @@
+namespace music.engine
+
+/// A clock that only goes on when a test says so.
+priv shareable service Hands { fn pass(ms: u64) }
+
+/// 1 December 2026.
+priv const START_NS: i64 = 1_796_139_000_000_000_000
+
+priv layer HandClock: std.sys.Clock, Hands {
+    let passed: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+
+    fn pass(ms: u64) { passed.with { mut p => p += ms * 1_000_000 } }
+    fn now() -> u64 { passed.with { mut p => p + 5_000_000_000 } }
+    fn wall() -> std.time.Timestamp { passed.with { mut p => std.time.Timestamp { ns: START_NS + p.to_i64() } } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) { passed.with { mut p => p += d.ns.to_u64() } }
+}
+
+/// What the program has around the engine, with nothing of this computer but its files.
+priv bundle World = {
+    std.sys.Host, std.tasks.PoolTasks, store.Store.Memory, action.Host.Live, music.sound.Player.Fake, win.sqlite.Lib, win.icu.Live,
+    music.media.FileAttributes,
+}
+
+priv fn code_of<T>(result: Result<T, action.Error>) -> str { match result { .Ok(_) => "", .Err(e) => e.code.clone() } }
+
+/// `s1`, `s2` and so on, 100 seconds each, which the player can play. The first one is the newest.
+priv fn fill(count: u64) needs { music.Actions, Works, music.sound.FakeControl } fails { action.Error, sql.Error } {
+    let _ = music.Actions.playlists(music.AsOf {})?
+    for i in 0..count {
+        let number = count - i
+        add_song("s$number", "Song $number", .Some("X:\\songs\\s$number.mp3"))?
+        music.sound.FakeControl.add_song("X:\\songs\\s$number.mp3", music.sound.FakeSong.new(100.0))
+    }
+}
+
+priv fn add_song(id: str, title: str, path: Option<str>) needs { Works } fails { sql.Error } {
+    provide { win.sqlite.Session } {
+        let _ = music.store.create_track(music.model.NewTrack {
+            id: id.clone(), source_type: .Local, source_uri: "file:$id", title: title.clone(), artist: "Somebody", duration: 100.0, file_path: path.clone(),
+        })?
+    }
+    Marks.touch()
+}
+
+priv fn listed_in(list: music.List) -> Vec<str> needs { music.Actions } fails { action.Error } {
+    [one.key() for one in music.Actions.songs(music.Wanted { list: list.clone() })?.songs]
+}
+
+priv fn which(song: str) -> music.Which { music.Which { song: song.clone() } }
+
+/// Runs one background work as the host does, with nothing that stops it.
+priv fn run_out(work: action.Stop -> ()) {
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    work(action.Stop.of(source))
+}
+
+priv const PATIENCE: u64 = 1000
+
+/// Waits in real time, far longer than another thread needs.
+priv fn wait_for(is_done: || -> bool) -> bool needs { std.tasks.Tasks } {
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    for _ in 0..PATIENCE {
+        if is_done() { return true }
+        let _ = action.Stop.of(source).wait(std.time.millis(5))
+    }
+    false
+}

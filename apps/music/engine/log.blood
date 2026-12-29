@@ -1,0 +1,70 @@
+/// What happened behind the scenes, for the person to read: the latest lines, without private paths.
+namespace music.engine
+
+priv const MAX_LINES: u64 = 200
+priv const MAX_MESSAGE_CHARS: u64 = 2000
+priv const MAX_DETAIL_CHARS: u64 = 5000
+priv const MAX_DETAIL_ITEMS: u64 = 20
+priv const MAX_DETAIL_KEYS: u64 = 30
+priv const MAX_DETAIL_DEPTH: u64 = 4
+
+pub shareable service Lines {
+    /// The newest first.
+    priv fn all() -> Vec<music.LogLine>
+    priv fn clear()
+}
+
+priv struct Written { lines: Vec<music.LogLine> = [], last: u64 = 0 }
+
+pub layer Lines.Memory: music.ingest.Log, Lines needs { action.Host, std.sys.Clock, std.sys.Fs } {
+    let written: std.sync.Mutex<Written> = std.sync.Mutex.new(Written {})
+
+    fn add(level: music.model.LogLevel, category: music.model.LogCategory, message: str, details: Option<std.json.Value>) {
+        let line = music.LogLine {
+            number: 0,
+            at: std.sys.Clock.wall().ns / 1_000_000,
+            level: match level { .Info => .Info, .Warn => .Warn, .Error => .Error, .Success => .Success },
+            about: match category { .Download => "download", .Playback => "playback", .System => "system" },
+            message: shorten(music.ingest.sanitize_internal_paths(message), MAX_MESSAGE_CHARS),
+            details: if details is .Some(value) { presentable(value, 0).encode() } else { "" },
+        }
+        written.with { mut w =>
+            w.last += 1
+            line.number = w.last
+            if w.lines.len() == MAX_LINES { let _ = w.lines.try_remove(0) }
+            w.lines.push(line.clone())
+            tell(w)
+        }
+    }
+    fn all() -> Vec<music.LogLine> { written.with { mut w => newest_first(w) } }
+    fn clear() { written.with { mut w => w.lines.clear(); tell(w) } }
+}
+
+priv fn tell(w: Written) needs { action.Host } { if action.Host.is_followed(music.LOG.name) { music.LOG.publish(music.Log { lines: newest_first(w) }) } }
+
+priv fn newest_first(w: Written) -> Vec<music.LogLine> { [w.lines[w.lines.len() - 1 - i].clone() for i in 0..w.lines.len()] }
+
+priv fn shorten(text: str, max_chars: u64) -> str {
+    let head = first_chars(text, max_chars)
+    if head.len() == text.len() { head } else { "$head..." }
+}
+
+/// Cut to a size worth showing, with sorted keys and without private paths.
+priv fn presentable(details: std.json.Value, depth: u64) -> std.json.Value needs { std.sys.Fs } {
+    if depth > MAX_DETAIL_DEPTH { return .Str("...") }
+    match details {
+        .Str { value } => .Str(shorten(music.ingest.sanitize_internal_paths(value), MAX_DETAIL_CHARS)),
+        .List { items } => {
+            let kept: buf<std.json.Value> = std.buf.new()
+            for i in 0..std.num.min(items.len(), MAX_DETAIL_ITEMS) { kept.push(presentable(items.get(i), depth + 1)) }
+            .List { items: kept }
+        }
+        .Object { .. } => {
+            let .Object { keys, values } = music.model.sorted_keys(details) else { return .Null }
+            let kept = std.json.object()
+            for i in 0..std.num.min(keys.len(), MAX_DETAIL_KEYS) { kept.push(keys.get(i), presentable(values.get(i), depth + 1)) }
+            kept.finish()
+        }
+        _ => details.clone(),
+    }
+}

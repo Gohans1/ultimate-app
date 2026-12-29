@@ -1,0 +1,52 @@
+/// The covers of songs. Those of YouTube are fetched the first time somebody sees them, and are here from then on.
+namespace music.engine
+
+priv const SMALL: u32 = 192
+priv const LARGE: u32 = 640
+priv const LARGE_MARK: str = "large:"
+/// A cover that could not be fetched is asked for again after so long.
+priv const TRY_AGAIN_NS: u64 = 600_000_000_000
+
+priv fn picture(desk: Desk, source: str) -> music.Picture needs { Works, sql.Db, win.sqlite.LastError } fails { action.Error } {
+    let is_large = source.starts_with(LARGE_MARK)
+    let id = if is_large { source[LARGE_MARK.len()..].clone() } else { source.clone() }
+    // The id becomes a file name.
+    if !music.media.is_safe_entity_id(id) { fail no_cover() }
+    let original = kept_cover(id) ?? fetched_cover(desk, id)? ?? fail no_cover()
+    let path = music.media.resized_thumbnail(original, if is_large { LARGE } else { SMALL }, sized_covers()) ?? original
+    let bytes = std.sys.Fs.read(path) catch { _ => fail no_cover() }
+    let kind = match music.media.dotted_extension(path) { ".png" => "image/png", ".webp" => "image/webp", _ => "image/jpeg" }
+    music.Picture { kind, data: std.enc.base64_str(bytes, .Standard) }
+}
+
+fn no_cover() -> action.Error { gone("music.no_cover", "the song has no cover") }
+
+priv fn kept_cover(id: str) -> Option<str> needs { Works } {
+    for ending in music.media.THUMBNAIL_EXTENSIONS {
+        let path = std.path.join(music.ingest.Ingest.config().paths.thumbs_dir, "$id$ending")
+        if music.media.is_regular_non_symlink_file(path) { return .Some(path) }
+    }
+    .None
+}
+
+priv fn fetched_cover(desk: Desk, id: str) -> Option<str> needs { Works, sql.Db, win.sqlite.LastError } fails { action.Error } {
+    if desk.coverless.with({ mut c => c.lookup(id) is .Some(at) && std.sys.Clock.now() - at < TRY_AGAIN_NS }) { return .None }
+    for address in cover_addresses(music.store.cover_address(id) catch { e => fail off(e) }) {
+        let .Ok(bytes) = try win.http.Web.get(address) else { continue }
+        let .Ok(cover) = try music.media.scale_down(bytes, LARGE) else { continue }
+        let path = std.path.join(music.ingest.Ingest.config().paths.thumbs_dir, "$id.jpg")
+        if (try std.sys.Fs.write(path, cover)) is .Ok(_) { return .Some(path) }
+    }
+    desk.coverless.with { mut c => c.insert(id.clone(), std.sys.Clock.now()) }
+    .None
+}
+
+/// Only from YouTube: the address comes out of a file that anybody could have written. Not every video has the large
+/// picture, and all have the last one.
+fn cover_addresses(address: str) -> Vec<str> {
+    if !address.starts_with("https://i.ytimg.com/") { return [] }
+    let folder = address[0..std.text.rfind(address, "/") ?? address.len()].clone()
+    let out: Vec<str> = [address.clone()]
+    for name in ["hq720.jpg", "mqdefault.jpg"] { if !out.contains("$folder/$name") { out.push("$folder/$name") } }
+    out
+}

@@ -1,0 +1,226 @@
+/// Changes to songs, slices and playlists.
+namespace music.engine
+
+// Songs
+
+priv fn edit_song(input: music.EditSong) needs { sql.Db, win.sqlite.LastError } fails { action.Error } {
+    let updates = music.model.TrackUpdates {}
+    if input.title is .Some(raw) {
+        let title = clean_line(raw, MAX_TITLE_CHARS)
+        if title.is_empty() { fail wrong("music.no_title", "the title is empty", "give it one") }
+        updates.title = .Some(title)
+    }
+    if input.artist is .Some(raw) { updates.artist = .Some(clean_line(raw, MAX_TITLE_CHARS)) }
+    if input.volume is .Some(percent) { updates.volume = .Some(volume_of(percent)?) }
+    let _ = (music.store.update_track(input.song, updates) catch { e => fail off(e) }) ?? fail no_song()
+}
+
+/// The files go last, once nothing plays them any more.
+priv fn delete_songs(desk: Desk, raw_ids: [str]) -> music.Changed needs { Works, sql.Db, win.sqlite.LastError } fails { action.Error } {
+    let ids = clean_ids(raw_ids)?
+    let gone = change(desk) { =>
+        // What is still being loaded could write its song back.
+        let cached = music.store.read_audio_dir_file_names(music.ingest.Ingest.config().paths.audio_dir)
+        for id in ids { music.ingest.cancel_download_if_active_with_entries(id, cached) }
+        let tracks = music.store.get_tracks_batch(ids) catch { e => fail off(e) }
+        for one in tracks { if one.file_path is .Some(path) { music.media.cancel_waveform_for_file(path) } }
+        let _ = music.store.delete_tracks_batch([one.id.clone() for one in tracks]) catch { e => fail off(e) }
+        tracks
+    }?
+    delete_files(gone)
+    music.Changed { count: gone.len().to_u32() }
+}
+
+/// `.jpeg` covers came from old versions.
+priv const COVER_ENDINGS: [str; 4] = [".jpg", ".jpeg", ".webp", ".png"]
+
+/// The person's own files stay, and so does a loaded one that another song plays. What cannot be deleted now goes when
+/// the library is opened the next time.
+priv fn delete_files(songs: [music.store.TrackFile]) needs { Works, sql.Db } {
+    let paths = music.ingest.Ingest.config().paths
+    let recorded: Vec<str> = []
+    for one in songs { if one.file_path is .Some(path) { recorded.push(path.clone()) } }
+    let .Ok(in_use) = try music.store.file_paths_in_use(recorded) else { return }
+    for path in recorded { if !in_use.contains(path) && is_inside(path, paths.audio_dir) { remove_file(music.media.resolve_abs_path(path)) } }
+    let ids: Set<str> = Set.new()
+    for one in songs {
+        // The id becomes a file name.
+        if !music.media.is_safe_entity_id(one.id) { continue }
+        for ending in COVER_ENDINGS { remove_file(std.path.join(paths.thumbs_dir, "${one.id}$ending")) }
+        let _ = ids.insert(one.id.clone())
+    }
+    let _ = music.store.purge_tracks_cache_files_batch(paths.audio_dir, ids, music.store.read_audio_dir_file_names(paths.audio_dir))
+    music.media.remove_thumbnail_variants_batch(ids, sized_covers())
+}
+
+priv fn remove_file(path: str) needs { std.sys.Fs } { let _: Option<()> = (try std.sys.Fs.remove(path)).ok() }
+
+priv fn is_inside(path: str, folder: str) -> bool needs { std.sys.Fs } {
+    std.text.lower(music.media.resolve_abs_path(path)).starts_with("${std.text.lower(music.media.resolve_abs_path(folder))}\\")
+}
+
+// Playlists
+
+priv fn existing_playlist(id: str) -> music.model.Playlist needs { sql.Db, win.sqlite.LastError } fails { action.Error } { (music.store.get_playlist(id) catch { e => fail off(e) }) ?? fail no_playlist() }
+
+/// What the library itself may turn down, in one place, so that the refusals are put into words once.
+priv enum ToPlaylists {
+    Make { name: str, above: Option<str> },
+    MakeMix { name: str, sources: Vec<str> },
+    Rename { playlist: str, name: str },
+    SetSources { playlist: str, sources: Vec<str> },
+    SetCover { playlist: str, song: Option<str> },
+    /// What it does not have is passed over, and what the playlist holds already keeps its place.
+    Add { playlist: str, songs: Vec<music.model.BatchPlaylistItemInput> },
+}
+
+/// The playlist it was done to, and how many songs were added.
+priv fn done(what: ToPlaylists) -> (str, u64) needs { sql.Db, std.sys.Random, win.sqlite.LastError } fails { action.Error } {
+    try {
+        let changed: Option<music.model.Playlist> = match what {
+            .Make { name, above } => .Some(music.store.create_playlist(name, .None, above)?),
+            .MakeMix { name, sources } => .Some(music.store.create_mix_playlist(name, sources)?),
+            .Rename { playlist, name } => music.store.update_playlist(playlist, name)?,
+            .SetSources { playlist, sources } => music.store.set_mix_sources(playlist, sources)?,
+            .SetCover { playlist, song } => music.store.set_playlist_cover(playlist, song)?,
+            .Add { playlist, songs } => return (playlist.clone(), music.store.add_playlist_items_batch(playlist, songs)?.len()),
+        }
+        ((changed ?? fail no_playlist()).id.clone(), 0)
+    } catch {
+        action.Error { .. } => fail no_playlist()
+        music.store.Error.PlaylistNotFound(_) => fail no_playlist()
+        music.store.Error.TrackNotFound(_) => fail no_song()
+        music.store.Error.SegmentNotFound { .. } => fail no_slice()
+        music.store.Error.NoRandomness => fail no_randomness()
+        music.store.Error.EmptyPlaylistName => fail wrong("music.no_name", "the name is empty", "give it one")
+        music.store.Error.ParentNotFound(_) | music.store.Error.ParentIsMix | music.store.Error.ParentIsNested =>
+            fail wrong("music.above", "a playlist can only be below one that stands alone and is no mix", "choose another one")
+        music.store.Error.TooFewMixSources | music.store.Error.MixIncludesItself | music.store.Error.MixSourceIsMix | music.store.Error.NotAMix =>
+            fail wrong("music.mix", "a mix shows at least two playlists that are no mixes", "choose others")
+        music.store.Error.MixHoldsNoItems => fail wrong("music.mix_holds_none", "a mix holds no songs of its own", "change the playlists it shows")
+        music.store.Error.TrackNotInPlaylist => fail wrong("music.not_in_it", "the song is not in this playlist", "choose one of its songs")
+        e => fail off(e)
+    }
+}
+
+priv fn create_playlist(input: music.CreatePlaylist) -> str needs { sql.Db, std.sys.Random, win.sqlite.LastError } fails { action.Error } {
+    let songs = wanted_items(input.songs)?
+    let (id, _) = done(.Make { name: name_of(input.name)?, above: some_id(input.above) })?
+    if !songs.is_empty() { let _ = done(.Add { playlist: id.clone(), songs })? }
+    id
+}
+
+priv fn create_mix(input: music.CreateMix) -> str needs { sql.Db, std.sys.Random, win.sqlite.LastError } fails { action.Error } {
+    let name = if without_blanks(input.name) != "" { name_of(input.name)? } else {
+        let sources: Vec<str> = []
+        for id in input.sources { sources.push(existing_playlist(id)?.name.clone()) }
+        music.rules.mix_name(sources)
+    }
+    done(.MakeMix { name, sources: input.sources.clone() })?.0.clone()
+}
+
+priv fn delete_playlist(input: music.DeletePlaylist) needs { sql.Db, win.sqlite.LastError } fails { action.Error } {
+    if existing_playlist(input.playlist)?.name != input.name {
+        fail action.Error { reason: .Conflict, message: "the playlist has another name now", next: "look at it again", code: "music.renamed" }
+    }
+    let _ = music.store.delete_playlist(input.playlist, !input.with_below) catch { e => fail off(e) }
+}
+
+priv fn wanted_items(songs: [music.Which]) -> Vec<music.model.BatchPlaylistItemInput> fails { action.Error } {
+    check_batch(songs.len())?
+    [music.model.BatchPlaylistItemInput { track_id: one.song.clone(), segment_id: some_id(one.slice) } for one in songs]
+}
+
+priv fn add_to_playlist(input: music.AddTo) -> music.Changed needs { sql.Db, std.sys.Random, win.sqlite.LastError } fails { action.Error } {
+    let (_, count) = done(.Add { playlist: input.playlist.clone(), songs: wanted_items(input.songs)? })?
+    music.Changed { count: count.to_u32() }
+}
+
+priv fn remove_from_playlist(input: music.RemoveFrom) -> music.Changed needs { sql.Db, win.sqlite.LastError } fails { action.Error } {
+    let _ = existing_playlist(input.playlist)?
+    let items = clean_ids(input.items)?
+    let count = music.store.remove_playlist_items_batch(input.playlist, items) catch { e => fail off(e) }
+    music.Changed { count: count.to_u32() }
+}
+
+/// From the order it is shown in, which becomes its own.
+priv fn move_in_playlist(input: music.MoveIn) needs { sql.Db, win.sqlite.LastError } fails { action.Error } {
+    let playlist = existing_playlist(input.playlist)?
+    let items = music.store.get_playlist_items(input.playlist) catch { e => fail off(e) }
+    let missing = gone("music.no_item", "the playlist has no such place")
+    let order = [items[i].id.clone() for i in music.rules.own_order(items, playlist.is_custom_ordered)]
+    let from = order.find_index({ id => id == input.item }) ?? fail missing
+    if input.behind == input.item { return }
+    let _ = order.try_remove(from)
+    let to = if input.behind == "" { 0 } else { (order.find_index({ id => id == input.behind }) ?? fail missing) + 1 }
+    order.insert(to, input.item.clone()) ?? {}
+    if !(music.store.reorder_playlist_items(input.playlist, order) catch { e => fail off(e) }) {
+        fail action.Error { reason: .Conflict, message: "the playlist shows the songs of others, or changed meanwhile", next: "look at it again", code: "music.order" }
+    }
+}
+
+// Slices
+
+priv const SLICE_COLORS: [str; 8] = ["#4385BE", "#3AA99F", "#879A39", "#D0A215", "#DA702C", "#8B7EC8", "#D14D41", "#CE5D97"]
+priv const NEW_SLICE_SECONDS: f64 = 20.0
+priv const MIN_SLICE_SECONDS: f64 = 0.5
+priv const MAX_SLICE_END: f64 = 1800.0
+
+priv fn song_to_cut(id: str) -> music.model.Track needs { sql.Db, win.sqlite.LastError } fails { action.Error } {
+    let track = existing_song(id)?
+    if !(track.status is .Ready) || !track.duration.is_finite() || track.duration <= 0.0 {
+        fail action.Error { reason: .Unavailable, message: "the song cannot be cut before it is loaded", next: "wait until it is", code: "music.not_ready" }
+    }
+    track
+}
+
+/// In hundredths of a second, inside a song of `length` seconds. An end up to half a second past the song's becomes the song's.
+fn checked_span(raw_start: f64, raw_end: f64, length: f64) -> (f64, f64) fails { action.Error } {
+    let start = hundredths(raw_start)
+    let end = hundredths(raw_end)
+    if end > length && end <= length + 0.5 { end = length }
+    let is_valid = start.is_finite() && end.is_finite() && start >= 0.0 && start < length && end - start >= MIN_SLICE_SECONDS && end <= MAX_SLICE_END && end <= length + 0.1
+    if !is_valid { fail wrong("music.span", "a slice lies within its song and lasts at least half a second", "name another start or end") }
+    (start, end)
+}
+
+priv fn hundredths(seconds: f64) -> f64 { if seconds.is_finite() { (seconds * 100.0).round() / 100.0 } else { seconds } }
+
+/// `#` and six hexadecimal digits.
+fn color_of(color: str) -> str fails { action.Error } {
+    let is_valid = color.len() == 7 && color.byte(0) == '#' && std.slice.all(std.bytes.of_str(color)[1..], { b => std.text.is_ascii_hexdigit(b) })
+    if !is_valid { fail wrong("music.color", "`$color` is no colour", "write it as `#4385BE`") }
+    color.clone()
+}
+
+priv fn create_slice(input: music.CreateSlice) -> music.Slice needs { sql.Db, win.sqlite.LastError, std.sys.Random } fails { action.Error } {
+    let track = song_to_cut(input.song)?
+    let there = music.store.list_segments_by_track(input.song) catch { e => fail off(e) }
+    let (start, end) = checked_span(input.start, input.end ?? std.num.min(input.start + NEW_SLICE_SECONDS, track.duration), track.duration)?
+    let number = there.len() + 1
+    let color = if input.color != "" { color_of(input.color)? } else { SLICE_COLORS[there.len() % SLICE_COLORS.len()].clone() }
+    let id = std.Uuid.v4() catch { _ => fail no_randomness() }
+    let name = if without_blanks(input.name) != "" { name_of(input.name)? } else { "$number" }
+    let new = music.model.NewSegment { id: "seg_${id.text().replace("-", "")[0..12]}", track_id: input.song.clone(), name, start_time: start, end_time: end, color }
+    slice_of(music.store.create_segment(new) catch { e => fail off(e) })
+}
+
+priv fn edit_slice(input: music.EditSlice) -> music.Slice needs { sql.Db, win.sqlite.LastError } fails { action.Error } {
+    let before = (music.store.get_segment(input.slice) catch { e => fail off(e) }) ?? fail no_slice()
+    let track = song_to_cut(before.track_id)?
+    let updates = music.model.SegmentUpdates {}
+    if input.name is .Some(name) { updates.name = .Some(name_of(name)?) }
+    if input.color is .Some(color) { updates.color = .Some(color_of(color)?) }
+    if input.start is .Some(_) || input.end is .Some(_) {
+        let (start, end) = checked_span(input.start ?? before.start_time, input.end ?? before.end_time, track.duration)?
+        updates.start_time = .Some(start)
+        updates.end_time = .Some(end)
+    }
+    slice_of((music.store.update_segment(input.slice, updates) catch { e => fail off(e) }) ?? fail no_slice())
+}
+
+priv fn delete_slices(raw_ids: [str]) -> music.Changed needs { sql.Db, win.sqlite.LastError } fails { action.Error } {
+    let ids = clean_ids(raw_ids)?
+    let count = music.store.delete_segments_batch(ids) catch { e => fail off(e) }
+    music.Changed { count: count.to_u32() }
+}

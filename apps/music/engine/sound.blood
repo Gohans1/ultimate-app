@@ -1,0 +1,151 @@
+/// Where the sound comes from: this computer, or the device that took it over.
+namespace music.engine
+
+/// The device whose browser plays the songs.
+struct Remote { device: str, name: str, turn: u64 }
+
+/// The way to it, for as long as this one plays.
+fn Remote.orders(r: Remote) -> action.Topic<music.Order> { action.Topic { name: "music.speaker.${r.turn}" } }
+
+/// So long after the last sound the threads and the sound device are given back.
+priv const REST_NS: u64 = 20_000_000_000
+priv const LISTEN_NS: u64 = 100_000_000
+
+/// Plays on this computer until nothing plays any more.
+priv fn play_sound(desk: Desk, stop: action.Stop) needs { Works } {
+    let is_here = desk.stage.with { mut s =>
+        if s.remote is .Some(_) { return false }
+        music.sound.Player.reset()
+        s.is_up = true
+        for command in s.deck.first_commands() { music.sound.Player.send(command) }
+        for command in std.mem.take(mut s.waiting) { music.sound.Player.send(with_file(desk, command)) }
+        true
+    }
+    if !is_here { return provide { win.sqlite.Session } { wait_for_device(desk, stop) } }
+    std.tasks.for_n_unordered(music.sound.ROLES + 1, music.sound.ROLES + 1) { role =>
+        if role < music.sound.ROLES { music.sound.Player.run(role) } else { hear_computer(desk, stop) }
+    }
+}
+
+priv fn hear_computer(desk: Desk, stop: action.Stop) needs { Works } { provide { win.sqlite.Session } { hear_until_rest(desk, stop) } }
+
+priv fn hear_until_rest(desk: Desk, stop: action.Stop) needs { Works, sql.Db } {
+    defer music.sound.Player.stop()
+    let busy_at = std.sys.Clock.now()
+    while music.sound.Player.events(LISTEN_NS) is .Some(events) {
+        if desk.stage.with({ mut s => s.remote is .Some(_) }) { break }
+        hear(desk, events)
+        save_queue(desk)
+        if desk.stage.with({ mut s => s.deck.is_busy() }) { busy_at = std.sys.Clock.now() }
+        if stop.is_stopped() || (std.sys.Clock.now() - busy_at > REST_NS && take_down(desk, false)) { break }
+    }
+    let _ = take_down(desk, true)
+    save_queue(desk)
+}
+
+/// Nothing is sent to the player any more. False when somebody pressed play at the last moment.
+priv fn take_down(desk: Desk, is_ending: bool) -> bool needs { Works } {
+    desk.stage.with { mut s =>
+        if s.remote is .Some(_) { s.is_up = false; return true }
+        if !s.is_up { return true }
+        if s.deck.is_busy() {
+            if !is_ending { return false }
+            s.deck.pause()
+            s.deck.pause_listening()
+        }
+        let _ = carry_out(desk, mut s)
+        s.is_up = false
+        s.deck.unplug()
+        true
+    }
+}
+
+/// Another device plays, and only a song that failed there has to be waited for.
+priv fn wait_for_device(desk: Desk, stop: action.Stop) needs { Works, sql.Db } {
+    while desk.stage.with({ mut s => s.remote is .Some(_) && s.deck.phase is .Skipping }) {
+        if !stop.wait(std.time.millis(100)) { return }
+        hear(desk, [])
+    }
+}
+
+// Another device
+
+fn order_of(command: music.playback.Command) -> Option<music.Order> {
+    .Some(match command {
+        .Play { request, segment } => .Play {
+            request, song: segment.source.clone(), from: segment.from, start: segment.slice.start, end: segment.slice.end,
+            volume: segment.volume, gain: segment.sound_check_gain, cut: segment.transition is .Cut,
+        },
+        .Prepare { source, from } => .Prepare { song: source.clone(), from },
+        .Pause => .Pause,
+        .Resume => .Resume,
+        .Seek { seconds } => .Seek { seconds },
+        .SetSlice(slice) => .Slice { start: slice.start, end: slice.end },
+        .SetCrossfade { seconds } => .Crossfade { seconds },
+        .SetVolume(volume) => .SongVolume { volume },
+        .SetMasterVolume(volume) => .MasterVolume { volume },
+        .Unload => .Unload,
+    })
+}
+
+/// The device plays for as long as this call lasts.
+priv fn speak(desk: Desk, input: music.Speaker, out: action.Stream<music.Order>) needs { Works } {
+    let turn = desk.stage.with { mut s => s.turns += 1; s.turns }
+    let remote = Remote { device: input.device.clone(), name: clean_line(input.name, MAX_NAME_CHARS), turn }
+    out.follow(remote.orders()) { take_over(desk, remote) }
+    desk.stage.with { mut s =>
+        if !(s.remote is .Some(one) && one.turn == turn) { return }
+        s.deck.pause()
+        let _ = carry_out(desk, mut s)
+        s.remote = .None
+        s.deck.unplug()
+        announce(mut s)
+    }
+    save_queue(desk)
+}
+
+/// Whoever played falls silent, and what played goes on at the device. The rest of its orders follow the first one.
+priv fn take_over(desk: Desk, remote: Remote) -> music.Order needs { Works } {
+    desk.stage.with { mut s =>
+        pass_on(desk, mut s, .Unload)
+        s.waiting.clear()
+        s.remote = .Some(remote.clone())
+        for command in s.deck.first_commands() { pass_on(desk, mut s, command) }
+        go_on_elsewhere(desk, mut s)
+    }
+    .Unload
+}
+
+priv fn go_on_elsewhere(desk: Desk, mut s: Stage) needs { Works } {
+    s.deck.unplug()
+    s.deck.hear(.NothingLoaded, now_ms())
+    let _ = carry_out(desk, mut s)
+    announce(mut s)
+}
+
+priv fn come_back(desk: Desk) needs { Works } {
+    desk.stage.with { mut s =>
+        if s.remote is .None { return }
+        pass_on(desk, mut s, .Unload)
+        s.remote = .None
+        go_on_elsewhere(desk, mut s)
+    }
+}
+
+priv fn hear_device(desk: Desk, input: music.Report) needs { Works, sql.Db } {
+    let is_the_one = desk.stage.with { mut s => s.remote is .Some(one) && one.device == input.device }
+    if !is_the_one { return }
+    let request = input.request
+    hear(desk, [match input.news {
+        .Started => .Started { request },
+        .Time => .Time { request, seconds: input.seconds },
+        .CrossfadeDue => .CrossfadeDue { request },
+        .Ended => .Ended { request },
+        .Missing => .Failed { request, at: .Loading, error: .Unreadable },
+        .Broken => .Failed { request, at: .Playing, error: .Damaged },
+        .NothingLoaded => .NothingLoaded,
+        .Buffering => .Buffering { is_buffering: true },
+        .Going => .Buffering { is_buffering: false },
+    }])
+    save_queue(desk)
+}

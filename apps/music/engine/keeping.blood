@@ -1,0 +1,87 @@
+/// The whole library as one file, and back.
+namespace music.engine
+
+priv const KEEPING: str = "music.keeping"
+priv const MIN_BACKUP_BYTES: u64 = 50
+
+@derive(Eq)
+priv enum Keep { Write { path: str }, Read { path: str } }
+
+priv fn keep(desk: Desk, what: Keep) needs { Works } fails { action.Error } {
+    let path = match what { .Write { path } | .Read { path } => path.clone() }
+    music.media.validate_safe_local_audio_path(path) catch { e => fail wrong("music.path", "this path cannot be used: ${e.message()}", "name a file on this computer") }
+    if what is .Write { .. } && !path.ends_with(".tar.gz") { fail wrong("music.path", "a backup is called `.tar.gz`", "name it so") }
+    if what is .Read { .. } {
+        let there = std.sys.Fs.stat(path) catch { _ => fail gone("music.no_backup", "there is no such file") }
+        if there.len < MIN_BACKUP_BYTES { fail wrong("music.no_backup", "the file is no backup", "choose another one") }
+    }
+    let is_free = desk.keeping.with { mut k => if k is .Some(_) { false } else { k = .Some(what.clone()); true } }
+    if !is_free { fail action.Error { reason: .Conflict, message: "a backup is being written or read", next: "wait until it is done", code: "music.keeping" } }
+    action.Host.start(music.Actions.Api.keeping())
+}
+
+priv fn keep_all(desk: Desk, stop: action.Stop) needs { Works, sql.Db, win.sqlite.LastError } {
+    let what = desk.keeping.with({ mut k => k.clone() }) ?? return
+    defer desk.keeping.with { mut k => k = .None }
+    let is_written = what is .Write { .. }
+    action.Host.show(action.Status {
+        name: KEEPING, mood: .Working, since: std.sys.Clock.wall().ns / 1_000_000,
+        text: if is_written { action.Words { en: "Writing the music backup", vi: "Đang ghi bản sao lưu nhạc" } } else { action.Words { en: "Reading the music backup", vi: "Đang khôi phục nhạc" } },
+    })
+    defer action.Host.clear(KEEPING)
+    let failure = match what { .Write { path } => write_backup(path, stop), .Read { path } => read_backup(desk, path) }
+    if failure is .Some(why) { music.ingest.Log.add(.Error, .System, if is_written { "The backup was not written: $why" } else { "The backup was not read: $why" }, .None) }
+    let text = match (is_written, failure is .None) {
+        (true, true) => action.Words { en: "The music backup is written", vi: "Đã ghi xong bản sao lưu nhạc" },
+        (true, false) => action.Words { en: "The music backup could not be written. The log of the music player says why.", vi: "Không ghi được bản sao lưu nhạc. Nhật ký của trình phát nhạc ghi lý do." },
+        (false, true) => action.Words { en: "The music library is back", vi: "Đã khôi phục xong thư viện nhạc" },
+        (false, false) => action.Words { en: "The music backup could not be read, and nothing changed. The log of the music player says why.", vi: "Không khôi phục được, thư viện vẫn như cũ. Nhật ký của trình phát nhạc ghi lý do." },
+    }
+    action.NOTICES.publish(action.Notice { app: "music", text, mood: if failure is .None { .Good } else { .Alert } })
+}
+
+/// Next to its place first, so that a backup that fails halfway replaces nothing. Answers what went wrong.
+priv fn write_backup(path: str, stop: action.Stop) -> Option<str> needs { Works } {
+    let partial = "$path.partial"
+    let trouble: Option<str> = try {
+        let file = std.sys.Fs.open(partial, .Truncate)?
+        let written = try write_into(file, stop)
+        std.sys.Fs.close(move file)?
+        written?
+        std.sys.Fs.rename(partial, path)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("$kind")
+        music.ingest.BackupError.Busy => .Some(music.ingest.LIBRARY_BUSY_MESSAGE)
+        music.ingest.BackupError.Refused(reason) => .Some(reason.clone())
+    }
+    if trouble is .Some(_) { remove_file(partial) }
+    trouble
+}
+
+priv fn write_into(file: std.os.Fd, stop: action.Stop) needs { Works } fails { music.ingest.BackupError } {
+    // Without the login for YouTube: a backup goes to other computers.
+    let export = music.ingest.export_library_archive(false)?
+    let problem: str = ""
+    export.write_to({ bytes =>
+        if stop.is_stopped() { problem = "stopped" }
+        if problem == "" && (try std.sys.Fs.write_all(file, bytes)) is .Err(e) { problem = "${e.kind}" }
+        problem == ""
+    })?
+    if problem != "" { fail .Refused(problem) }
+}
+
+priv fn read_backup(desk: Desk, path: str) -> Option<str> needs { Works, sql.Db, win.sqlite.LastError } {
+    if !music.ingest.BackupLock.begin_restore() { return .Some(music.ingest.LIBRARY_BUSY_MESSAGE) }
+    let failure: Option<str> = {
+        defer music.ingest.BackupLock.finish()
+        // The files of the songs change places, which Windows refuses while one of them plays.
+        act(desk) { mut deck, _now => deck.pause(); deck.stop_listening() }
+        desk.stage.with { mut s => pass_on(desk, mut s, .Unload); s.deck.unplug() }
+        std.time.sleep(std.time.millis(500))
+        let result = try music.ingest.import_library_archive_with_guard(path)
+        match result { .Ok(_) => .None, .Err(e) => .Some(e.message()) }
+    }
+    let _ = try fresh(desk)
+    failure
+}

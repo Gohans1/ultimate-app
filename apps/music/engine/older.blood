@@ -1,0 +1,167 @@
+/// The library of an older Slice Player on this computer. It is copied before anything reads it, so that nothing is ever
+/// written where it is.
+namespace music.engine
+
+priv const DATABASE: str = "music.db"
+priv const SEARCH_NS: u64 = 8_000_000_000
+priv const DEEPEST: u32 = 5
+priv const DRIVES: [str; 5] = ["C:\\", "D:\\", "E:\\", "F:\\", "G:\\"]
+/// Nobody keeps their music there, and there are many folders in them.
+priv const PASSED_OVER: [str; 9] = ["windows", "program files", "program files (x86)", "programdata", "appdata", "node_modules", "$$recycle.bin", "system volume information", "cache"]
+
+priv fn find_older(folder: str) -> music.Olders needs { Works } {
+    let own = std.text.lower(music.ingest.Ingest.config().paths.data_dir)
+    let found: Vec<music.Older> = []
+    for one in if without_blanks(folder) != "" { near(music.ingest.clean_input(folder)) } else { everywhere() } {
+        if std.text.lower(music.media.resolve_abs_path(one)) == own { continue }
+        if contents_of(one) is .Some(older) { found.push(older) }
+    }
+    found.sort_by { a, b => b.changed.cmp(a.changed) }
+    music.Olders { found }
+}
+
+/// The folder itself or its `data`, whichever holds a library.
+priv fn near(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    if (try music.media.validate_safe_local_audio_path(folder)) is .Err(_) { return [] }
+    [one.clone() for one in [folder.clone(), std.path.join(folder, "data")] if music.media.is_regular_non_symlink_file(std.path.join(one, DATABASE))]
+}
+
+/// The nearest folders of every disk first, for some seconds.
+priv fn everywhere() -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let until = std.sys.Clock.now() + SEARCH_NS
+    let found: Vec<str> = []
+    let level: Vec<str> = [drive.clone() for drive in DRIVES]
+    for _ in 0..=DEEPEST {
+        let below: Vec<str> = []
+        for folder in level {
+            if std.sys.Clock.now() > until { return found }
+            let .Ok(entries) = try std.sys.Fs.list(folder) else { continue }
+            for one in entries {
+                if one.kind is .File && one.name == DATABASE { found.push(folder.clone()) }
+                if one.kind is .Dir && !one.name.starts_with(".") && !is_passed_over(one.name) { below.push(std.path.join(folder, one.name)) }
+            }
+        }
+        level = below
+    }
+    found
+}
+
+priv fn is_passed_over(name: str) -> bool { std.slice.any(PASSED_OVER, { one => one == std.text.lower(name) }) }
+
+priv fn contents_of(folder: str) -> Option<music.Older> needs { Works } {
+    let copy = copied(folder) ?? return .None
+    defer forget_copy()
+    try {
+        provide { win.sqlite.Open(copy, .{}) } {
+            music.store.migrate()?
+            let c = music.store.contents()?
+            .Some(music.Older { folder: folder.clone(), songs: c.songs.to_u32(), slices: c.slices.to_u32(), playlists: c.playlists.to_u32(), plays: c.plays.to_u32(), changed: c.changed })
+        }
+    } catch {
+        win.sqlite.Failure { .. } => .None
+        _ => .None
+    }
+}
+
+priv fn copy_folder() -> str needs { music.ingest.Ingest } { std.path.join(music.ingest.Ingest.config().paths.data_dir, ".older") }
+
+priv fn forget_copy() needs { music.ingest.Ingest, std.sys.Fs } { let _: Option<()> = (try std.sys.Fs.remove_tree(copy_folder())).ok() }
+
+/// The path of the copy. What the older program wrote last may still be in the file beside the library.
+priv fn copied(folder: str) -> Option<str> needs { music.ingest.Ingest, std.sys.Fs } {
+    forget_copy()
+    let copy = std.path.join(copy_folder(), DATABASE)
+    try {
+        std.sys.Fs.make_dir_all(copy_folder())?
+        let log = std.path.join(folder, "$DATABASE-wal")
+        if std.sys.Fs.exists(log)? { std.sys.Fs.write("$copy-wal", std.sys.Fs.read(log)?)? }
+        std.sys.Fs.write(copy, std.sys.Fs.read(std.path.join(folder, DATABASE))?)?
+        .Some(copy)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+fn unfit() -> action.Error { wrong("music.older", "the library in this folder cannot be read", "close the older program and try again") }
+
+/// Brings the copy up to date, and finds the sound of its songs. Answers how many have none any more.
+priv fn prepared(copy: str, folder: str) -> u64 needs { Works } fails { action.Error } {
+    try {
+        provide { win.sqlite.Open(copy, .{}) } {
+            if !win.sqlite.Sqlite.quick_check()?.contains("ok") { fail unfit() }
+            music.store.migrate()?
+            music.store.find_moved_files(std.path.join(std.path.join(folder, "cache"), "audio"))?
+        }
+    } catch {
+        action.Error { .. } | win.sqlite.Failure { .. } => fail unfit()
+        _ => fail unfit()
+    }
+}
+
+priv fn import_older(desk: Desk, raw_folder: str) -> music.Imported needs { Works, sql.Db, win.sqlite.LastError } fails { action.Error } {
+    let places = near(music.ingest.clean_input(raw_folder))
+    if places.is_empty() { fail gone("music.no_older", "there is no library of Slice Player in this folder") }
+    let folder = places[0].clone()
+    let (taken, missing) = change(desk) { =>
+        defer forget_copy()
+        let copy = copied(folder) ?? fail gone("music.no_older", "the library in this folder cannot be copied")
+        let missing = prepared(copy, folder)?
+        let taken = music.store.take_over(copy) catch { e => fail off(e) }
+        (taken, missing)
+    }?
+    take_covers(desk, folder)
+    let has_queue = take_queue(desk, folder)
+    action.Host.start(music.Actions.Api.measuring())
+    music.Imported {
+        songs: taken.songs.to_u32(), slices: taken.slices.to_u32(), playlists: taken.playlists.to_u32(), items: taken.items.to_u32(),
+        plays: taken.plays.to_u32(), volumes: taken.volumes.to_u32(), missing: missing.to_u32(), has_queue,
+    }
+}
+
+/// Of the songs that have no address where theirs could be fetched.
+priv fn take_covers(desk: Desk, folder: str) needs { Works } {
+    let from = std.path.join(std.path.join(folder, "cache"), "thumbs")
+    let to = music.ingest.Ingest.config().paths.thumbs_dir
+    let ids: Set<str> = Set.new()
+    desk.shelf.with { mut s =>
+        for one in s.library.items { let _ = ids.insert(one.song.id.clone()) }
+        for one in s.unready { let _ = ids.insert(one.id.clone()) }
+    }
+    let .Ok(entries) = try std.sys.Fs.list(from) else { return }
+    for one in entries {
+        let ending = music.media.dotted_extension(one.name)
+        if !(one.kind is .File) || !std.slice.any(COVER_ENDINGS, { one => one == ending }) || !ids.contains(one.name[0..one.name.len() - ending.len()].clone()) { continue }
+        let target = std.path.join(to, one.name)
+        if std.sys.Fs.exists(target) ?? true { continue }
+        let .Ok(bytes) = try std.sys.Fs.read(std.path.join(from, one.name)) else { continue }
+        let _: Option<()> = (try std.sys.Fs.write(target, bytes)).ok()
+    }
+}
+
+/// The queue and the settings, when nothing was played here yet.
+priv fn take_queue(desk: Desk, folder: str) -> bool needs { Works } {
+    let text = std.sys.Fs.read_text(std.path.join(folder, "settings.json")) catch { _ => return false }
+    let .Ok(kept) = try std.json.decode<std.json.Value>(text) else { return false }
+    let has_queue = desk.shelf.with { mut shelf =>
+        desk.stage.with { mut s =>
+            if !s.deck.entries.is_empty() { return false }
+            let is_taken = load_queue(mut s, shelf, kept_text(kept, "slice_player_queue"))
+            s.queue_as_of += 1
+            let _ = carry_out(desk, mut s)
+            is_taken
+        }
+    }
+    if !has_queue { return false }
+    save_queue(desk)
+    let changed = try SETTINGS.edit { mut settings =>
+        let volume = (try std.num.parse_f64(kept_text(kept, "slice_player_master_volume"))).ok()
+        if volume is .Some(one) { settings.volume = percent_of(one) }
+        let crossfade = kept_text(kept, "slice_player_crossfade")
+        if crossfade != "" { settings.crossfades = crossfade != "off" }
+    }
+    if changed is .Ok(settings) { put_settings(desk, settings) }
+    true
+}
+
+/// Everything in it is kept as text, `""` for what is missing.
+priv fn kept_text(kept: std.json.Value, key: str) -> str {
+    match kept.get_view(key) { .Some(.Str { value }) => value.clone(), .Some(other) => other.encode(), .None => "" }
+}

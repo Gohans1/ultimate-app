@@ -1,0 +1,80 @@
+/// What must not happen at the same time: changes to the library, measuring, and a restore, which replaces all of it.
+namespace music.engine
+
+@derive(Copy)
+priv struct Traffic { changes: u64 = 0, pauses: u64 = 0, pause_depth: u64 = 0, is_measuring: bool = false }
+
+/// The measuring that may go on until the next pause.
+@derive(Copy)
+priv struct Turn { pauses: u64 }
+
+pub shareable service Gate {
+    /// Whether a call may change the library now. If so, `end_change` follows on every way out.
+    priv fn begin_change() -> bool
+    priv fn end_change()
+    priv fn is_changing() -> bool
+
+    priv fn begin_measuring() -> Option<Turn>
+    priv fn end_measuring()
+    priv fn is_measuring() -> bool
+    priv fn is_interrupted(turn: Turn) -> bool
+
+    /// Lets nothing new begin until `resume`. Pauses nest.
+    priv fn pause()
+    priv fn resume()
+}
+
+pub layer Gate.Memory: Gate {
+    let traffic: std.sync.Mutex<Traffic> = std.sync.Mutex.new(Traffic {})
+
+    fn begin_change() -> bool { traffic.with { mut t => if t.pause_depth == 0 { t.changes += 1; true } else { false } } }
+    fn end_change() { traffic.with { mut t => t.changes -= 1 } }
+    fn is_changing() -> bool { traffic.with { mut t => t.changes > 0 } }
+
+    fn begin_measuring() -> Option<Turn> {
+        traffic.with { mut t =>
+            t.is_measuring = t.pause_depth == 0
+            if t.is_measuring { .Some(Turn { pauses: t.pauses }) } else { .None }
+        }
+    }
+    fn end_measuring() { traffic.with { mut t => t.is_measuring = false } }
+    fn is_measuring() -> bool { traffic.with { mut t => t.is_measuring } }
+    fn is_interrupted(turn: Turn) -> bool { traffic.with { mut t => t.pause_depth > 0 || t.pauses != turn.pauses } }
+
+    fn pause() { traffic.with { mut t => t.pause_depth += 1; t.pauses += 1 } }
+    fn resume() { traffic.with { mut t => t.pause_depth -= 1 } }
+}
+
+priv const POLL: std.time.Duration = std.time.Duration { ns: 10_000_000 }
+
+/// What a restore has to stop besides the songs on their way.
+pub layer Writers: music.ingest.LibraryWriters needs { Gate, action.Host, std.sys.Clock } {
+    fn pause() { Gate.pause() }
+    fn resume() {
+        Gate.resume()
+        action.Host.start(music.Actions.Api.measuring())
+    }
+    fn drain_requests() { while Gate.is_changing() { std.sys.Clock.sleep(POLL) } }
+    fn drain_analysis() { while Gate.is_measuring() { std.sys.Clock.sleep(POLL) } }
+}
+
+/// How often the parts below said that they changed something. Whoever holds a copy of the library compares it.
+pub shareable service Marks {
+    priv fn count() -> u64
+    /// The engine changed something itself, and sees to the rest of it at once.
+    priv fn touch()
+}
+
+/// Takes the news of everything that writes to the library, and has the rest of it done later.
+pub layer Marks.Live: Marks, music.model.Events needs { action.Host } {
+    let marks: std.sync.Mutex<u64> = std.sync.Mutex.new(1u64)
+
+    fn count() -> u64 { marks.with { mut m => m } }
+    fn touch() { marks.with { mut m => m += 1 } }
+    fn emit(event: music.model.Event) {
+        marks.with { mut m => m += 1 }
+        action.Host.start(music.Actions.Api.following())
+        // A song may be new, or its file another one.
+        if event is .TrackCreated { .. } | .TrackUpdated { .. } | .LibraryRestored { .. } { action.Host.start(music.Actions.Api.measuring()) }
+    }
+}

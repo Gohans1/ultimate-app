@@ -1,0 +1,37 @@
+/// How loud every song is, measured one at a time in the background, so that all of them play equally loud.
+namespace music.engine
+
+priv const ANNOUNCE_EVERY_NS: u64 = 10_000_000_000
+
+/// The newest songs first, until all are measured or something more important comes.
+priv fn measure(desk: Desk, stop: action.Stop) needs { Works, sql.Db } {
+    let turn = Gate.begin_measuring() ?? return
+    defer Gate.end_measuring()
+    let songs = music.store.list_tracks_to_measure() catch { _ => return }
+    let announced_at = std.sys.Clock.now()
+    let has_news = false
+    for one in songs {
+        if desk.unmeasurable.with({ mut u => u.contains(one.id) }) { continue }
+        let analysis = try music.media.analyze_audio_file_with(one.file_path ?? "", music.media.WAVEFORM_POINTS, { => is_over(stop, turn) })
+        if is_over(stop, turn) { break }
+        match analysis {
+            .Ok(result) if result.loudness is .Some(_) => {
+                let found = result.loudness.clone() ?? continue
+                if (try music.store.set_track_loudness(one.id, found.loudness, found.true_peak)) is .Err(_) { break }
+                has_news = true
+            }
+            // It goes away or gets another file, which asks for another look, or ffmpeg does not work now.
+            .Err(.Cancelled) | .Err(.DecoderUnavailable(_)) => {}
+            // Tried again when the program starts the next time, not over and over.
+            _ => desk.unmeasurable.with { mut u => let _ = u.insert(one.id.clone()) },
+        }
+        if has_news && std.sys.Clock.now() - announced_at > ANNOUNCE_EVERY_NS {
+            music.model.Events.emit(.LoudnessMeasured)
+            has_news = false
+            announced_at = std.sys.Clock.now()
+        }
+    }
+    if has_news { music.model.Events.emit(.LoudnessMeasured) }
+}
+
+priv fn is_over(stop: action.Stop, turn: Turn) -> bool needs { Gate } { stop.is_stopped() || Gate.is_interrupted(turn) }

@@ -1,0 +1,143 @@
+namespace music.engine
+
+priv const TOOL_TIME: i64 = 60
+
+/// Five seconds of an even tone.
+priv fn tone(path: str) needs { std.sys.Process, std.sys.Clock } fails { std.NotFound } {
+    let made = music.media.run_tool("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=f=440:d=5", path.clone()], std.time.seconds(TOOL_TIME), false, { => false }) catch { _ => fail std.NotFound {} }
+    if !made.success() { fail std.NotFound {} }
+}
+
+priv fn loudness_of(song: str) -> Option<f64> needs { music.Actions } fails { action.Error } { music.Actions.song(music.AboutWhich { song: song.clone() })?.loudness }
+
+/// `s1`, `s2` and so on, whose files are where loaded songs are kept.
+priv fn fill_with_files(count: u64) needs { music.Actions, Works } fails { action.Error, sql.Error, std.sys.IoError } {
+    let _ = music.Actions.playlists(music.AsOf {})?
+    for i in 1..=count {
+        let path = std.path.join(music.ingest.Ingest.config().paths.audio_dir, "s$i.flac")
+        std.sys.write_text(path, "sound $i")?
+        add_song("s$i", "Song $i", .Some(path))?
+    }
+}
+
+test "songs are measured unless something more important runs, and what is no sound is passed over" {
+    provide { World, win.http.Web.Test("", ""), win.sqlite.Shut(.{}) } {
+        let dir = std.r#test.TempDir.with_prefix("music")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { music.ingest.Ingest.Memory(settings(dir.path())), Whole } {
+            fill(0)?
+            let good = std.path.join(dir.path(), "good.flac")
+            let bad = std.path.join(dir.path(), "bad.flac")
+            tone(good)?
+            std.sys.write_text(bad, "no sound")?
+            add_song("good", "Good", .Some(good))?
+            add_song("bad", "Bad", .Some(bad))?
+            Gate.pause()
+            run_out { stop => music.Actions.measuring(stop) }
+            assert loudness_of("good")? is .None
+            Gate.resume()
+            run_out { stop => music.Actions.measuring(stop) }
+            assert loudness_of("good")? is .Some(_) && loudness_of("bad")? is .None
+        }
+    }
+}
+
+test "files become songs, and what is none stands among what did not work until it is taken away" {
+    provide { World, win.http.Web.Test("", ""), win.sqlite.Shut(.{}) } {
+        let dir = std.r#test.TempDir.with_prefix("music")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { music.ingest.Ingest.Memory(settings(std.path.join(dir.path(), "data"))), Whole } {
+            let good = std.path.join(dir.path(), "good.flac")
+            let bad = std.path.join(dir.path(), "bad.flac")
+            tone(good)?
+            std.sys.write_text(bad, "no sound")?
+            let taken = music.Actions.add_files(music.Files { paths: ["\"$good\"", bad.clone(), std.path.join(dir.path(), "gone.mp3"), r"\\server\share\a.mp3"] })?
+            assert taken.count == 2 && [one.trouble.clone() for one in taken.troubles] == ["missing", "network_path"]
+            run_out { stop => music.Actions.asking(stop) }
+            assert [one.title.clone() for one in music.Actions.songs(music.Wanted { list: music.List {} })?.songs] == ["good"]
+            let coming = music.Actions.downloads(music.AsOf {})?.coming
+            assert coming.len() == 1 && coming[0].step == .Failed && coming[0].title == "bad.flac"
+            assert music.Actions.stop_adding(music.Ids { ids: [coming[0].id.clone()] })?.count == 1
+            assert music.Actions.downloads(music.AsOf {})?.coming.is_empty()
+            assert code_of(try music.Actions.add_links(music.Links { text: "no link" })) == "music.no_link"
+        }
+    }
+}
+
+test "the library of an older program is taken over once, and nothing is written where it is" {
+    provide { World, win.http.Web.Test("", "") } {
+        let dir = std.r#test.TempDir.with_prefix("music")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let old = std.path.join(dir.path(), "old")
+        provide { music.ingest.Ingest.Memory(settings(old)), win.sqlite.Shut(.{}), Whole } {
+            fill_with_files(3)?
+            music.Actions.edit_song(music.EditSong { song: "s1", volume: .Some(80) })?
+            let slice = music.Actions.create_slice(music.CreateSlice { song: "s2", start: 5.0 })?
+            let _ = music.Actions.create_playlist(music.CreatePlaylist { name: "Old", songs: [which("s1"), music.Which { song: "s2", slice: slice.id.clone() }] })?
+        }
+        std.sys.write_text(std.path.join(old, "settings.json"), r#"{"slice_player_queue":"{\"queue\":[{\"trackId\":\"s1\",\"segmentId\":\"fallback_s1\"},{\"trackId\":\"s3\",\"segmentId\":\"fallback_s3\"}],\"queueIndex\":1,\"currentTime\":7}","slice_player_crossfade":"off","slice_player_master_volume":"0.25"}"#)?
+        let before = std.sys.Fs.read(std.path.join(old, "music.db"))?
+        let files = [one.name.clone() for one in std.sys.Fs.list(old)?]
+
+        provide { music.ingest.Ingest.Memory(settings(std.path.join(dir.path(), "new"))), win.sqlite.Shut(.{}), Whole } {
+            fill(1)?
+            assert code_of(try music.Actions.import_older(music.Folder { folder: std.path.join(dir.path(), "nothing") })) == "music.no_older"
+            let found = music.Actions.find_older(music.Folder { folder: old.clone() }).found
+            assert found.len() == 1 && found[0].songs == 3 && found[0].playlists == 1
+            let first = music.Actions.import_older(music.Folder { folder: old.clone() })?
+            assert first.songs == 2 && first.slices == 1 && first.playlists == 1 && first.items == 2 && first.volumes == 1 && first.missing == 0 && first.has_queue
+            let again = music.Actions.import_older(music.Folder { folder: old.clone() })?
+            assert again.songs + again.slices + again.playlists + again.items + again.plays + again.volumes == 0 && !again.has_queue
+            assert music.Actions.song(music.AboutWhich { song: "s1" })?.volume == 80
+            let now = now_playing()?
+            assert now.song is .Some(song) && song.song == "s3"
+            assert now.seconds == 7.0 && now.volume == 25 && now.phase == .Paused
+            assert !SETTINGS.or_default().crossfades
+        }
+        assert std.sys.Fs.read(std.path.join(old, "music.db"))? == before
+        assert [one.name.clone() for one in std.sys.Fs.list(old)?] == files
+    }
+}
+
+test "a backup brings the library back as it was, and a file that is none changes nothing" {
+    provide { World, win.http.Web.Test("", ""), win.sqlite.Shut(.{}) } {
+        let dir = std.r#test.TempDir.with_prefix("music")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { music.ingest.Ingest.Memory(settings(std.path.join(dir.path(), "data"))), Whole } {
+            fill_with_files(2)?
+            let backup = std.path.join(dir.path(), "music.tar.gz")
+            music.Actions.back_up(music.At { path: backup.clone() })?
+            assert code_of(try music.Actions.back_up(music.At { path: backup.clone() })) == "music.keeping"
+            run_out { stop => music.Actions.keeping(stop) }
+            let _ = music.Actions.create_playlist(music.CreatePlaylist { name: "Later" })?
+            let _ = music.Actions.delete_songs(music.DeleteSongs { songs: ["s1"] })?
+
+            let wrong = std.path.join(dir.path(), "wrong.tar.gz")
+            std.sys.write_text(wrong, std.text.join(["no backup" for _ in 0..20], " "))?
+            music.Actions.restore(music.At { path: wrong })?
+            run_out { stop => music.Actions.keeping(stop) }
+            assert music.Actions.playlists(music.AsOf {})?.playlists.len() == 1
+            assert Lines.all()[0].level == .Error
+
+            music.Actions.restore(music.At { path: backup })?
+            run_out { stop => music.Actions.keeping(stop) }
+            assert music.Actions.playlists(music.AsOf {})?.playlists.is_empty()
+            let songs = listed_in(music.List {})?
+            assert songs.len() == 2 && songs.contains("s1")
+        }
+    }
+}
+
+test "the log keeps the latest 200 lines without private paths" {
+    provide { World, win.http.Web.Test("", ""), win.sqlite.Shut(.{}) } {
+        provide { music.ingest.Ingest.Memory(settings("music")), Whole } {
+            for i in 0..205 { music.ingest.Log.add(.Info, .System, "line $i", .None) }
+            let lines = Lines.all()
+            assert lines.len() == 200 && lines[0].message == "line 204" && lines[199].message == "line 5"
+            music.ingest.Log.add(.Error, .Playback, r"C:\Users\somebody\Music\a.mp3 is broken", .None)
+            assert !Lines.all()[0].message.contains("somebody")
+            music.Actions.clear_log()
+            assert Lines.all().is_empty()
+        }
+    }
+}

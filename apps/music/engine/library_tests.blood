@@ -1,0 +1,116 @@
+namespace music.engine
+
+test "a song is edited with clean words, and what cannot be is refused by its code" {
+    provide { World, win.http.Web.Test("", ""), win.sqlite.Shut(.{}) } {
+        let dir = std.r#test.TempDir.with_prefix("music")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { music.ingest.Ingest.Memory(settings(dir.path())), Whole } {
+            fill(1)?
+            music.Actions.edit_song(music.EditSong { song: "s1", title: .Some("\u{a0} Bài\n1 "), volume: .Some(55) })?
+            let about = music.Actions.song(music.AboutWhich { song: "s1" })?
+            assert about.song.title == "Bài 1" && about.song.artist == "Somebody" && about.volume == 55
+            assert code_of(try music.Actions.edit_song(music.EditSong { song: "s1", title: .Some(" \n") })) == "music.no_title"
+            assert code_of(try music.Actions.edit_song(music.EditSong { song: "s1", volume: .Some(101) })) == "music.volume"
+            assert code_of(try music.Actions.edit_song(music.EditSong { song: "gone", volume: .Some(50) })) == "music.no_song"
+        }
+    }
+}
+
+test "deleted songs take their slices and places along, but no file that is the person's or that another song plays" {
+    provide { World, win.http.Web.Test("", ""), win.sqlite.Shut(.{}) } {
+        let dir = std.r#test.TempDir.with_prefix("music")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { music.ingest.Ingest.Memory(settings(dir.path())), Whole } {
+            fill(0)?
+            let loaded = std.path.join(music.ingest.Ingest.config().paths.audio_dir, "loc_aaaaaaaaaaaa.flac")
+            let own = std.path.join(dir.path(), "own.flac")
+            for path in [loaded.clone(), own.clone()] { std.sys.write_text(path, "sound")? }
+            for (id, path) in [("one", loaded.clone()), ("two", loaded.clone()), ("mine", own.clone())] { add_song(id, id, .Some(path.clone()))? }
+            let slice = music.Actions.create_slice(music.CreateSlice { song: "one", start: 1.0 })?
+            let list = music.Actions.create_playlist(music.CreatePlaylist { name: "List", songs: [which("one"), music.Which { song: "one", slice: slice.id.clone() }, which("mine")] })?
+            assert list.count == 3
+
+            assert music.Actions.delete_songs(music.DeleteSongs { songs: ["one", " mine ", "one", "gone"] })?.count == 2
+            assert std.sys.Fs.exists(loaded)? && std.sys.Fs.exists(own)?
+            assert listed_in(music.List {})? == ["two"]
+            assert listed_in(music.List { playlist: list.id.clone() })?.is_empty()
+            let _ = music.Actions.delete_songs(music.DeleteSongs { songs: ["two"] })?
+            assert !std.sys.Fs.exists(loaded)?
+        }
+    }
+}
+
+test "a slice gets its length, its number and its colour, and lies within its song" {
+    provide { World, win.http.Web.Test("", ""), win.sqlite.Shut(.{}) } {
+        let dir = std.r#test.TempDir.with_prefix("music")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { music.ingest.Ingest.Memory(settings(dir.path())), Whole } {
+            fill(1)?
+            let first = music.Actions.create_slice(music.CreateSlice { song: "s1", start: 10.004 })?
+            assert first.start == 10.0 && first.end == 30.0 && first.name == "1" && first.color == "#4385BE"
+            let last = music.Actions.create_slice(music.CreateSlice { song: "s1", name: " End ", start: 90.0 })?
+            assert last.end == 100.0 && last.name == "End" && last.color == "#3AA99F"
+            let moved = music.Actions.edit_slice(music.EditSlice { slice: first.id.clone(), end: .Some(100.3) })?
+            assert moved.start == 10.0 && moved.end == 100.0
+
+            let wrong_spans: Vec<(f64, f64)> = [(-1.0, 5.0), (10.0, 10.49), (20.0, 10.0), (10.0, 100.51), (0.0, 0.0 / 0.0)]
+            for (start, end) in wrong_spans {
+                assert code_of(try music.Actions.create_slice(music.CreateSlice { song: "s1", start, end: .Some(end) })) == "music.span"
+            }
+            assert code_of(try music.Actions.edit_slice(music.EditSlice { slice: last.id.clone(), color: .Some("red") })) == "music.color"
+            assert listed_in(music.List { what: .Slices })?.len() == 2
+            assert music.Actions.delete_slices(music.DeleteSlices { slices: [first.id.clone(), "gone"] })?.count == 1
+            assert listed_in(music.List { what: .Slices })? == [last.id.clone()]
+        }
+    }
+}
+
+test "playlists stand below others, mix them, and say why they refuse" {
+    provide { World, win.http.Web.Test("", ""), win.sqlite.Shut(.{}) } {
+        let dir = std.r#test.TempDir.with_prefix("music")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { music.ingest.Ingest.Memory(settings(dir.path())), Whole } {
+            fill(3)?
+            let top = music.Actions.create_playlist(music.CreatePlaylist { name: " Top\t" })?
+            let below = music.Actions.create_playlist(music.CreatePlaylist { name: "Below", above: top.id.clone(), songs: [which("s1"), which("s2")] })?
+            let other = music.Actions.create_playlist(music.CreatePlaylist { name: "Other", songs: [which("s3")] })?
+            let mix = music.Actions.create_mix(music.CreateMix { sources: [other.id.clone(), top.id.clone()] })?
+            assert top.name == "Top" && mix.name == "Other + Top" && mix.count == 3
+            assert listed_in(music.List { playlist: mix.id.clone() })? == ["s3", "s1", "s2"]
+            // What is there keeps its place, and what does not exist is passed over.
+            assert music.Actions.add_to_playlist(music.AddTo { playlist: other.id.clone(), songs: [which("s3"), which("gone"), which("s1")] })?.count == 2
+            assert listed_in(music.List { playlist: other.id.clone() })? == ["s3", "s1"]
+
+            assert code_of(try music.Actions.add_to_playlist(music.AddTo { playlist: mix.id.clone(), songs: [which("s1")] })) == "music.mix_holds_none"
+            assert code_of(try music.Actions.create_playlist(music.CreatePlaylist { name: "x", above: below.id.clone() })) == "music.above"
+            assert code_of(try music.Actions.create_mix(music.CreateMix { sources: [other.id.clone()], name: "x" })) == "music.mix"
+            assert code_of(try music.Actions.rename_playlist(music.Rename { playlist: "gone", name: "x" })) == "music.no_playlist"
+            assert code_of(try music.Actions.set_playlist_cover(music.SetCover { playlist: other.id.clone(), song: "s2" })) == "music.not_in_it"
+
+            // The name the person was asked about has to be the one it has.
+            assert code_of(try music.Actions.delete_playlist(music.DeletePlaylist { playlist: top.id.clone(), name: "Else" })) == "music.renamed"
+            music.Actions.delete_playlist(music.DeletePlaylist { playlist: top.id.clone(), name: "Top" })?
+            let left = music.Actions.playlists(music.AsOf {})?.playlists
+            assert [one.name.clone() for one in left if one.id == below.id && one.above == ""] == ["Below"]
+        }
+    }
+}
+
+test "a song moves within its playlist, behind another or to the front" {
+    provide { World, win.http.Web.Test("", ""), win.sqlite.Shut(.{}) } {
+        let dir = std.r#test.TempDir.with_prefix("music")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { music.ingest.Ingest.Memory(settings(dir.path())), Whole } {
+            fill(3)?
+            let id = music.Actions.create_playlist(music.CreatePlaylist { name: "List", songs: [which("s1"), which("s2"), which("s3")] })?.id
+            let list = music.List { playlist: id.clone() }
+            let shown = music.Actions.songs(music.Wanted { list: list.clone() })?.songs
+            assert [one.song.clone() for one in shown] == ["s1", "s2", "s3"]
+            music.Actions.move_in_playlist(music.MoveIn { playlist: id.clone(), item: shown[0].item.clone(), behind: shown[2].item.clone() })?
+            assert listed_in(list)? == ["s2", "s3", "s1"]
+            music.Actions.move_in_playlist(music.MoveIn { playlist: id.clone(), item: shown[2].item.clone(), behind: "" })?
+            assert listed_in(list)? == ["s3", "s2", "s1"]
+            assert code_of(try music.Actions.move_in_playlist(music.MoveIn { playlist: id, item: "gone", behind: "" })) == "music.no_item"
+        }
+    }
+}

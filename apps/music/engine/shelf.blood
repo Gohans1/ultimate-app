@@ -1,0 +1,117 @@
+/// The library as the lists show it, kept beside the one on disk so that a list or a search costs nothing.
+namespace music.engine
+
+struct Shelf {
+    /// The count of [[Marks]] it was read at; 0 before the first time.
+    at: u64 = 0,
+    as_of: u64 = 0,
+    library: music.rules.Library,
+    playlists: Vec<music.model.Playlist> = [],
+    /// What cannot play yet, or could not be loaded.
+    unready: Vec<music.model.Track> = [],
+    slices: u32 = 0,
+}
+
+/// Opens the library when it is needed for the first time: a program that starts costs nothing.
+priv fn open(desk: Desk) needs { Works, sql.Db, win.sqlite.LastError } fails { action.Error } {
+    if music.ingest.BackupLock.is_restoring() { fail restoring() }
+    let is_new = desk.opening.with { mut is_open =>
+        if is_open { return false }
+        open_files()?
+        is_open = true
+        true
+    }
+    fresh(desk)?
+    if is_new {
+        set_up_stage(desk)
+        action.Host.start(music.Actions.Api.measuring())
+    }
+}
+
+priv fn open_files() needs { Works, sql.Db, win.sqlite.LastError } fails { action.Error } {
+    let paths = music.ingest.Ingest.config().paths
+    for folder in [paths.audio_dir.clone(), paths.thumbs_dir.clone()] { std.sys.Fs.make_dir_all(folder) catch { e => fail unreadable("${e.kind}") } }
+    music.ingest.recover_interrupted_restore(paths) catch { e => fail unreadable(e.message()) }
+    win.sqlite.Sqlite.reopen(paths.db_path) catch { e => fail unreadable(e.message) }
+    music.store.migrate() catch { e => fail off(e) }
+    // Files left behind are no reason not to go on.
+    let _ = music.store.sweep_startup_orphan_cache(paths.audio_dir, paths.thumbs_dir) catch { _ => [] }
+    music.media.sweep_thumbnail_variants(paths.thumbs_dir, sized_covers())
+    let _ = music.store.recover_incomplete_ingests(paths.audio_dir) catch { e => fail off(e) }
+}
+
+priv fn cache_folder(name: str) -> str needs { music.ingest.Ingest } { std.path.join(std.path.join(music.ingest.Ingest.config().paths.data_dir, "cache"), name) }
+
+/// Copies of the covers in the sizes that are shown.
+priv fn sized_covers() -> str needs { music.ingest.Ingest } { cache_folder("thumbs-sized") }
+
+/// Reads the library again when something changed since the last time, brings the queue up to it and tells everybody.
+priv fn fresh(desk: Desk) needs { Works, sql.Db, win.sqlite.LastError } fails { action.Error } {
+    desk.shelf.with { mut s =>
+        let marks = Marks.count()
+        if s.at == marks { return }
+        let tracks = music.store.list_tracks() catch { e => fail off(e) }
+        let segments = music.store.list_all_segments() catch { e => fail off(e) }
+        let library = music.rules.Library.of(tracks, segments)
+        let new: Vec<music.rules.Song> = if s.at == 0 { [] } else { [one.song.clone() for one in library.items if s.library.song(one.song.id, one.song.slice) is .None] }
+        s.library = library
+        s.playlists = music.store.list_playlists() catch { e => fail off(e) }
+        s.unready = [one.clone() for one in tracks if !(one.status is .Ready)]
+        s.slices = segments.len().to_u32()
+        s.at = marks
+        let paths: Map<str, str> = Map.new()
+        for one in tracks { if one.file_path is .Some(path) { paths.insert(one.id.clone(), path.clone()) } }
+        desk.paths.with { mut p => p = paths }
+        follow_library(desk, s, new)?
+        tell_change(desk, mut s)
+    }
+}
+
+priv fn tell_change(desk: Desk, mut s: Shelf) needs { action.Host, std.sys.Clock } {
+    s.as_of = std.num.max(s.as_of + 1, (std.sys.Clock.wall().ns / 1_000_000).to_u64())
+    show_coming(desk, s)
+    music.CHANGES.publish(library_of(s))
+}
+
+priv fn library_of(s: Shelf) -> music.Library {
+    let failed = [one.id.clone() for one in s.unready if one.status is .Error].len()
+    music.Library {
+        as_of: s.as_of, songs: [i for i in 0..s.library.items.len() if s.library.items[i].song.slice is .None].len().to_u32(), slices: s.slices, playlists: s.playlists.len().to_u32(),
+        coming: (s.unready.len() - failed).to_u32(), failed: failed.to_u32(),
+    }
+}
+
+/// Once things settle: a playlist that is loaded changes the library many times a second.
+priv const SETTLE: std.time.Duration = std.time.Duration { ns: 150_000_000 }
+
+priv fn follow(desk: Desk, stop: action.Stop) needs { Works, sql.Db, win.sqlite.LastError } {
+    if !stop.wait(SETTLE) { return }
+    if (try open(desk)) is .Err(e) { std.sys.Stdio.eprintln("[music] ${e.message}") }
+}
+
+/// The name a song or a slice is listed under.
+fn Shelf.name_of(s: Shelf, id: str) -> Option<str> {
+    for one in s.library.items { if one.song.key() == id { return .Some(one.song.shown()) } }
+    for one in s.unready { if one.id == id { return .Some(one.title.clone()) } }
+    .None
+}
+
+fn Shelf.playlist(s: Shelf, id: str) -> Option<music.model.Playlist> {
+    for one in s.playlists { if one.id == id { return .Some(one.clone()) } }
+    .None
+}
+
+/// The last changed first, and those that belong to one right below it.
+fn Shelf.in_tree(s: Shelf) -> Vec<music.Playlist> { [playlist_of(s.playlists[i]) for (i, _) in music.rules.in_tree(s.playlists)] }
+
+fn playlist_of(one: music.model.Playlist) -> music.Playlist {
+    music.Playlist {
+        id: one.id.clone(), name: one.name.clone(), count: one.item_count.to_u32(), is_mix: one.is_mix, sources: one.source_ids.clone() ?? [],
+        above: one.parent_id.clone() ?? "", covers: one.covers.clone(), has_own_cover: one.cover_track_id is .Some(_),
+    }
+}
+
+priv fn listed(desk: Desk, id: str) -> music.Playlist fails { action.Error } {
+    let found = desk.shelf.with { mut s => s.playlist(id) }
+    playlist_of(found ?? fail no_playlist())
+}
