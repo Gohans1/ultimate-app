@@ -1,0 +1,65 @@
+namespace win.icu
+
+pub shareable service Text {
+    /// Bytes that compare as the texts do in a Vietnamese list, which is also the order of an English one.
+    fn sort_key(text: str) -> Vec<u8>
+    /// Every letter taken apart into its plain form and its marks: `ệ` is `e` and two marks, `Ｂ` is `B`.
+    fn decomposed(text: str) -> str
+}
+
+priv shareable extern service Calls {
+    fn open(locale: std.ffi.CStr, mut status: i32) -> u64 = "ucol_open"
+    fn close(collator: u64) = "ucol_close"
+    fn sort_key(collator: u64, @ptr text: [u16], len: i32, @ptr mut key: [u8], room: i32) -> i32 = "ucol_getSortKey"
+    fn nfkd(mut status: i32) -> u64 = "unorm2_getNFKDInstance"
+    fn normalize(form: u64, @ptr text: [u16], len: i32, @ptr mut out: [u16], room: i32, mut status: i32) -> i32 = "unorm2_normalize"
+}
+
+pub bundle Live = { Calls, Text.Live }
+
+/// What an opened collator needs, once somebody asks for an order.
+priv fn opened(collator: std.sync.Mutex<u64>) -> u64 needs { Calls } {
+    collator.with { mut one =>
+        if one == 0 {
+            let status: i32 = 0
+            one = Calls.open(c"vi", mut status)
+        }
+        one
+    }
+}
+
+priv fn closed(move collator: std.sync.Mutex<u64>) needs { Calls } {
+    let one = collator.into_inner()
+    if one != 0 { Calls.close(one) }
+}
+
+pub layer Text.Live: Text needs { Calls } {
+    let collator: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+    defer closed(move collator)
+
+    fn sort_key(text: str) -> Vec<u8> {
+        let units = std.utf16.utf8_to_utf16(text)
+        let room = units.len() * 4 + 16
+        let key: Vec<u8> = Vec.filled(room, 0u8)
+        let one = opened(collator)
+        let size = Calls.sort_key(one, units, units.len().to_i32(), mut key, room.to_i32()).to_u64()
+        if size > room {
+            key = Vec.filled(size, 0u8)
+            let _ = Calls.sort_key(one, units, units.len().to_i32(), mut key, size.to_i32())
+        }
+        key.truncate(size)
+        key
+    }
+    fn decomposed(text: str) -> str {
+        if std.text.is_ascii(text) { return text.clone() }
+        let units = std.utf16.utf8_to_utf16(text)
+        let status: i32 = 0
+        let form = Calls.nfkd(mut status)
+        // No letter comes apart into more than 18 units.
+        let room = units.len() * 18
+        let out: Vec<u16> = Vec.filled(room, 0u16)
+        let len = Calls.normalize(form, units, units.len().to_i32(), mut out, room.to_i32(), mut status)
+        if status > 0 { return text.clone() }
+        std.utf16.utf16_to_utf8_lossy(out.view_of()[..len.to_u64()])
+    }
+}
