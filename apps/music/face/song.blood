@@ -1,0 +1,233 @@
+/// One song, and cutting it into slices.
+namespace music.face
+
+fn song_page(facts: face.Facts, id: str) -> face.Page {
+    let page = face.Page {}
+    let .Some(about) = about(facts, id) else {
+        page.body = [if facts.failure(about_song(facts, id)) is .Some(error) { .Text { words: said(error), tone: .Plain } } else { .Looking(face.words("Opening the song", "Đang mở bài hát")) }]
+        return page
+    }
+    let song = about.song
+    let is_ready = song.state is .Ready
+    page.deeper = [(face.same(song.title), "")]
+    let shelf = shelf(facts, music.List { what: .Songs, sort: .Newest })
+    let row = song_row(shelf, song)
+    row.menu = []
+    if !is_ready { row.does = .Nothing }
+    page.body.push(.Rows([row]))
+    if about.trouble != "" { page.body.push(.Note { tone: .Bad, words: trouble(about.trouble), buttons: [retry_button([id.clone()])] }) }
+
+    let is_current = is_current(shelf.now, song)
+    let which: Vec<music.Which> = [song.which()]
+    let menu: Vec<face.Entry> = []
+    if is_ready {
+        menu.push(entry(face.words("Play next", "Phát ngay sau bài này"), .ListVideo, queued(which, .Next, "")))
+        menu.push(entry(face.words("Add to the queue", "Thêm vào hàng đợi"), .ListMusic, queued(which, .Last, "")))
+    }
+    menu.push(entry(face.words("Change title and artist", "Sửa tên bài và ca sĩ"), .Pencil, .Several([form("song $id", song.title), face.keep(TYPED_TOO, song.artist)])))
+    if about.link != "" { menu.push(entry(face.words("Copy the YouTube link", "Sao chép liên kết YouTube"), .Link, .Copy { text: about.link.clone() })) }
+    menu.push(face.Entry { is_danger: true, is_parted: true, ..entry(face.words("Delete…", "Xoá…"), .Trash2, .Several([delete(song), face.go(LIBRARY)])) })
+    let buttons: Vec<face.Button> = []
+    if is_ready {
+        buttons.push(face.Button { words: if is_current && is_playing(shelf.now) { face.words("Pause", "Tạm dừng") } else { face.words("Play", "Phát") }, does: if is_current { face.call(music.Actions.Api.toggle()) } else { play(shelf.list, .Some(song.clone()), false, false) }, icon: .Some(if is_current && is_playing(shelf.now) { .Pause } else { .Play }), look: .Main })
+        buttons.push(face.Button { words: face.words("Cut slices", "Cắt đoạn"), does: face.go(cut_place(id)), icon: .Some(.Scissors) })
+    }
+    buttons.push(more(menu))
+    page.body.push(.Buttons(buttons))
+    if facts.kept(FORM) == "song $id" {
+        for piece in renaming(facts, id) { page.body.push(piece.clone()) }
+        page.escape = closed()
+    }
+
+    if is_ready {
+        let says = if about.loudness is .Some(value) { face.words("All songs are made equally loud already: this one is ${tenths(value)} LUFS by itself.", "Các bài đã được chỉnh to bằng nhau: riêng bài này đo được ${tenths(value)} LUFS.") } else { face.words("All songs are made equally loud. This one is not measured yet.", "Các bài được chỉnh to bằng nhau. Bài này chưa đo xong.") }
+        page.body.push(.Setting { name: face.words("Loudness of this song", "Âm lượng của bài này"), says, control: .Slider {
+            value: about.volume.to_i32(), least: 0, most: 100, unit: "%", digits: 0, set: face.takes(music.Actions.Api.edit_song(music.EditSong { song: id.clone(), volume: .Some(0) }), "volume"), moving: .None,
+        }, using: .Ready })
+        page.body.push(.Heading { words: face.words("Slices", "Đoạn cắt"), note: face.same(if about.slices.is_empty() { "" } else { "${about.slices.len()}" }) })
+        if about.slices.is_empty() { page.body.push(text("None yet. A slice is a part of the song that plays like a song of its own.", "Chưa có. Đoạn cắt là một phần của bài, phát riêng như một bài hát.")) } else {
+            let rows: Vec<face.Row> = []
+            for one in about.slices {
+                let slice = slice_song(song, one)
+                rows.push(face.Row { below: face.same("${music.length(one.start)} – ${music.length(one.end)}"), pictures: [], icon: .None, swatch: .Some(rgb(one.color)), ..song_row(Shelf { list: music.List { what: .Slices, sort: .Newest }, ..shelf.clone() }, slice) })
+            }
+            page.body.push(.Rows(rows))
+        }
+    }
+
+    page.body.push(heading("In playlists", "Trong danh sách phát"))
+    let rows: Vec<face.Row> = []
+    for place in about.playlists {
+        let .Some(one) = playlist(facts, place.playlist) else { continue }
+        let row = playlist_row(facts, one, 0)
+        row.key = place.item.clone()
+        if place.slice != "" { for slice in about.slices { if slice.id == place.slice { row.below = slice_name(slice.name) } } }
+        row.menu = []
+        if !one.is_mix { row.buttons = [face.Button { words: face.words("Take out of ${one.name}", "Bỏ khỏi ${one.name}"), does: take_out(one.id, [place.item.clone()]), icon: .Some(.X), look: .Quiet, is_bare: true }] }
+        rows.push(row)
+    }
+    if !rows.is_empty() { page.body.push(.Rows(rows)) }
+    page.body.push(.Buttons([face.Button { words: face.words("Add to a playlist…", "Thêm vào danh sách phát…"), does: choose(which, face.same(song.title), here(facts)), icon: .Some(.ListPlus) }]))
+    page
+}
+
+priv fn slice_song(song: music.Song, one: music.Slice) -> music.Song { music.Song { slice: one.id.clone(), name: one.name.clone(), start: one.start, end: one.end, color: one.color.clone(), ..song.clone() } }
+
+priv fn tenths(value: f64) -> str {
+    let whole = (value * 10.0).round().to_i64()
+    let size = if whole < 0 { -whole } else { whole }
+    "${if whole < 0 { "−" } else { "" }}${size / 10}.${size % 10}"
+}
+
+priv fn renaming(facts: face.Facts, id: str) -> Vec<face.Piece> {
+    let title = facts.kept(TYPED)
+    let artist = facts.kept(TYPED_TOO)
+    let request = music.Actions.Api.edit_song(music.EditSong { song: id.clone(), title: .Some(title.trim().clone()), artist: .Some(artist.trim().clone()) })
+    let save = face.Button { words: face.words("Save", "Lưu"), does: .Several([face.call(request), closed()]), look: .Main, using: if title.trim() == "" { .Off(face.words("Give it a title", "Hãy đặt tên bài")) } else { waits(facts, request) } }
+    [
+        .Field { key: "form", name: face.words("Title", "Tên bài"), example: face.same(""), value: title, icon: .None, typed: .Keep { key: TYPED }, wrong: refused(facts, request), enter: .Some(save.clone()), using: .Ready }
+        .Field { key: "artist", name: face.words("Artist", "Ca sĩ"), example: face.same(""), value: artist, icon: .None, typed: .Keep { key: TYPED_TOO }, wrong: face.same(""), enter: .Some(save.clone()), using: .Ready }
+        .Buttons([save, face.Button { words: face.words("Cancel", "Huỷ"), does: closed(), look: .Quiet }])
+    ]
+}
+
+// Cutting
+
+fn chosen_slice(song: str) -> str { "music.slice $song" }
+
+priv fn sight_key(song: str) -> str { "music.sight $song" }
+
+priv const COLORS: [(str, str, str); 8] = [
+    ("#4385BE", "Blue", "Xanh dương"), ("#3AA99F", "Cyan", "Xanh ngọc"), ("#879A39", "Green", "Xanh lá"), ("#D0A215", "Yellow", "Vàng"),
+    ("#DA702C", "Orange", "Cam"), ("#8B7EC8", "Purple", "Tím"), ("#D14D41", "Red", "Đỏ"), ("#CE5D97", "Pink", "Hồng"),
+]
+
+fn wave_of(song: str) -> action.Request<music.Wave> { music.Actions.Api.wave(music.Id { song: song.clone() }) }
+
+priv fn listen(song: str, slice: str, from: Option<f64>) -> face.Does { face.call(music.Actions.Api.listen(music.Listen { song: song.clone(), slice: slice.clone(), from })) }
+
+priv fn listen_at(song: str, at: f64, whole: f64) -> face.Does { listen(song, "", .Some(std.f64.max(0.0, std.f64.min(at, whole)))) }
+
+priv fn edit(slice: str, start: Option<f64>, end: Option<f64>) -> face.Does { face.call(music.Actions.Api.edit_slice(music.EditSlice { slice: slice.clone(), start, end })) }
+
+fn cut_page(facts: face.Facts, id: str) -> face.Page {
+    let page = face.Page { width: .Whole }
+    let (.Some(about), .Some(wave)) = (about(facts, id), facts.heard(wave_of(id))) else {
+        page.body = [if facts.failure(wave_of(id)) is .Some(error) { .Text { words: said(error), tone: .Plain } } else { .Looking(face.words("Looking at the sound", "Đang xem âm thanh")) }]
+        return page
+    }
+    let song = about.song
+    page.deeper = [(face.same(song.title), song_place(id)), (face.words("Cut", "Cắt"), "")]
+    if !(song.state is .Ready) {
+        page.body = [text("It can be cut once it is loaded.", "Tải xong mới cắt được.")]
+        return page
+    }
+    let kept = facts.kept(chosen_slice(id))
+    let chosen: Option<u64> = about.slices.find_index({ one => one.id == kept })
+    // The song that is listened to here, or the one of the queue when it is the same.
+    let (heard, is_heard, is_going): (f64, bool, bool) = if now(facts) is .Some(now) {
+        if now.listening is .Some(one) && one.song.song == id { (one.seconds, true, one.is_playing) } else if now.listening is .None && now.song is .Some(playing) && playing.song == id { (now.seconds, false, false) } else { (0.0, false, false) }
+    } else { (0.0, false, false) }
+    let sight = facts.sight(sight_key(id), wave.seconds)
+    let whole = song.end
+
+    let parts: Vec<face.Part> = []
+    for i in 0..about.slices.len() {
+        let one = about.slices[i]
+        parts.push(face.Part {
+            key: one.id.clone(), words: slice_name(one.name), start: one.start, end: one.end, rgb: rgb(one.color), is_chosen: chosen == .Some(i), does: face.keep(chosen_slice(id), one.id),
+            pulls: face.takes_two(music.Actions.Api.edit_slice(music.EditSlice { slice: one.id.clone(), start: .Some(0.0), end: .Some(0.0) }), "start", "end"),
+        })
+    }
+    // Where they lie over each other the chosen one is on top.
+    if chosen is .Some(i) { if parts.try_remove(i) is .Some(one) { parts.push(one) } }
+    page.body.push(.Wave(face.Wave {
+        key: "wave", peaks: wave.peaks, seconds: whole, from: sight.0, to: sight.1, sight: sight_key(id), parts, at: .Some(heard), seek: face.takes(music.Actions.Api.listen(music.Listen { song: id.clone(), from: .Some(0.0) }), "from"),
+    }))
+
+    let toggle = if is_going { face.call(music.Actions.Api.pause_listening()) } else { listen(id, "", .Some(if is_heard && heard + 0.1 < whole { heard } else { 0.0 })) }
+    let around = if chosen is .Some(i) { (about.slices[i].start + about.slices[i].end) / 2.0 } else { heard }
+    let middle = std.f64.max(sight.0, std.f64.min(around, sight.1))
+    let new = music.Actions.Api.create_slice(music.CreateSlice { song: id.clone(), start: std.f64.max(0.0, std.f64.min(heard, whole - 0.5)) })
+    page.body.push(.Buttons([
+        face.Button { words: if is_going { face.words("Pause", "Tạm dừng") } else { face.words("Listen", "Nghe thử") }, does: toggle.clone(), icon: .Some(if is_going { .Pause } else { .Play }), look: .Main },
+        face.Button { words: face.words("New slice at ${music.moment(heard)}", "Đoạn mới từ ${music.moment(heard)}"), does: face.call(new), icon: .Some(.Plus), using: waits(facts, new) },
+        bare(face.words("See more of it", "Thu nhỏ"), .Minus, face.keep(sight_key(id), face.sight_words(face.zoomed(sight, middle, 2.0, whole)))), bare(face.words("See it larger", "Phóng to"), .Search, face.keep(sight_key(id), face.sight_words(face.zoomed(sight, middle, 0.5, whole)))), bare(face.words("See all of it", "Xem cả bài"), .MoveHorizontal, face.keep(sight_key(id), "")),
+    ]))
+    if facts.failure(new) is .Some(error) { page.body.push(.Text { words: said(error), tone: .Bad }) }
+
+    if chosen is .Some(i) { for piece in slice_pieces(facts, about, i, heard, whole) { page.body.push(piece.clone()) } }
+    if about.slices.is_empty() { page.body.push(text("Listen, and press “New slice” where one should begin. It is 20 seconds long, and its ends can be pulled.", "Hãy nghe rồi bấm “Đoạn mới” ở chỗ muốn bắt đầu. Đoạn dài 20 giây, kéo hai đầu để chỉnh.")) } else {
+        page.body.push(.Heading { words: face.words("Slices", "Đoạn cắt"), note: face.same("${about.slices.len()}") })
+        let rows: Vec<face.Row> = []
+        for j in 0..about.slices.len() {
+            let one = about.slices[j]
+            rows.push(face.Row {
+                key: one.id.clone(), words: slice_name(one.name), below: face.same("${music.moment(one.start)} – ${music.moment(one.end)}"), note: face.same(music.length(one.end - one.start)), swatch: .Some(rgb(one.color)), is_chosen: chosen == .Some(j),
+                does: .Several([face.keep(chosen_slice(id), one.id), show_slice(id, sight, one)]), buttons: [bare(face.words("Listen to ${slice_name(one.name).en}", "Nghe ${slice_name(one.name).vi}"), .Play, listen(id, one.id, .None))], menu: [
+                    entry(face.words("Rename", "Đổi tên"), .Pencil, .Several([face.keep(chosen_slice(id), one.id), form("slice ${one.id}", one.name)])),
+                    entry(face.words("Add to a playlist…", "Thêm vào danh sách phát…"), .ListPlus, choose([music.Which { song: id.clone(), slice: one.id.clone() }], slice_name(one.name), here(facts))),
+                    face.Entry { is_danger: true, is_parted: true, ..entry(face.words("Delete…", "Xoá…"), .Trash2, delete(slice_song(song, one))) },
+                ],
+            })
+        }
+        page.body.push(.Rows(rows))
+    }
+
+    page.keys = [
+        face.Key { key: " ", words: face.words("Listen, pause", "Nghe, tạm dừng"), does: toggle },
+        face.Key { key: "ArrowLeft", words: face.words("0.1 s back", "Lùi 0,1 giây"), does: listen_at(id, heard - 0.1, whole) }, face.Key { key: "ArrowRight", words: face.words("0.1 s on", "Tới 0,1 giây"), does: listen_at(id, heard + 0.1, whole) },
+        face.Key { key: "Shift ArrowLeft", words: face.words("1 s back", "Lùi 1 giây"), does: listen_at(id, heard - 1.0, whole) }, face.Key { key: "Shift ArrowRight", words: face.words("1 s on", "Tới 1 giây"), does: listen_at(id, heard + 1.0, whole) },
+    ]
+    if facts.kept(FORM) != "" { page.escape = closed() }
+    page
+}
+
+fn bare(words: action.Words, icon: icons.Icon, does: face.Does) -> face.Button { face.Button { words: words.clone(), does: does.clone(), icon: .Some(icon), look: .Quiet, is_bare: true } }
+
+/// Moves the sight only when the slice is not in it.
+priv fn show_slice(song: str, sight: (f64, f64), one: music.Slice) -> face.Does {
+    if one.start >= sight.0 && one.end <= sight.1 { return .Nothing }
+    let room = std.f64.max(2.0, (one.end - one.start) / 2.0)
+    face.keep(sight_key(song), face.sight_words((std.f64.max(0.0, one.start - room), one.end + room)))
+}
+
+/// The slice that is chosen, with everything about it.
+priv fn slice_pieces(facts: face.Facts, about: music.About, i: u64, heard: f64, whole: f64) -> Vec<face.Piece> {
+    let id = about.song.song.clone()
+    let one = about.slices[i]
+    let name = slice_name(one.name)
+    let out: Vec<face.Piece> = [.Heading { words: name, note: face.same(music.length(one.end - one.start)) }]
+    if facts.kept(FORM) == "slice ${one.id}" {
+        for piece in form_of(facts, face.words("New name", "Tên mới"), face.same(""), music.Actions.Api.edit_slice(music.EditSlice { slice: one.id.clone(), name: .Some(facts.kept(TYPED).trim().clone()) }), [], face.words("Rename", "Đổi tên")) { out.push(piece.clone()) }
+    }
+    let buttons: Vec<face.Button> = [face.Button { words: face.words("Listen to it", "Nghe đoạn này"), does: listen(id, one.id, .None), icon: .Some(.CirclePlay) }]
+    if about.slices.len() > 1 {
+        let count = about.slices.len()
+        buttons.push(bare(face.words("The slice before", "Đoạn trước"), .ChevronLeft, face.keep(chosen_slice(id), about.slices[(i + count - 1) % count].id)))
+        buttons.push(bare(face.words("The next slice", "Đoạn sau"), .ChevronRight, face.keep(chosen_slice(id), about.slices[(i + 1) % count].id)))
+    }
+    out.push(.Buttons(buttons))
+    let is_start = heard < one.end - 0.5
+    let is_end = heard > one.start + 0.5
+    let later: face.Use = .Off(face.words("A slice lasts at least half a second", "Đoạn cắt dài ít nhất nửa giây"))
+    let long: face.Use = if one.end - one.start >= 0.6 { .Ready } else { later.clone() }
+    out.push(.Setting { name: face.words("Beginning", "Đầu đoạn"), says: face.same(music.moment(one.start)), control: .Buttons([
+        face.Button { words: face.same("−0.1 s"), does: edit(one.id, .Some(one.start - 0.1), .None), using: if one.start >= 0.1 { .Ready } else { .Off(face.words("The song begins here", "Bài bắt đầu ở đây")) } },
+        face.Button { words: face.same("+0.1 s"), does: edit(one.id, .Some(one.start + 0.1), .None), using: long.clone() },
+        face.Button { words: face.words("Where it plays", "Tại chỗ đang nghe"), does: edit(one.id, .Some(heard), .None), using: if is_start { .Ready } else { later.clone() } },
+    ]), using: .Ready })
+    out.push(.Setting { name: face.words("End", "Cuối đoạn"), says: face.same(music.moment(one.end)), control: .Buttons([
+        face.Button { words: face.same("−0.1 s"), does: edit(one.id, .None, .Some(one.end - 0.1)), using: long },
+        face.Button { words: face.same("+0.1 s"), does: edit(one.id, .None, .Some(one.end + 0.1)), using: if one.end + 0.1 <= whole { .Ready } else { .Off(face.words("The song ends here", "Bài kết thúc ở đây")) } },
+        face.Button { words: face.words("Where it plays", "Tại chỗ đang nghe"), does: edit(one.id, .None, .Some(heard)), using: if is_end { .Ready } else { later } },
+    ]), using: .Ready })
+    let colours: Vec<face.Colour> = []
+    let now: Option<u64> = .None
+    for (color, en, vi) in COLORS {
+        if color == one.color { now = .Some(colours.len()) }
+        colours.push(face.Colour { rgb: rgb(color), words: face.words(en, vi), does: face.call(music.Actions.Api.edit_slice(music.EditSlice { slice: one.id.clone(), color: .Some(color.clone()) })) })
+    }
+    out.push(.Swatches { key: "colour", colours, chosen: now })
+    out
+}

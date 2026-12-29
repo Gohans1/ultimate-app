@@ -1,0 +1,231 @@
+/// What the pages read from the facts: which page it is, which list it shows, and what of it has come.
+namespace music.face
+
+const LIBRARY: str = "/music/library"
+const PLAYLISTS: str = "/music/playlists"
+const QUEUE: str = "/music/queue"
+const ADD: str = "/music/add"
+const SETTINGS: str = "/music/settings"
+/// Below [[PLAYLISTS]], where an id would stand. None looks like these.
+const CHOOSE: str = "choose"
+const MIX: str = "mix"
+
+enum At { Home, Library, Song(str), Cut(str), Playlists, Playlist(str), Sources(str), Choose, Queue, Add, Settings, Log }
+
+fn at(facts: face.Facts) -> At {
+    let deeper = if facts.place.len() > 2 { facts.place[2].clone() } else { "" }
+    let last = if facts.place.len() > 3 { facts.place[3].clone() } else { "" }
+    match facts.section() {
+        "library" => if deeper == "" { .Library } else if last == "cut" { .Cut(deeper) } else { .Song(deeper) }
+        "playlists" => if deeper == "" { .Playlists } else if deeper == CHOOSE { .Choose } else if deeper == MIX { .Sources("") } else if last == MIX { .Sources(deeper) } else { .Playlist(deeper) }
+        "queue" => .Queue
+        "add" => .Add
+        "settings" => if deeper == "log" { .Log } else { .Settings }
+        _ => .Home
+    }
+}
+
+fn song_place(song: str) -> str { "$LIBRARY/$song" }
+
+fn cut_place(song: str) -> str { "$LIBRARY/$song/cut" }
+
+fn playlist_place(playlist: str) -> str { "$PLAYLISTS/$playlist" }
+
+fn here(facts: face.Facts) -> str { "/${std.text.join(facts.place, "/")}" }
+
+fn library(facts: face.Facts) -> Option<music.Library> { facts.heard(music.Actions.Api.changes()) }
+
+fn now(facts: face.Facts) -> Option<music.Now> { facts.heard(music.Actions.Api.now()) }
+
+fn as_of(facts: face.Facts) -> music.AsOf { music.AsOf { as_of: if library(facts) is .Some(now) { now.as_of } else { 0 } } }
+
+fn playlists(facts: face.Facts) -> Vec<music.Playlist> { if facts.heard_like(music.Actions.Api.playlists(as_of(facts))) is .Some(all) { all.playlists.clone() } else { [] } }
+
+fn playlist(facts: face.Facts, id: str) -> Option<music.Playlist> {
+    for one in playlists(facts) { if one.id == id { return .Some(one.clone()) } }
+    .None
+}
+
+fn about_song(facts: face.Facts, song: str) -> action.Request<music.About> { music.Actions.Api.song(music.AboutWhich { song: song.clone(), as_of: as_of(facts).as_of }) }
+
+/// The newest answer about this very song.
+fn about(facts: face.Facts, song: str) -> Option<music.About> {
+    let one = facts.heard_like(about_song(facts, song))?
+    if one.song.song == song { .Some(one) } else { .None }
+}
+
+// The list that a page shows
+
+const WHAT: str = "music.what"
+const GRID: str = "music.grid"
+
+/// What is kept for the library, or for one playlist.
+fn own_key(what: str, playlist: str) -> str { "music.$what $playlist" }
+
+fn what(facts: face.Facts) -> music.What { match facts.kept(WHAT) { "slices" => .Slices, "songs" => .Songs, _ => .Mix } }
+
+fn is_grid(facts: face.Facts) -> bool { facts.kept(GRID) != "" }
+
+/// How a list is sorted is kept as "newest", or "random 17" with its seed.
+fn sort(facts: face.Facts, playlist: str) -> (music.Sort, u32) {
+    let kept = facts.kept(own_key("sort", playlist))
+    if (try kept.strip_prefix("random ")) is .Ok(seed) { return (.Random, (std.num.parse_u64(seed) ?? 1).to_u32()) }
+    match kept {
+        "newest" => (.Newest, 0)
+        "oldest" => (.Oldest, 0)
+        _ => if playlist == "" { (.Newest, 0) } else { (.Own, 0) }
+    }
+}
+
+/// The songs of the library as they were chosen, or of a playlist.
+fn chosen_list(facts: face.Facts, playlist: str) -> music.List {
+    let (sort, seed) = sort(facts, playlist)
+    music.List { what: if playlist == "" { what(facts) } else { .Mix }, playlist: playlist.clone(), words: facts.kept(own_key("words", playlist)).trim().clone(), sort, seed }
+}
+
+/// While songs are being chosen all of them are asked for, because all of them can be chosen.
+fn wanted(facts: face.Facts, playlist: str) -> action.Request<music.Songs> {
+    let is_choosing = facts.kept(PICKS) != ""
+    music.Actions.Api.songs(music.Wanted {
+        list: chosen_list(facts, playlist), from: if is_choosing { 0 } else { facts.long_from(own_key("near", playlist)).to_u32() }, most: if is_choosing { 0 } else { face.LONG_ROWS.to_u32() }, as_of: as_of(facts).as_of,
+    })
+}
+
+/// Rows of a list, and the number of the first.
+struct Part { first: u64, list: music.List, songs: music.Songs }
+
+/// The newest answer for this list. While another order or other words are on their way, the one before.
+fn part_of(facts: face.Facts, playlist: str) -> Option<Part> {
+    let list = chosen_list(facts, playlist)
+    let wanted = wanted(facts, playlist)
+    let start = "${wanted.action} "
+    let best: Option<(bool, i64, music.Wanted, str)> = .None
+    for key in facts.arrived.keys() {
+        if !key.starts_with(start) { continue }
+        let one = std.json.decode<music.Wanted>(key[start.len()..]) catch { _ => continue }
+        if one.list.what != list.what || one.list.playlist != list.playlist || one.list.shelf is .Some(_) { continue }
+        let (is_same, at) = (one.list == list, facts.arrived.get(key) ?? 0)
+        if best is .Some((was_same, newest, _, _)) && ((was_same && !is_same) || (was_same == is_same && newest >= at)) { continue }
+        best = .Some((is_same, at, one, key.clone()))
+        if key == face.key_of(wanted) { break }
+    }
+    let (_, _, asked, key) = best?
+    let all = facts.heard.get_view(key)?
+    if all.is_empty() { return .None }
+    let songs = (try wanted.read(all[all.len() - 1])).ok()?
+    .Some(Part { first: asked.from.to_u64(), list: asked.list, songs })
+}
+
+// The songs that are being chosen
+
+/// Kept while songs are being chosen: the list as JSON, and below it what was pressed, one after the other: the key of a row to
+/// turn it, two keys with ">" between them for all from one to the other, "*" for all and "-" for none.
+const PICKS: str = "music.picks"
+
+/// Tells a row from all others of its list.
+fn row_key(song: music.Song) -> str { if song.item != "" { song.item.clone() } else { song.key() } }
+
+struct Picks { list: str, kept: str, last: str, songs: Vec<music.Song>, keys: Set<str> }
+
+fn picks(facts: face.Facts, part: Part) -> Option<Picks> {
+    let kept = facts.kept(PICKS)
+    if kept == "" { return .None }
+    let list = std.json.encode(part.list)
+    let steps = kept.split("\n")
+    let out = Picks { list: list.clone(), kept: list.clone(), last: "", songs: [], keys: Set.new() }
+    if steps[0] != list { return .Some(out) }
+    out.kept = kept
+    for i in 1..steps.len() {
+        let step = steps[i]
+        let ends = step.split(">")
+        if step == "*" { for one in part.songs.songs { let _ = out.keys.insert(row_key(one)) } } else if step == "-" { out.keys = Set.new() } else if ends.len() == 2 {
+            let is_in = false
+            for one in part.songs.songs {
+                let key = row_key(one)
+                let is_end = key == ends[0] || key == ends[1]
+                if is_in || is_end { let _ = out.keys.insert(key) }
+                if is_end { is_in = !is_in && ends[0] != ends[1] }
+            }
+        } else if !out.keys.remove(step.clone()) { let _ = out.keys.insert(step.clone()) }
+        out.last = ends[ends.len() - 1].clone()
+    }
+    for one in part.songs.songs { if out.keys.contains(row_key(one)) { out.songs.push(one.clone()) } }
+    .Some(out)
+}
+
+fn Picks.with(p: Picks, step: str) -> face.Does { face.keep(PICKS, "${p.kept}\n$step") }
+
+// Forms
+
+/// Which form is open, "rename pl_1", and what is typed in it.
+const FORM: str = "music.form"
+const TYPED: str = "music.typed"
+const TYPED_TOO: str = "music.typed too"
+
+fn form(what: str, typed: str) -> face.Does { .Several([face.keep(FORM, what), face.keep(TYPED, typed), .Focus { key: "form" }]) }
+
+fn closed() -> face.Does { .Several([face.keep(FORM, ""), face.keep(TYPED, "")]) }
+
+/// A field, and below it what does it and what gives up.
+fn form_of<T>(facts: face.Facts, name: action.Words, example: action.Words, request: action.Request<T>, then: Vec<face.Does>, deed: action.Words) -> Vec<face.Piece> {
+    let does: Vec<face.Does> = [face.call(request), closed()]
+    for one in then { does.push(one.clone()) }
+    let button = face.Button { words: deed.clone(), does: .Several(does), look: .Main, using: if facts.kept(TYPED).trim() == "" { .Off(face.words("Type it first", "Hãy gõ trước")) } else { waits(facts, request) } }
+    [
+        .Field { key: "form", name: name.clone(), example: example.clone(), value: facts.kept(TYPED), icon: .None, typed: .Keep { key: TYPED }, wrong: refused(facts, request), enter: .Some(button.clone()), using: .Ready }
+        .Buttons([button, face.Button { words: face.words("Cancel", "Huỷ"), does: closed(), look: .Quiet }])
+    ]
+}
+
+fn waits<T>(facts: face.Facts, request: action.Request<T>) -> face.Use { if facts.is_sent(request.action) { .Waiting(face.words("One moment…", "Chờ chút…")) } else { .Ready } }
+
+fn refused<T>(facts: face.Facts, request: action.Request<T>) -> action.Words { if facts.failure(request) is .Some(error) { said(error) } else { face.same("") } }
+
+// Words
+
+fn songs_in(count: u64) -> action.Words { face.words(if count == 1 { "1 song" } else { "${grouped(count, ",")} songs" }, "${grouped(count, ".")} bài") }
+
+fn grouped(count: u64, sign: str) -> str {
+    let digits = "$count"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(sign) }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// "77 h 12 min".
+fn long_time(seconds: f64) -> action.Words {
+    let minutes = std.num.max(1i64, (seconds / 60.0).round().to_i64())
+    if minutes < 60 { return face.words("$minutes min", "$minutes phút") }
+    face.words("${minutes / 60} h ${minutes % 60} min", "${minutes / 60} giờ ${minutes % 60} phút")
+}
+
+fn joined(all: Vec<action.Words>, between: str) -> action.Words {
+    face.words(std.text.join([one.en.clone() for one in all if one.en != ""], between), std.text.join([one.vi.clone() for one in all if one.vi != ""], between))
+}
+
+fn heading(en: str, vi: str) -> face.Piece { .Heading { words: face.words(en, vi), note: face.same("") } }
+
+fn text(en: str, vi: str) -> face.Piece { .Text { words: face.words(en, vi), tone: .Plain } }
+
+/// The slices of a song that nobody named are called by their numbers.
+fn slice_name(name: str) -> action.Words { if name != "" && std.slice.all(std.bytes.of_str(name), { b => b >= '0' && b <= '9' }) { face.words("Slice $name", "Đoạn $name") } else { face.same(name) } }
+
+fn name_of(song: music.Song) -> action.Words { if song.slice != "" { slice_name(song.name) } else { face.same(song.title) } }
+
+fn below(song: music.Song) -> action.Words { face.same(if song.slice == "" { song.artist.clone() } else if song.artist == "" { song.title.clone() } else { "${song.title} · ${song.artist}" }) }
+
+fn cover(song: str) -> str { face.picture("music", song) }
+
+/// `#4385BE`.
+fn rgb(color: str) -> u32 {
+    let value: u32 = 0
+    for i in 1..color.len() {
+        let b = color.byte(i)
+        let digit = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { return 0x808080 }
+        value = value * 16 + digit.to_u32()
+    }
+    value
+}
