@@ -20,7 +20,11 @@ export function look() {
 }
 
 function lay(long) {
-  if (!long.classList.contains('grid')) return { across: 1, pitch: long.querySelector('.row')?.offsetHeight || 48 }
+  if (!long.classList.contains('grid')) {
+    // The same element may have been tiles before.
+    for (const name of ['--across', '--pitch']) long.style.removeProperty(name)
+    return { across: 1, pitch: long.querySelector('.row')?.offsetHeight || 48 }
+  }
   const across = Math.max(2, Math.floor(long.clientWidth / TILE)), pitch = Math.round(long.clientWidth / across) + UNDER_TILE
   if (long.style.getPropertyValue('--across') !== `${across}`) long.style.setProperty('--across', across)
   if (long.style.getPropertyValue('--pitch') !== `${pitch}px`) long.style.setProperty('--pitch', `${pitch}px`)
