@@ -129,9 +129,9 @@ class Player {
   setLevel(song, isAtOnce = false) {
     const gain = song.gain > 0 && Number.isFinite(song.gain) ? song.gain : 1
     const level = song.deck.level.gain, now = this.context.currentTime, value = curved(song.volume) * gain
+    if (!isAtOnce) return void level.setTargetAtTime(value, now, 0.01)
     level.cancelScheduledValues(now)
-    if (isAtOnce) level.setValueAtTime(value, now)
-    else level.setTargetAtTime(value, now, 0.01)
+    level.setValueAtTime(value, now)
   }
 
   fadeTo(deck, value, seconds) {
