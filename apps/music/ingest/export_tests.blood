@@ -11,16 +11,50 @@ priv fn songs(count: u64, size: u64) -> Vec<ExportEntry> {
     Vec.from_fn(count, { i => ExportEntry { part: .Audio { name: "$i.opus" }, source: .File { path: "" }, size } })
 }
 
-test "an export that a restore would refuse is refused before it's sent" {
-    let quarter: u64 = 256 * 1024 * 1024
-    assert_export_fits_restore(songs(2, quarter))?
+test "an export that a restore would refuse is refused before anything is written" {
+    let _ = assert_export_fits_restore(songs(40, 256 * 1024 * 1024))?
     assert (try assert_export_fits_restore(songs(MAX_ARCHIVE_ENTRIES + 1, 1))) is .Err(_)
-    assert (try assert_export_fits_restore(songs(1, MAX_AUDIO_FILE_BYTES + 1))) is .Err(_)
-    assert (try assert_export_fits_restore(songs(12, quarter))) is .Err(_)
-    // Fits the upload limit itself, but not with what tar, gzip and the form add.
-    let nearly_full = songs(7, quarter)
-    nearly_full.append_move(songs(1, MAX_EXPORTED_BACKUP_BYTES - 7 * quarter - 512))
-    assert (try assert_export_fits_restore(nearly_full)) is .Err(_)
+    assert (try assert_export_fits_restore([ExportEntry { part: .Cover { name: "a.jpg" }, source: .File { path: "" }, size: MAX_THUMB_FILE_BYTES + 1 }])) is .Err(_)
+}
+
+/// What the backup said that was asked for, or "written".
+priv fn export_answer(path: str) -> str
+    needs { Ingest, Log, BackupLock, win.sqlite.Lib, win.sys.Room, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    match (try export_library_archive(path, false, { _done, _all => true })) { .Ok(_) => "written", .Err(e) => e.message() }
+}
+
+@timeout(ms: 600_000)
+test "a backup that isn't finished leaves the last one as it was and nothing beside it" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("backup")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let archive = path_in(dir, "out/library.tar.gz")
+        put(archive, "the last backup")?
+        put(path_in(dir, "data/x"), "")?
+        provide { win.sqlite.Lib, win.sqlite.Open(path_in(dir, "data/music.db"), .{}), SilentLog, BackupLock.Memory, Ingest.Memory(quiet_config(dir)) } {
+            music.store.migrate()?
+            let paths = Ingest.config().paths
+            let song = path_in(paths.audio_dir, "long.opus")
+            put(song, "a song")?
+            add_track("long", .Local, song, .Ready, .Some(song.clone()))?
+
+            assert (provide { win.sys.Room.Fixed(SPARE_BYTES + 1000) } { export_answer(archive) }).contains("too little room")
+            provide { win.sys.Room.Fixed(std.u64.MAX) } {
+                assert (try export_library_archive(archive, false, { _done, _all => false })) is .Err(_)
+            }
+            assert names_in(path_in(dir, "out")) == ["library.tar.gz"]
+            assert file_text(archive) == "the last backup"
+
+            // As a power cut leaves it.
+            put("$archive$PARTIAL_ENDING", "half a backup")?
+            put(path_in(path_in(paths.data_dir, EXPORT_FOLDER), PARTIAL_NOTE), "$archive$PARTIAL_ENDING")?
+            clear_interrupted_export(paths)
+            assert names_in(path_in(dir, "out")) == ["library.tar.gz"]
+            assert !names_in(paths.data_dir).contains(EXPORT_FOLDER)
+        }
+    }
 }
 
 test "the export time always has three decimals" {
@@ -41,7 +75,7 @@ test "a library exported and restored elsewhere has the same songs, also those f
         put(two, "second song")?
         put(path_in(dir, "a/data/x"), "")?
         provide {
-            win.sqlite.Lib, win.sqlite.Open(path_in(dir, "a/data/music.db"), .{}), SilentLog, BackupLock.Memory,
+            win.sqlite.Lib, win.sqlite.Open(path_in(dir, "a/data/music.db"), .{}), SilentLog, BackupLock.Memory, win.sys.Room.Fixed(std.u64.MAX),
             Ingest.Memory(quiet_config(path_in(dir, "a"))),
         } {
             music.store.migrate()?
@@ -54,22 +88,22 @@ test "a library exported and restored elsewhere has the same songs, also those f
             add_track("loc_2", .Local, two, .Ready, .Some(two.clone()))?
             // The library came from another computer: the path is wrong, the file in the cache isn't.
             add_track("yt_1", .Youtube, "https://www.youtube.com/watch?v=1", .Ready, .Some("C:\\elsewhere\\yt_1.opus"))?
-            export_to(archive, false)?
+            add_track("gone", .Local, "x", .Ready, .Some(path_in(dir, "gone.wav")))?
+            let last: (u64, u64) = (0, 0)
+            let missing = export_library_archive(archive, false, { done, all => last = (done, all); true })?
+            assert missing == 1
+            assert last.0 == std.sys.Fs.stat(archive)?.len && last.0 <= last.1
             assert music.store.get_track("loc_1")?.get()?.file_path == .Some(one.clone())
             assert !names_in(paths.data_dir).contains(EXPORT_FOLDER)
-
-            add_track("gone", .Local, "x", .Ready, .Some(path_in(dir, "gone.wav")))?
-            assert export_refusal() == .Some(.Refused { reason: "Cannot back up missing audio for track: gone" })
-            assert BackupLock.begin_export()
         }
         put(path_in(dir, "b/data/x"), "")?
         provide {
             win.sqlite.Lib, win.sqlite.Open(path_in(dir, "b/data/music.db"), .{}), music.media.WaveformJobs.Memory, Announcements, SilentLog,
-            BackupLock.Memory, NoOtherWriters, Ingest.Memory(quiet_config(path_in(dir, "b"))),
+            BackupLock.Memory, NoOtherWriters, win.sys.Room.Fixed(std.u64.MAX), Ingest.Memory(quiet_config(path_in(dir, "b"))),
         } {
             music.store.migrate()?
             let result = import_library_archive(archive)?
-            assert result.message == "Restored: 3 songs, 0 slices, 0 playlists."
+            assert result.message == "Restored: 4 songs, 0 slices, 0 playlists."
             let paths = Ingest.config().paths
             for (id, content) in [("loc_1", "first song"), ("loc_2", "second song"), ("yt_1", "cached song")] {
                 let path = music.store.get_track(id)?.get()?.file_path ?? ""
@@ -77,6 +111,7 @@ test "a library exported and restored elsewhere has the same songs, also those f
                 assert file_text(path) == content
             }
             assert names_in(paths.audio_dir).len() == 3
+            assert status_of("gone") == .Some(.Error)
             assert names_in(paths.thumbs_dir) == ["yt_1.jpg"]
             assert !std.sys.Fs.exists(paths.cookie_path)?
             assert Announced.announced() == ["restored", "other"]

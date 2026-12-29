@@ -1,14 +1,11 @@
 /// A backup of the library: a `.tar.gz` of the database, the songs, the covers and, if asked for,
 /// the YouTube cookies.
-///
-/// ```blood
-/// let export = music.ingest.export_library_archive(false)?
-/// export.write_to({ bytes => send(bytes) })?
-/// ```
 namespace music.ingest
 
 const COPY_BYTES: u64 = 256 * 1024
 const EXPORT_FOLDER: str = ".slice-export"
+/// Holds the path of the archive that is being written.
+const PARTIAL_NOTE: str = "partial.txt"
 
 enum ExportSource {
     File { path: str }
@@ -17,26 +14,59 @@ enum ExportSource {
 
 struct ExportEntry { part: ArchivePart, source: ExportSource, size: u64 }
 
-/// A backup ready to be written. Until it's written or discarded, no other backup work can start.
-pub linear struct LibraryExport { entries: Vec<ExportEntry>, summary: str }
+struct LibraryExport { entries: Vec<ExportEntry>, counts: LibraryCounts, missing: u64, size: u64 }
 
 @derive(sql.Row)
 struct StoredTrack { id: str, file_path: str, status: str }
 
-/// Takes a consistent snapshot of the library. All that can be refused is refused here, before a
-/// byte is sent.
-pub fn export_library_archive(include_cookies: bool) -> LibraryExport
-    needs { Ingest, BackupLock, win.sqlite.Lib, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+/// Writes a backup to `path`, in place of what is there, once it is whole. `going` hears how much of how
+/// much is written and answers whether to go on. Returns how many songs had no file and are in the backup
+/// without their sound.
+pub fn export_library_archive(path: str, include_cookies: bool, going: (u64, u64) -> bool) -> u64
+    needs { Ingest, Log, BackupLock, win.sqlite.Lib, win.sys.Room, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
     fails { BackupError }
 {
     if !BackupLock.begin_export() { fail .Busy }
-    errdefer finish_export()
-    prepare_export(include_cookies) catch { e => fail presentable(e) }
+    defer BackupLock.finish()
+    let paths = Ingest.config().paths
+    clear_interrupted_export(paths)
+    defer remove_folder(path_in(paths.data_dir, EXPORT_FOLDER))
+    let export = prepare_export(paths, include_cookies) catch { e => fail presentable(e) }
+    write_beside(path, export, paths, going) catch { e => fail presentable(e) }
+    let c = export.counts
+    let without = if export.missing == 0 { "" } else { ". ${export.missing} songs have no file" }
+    Log.add(.Info, .System, "Backed up: ${c.tracks} songs, ${c.segments} slices, ${c.playlists} playlists$without", .None)
+    export.missing
 }
 
-priv fn finish_export() needs { Ingest, BackupLock, std.sys.Fs, std.sys.Stdio } {
-    remove_folder(path_in(Ingest.config().paths.data_dir, EXPORT_FOLDER))
-    BackupLock.finish()
+/// Deletes what a crash or a power cut left of a backup.
+pub fn clear_interrupted_export(paths: LibraryPaths) needs { std.sys.Fs, std.sys.Stdio } {
+    let folder = path_in(paths.data_dir, EXPORT_FOLDER)
+    let partial = std.sys.Fs.read_text(path_in(folder, PARTIAL_NOTE)) catch { _ => "" }
+    if partial.ends_with(PARTIAL_ENDING) { remove_quietly(partial) }
+    remove_folder(folder)
+}
+
+const PARTIAL_ENDING: str = ".partial"
+
+/// Next to its place first, so that a backup that fails halfway replaces nothing.
+priv fn write_beside(path: str, export: LibraryExport, paths: LibraryPaths, going: (u64, u64) -> bool)
+    needs { win.sys.Room, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { BackupError }
+{
+    assert_room(std.path.parent_in(std.path.host_flavor(), path) ?? path, export.size)?
+    let partial = "$path$PARTIAL_ENDING"
+    write_synced(path_in(path_in(paths.data_dir, EXPORT_FOLDER), PARTIAL_NOTE), partial) catch { e => fail refusal_of(e) }
+    errdefer remove_quietly(partial)
+    write_file(partial, export, going)?
+    std.sys.Fs.rename(partial, path) catch { e => fail refusal_of(e) }
+}
+
+priv fn write_file(path: str, export: LibraryExport, going: (u64, u64) -> bool) needs { std.sys.Fs, std.sys.Clock } fails { BackupError } {
+    let file = std.sys.Fs.open(path, .Truncate) catch { e => fail refusal_of(e) }
+    defer std.sys.close_quiet(move file)
+    write_archive(export, file, going)?
+    std.sys.Fs.sync(file, .Stable) catch { e => fail refusal_of(e) }
 }
 
 priv fn remove_folder(path: str) needs { std.sys.Fs, std.sys.Stdio } {
@@ -45,20 +75,15 @@ priv fn remove_folder(path: str) needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
-pub fn LibraryExport.discard(move x: LibraryExport) needs { Ingest, BackupLock, std.sys.Fs, std.sys.Stdio } {
-    let LibraryExport { .. } = move x
-    finish_export()
-}
-
-priv fn prepare_export(include_cookies: bool) -> LibraryExport
-    needs { Ingest, win.sqlite.Lib, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+/// Takes a consistent snapshot of the library.
+priv fn prepare_export(paths: LibraryPaths, include_cookies: bool) -> LibraryExport
+    needs { win.sqlite.Lib, win.sys.Room, std.sys.Fs, std.sys.Clock }
     fails { BackupError }
 {
-    let paths = Ingest.config().paths
     let folder = path_in(paths.data_dir, EXPORT_FOLDER)
-    remove_folder(folder)
     std.sys.Fs.make_dir_all(folder) catch { e => fail refusal_of(e) }
     let snapshot = path_in(folder, "music.db")
+    assert_room(folder, (std.sys.Fs.stat(paths.db_path) catch { e => fail refusal_of(e) }).len)?
     // A connection of its own, so that the library stays usable meanwhile.
     copy_database(paths.db_path, snapshot) catch { e => fail refusal(e.message) }
     let packed = pack_snapshot(snapshot, paths)?
@@ -71,23 +96,21 @@ priv fn prepare_export(include_cookies: bool) -> LibraryExport
     if include_cookies && music.media.is_regular_non_symlink_file(paths.cookie_path) { all.push(file_entry(.Cookies, paths.cookie_path)?) }
     all.append_move(packed.songs)
     for name in cover_names(paths.thumbs_dir)? { all.push(file_entry(.Cover { name: name.clone() }, path_in(paths.thumbs_dir, name))?) }
-    assert_export_fits_restore(all)?
-    LibraryExport {
-        entries: move all,
-        summary: "Backed up: ${counts.tracks} songs, ${counts.segments} slices, ${counts.playlists} playlists",
-    }
+    let size = assert_export_fits_restore(all)?
+    LibraryExport { entries: move all, counts, missing: packed.missing, size }
 }
 
 priv fn copy_database(from: str, to: str) needs { win.sqlite.Lib } fails { win.sqlite.Failure } {
     provide { win.sqlite.Open(from, win.sqlite.OpenOptions { mode: .ReadOnly, setup: "" }) } { win.sqlite.Sqlite.vacuum_into(to)? }
 }
 
-struct PackedLibrary { songs: Vec<ExportEntry>, counts: LibraryCounts }
+struct PackedLibrary { songs: Vec<ExportEntry>, counts: LibraryCounts, missing: u64 }
 
 priv fn pack_snapshot(snapshot: str, paths: LibraryPaths) -> PackedLibrary needs { win.sqlite.Lib, std.sys.Fs } fails { BackupError } {
     try {
         provide { win.sqlite.Open(snapshot, win.sqlite.OpenOptions { setup: "" }) } {
-            PackedLibrary { songs: pack_songs(paths)?, counts: count_library() catch { e => fail refusal_of(e) } }
+            let (songs, missing) = pack_songs(paths)?
+            PackedLibrary { songs, counts: count_library() catch { e => fail refusal_of(e) }, missing }
         }
     } catch {
         win.sqlite.Failure { message, .. } => fail refusal(message),
@@ -135,20 +158,22 @@ priv fn cover_names(thumbs_dir: str) -> Vec<str> needs { std.sys.Fs } fails { Ba
 }
 
 /// The songs that tracks play, sorted by name. In the snapshot, which is the open database, their
-/// tracks point at `cache/audio/<name>` from then on.
-priv fn pack_songs(paths: LibraryPaths) -> Vec<ExportEntry> needs { sql.Db, std.sys.Fs } fails { BackupError } {
+/// tracks point at `cache/audio/<name>` from then on. A track that should have a file and has none can be
+/// loaded again there. Returns also how many those are.
+priv fn pack_songs(paths: LibraryPaths) -> (Vec<ExportEntry>, u64) needs { sql.Db, std.sys.Fs } fails { BackupError } {
     let names: Map<str, str> = Map.new()
     let taken: Set<str> = Set.new()
     let entries: Vec<ExportEntry> = []
     let tracks = sql"SELECT id, file_path, COALESCE(status, '') AS status FROM tracks WHERE file_path IS NOT NULL ORDER BY id".query_as<StoredTrack>() catch { e => fail refusal_of(e) }
     let packed_paths: Vec<(str, str)> = []
+    let missing: Vec<str> = []
     for track in tracks {
         let original_name = music.media.get_cross_platform_basename(track.file_path)
         let cached = path_in(paths.audio_dir, original_name)
         let source = music.media.resolve_abs_path(track.file_path)
         if !music.media.is_regular_non_symlink_file(source) { source = cached.clone() }
         if !music.media.is_regular_non_symlink_file(source) {
-            if track.status == "ready" { fail refusal("Cannot back up missing audio for track: ${track.id}") }
+            if track.status == "ready" { missing.push(track.id.clone()) }
             continue
         }
         let key = std.text.lower(source)
@@ -166,14 +191,15 @@ priv fn pack_songs(paths: LibraryPaths) -> Vec<ExportEntry> needs { sql.Db, std.
         }
         packed_paths.push((track.id.clone(), "$AUDIO_FOLDER$name"))
     }
-    save_packed_paths(packed_paths) catch { e => fail refusal_of(e) }
+    save_packed_paths(packed_paths, missing) catch { e => fail refusal_of(e) }
     entries.sort_by { a, b => a.part.path().cmp(b.part.path()) }
-    entries
+    (entries, missing.len())
 }
 
-priv fn save_packed_paths(paths: [(str, str)]) needs { sql.Db } fails { sql.Error } {
+priv fn save_packed_paths(paths: [(str, str)], missing: [str]) needs { sql.Db } fails { sql.Error } {
     sql.tx_write { tx =>
         for (track_id, path) in paths { let _ = tx.exec(sql"UPDATE tracks SET file_path = $path WHERE id = $track_id")? }
+        for id in missing { let _ = tx.exec(sql"UPDATE tracks SET status = 'error', error_message = 'missing', file_path = NULL WHERE id = $id")? }
     }?
 }
 
@@ -196,29 +222,17 @@ priv fn free_name(wanted: str, track_id: str, source: str, taken: Set<str>) -> s
     name
 }
 
-/// Writes the archive piece by piece to `send`, which answers whether the receiver still listens.
-/// After a failure, what was sent is not a valid archive.
-pub fn LibraryExport.write_to(move x: LibraryExport, send: ([u8]) -> bool)
-    needs { Ingest, Log, BackupLock, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
-    fails { BackupError }
-{
-    let LibraryExport { entries, summary } = move x
-    defer finish_export()
-    write_archive(entries, send) catch { e => fail presentable(e) }
-    Log.add(.Info, .System, summary, .None)
-}
-
-priv fn write_archive(entries: [ExportEntry], send: ([u8]) -> bool)
+priv fn write_archive(export: LibraryExport, out: std.os.Fd, going: (u64, u64) -> bool)
     needs { std.sys.Fs, std.sys.Clock }
     fails { BackupError }
 {
     let mtime = std.sys.Clock.wall().ns / 1_000_000_000
-    let sent: u64 = 0
+    let written: u64 = 0
     let packed: Vec<u8> = []
     let zipped: Vec<u8> = []
     let writer = tar.Writer.for_format(.Gnu, tar.Options {})
     let gzip = GzipWriter.start(mut zipped)
-    for entry in entries {
+    for entry in export.entries {
         match entry.source {
             .Text(text) => {
                 writer.begin_entry(tar.Header { path: entry.part.path(), size: text.len(), mtime }, mut packed) catch { e => fail refusal_of(e) }
@@ -227,9 +241,9 @@ priv fn write_archive(entries: [ExportEntry], send: ([u8]) -> bool)
             .File(path) => {
                 let file = std.sys.Fs.open(path, .Read) catch { e => fail refusal_of(e) }
                 defer std.sys.close_quiet(move file)
-                // A file may have grown since the export began. The size announced is what is sent.
+                // A file may have grown since the export began. The size announced is what is written.
                 let size = std.sys.Fs.size(file) catch { e => fail refusal_of(e) }
-                if size > entry.part.max_bytes() { fail refusal("Backup file or total size exceeds restore limits: ${entry.part.path()}") }
+                if size > entry.part.max_bytes() { fail refusal("Backup file exceeds restore limits: ${entry.part.path()}") }
                 writer.begin_entry(tar.Header { path: entry.part.path(), size, mtime }, mut packed) catch { e => fail refusal_of(e) }
                 let at: u64 = 0
                 let piece: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -239,31 +253,29 @@ priv fn write_archive(entries: [ExportEntry], send: ([u8]) -> bool)
                     if count == 0 { fail refusal("A file became shorter while it was backed up: ${entry.part.path()}") }
                     writer.write_data(piece.view_of(), mut packed) catch { e => fail refusal_of(e) }
                     at += count
-                    send_packed(mut gzip, mut packed, mut zipped, mut sent, send)?
+                    gzip.write(packed, mut zipped)
+                    packed.clear()
+                    save_piece(out, mut zipped, mut written, export.size, going)?
                 }
             }
         }
         writer.end_entry(mut packed) catch { e => fail refusal_of(e) }
-        send_packed(mut gzip, mut packed, mut zipped, mut sent, send)?
+        gzip.write(packed, mut zipped)
+        packed.clear()
+        save_piece(out, mut zipped, mut written, export.size, going)?
     }
     writer.finish(mut packed) catch { e => fail refusal_of(e) }
     gzip.write(packed, mut zipped)
     packed.clear()
     gzip.finish(mut zipped)
-    send_zipped(mut zipped, mut sent, send)?
+    save_piece(out, mut zipped, mut written, export.size, going)?
 }
 
-priv fn send_packed(mut gzip: GzipWriter, mut packed: Vec<u8>, mut zipped: Vec<u8>, mut sent: u64, send: ([u8]) -> bool) fails { BackupError } {
-    gzip.write(packed, mut zipped)
-    packed.clear()
-    send_zipped(mut zipped, mut sent, send)?
-}
-
-priv fn send_zipped(mut zipped: Vec<u8>, mut sent: u64, send: ([u8]) -> bool) fails { BackupError } {
-    sent += zipped.len()
-    if sent > MAX_EXPORTED_BACKUP_BYTES { fail refusal("Backup exceeds the restore upload limit.") }
-    if !send(zipped) { fail refusal("export download closed") }
-    zipped.clear()
+priv fn save_piece(out: std.os.Fd, mut piece: Vec<u8>, mut written: u64, size: u64, going: (u64, u64) -> bool) needs { std.sys.Fs } fails { BackupError } {
+    std.sys.Fs.write_all(out, piece) catch { e => fail refusal_of(e) }
+    written += piece.len()
+    piece.clear()
+    if !going(written, size) { fail refusal("stopped") }
 }
 
 /// `YYYY-MM-DDTHH:MM:SS.mmmZ`, always with three decimals like JavaScript's `toISOString`.

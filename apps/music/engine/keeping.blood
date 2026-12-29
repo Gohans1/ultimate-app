@@ -23,65 +23,64 @@ priv fn keep(desk: Desk, what: Keep) needs { Works } fails { action.Error } {
 priv fn keep_all(desk: Desk, stop: action.Stop) needs { Works, sql.Db, win.sqlite.LastError } {
     let what = desk.keeping.with({ mut k => k.clone() }) ?? return
     defer desk.keeping.with { mut k => k = .None }
-    let is_written = what is .Write { .. }
-    action.Host.show(action.Status {
-        name: KEEPING, mood: .Working, since: std.sys.Clock.wall().ns / 1_000_000,
-        text: if is_written { action.Words { en: "Writing the music backup", vi: "Đang ghi bản sao lưu nhạc" } } else { action.Words { en: "Reading the music backup", vi: "Đang khôi phục nhạc" } },
-    })
+    let since = std.sys.Clock.wall().ns / 1_000_000
+    show_kept(what, since, 0)
+    let shown: u64 = 0
     defer action.Host.clear(KEEPING)
-    let failure = match what { .Write { path } => write_backup(path, stop), .Read { path } => read_backup(desk, path) }
-    if failure is .Some(why) { music.ingest.Log.add(.Error, .System, if is_written { "The backup was not written: $why" } else { "The backup was not read: $why" }, .None) }
-    let text = match (is_written, failure is .None) {
-        (true, true) => action.Words { en: "The music backup is written", vi: "Đã ghi xong bản sao lưu nhạc" },
-        (true, false) => action.Words { en: "The music backup could not be written. The log of the music player says why.", vi: "Không ghi được bản sao lưu nhạc. Nhật ký của trình phát nhạc ghi lý do." },
-        (false, true) => action.Words { en: "The music library is back", vi: "Đã khôi phục xong thư viện nhạc" },
-        (false, false) => action.Words { en: "The music backup could not be read, and nothing changed. The log of the music player says why.", vi: "Không khôi phục được, thư viện vẫn như cũ. Nhật ký của trình phát nhạc ghi lý do." },
+    let result = match what {
+        .Write { path } => try music.ingest.export_library_archive(path, false, { done, all => show_progress(what, since, mut shown, done, all); !stop.is_stopped() })
+        .Read { path } => try {
+            read_backup(desk, path, { done, all => show_progress(what, since, mut shown, done, all) })?
+            0u64
+        }
     }
-    action.NOTICES.publish(action.Notice { app: "music", text, mood: if failure is .None { .Good } else { .Alert } })
+    let is_written = what is .Write { .. }
+    if result is .Err(why) { music.ingest.Log.add(.Error, .System, "${if is_written { "The backup was not written" } else { "The backup was not read" }}: ${why.message()}", .None) }
+    action.NOTICES.publish(action.Notice { app: "music", text: outcome(is_written, result), mood: if result is .Ok(0) { .Good } else { .Alert } })
 }
 
-/// Next to its place first, so that a backup that fails halfway replaces nothing. Answers what went wrong.
-priv fn write_backup(path: str, stop: action.Stop) -> Option<str> needs { Works } {
-    let partial = "$path.partial"
-    let trouble: Option<str> = try {
-        let file = std.sys.Fs.open(partial, .Truncate)?
-        let written = try write_into(file, stop)
-        std.sys.Fs.close(move file)?
-        written?
-        std.sys.Fs.rename(partial, path)?
-        .None
-    } catch {
-        std.sys.IoError { kind, .. } => .Some("$kind")
-        music.ingest.BackupError.Busy => .Some(music.ingest.LIBRARY_BUSY_MESSAGE)
-        music.ingest.BackupError.Refused(reason) => .Some(reason.clone())
-    }
-    if trouble is .Some(_) { remove_file(partial) }
-    trouble
+/// Only when the number changes: every status goes to every page.
+priv fn show_progress(what: Keep, since: i64, mut shown: u64, done: u64, all: u64) needs { action.Host } {
+    let percent = std.num.min(done / (all / 100 + 1), 99)
+    if percent == shown { return }
+    shown = percent
+    show_kept(what, since, percent)
 }
 
-priv fn write_into(file: std.os.Fd, stop: action.Stop) needs { Works } fails { music.ingest.BackupError } {
-    // Without the login for YouTube: a backup goes to other computers.
-    let export = music.ingest.export_library_archive(false)?
-    let problem: str = ""
-    export.write_to({ bytes =>
-        if stop.is_stopped() { problem = "stopped" }
-        if problem == "" && (try std.sys.Fs.write_all(file, bytes)) is .Err(e) { problem = "${e.kind}" }
-        problem == ""
-    })?
-    if problem != "" { fail .Refused(problem) }
+priv fn show_kept(what: Keep, since: i64, percent: u64) needs { action.Host } {
+    action.Host.show(action.Status {
+        name: KEEPING, mood: .Working, since,
+        text: match what {
+            .Write { .. } => action.Words { en: "Writing the music backup, $percent%", vi: "Đang ghi bản sao lưu nhạc, $percent%" },
+            .Read { .. } => action.Words { en: "Reading the music backup, $percent%", vi: "Đang khôi phục nhạc, $percent%" },
+        },
+    })
 }
 
-priv fn read_backup(desk: Desk, path: str) -> Option<str> needs { Works, sql.Db, win.sqlite.LastError } {
-    if !music.ingest.BackupLock.begin_restore() { return .Some(music.ingest.LIBRARY_BUSY_MESSAGE) }
-    let failure: Option<str> = {
-        defer music.ingest.BackupLock.finish()
-        // The files of the songs change places, which Windows refuses while one of them plays.
-        act(desk) { mut deck, _now => deck.pause(); deck.stop_listening() }
-        desk.stage.with { mut s => pass_on(desk, mut s, .Unload); s.deck.unplug() }
-        std.time.sleep(std.time.millis(500))
-        let result = try music.ingest.import_library_archive_with_guard(path)
-        match result { .Ok(_) => .None, .Err(e) => .Some(e.message()) }
+/// `result` holds how many songs are in the backup without their sound.
+priv fn outcome(is_written: bool, result: Result<u64, music.ingest.BackupError>) -> action.Words {
+    match result {
+        .Ok(0) if is_written => action.Words { en: "The music backup is written", vi: "Đã ghi xong bản sao lưu nhạc" },
+        .Ok(missing) if is_written => action.Words { en: "The music backup is written. $missing of its songs have no file on this computer any more.", vi: "Đã ghi xong bản sao lưu nhạc. $missing bài trong đó không còn file trên máy này." },
+        .Ok(_) => action.Words { en: "The music library is back", vi: "Đã khôi phục xong thư viện nhạc" },
+        .Err(.NoRoom { needed, free }) => {
+            let (needed, free) = (gigabytes(needed), gigabytes(free))
+            action.Words { en: "The disk is too full for the music backup: it takes $needed GB and $free GB are free. Nothing changed.", vi: "Ổ đĩa không đủ chỗ cho bản sao lưu nhạc: cần $needed GB, còn trống $free GB. Mọi thứ vẫn như cũ." }
+        }
+        .Err(_) if is_written => action.Words { en: "The music backup could not be written. The log of the music player says why.", vi: "Không ghi được bản sao lưu nhạc. Nhật ký của trình phát nhạc ghi lý do." },
+        .Err(_) => action.Words { en: "The music backup could not be read, and nothing changed. The log of the music player says why.", vi: "Không khôi phục được, thư viện vẫn như cũ. Nhật ký của trình phát nhạc ghi lý do." },
     }
-    let _ = try fresh(desk)
-    failure
+}
+
+priv fn gigabytes(bytes: u64) -> str { std.text.fmt_f64_fixed(bytes.to_f64() / 1_073_741_824.0, 1) }
+
+priv fn read_backup(desk: Desk, path: str, going: (u64, u64) -> ()) needs { Works, sql.Db, win.sqlite.LastError } fails { music.ingest.BackupError } {
+    if !music.ingest.BackupLock.begin_restore() { fail .Busy }
+    defer { let _ = try fresh(desk) }
+    defer music.ingest.BackupLock.finish()
+    // The files of the songs change places, which Windows refuses while one of them plays.
+    act(desk) { mut deck, _now => deck.pause(); deck.stop_listening() }
+    desk.stage.with { mut s => pass_on(desk, mut s, .Unload); s.deck.unplug() }
+    std.time.sleep(std.time.millis(500))
+    let _ = music.ingest.import_library_archive_with_guard(path, going)?
 }

@@ -5,13 +5,14 @@ namespace music.ingest
 /// What an archive held.
 struct IncomingLibrary { files: Vec<RestoredFile>, manifest: Option<std.json.Value> }
 
-struct ArchiveTotals { entries: u64, bytes: u64, seen: Set<str> }
+struct ArchiveTotals { entries: u64, seen: Set<str> }
 
-priv fn stage_library(archive: str, paths: LibraryPaths) -> IncomingLibrary
-    needs { win.sqlite.Lib, std.sys.Fs }
+priv fn stage_library(archive: str, paths: LibraryPaths, going: (u64) -> ()) -> IncomingLibrary
+    needs { win.sqlite.Lib, win.sys.Room, std.sys.Fs }
     fails { BackupError }
 {
-    let incoming = read_archive(archive, paths) catch {
+    let incoming = read_archive(archive, paths, going) catch {
+        BackupError.NoRoom { needed, free } => fail .NoRoom { needed, free },
         e => fail refusal(sanitize_internal_paths("The backup cannot be unpacked: ${e.message()}")),
     }
     let songs: Set<str> = Set.new()
@@ -28,14 +29,15 @@ priv fn stage_library(archive: str, paths: LibraryPaths) -> IncomingLibrary
     incoming
 }
 
-priv fn read_archive(archive: str, paths: LibraryPaths) -> IncomingLibrary
-    needs { std.sys.Fs }
+priv fn read_archive(archive: str, paths: LibraryPaths, going: (u64) -> ()) -> IncomingLibrary
+    needs { win.sys.Room, std.sys.Fs }
     fails { BackupError }
 {
     let reader = ArchiveReader.open(archive)?
     defer reader.close()
     let library = IncomingLibrary { files: [], manifest: .None }
-    let totals = ArchiveTotals { entries: 0, bytes: 0, seen: Set.new() }
+    let unpacked: u64 = 0
+    let totals = ArchiveTotals { entries: 0, seen: Set.new() }
     loop {
         match reader.next()? {
             .Entry(header) => {
@@ -45,7 +47,10 @@ priv fn read_archive(archive: str, paths: LibraryPaths) -> IncomingLibrary
                     .Some(.Manifest) => library.manifest = read_manifest(mut reader)?,
                     .Some(part) => {
                         let file = RestoredFile.of(part, library.files.len())
+                        assert_room(file.folder(paths), header.size)?
                         stage_entry(mut reader, file.incoming(paths))?
+                        unpacked += header.size
+                        going(unpacked)
                         library.files.push(file)
                     }
                 }
@@ -64,10 +69,6 @@ priv fn check_entry(header: tar.Header, mut totals: ArchiveTotals) -> Option<Arc
     if totals.entries > MAX_ARCHIVE_ENTRIES {
         fail refusal("The backup has too many files (${totals.entries} > $MAX_ARCHIVE_ENTRIES).")
     }
-    if header.size > MAX_DB_FILE_BYTES {
-        let megabytes = std.text.fmt_f64_fixed(header.size.to_f64() / BYTES_PER_MB, 1)
-        fail refusal("The database in the backup is too large (${megabytes} MB > 500 MB).")
-    }
     match header.kind {
         .Directory => return .None,
         .Regular => {},
@@ -76,10 +77,7 @@ priv fn check_entry(header: tar.Header, mut totals: ArchiveTotals) -> Option<Arc
     let part = ArchivePart.of(header.path)?
     // Windows takes two names that differ only in case for the same file.
     if !totals.seen.insert(std.text.lower(header.path)) { fail refusal("The backup holds a file that does not belong there: ${header.path}") }
-    totals.bytes += header.size
-    if header.size > part.max_bytes() || totals.bytes > MAX_TOTAL_EXTRACTED_BYTES {
-        fail refusal("${header.path}, or the backup as a whole, is too large.")
-    }
+    if header.size > part.max_bytes() { fail refusal("${header.path} is too large.") }
     .Some(part)
 }
 
