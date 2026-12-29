@@ -1,6 +1,7 @@
 // The hands of the page. What it shows and what a press means is decided in Blood, in `ui/web`; this does what the answer
 // says, see `web.Site.answer` and `dom.Tree.change`, and tells what the person does.
 import * as note from './note.js'
+import * as hands from './hands.js'
 
 const SVG = 'http://www.w3.org/2000/svg'
 const nodes = new Map([[0, document.body]])
@@ -74,6 +75,7 @@ function obey(orders) {
     document.getElementById('title')?.focus({ preventScroll: true })
     if (visiting) document.getElementById('scroll').scrollTop = scrolled.get(orders.go) ?? 0
   }
+  hands.look()
   for (const [key, value] of orders.keep) keep(`note:${key}`, value)
   note.follow(orders.note, orders.half)
   if (orders.studio) studio?.follow(orders)
@@ -202,7 +204,7 @@ addEventListener('click', e => {
   if (node.dataset.hold) document.getElementById(node.dataset.hold)?.focus()
 })
 // A small picture that did not arrive is only its ground.
-addEventListener('error', e => { if (e.target.matches?.('.thumb img')) e.target.src = 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=' }, true)
+addEventListener('error', e => { if (e.target.matches?.('.thumb img, .cover img')) e.target.src = 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=' }, true)
 // A press in a list keeps the focus in the field it belongs to.
 addEventListener('pointerdown', e => { if (numbered(e, 'hold')) e.preventDefault() })
 addEventListener('mousedown', e => { if (numbered(e, 'hold')) e.preventDefault() })
@@ -227,6 +229,7 @@ addEventListener('keydown', e => {
     const place = document.querySelectorAll('.places .branch .place')[+e.key + 1]
     if (place) { e.preventDefault(); return place.click() }
   }
+  if (hands.shortcut(e)) return
   // Menus and groups of choices are one stop for Tab, and arrows go round in them.
   const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key]
   const group = step && e.target.closest?.('[role=menu],[role=radiogroup]')
@@ -291,6 +294,7 @@ const program = await WebAssembly.instantiateStreaming(fetch(document.getElement
 blood = program.instance.exports
 blood.__wasm_call_ctors?.()
 page = call('page_open', Date.now(), -new Date().getTimezoneOffset(), location.pathname, localStorage.language ?? 'en', navigator.language, JSON.stringify(Object.entries(localStorage).filter(([key]) => key.startsWith('note:')).map(([key, value]) => [key.slice(5), value])))
+hands.start(event)
 note.start(deed => deed ? tell('page_note', deed, Date.now()) : tell('page_tick', Date.now()))
 const phone = matchMedia('(max-width: 640.9px)')
 phone.onchange = () => tell('page_sized', phone.matches)

@@ -1,0 +1,160 @@
+/// Long lists and tiles. Of a long one only some rows are here, and room for the others.
+namespace shell
+
+pub struct Listed {
+    /// The rows in sight, by their numbers: the first, and the one after the last.
+    priv first: u64 = 0
+    priv end: u64 = 0
+    priv held: Option<HeldRow> = .None
+}
+
+/// The row with the number `at` in a hand, which would come before the one with the number `to`.
+@derive(Copy, Eq)
+priv struct HeldRow { at: u64, to: u64 }
+
+pub enum AtList {
+    Hold(u64)
+    Over(u64)
+    Drop
+    LetGo
+}
+
+/// How many stand side by side, how wide each is, and from one line to the next.
+@derive(Copy)
+priv struct Lanes { across: u64, each: f32, pitch: f32 }
+
+priv const TILE_LEAST: f32 = 148.0
+priv const TILE_BELOW: f32 = 8.0
+
+priv fn lanes(wide: f32, is_grid: bool) -> Lanes {
+    if !is_grid { return Lanes { across: 1, each: wide, pitch: theme.PC.list_row_two_lines.to_f32() } }
+    let across = std.num.max(1u64, std.f32.floor(wide / TILE_LEAST).to_u64())
+    let each = std.f32.floor(wide / across.to_f32())
+    Lanes { across, each, pitch: kit.tile_high(each) + TILE_BELOW }
+}
+
+priv fn long_on(page: face.Page) -> Option<view face.Long> {
+    for i in 0..page.body.len() { if page.body[i] is .Long(long) { return .Some(long) } }
+    .None
+}
+
+/// Where the long list of the page stands, for [[Shell.sees]].
+pub fn Shell.list_id(s: Shell) -> Option<ui.Id> { if long_on(s.client.page) is .Some(long) { .Some(place_id(s, long.key).child(long.key)) } else { .None } }
+
+/// Learns which rows are in sight of a list that stands at `at` in a window so high, and says what to do when others are to be here.
+pub fn Shell.sees(mut s: Shell, at: ui.Rect, high: f32) -> Option<Msg> {
+    let .Some(long) = long_on(s.client.page) else { return .None }
+    let lanes = lanes(at.w, long.is_grid)
+    let above = std.num.max(0.0f32, theme.PC.head_line.to_f32() - at.y)
+    let first = std.num.min(long.count.saturating_sub(1), std.f32.floor(above / lanes.pitch).to_u64() * lanes.across)
+    let end = std.num.min(long.count, first + (std.f32.ceil(high / lanes.pitch).to_u64() + 1) * lanes.across)
+    let (near, wanted) = (long.near.clone(), face.long_near(first))
+    if s.list.first != first || s.list.end != end {
+        s.list.first = first
+        s.list.end = end
+        s.covers.is_settled = false
+    }
+    let kept = s.client.facts.kept(near)
+    if wanted == if kept == "" { "0" } else { kept } { .None } else { .Some(.Does(face.keep(near, wanted), face.same(""))) }
+}
+
+fn Shell.at_list(mut s: Shell, at: AtList) {
+    match at {
+        .Hold(at) => { s.list.held = .Some(HeldRow { at, to: at }) }
+        .Over(to) => if s.list.held is .Some(held) { s.list.held = .Some(HeldRow { to, ..held }) }
+        .LetGo => { s.list.held = .None }
+        .Drop => {
+            let held = std.mem.take(mut s.list.held) ?? return
+            let .Some(long) = long_on(s.client.page) else { return }
+            let .Some(moves) = long.moves else { return }
+            if held.to == held.at || held.to == held.at + 1 || held.at < long.first || held.to < long.first { return }
+            let (from, behind) = (held.at - long.first, if held.to == 0 { long.front.clone() } else if held.to == long.first { return } else { long.rows[held.to - long.first - 1].handle.clone() })
+            if from >= long.rows.len() { return }
+            let (does, words) = (moves.json(long.rows[from].handle, behind), long.rows[from].words.clone())
+            s.client.act(does, words)
+        }
+    }
+}
+
+fn long_of(s: Shell, mut v: ui.View<Msg>, key: str, one: face.Long, wide: f32, look: kit.Look) {
+    let lanes = lanes(wide, one.is_grid)
+    let top = one.first / lanes.across
+    let blank = one.first % lanes.across
+    let drawn = (blank + one.rows.len() + lanes.across - 1) / lanes.across
+    let all = (one.count + lanes.across - 1) / lanes.across
+    v.stack(key, ui.Box {}) { mut v =>
+        v.col("rows", ui.Box {}) { mut v =>
+            v.spacer("before", .Fill, .Fixed { pt: top.to_f32() * lanes.pitch })
+            if one.is_grid {
+                for line in 0..drawn {
+                    v.row_ix(top + line, ui.Box { h: .Fixed { pt: lanes.pitch } }) { mut v =>
+                        for i in line * lanes.across..(line + 1) * lanes.across {
+                            if i < blank { v.spacer("blank $i", .Fixed { pt: lanes.each }, .Fill) } else if i - blank < one.rows.len() { tile_of(s, mut v, one.rows[i - blank], lanes.each, look) }
+                        }
+                    }
+                }
+            } else {
+                for i in 0..one.rows.len() { row_of(s, mut v, one.rows[i], look, true, if one.moves is .Some(_) { .Some((one.first + i, one.count)) } else { .None }) }
+            }
+            v.spacer("after", .Fill, .Fixed { pt: all.saturating_sub(top + drawn).to_f32() * lanes.pitch })
+        }
+        if s.list.held is .Some(held) && held.to != held.at && held.to != held.at + 1 { kit.landing(mut v, "landing", held.to.to_f32() * lanes.pitch, look) }
+    }
+}
+
+/// The handle at the end of the row with the number `at` of `count`.
+priv fn grip_of(s: Shell, mut v: ui.View<Msg>, at: u64, count: u64, name: str, look: kit.Look) {
+    let now: Option<HeldRow> = if s.list.held is .Some(held) && held.at == at { .Some(held) } else { .None }
+    kit.grip(mut v, "grip", name, look) { mut v =>
+        v.on_input { move event =>
+            match move event.kind {
+                .Down { button: .Left, clicks: _ } => .Send(.List(.Hold(at)))
+                .Move => if now is .Some(held) {
+                    let to = landing_at(at, event.y, count)
+                    if to == held.to { .Take } else { .Send(.List(.Over(to))) }
+                } else { .Pass }
+                .Up { .. } => if now is .Some(_) { .Send(.List(.Drop)) } else { .Pass }
+                .Cancel => .Send(.List(.LetGo))
+                _ => .Pass
+            }
+        }
+    }
+}
+
+/// Between which rows the pointer is, `y` points below the top of the handle in the row `at`.
+priv fn landing_at(at: u64, y: f32, count: u64) -> u64 {
+    let high = theme.PC.list_row_two_lines.to_f32()
+    let place = at.to_f32() + (y + (high - theme.PC.small_button.to_f32()) / 2.0) / high
+    std.num.min(count, std.f32.round(std.num.max(0.0f32, place)).to_u64())
+}
+
+/// Tiles in `lines` lines at the most, 0 for all.
+fn tiles_of(s: Shell, mut v: ui.View<Msg>, key: str, rows: Vec<face.Row>, lines: u32, wide: f32, look: kit.Look) {
+    let lanes = lanes(wide, true)
+    let many = if lines == 0 { rows.len() } else { std.num.min(rows.len(), lines.to_u64() * lanes.across) }
+    v.col(key, ui.Box {}) { mut v =>
+        for line in 0..(many + lanes.across - 1) / lanes.across {
+            v.row_ix(line, ui.Box { h: .Fixed { pt: lanes.pitch } }) { mut v => for i in line * lanes.across..std.num.min(many, (line + 1) * lanes.across) { tile_of(s, mut v, rows[i], lanes.each, look) } }
+        }
+    }
+}
+
+priv fn tile_of(s: Shell, mut v: ui.View<Msg>, row: face.Row, wide: f32, look: kit.Look) {
+    let words = s.say(row.words)
+    let one = kit.Tile { words: words.clone(), below: s.say(row.below), cover: s.cover(row.pictures, row.icon ?? .Music, true), chosen: row.is_chosen, ticked: row.is_ticked }
+    kit.tile(mut v, row.key, one, wide, look, .Does(row.does.clone(), row.words.clone()), { mut v =>
+        if !row.menu.is_empty() { kit.opens_menu(mut v, look, { move menu => .Menu(move menu, row.menu.clone()) }) }
+    }, { mut v, near =>
+        if near && row.is_ticked is .None && !(row.menu.is_empty() && row.buttons.is_empty()) {
+            v.row("tools", ui.Box { style: v.style(ui.Style { bg: .Some(veil(look)), radius: 7.0 }), w: .Hug }) { mut v =>
+                small_buttons(s, mut v, row.buttons, look)
+                if !row.menu.is_empty() { kit.menu_button(mut v, "more", .Ellipsis, s.own("More about $words", "Thêm về $words"), look, kit.Button { kind: .Quiet, small: true }, .Ready, { move menu => .Menu(move menu, row.menu.clone()) }) }
+            }
+        }
+    })
+}
+
+test "a row in a hand lands between those the pointer is at" {
+    // The handle stands 11 points below the top of its row.
+    for (y, to) in [(0.0f32, 4u64), (20.0, 5), (-30.0, 4), (-40.0, 3), (-900.0, 0), (900.0, 9)] { std.test.assert_eq("$y", landing_at(4, y, 9), to) }
+}
