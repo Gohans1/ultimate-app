@@ -1,0 +1,162 @@
+/// What the library holds as lists show it: songs beside the slices of songs, their orders, and what a search finds.
+namespace music.rules
+
+@derive(Copy, Eq, Show)
+pub enum Sort {
+    /// Of a playlist. Everything else has none and takes the newest first.
+    Own,
+    Newest,
+    Oldest,
+    /// Another order for every seed, and the same one as long as the seed stays.
+    Random { seed: u64 },
+}
+
+/// A song that is ready to play, or a slice of one.
+pub struct Item {
+    pub song: Song,
+    /// In seconds since 1970.
+    pub created: i64,
+    pub color: str = "",
+    /// Of the name it is listed under.
+    priv sort_key: Vec<u8>,
+    priv named: Field,
+    priv artist: Field,
+    /// The title of the song that a slice is of.
+    priv behind: Option<Field>,
+}
+
+/// The name it is listed under.
+pub fn Song.shown(s: Song) -> str { if s.slice is .Some(_) && s.name != "" { s.name.clone() } else { s.title.clone() } }
+
+pub struct Library {
+    pub items: Vec<Item> = [],
+    priv places: Map<str, u64> = Map.new(),
+}
+
+/// What cannot play now, and the slices of it, are left out.
+pub fn Library.of(tracks: [music.model.Track], segments: [music.model.Segment]) -> Library needs { win.icu.Text } {
+    let library = Library {}
+    let ready: Map<str, u64> = Map.new()
+    for i in 0..tracks.len() {
+        let track = tracks[i]
+        if !(track.status is .Ready) || track.file_path is .None { continue }
+        ready.insert(track.id.clone(), i)
+        library.put(song_of(track, .None), track.created_at ?? 0, "")
+    }
+    for segment in segments {
+        if ready.lookup(segment.track_id) is .Some(at) {
+            let own = segment.created_at ?? 0
+            library.put(song_of(tracks[at], .Some(segment.clone())), if own != 0 { own } else { tracks[at].created_at ?? 0 }, segment.color)
+        }
+    }
+    library
+}
+
+priv fn Library.put(mut l: Library, move song: Song, created: i64, color: str) needs { win.icu.Text } {
+    l.places.insert(song.key(), l.items.len())
+    let shown = song.shown()
+    l.items.push(Item {
+        created,
+        color: color.clone(),
+        sort_key: win.icu.Text.sort_key(shown),
+        named: Field.of(shown),
+        artist: Field.of(song.artist),
+        behind: if song.slice is .Some(_) { .Some(Field.of(song.title)) } else { .None },
+        song,
+    })
+}
+
+priv fn song_of(track: music.model.Track, slice: Option<music.model.Segment>) -> Song {
+    let whole = Song {
+        id: track.id.clone(), title: track.title.clone(), artist: track.artist.clone(), start: 0.0, end: std.num.max(track.duration, 0.5),
+        volume: track.volume, gain: sound_check_gain(track.loudness, track.true_peak),
+    }
+    if slice is .Some(one) {
+        Song { slice: .Some(one.id.clone()), name: one.name.clone(), start: one.start_time, end: one.end_time, ..whole }
+    } else { whole }
+}
+
+/// The song, or the slice of it.
+pub fn Library.item(l: Library, id: str, slice: Option<str>) -> Option<view Item> {
+    let at = l.places.lookup(slice ?? id) ?? return .None
+    let one: view Item = l.items[at]
+    if one.song.id == id { .Some(one) } else { .None }
+}
+
+pub fn Library.song(l: Library, id: str, slice: Option<str>) -> Option<Song> {
+    if l.item(id, slice) is .Some(one) { .Some(one.song.clone()) } else { .None }
+}
+
+/// The places in `items` of what a list shows, in its order. Of what is searched for, the best comes first.
+pub fn Library.list(l: Library, what: What, sort: Sort, query: Query) -> Vec<u64> {
+    let places: Vec<u64> = [i for i in 0..l.items.len() if fits(what, l.items[i].song)]
+    match sort {
+        .Own | .Newest => places.sort_by { a, b => l.items[b].created.cmp(l.items[a].created).then_with { => l.items[a].sort_key.cmp(l.items[b].sort_key) } },
+        .Oldest => places.sort_by { a, b => l.items[a].created.cmp(l.items[b].created).then_with { => l.items[a].sort_key.cmp(l.items[b].sort_key) } },
+        .Random { seed } => {
+            let draws: Vec<u64> = [draw(one.song.key(), seed) for one in l.items]
+            places.sort_by { a, b => draws[a].cmp(draws[b]) }
+        }
+    }
+    if query.is_empty() { places } else { best(places, { place => l.items[place].score(query) }) }
+}
+
+priv fn draw(key: str, seed: u64) -> u64 { std.hash.xxh64(std.bytes.of_str(key), seed) }
+
+priv fn Item.score(one: Item, query: Query) -> Option<u64> { query.score(one.named, one.artist, if one.behind is .Some(title) { .Some(title) } else { .None }) }
+
+/// Those of `places` that are found, the best first and equals as they were.
+priv fn best(places: Vec<u64>, score: |u64| -> Option<u64>) -> Vec<u64> {
+    let found: Vec<(u64, u64)> = []
+    for place in places { if score(place) is .Some(points) { found.push((points, place)) } }
+    found.sort_by { a, b => b.0.cmp(a.0) }
+    [place for (_, place) in found]
+}
+
+/// The places of the items of a playlist that are shown, in their order.
+pub fn Library.arrange(l: Library, items: [music.model.PlaylistItemWithDetails], is_custom_ordered: bool, sort: Sort, query: Query) -> Vec<u64> {
+    let places: Vec<u64> = [i for i in 0..items.len()]
+    match sort {
+        .Own if is_custom_ordered => places.sort_by { a, b => items[a].sort_order.cmp(items[b].sort_order) },
+        .Own | .Newest => places.sort_by { a, b => older(items[b], items[a]).then(items[a].sort_order.cmp(items[b].sort_order)) },
+        .Oldest => places.sort_by { a, b => older(items[a], items[b]).then(items[a].sort_order.cmp(items[b].sort_order)) },
+        .Random { seed } => {
+            let draws: Vec<u64> = [draw(one.id, seed) for one in items]
+            places.sort_by { a, b => draws[a].cmp(draws[b]) }
+        }
+    }
+    if query.is_empty() { return places }
+    best(places) { place => if l.item(items[place].track_id, items[place].segment_id) is .Some(one) { one.score(query) } else { .None } }
+}
+
+/// By when it was put in. What was put in at once shares that moment, and then the age of the songs counts.
+priv fn older(a: music.model.PlaylistItemWithDetails, b: music.model.PlaylistItemWithDetails) -> Ordering {
+    a.added_at.cmp(b.added_at).then((a.track.created_at ?? 0).cmp(b.track.created_at ?? 0))
+}
+
+/// The playlists with those that belong to one right below it.
+pub fn in_tree(playlists: [music.model.Playlist]) -> Vec<(u64, bool)> {
+    let out: Vec<(u64, bool)> = []
+    for i in 0..playlists.len() {
+        let above = playlists[i].parent_id.clone()
+        if above is .Some(id) && playlists.any({ one => one.id == id }) { continue }
+        out.push((i, false))
+        for j in 0..playlists.len() { if playlists[j].parent_id.clone() is .Some(id) && id == playlists[i].id { out.push((j, true)) } }
+    }
+    out
+}
+
+priv const MIX_NAME_CHARS: u64 = 100
+
+/// `first + second`, and how many more there are.
+pub fn mix_name(sources: [str]) -> str {
+    let some: Vec<str> = [sources[i].clone() for i in 0..std.num.min(sources.len(), 2)]
+    let more = if sources.len() > 2 { " + ${sources.len() - 2}" } else { "" }
+    let out: str = ""
+    let count: u64 = 0
+    for c in "${std.text.join(some, " + ")}$more".chars() {
+        count += 1
+        if count <= MIX_NAME_CHARS { out.push_scalar(c) }
+    }
+    out
+}

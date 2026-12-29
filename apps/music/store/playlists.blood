@@ -13,16 +13,13 @@ priv struct PlaylistRow {
     priv cover_track_id: Option<str>,
     priv parent_id: Option<str>,
     priv item_count: i64,
-    priv cover_url: Option<str>,
+    priv has_cover: bool,
     /// A JSON array.
-    priv mosaic_urls: Option<str>,
+    priv mosaic: Option<str>,
 }
 
 priv fn stored_playlist(move row: PlaylistRow) -> music.model.Playlist fails { sql.Error } {
-    let mosaic_urls: Option<Vec<str>> = match row.mosaic_urls {
-        .Some(text) => .Some(std.json.decode<Vec<str>>(text) catch { std.json.Bad { .. } => fail sql.Error.Decode }),
-        .None => .None,
-    }
+    let mosaic: Vec<str> = if row.mosaic is .Some(text) { std.json.decode<Vec<str>>(text) catch { std.json.Bad { .. } => fail sql.Error.Decode } } else { [] }
     music.model.Playlist {
         id: row.id,
         name: row.name,
@@ -30,27 +27,26 @@ priv fn stored_playlist(move row: PlaylistRow) -> music.model.Playlist fails { s
         updated_at: row.updated_at,
         is_custom_ordered: row.is_custom_ordered,
         is_mix: false,
-        cover_track_id: row.cover_track_id,
+        cover_track_id: row.cover_track_id.clone(),
         parent_id: row.parent_id,
         item_count: row.item_count,
-        cover_url: row.cover_url,
-        mosaic_urls,
+        covers: covers_of(row.cover_track_id, row.has_cover, mosaic),
         source_ids: .None,
     }
+}
+
+/// The chosen one, else four, else the first of fewer.
+priv fn covers_of(chosen: Option<str>, is_there: bool, mosaic: [str]) -> Vec<str> {
+    if chosen is .Some(id) && is_there { return [id.clone()] }
+    if mosaic.len() >= 4 { mosaic[..4].to_vec() } else if mosaic.len() > 0 { [mosaic[0].clone()] } else { [] }
 }
 
 priv fn mix_playlist(move row: PlaylistRow) -> music.model.Playlist needs { sql.Db } fails { sql.Error } {
     let source_ids = get_mix_source_ids(row.id)?
     let items = mix_items(source_ids)?
-    let covers: Map<str, str> = Map.new()
     let mosaic: Vec<str> = []
-    for item in items {
-        let url: str = item.track.thumbnail_url.clone()
-        if url.is_empty() || covers.contains(item.track_id) { continue }
-        if mosaic.len() < 4 { mosaic.push(url.clone()) }
-        covers.insert(item.track_id.clone(), url)
-    }
-    let cover_url: Option<str> = match row.cover_track_id { .Some(track_id) => covers.lookup(track_id), .None => .None }
+    for item in items { if !item.track.thumbnail_url.is_empty() && !mosaic.contains(item.track_id) { mosaic.push(item.track_id.clone()) } }
+    let has_cover = row.cover_track_id is .Some(id) && mosaic.contains(id)
     music.model.Playlist {
         id: row.id,
         name: row.name,
@@ -58,11 +54,10 @@ priv fn mix_playlist(move row: PlaylistRow) -> music.model.Playlist needs { sql.
         updated_at: row.updated_at,
         is_custom_ordered: true,
         is_mix: true,
-        cover_track_id: row.cover_track_id,
+        cover_track_id: row.cover_track_id.clone(),
         parent_id: .None,
         item_count: items.len().to_i64(),
-        cover_url,
-        mosaic_urls: .Some(mosaic),
+        covers: covers_of(row.cover_track_id, has_cover, mosaic),
         source_ids: .Some(source_ids),
     }
 }
@@ -165,20 +160,20 @@ priv fn write_mix_sources(mix_id: str, source_ids: [str]) needs { sql.Db } fails
     }
 }
 
-/// `list_playlists` tells more: this leaves out `cover_url` and `mosaic_urls`.
+/// `list_playlists` tells more: this leaves out `covers`.
 pub fn get_playlist(id: str) -> Option<music.model.Playlist> needs { sql.Db } fails { sql.Error } {
     sql.tx { tx =>
         provide { sql.InTx(tx.id()) } {
             let row = sql"""
                 SELECT p.id, p.name, p.created_at, p.updated_at, p.is_custom_ordered, p.is_mix, p.parent_id, p.cover_track_id,
                   (SELECT COUNT(*) FROM playlist_items pi WHERE pi.playlist_id = p.id) AS item_count,
-                  NULL AS cover_url, NULL AS mosaic_urls
+                  0 AS has_cover, NULL AS mosaic
                 FROM playlists p
                 WHERE p.id = $id
                 """.query_opt<PlaylistRow>()?
             let .Some(found) = move row else { return .None }
             if !found.is_mix { return .Some(stored_playlist(move found)?) }
-            .Some(music.model.Playlist { cover_url: .None, mosaic_urls: .None, ..mix_playlist(move found)? })
+            .Some(music.model.Playlist { covers: [], ..mix_playlist(move found)? })
         }
     }?
 }
@@ -216,13 +211,11 @@ pub fn list_playlists() -> Vec<music.model.Playlist> needs { sql.Db } fails { sq
             let rows = sql"""
                 SELECT p.id, p.name, p.created_at, p.updated_at, p.is_custom_ordered, p.is_mix, p.cover_track_id, p.parent_id,
                   (SELECT COUNT(*) FROM playlist_items pi WHERE pi.playlist_id = p.id) as item_count,
-                  (SELECT NULLIF(t.thumbnail_url, '') FROM tracks t
-                    WHERE t.id = p.cover_track_id
-                      AND EXISTS (SELECT 1 FROM playlist_items y WHERE y.playlist_id = p.id AND y.track_id = t.id)
-                  ) as cover_url,
-                  (SELECT json_group_array(url) FROM (
-                    SELECT url FROM (
-                      SELECT t.id as tid, t.thumbnail_url as url,
+                  EXISTS (SELECT 1 FROM playlist_items y JOIN tracks t ON t.id = y.track_id
+                    WHERE y.playlist_id = p.id AND t.id = p.cover_track_id AND t.thumbnail_url <> '') as has_cover,
+                  (SELECT json_group_array(tid) FROM (
+                    SELECT tid FROM (
+                      SELECT t.id as tid,
                         ROW_NUMBER() OVER (ORDER BY
                           CASE WHEN p.is_custom_ordered THEN x.sort_order ELSE 0 END ASC,
                           CASE WHEN p.is_custom_ordered THEN x.added_at ELSE -x.added_at END ASC,
@@ -232,7 +225,7 @@ pub fn list_playlists() -> Vec<music.model.Playlist> needs { sql.Db } fails { sq
                       WHERE x.playlist_id = p.id AND t.thumbnail_url <> ''
                     )
                     GROUP BY tid ORDER BY MIN(rn) LIMIT 4
-                  )) as mosaic_urls
+                  )) as mosaic
                 FROM playlists p
                 ORDER BY p.updated_at DESC, p.created_at DESC
                 """.query_as<PlaylistRow>()?
