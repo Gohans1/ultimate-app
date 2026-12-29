@@ -21,14 +21,34 @@ HERE = pathlib.Path(__file__).parent
 PACKAGE = HERE.parent.parent / "ui" / "icons"
 SOURCES = pathlib.Path(sys.argv[1])
 
-# No "calt": it turns "->" into an arrow and "2x3" into "2×3", but a note has to look like what was typed.
 FEATURES = ["kern", "mark", "mkmk", "ccmp", "locl"]
+# "calt" turns "->" into an arrow and "2x3" into "2×3", but a note has to look like what was typed. Slice Player wants it, and
+# asks for it by this private name, which nothing turns on by itself.
+CALT = "XCLT"
 
 
-def letters(source, name, digits=False):
+def rename_calt(font):
+    table = font["GSUB"].table
+    records = table.FeatureList.FeatureRecord
+    for record in records:
+        if record.FeatureTag == "calt":
+            record.FeatureTag = CALT
+    # The list has to be in the order of the names, and the languages count by it.
+    order = sorted(range(len(records)), key=lambda i: records[i].FeatureTag)
+    place = {old: new for new, old in enumerate(order)}
+    table.FeatureList.FeatureRecord = [records[i] for i in order]
+    for script in table.ScriptList.ScriptRecord:
+        for system in [script.Script.DefaultLangSys] + [record.LangSys for record in script.Script.LangSysRecord]:
+            if system:
+                system.FeatureIndex = sorted(place[i] for i in system.FeatureIndex)
+
+
+def letters(source, name, digits=False, player=False):
     font = TTFont(SOURCES / source, recalcTimestamp=False)
+    if player:
+        rename_calt(font)
     if digits:
-        # The equal-width digits stand in for the ordinary ones: pkg/ui can switch no font features on Windows.
+        # The equal-width digits stand in for the ordinary ones, so that they need no feature.
         equal = next(f.Feature for f in font["GSUB"].table.FeatureList.FeatureRecord if f.FeatureTag == "tnum")
         swap = {}
         for index in equal.LookupListIndex:
@@ -37,7 +57,7 @@ def letters(source, name, digits=False):
         for table in font["cmap"].tables:
             if table.isUnicode():
                 table.cmap = {code: swap.get(glyph, glyph) for code, glyph in table.cmap.items()}
-    options = subset.Options(layout_features=FEATURES, hinting=False, notdef_outline=True, name_IDs=[0, 1, 2, 3, 4, 5, 6, 13, 14, 16, 17])
+    options = subset.Options(layout_features=FEATURES + ([CALT, "tnum"] if player else []), hinting=False, notdef_outline=True, name_IDs=[0, 1, 2, 3, 4, 5, 6, 13, 14, 16, 17])
     job = subset.Subsetter(options)
     # Everything but the private signs of the makers.
     job.populate(unicodes=[code for code in font.getBestCmap() if not 0xE000 <= code <= 0xF8FF])
@@ -147,15 +167,16 @@ priv const FIRST: u32 = 0x{FIRST:X}
 
 
 (PACKAGE / "fonts").mkdir(parents=True, exist_ok=True)
-letters("Inter-Regular.ttf", "text.ttf")
-letters("Inter-Medium.ttf", "text-medium.ttf")
-letters("Inter-SemiBold.ttf", "text-semibold.ttf")
+letters("Inter-Regular.ttf", "text.ttf", player=True)
+letters("Inter-Medium.ttf", "text-medium.ttf", player=True)
+letters("Inter-SemiBold.ttf", "text-semibold.ttf", player=True)
+letters("Inter-Bold.ttf", "text-bold.ttf", player=True)
 letters("Inter-Italic.ttf", "text-italic.ttf")
 letters("Inter-SemiBoldItalic.ttf", "text-semibold-italic.ttf")
 letters("Inter-Regular.ttf", "numbers.ttf", digits=True)
 letters("Inter-Medium.ttf", "numbers-medium.ttf", digits=True)
 letters("Inter-SemiBold.ttf", "numbers-semibold.ttf", digits=True)
-letters("JetBrainsMono-Regular.ttf", "code.ttf")
+letters("JetBrainsMono-Regular.ttf", "code.ttf", player=True)
 icons()
 for file in sorted((PACKAGE / "fonts").iterdir()):
     print(f"{file.name:26} {file.stat().st_size // 1024:4} KB")

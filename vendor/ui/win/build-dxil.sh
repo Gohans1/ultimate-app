@@ -205,6 +205,9 @@ for spec in \
     quad_vs:vs_6_0 \
     quad_fs:ps_6_0 \
     vibrancy_fs:ps_6_0 \
+    frost_vs:vs_6_0 \
+    frost_x_fs:ps_6_0 \
+    frost_y_fs:ps_6_0 \
     tri_vs:vs_6_0 \
     tri_fs:ps_6_0 \
     glyph_vs:vs_6_0 \

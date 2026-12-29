@@ -1,6 +1,6 @@
 /// General 2D vector drawing over a frame's stroke buffer: lines, quadratic and cubic Béziers,
 /// arcs and progress rings, and windowed pulses (emitted as 64-byte `ui.StrokeInst` records;
-/// cubics split into quadratic segments), plus filled triangles (`ui.engine.TriInst`). Nothing here
+/// cubics split into quadratic segments), stroked and filled paths, plus filled triangles (`ui.engine.TriInst`). Nothing here
 /// names a deck, a meter or an app: a canvas box is a rectangle a painter draws into, and a painter
 /// that writes into it allocates nothing.
 namespace ui.canvas
@@ -179,7 +179,8 @@ pub enum Drift {
     /// The visible window runs along the stroke and off its end, then starts over, every `period_ns`:
     /// a pulse travelling down a wire.
     Slide { period_ns: u64 }
-    /// An arc turns about its centre at `rad_per_s` (negative turns the other way); a line or curve stays.
+    /// An arc turns about its centre, and a path about its pivot, at `rad_per_s` (negative turns the
+    /// other way); a line or curve stays.
     Spin { rad_per_s: f32 }
     /// The window grows from `s0` to `s1` and starts over every `period_ns`: a ring filling, a line drawing on.
     Fill { period_ns: u64 }
@@ -325,11 +326,177 @@ priv fn put(mut c: ui.canvas.Ctx, p0: ui.canvas.Pt, ctrl: ui.canvas.Pt, p1: ui.c
     if c.n >= ui.canvas.CTX_STROKES {
         c.dropped = c.dropped + 1u64
     } else {
-        c.strokes[c.n] = inst
-        c.clips[c.n] = c.clip
-        c.drifts[c.n] = st.drift
-        c.n = c.n + 1u64
+        c.push_stroke(inst, st.drift)
     }
+}
+
+/// How a path is painted: `ink` over a round-capped, round-joined stroke of `width` points and, with
+/// `fill`, the inside of the outline, turned clockwise by `angle` radians around its pivot.
+/// `Drift.Spin` keeps turning it and `Drift.Breathe` fades it; the other drifts leave a path still.
+@derive(Eq, Copy)
+pub struct PathStyle {
+    ink: ui.Color = ui.Color.clear()
+    width: f32 = 1.0
+    fill: bool = false
+    angle: f32 = 0.0
+    drift: ui.canvas.Drift = ui.canvas.Drift.Still
+}
+
+/// The most quadratic edges one path holds (a cubic takes one to eight); a longer path is counted in
+/// `Ctx.dropped` instead of drawn cut short.
+pub const PATH_EDGES: u64 = 128u64
+
+@derive(Copy)
+priv struct Edge { p0: ui.canvas.Pt, ctrl: ui.canvas.Pt, p1: ui.canvas.Pt, stroked: bool }
+
+/// The outline a `Ctx.path` painter draws, in the canvas box's own coordinates.
+pub struct Pen {
+    priv edges: [ui.canvas.Edge; 128]
+    priv n: u64 = 0u64
+    /// Edges asked for, including those past `PATH_EDGES`.
+    priv asked: u64 = 0u64
+    priv start: ui.canvas.Pt = ui.canvas.Pt { x: 0.0, y: 0.0 }
+    priv at: ui.canvas.Pt = ui.canvas.Pt { x: 0.0, y: 0.0 }
+    priv drawing: bool = false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Pen.edge(mut p: ui.canvas.Pen, ctrl: ui.canvas.Pt, to: ui.canvas.Pt, stroked: bool) {
+    p.asked += 1u64
+    if p.n < ui.canvas.PATH_EDGES {
+        p.edges[p.n] = ui.canvas.Edge { p0: p.at, ctrl, p1: to, stroked }
+        p.n += 1u64
+    }
+    p.at = to
+}
+
+/// Begins the next outline at `to`. The one before stays open; its fill still ends where it began.
+@budget(max_heap_allocs: 0)
+pub fn Pen.move_to(mut p: ui.canvas.Pen, to: ui.canvas.Pt) {
+    if p.drawing && p.at != p.start { p.edge(ui.canvas.Pt.mid(p.at, p.start), p.start, false) }
+    p.start = to
+    p.at = to
+    p.drawing = true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Pen.line_to(mut p: ui.canvas.Pen, to: ui.canvas.Pt) {
+    if !p.drawing { p.move_to(to) }
+    p.edge(ui.canvas.Pt.mid(p.at, to), to, true)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Pen.quad_to(mut p: ui.canvas.Pen, ctrl: ui.canvas.Pt, to: ui.canvas.Pt) {
+    if !p.drawing { p.move_to(ctrl) }
+    p.edge(ctrl, to, true)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Pen.halved_cubic(mut p: ui.canvas.Pen, c1: ui.canvas.Pt, c2: ui.canvas.Pt, to: ui.canvas.Pt, halvings: u32) {
+    let from = p.at
+    if halvings == 0u32 {
+        p.edge(ui.canvas.Pt {
+            x: (3.0 * (c1.x + c2.x) - (from.x + to.x)) * 0.25
+            y: (3.0 * (c1.y + c2.y) - (from.y + to.y)) * 0.25
+        }, to, true)
+        return
+    }
+    let a = ui.canvas.Pt.mid(from, c1)
+    let b = ui.canvas.Pt.mid(c1, c2)
+    let c = ui.canvas.Pt.mid(c2, to)
+    let ab = ui.canvas.Pt.mid(a, b)
+    let bc = ui.canvas.Pt.mid(b, c)
+    p.halved_cubic(a, ab, ui.canvas.Pt.mid(ab, bc), halvings - 1u32)
+    p.halved_cubic(bc, c, to, halvings - 1u32)
+}
+
+/// A cubic Bézier, lowered to quadratics that stay within 0.05 points of it.
+@budget(max_heap_allocs: 0)
+pub fn Pen.cubic_to(mut p: ui.canvas.Pen, c1: ui.canvas.Pt, c2: ui.canvas.Pt, to: ui.canvas.Pt) {
+    if !p.drawing { p.move_to(c1) }
+    let ex: f32 = to.x - 3.0 * c2.x + 3.0 * c1.x - p.at.x
+    let ey: f32 = to.y - 3.0 * c2.y + 3.0 * c1.y - p.at.y
+    // One quadratic misses the cubic by err / (12 * sqrt(3)); each halving divides that by 8.
+    let err: f32 = std.f32.sqrt(ex * ex + ey * ey)
+    let halvings: u32 = if err <= 1.04 { 0u32 } else if err <= 8.3 { 1u32 } else if err <= 66.0 { 2u32 } else { 3u32 }
+    p.halved_cubic(c1, c2, to, halvings)
+}
+
+/// Draws the line back to where the outline began.
+@budget(max_heap_allocs: 0)
+pub fn Pen.close(mut p: ui.canvas.Pen) {
+    if p.drawing && p.at != p.start { p.edge(ui.canvas.Pt.mid(p.at, p.start), p.start, true) }
+}
+
+/// Paints the outline `draw` traces as one shape in one ink, stroked and optionally filled. `pivot`
+/// is the point `st.angle` and `Drift.Spin` turn it around.
+@inline
+pub fn Ctx.path(mut c: ui.canvas.Ctx, pivot: ui.canvas.Pt, st: ui.canvas.PathStyle, draw: |mut ui.canvas.Pen| -> ()) {
+    let origin = ui.canvas.Pt { x: 0.0, y: 0.0 }
+    let pen = ui.canvas.Pen { edges: [ui.canvas.Edge { p0: origin, ctrl: origin, p1: origin, stroked: false }; 128] }
+    draw(mut pen)
+    c.put_path(pivot, st, mut pen)
+}
+
+@budget(max_heap_allocs: 0)
+fn Ctx.put_path(mut c: ui.canvas.Ctx, pivot: ui.canvas.Pt, st: ui.canvas.PathStyle, mut pen: ui.canvas.Pen) {
+    let alpha_mul: f32 = ui.clamp01(c.alpha)
+    if alpha_mul <= 0.0 || !ink_finite_half(st.ink, alpha_mul) { return }
+    if !pt_finite(pivot) || !std.f32.is_finite(st.angle) { return }
+    if st.fill && pen.drawing && pen.at != pen.start {
+        pen.edge(ui.canvas.Pt.mid(pen.at, pen.start), pen.start, false)
+    }
+    let hx: f32 = 0.0
+    let hy: f32 = 0.0
+    let count: u32 = 0u32
+    for i in 0u64..pen.n {
+        let e = pen.edges[i]
+        if !e.stroked && !st.fill { continue }
+        if !pt_finite(e.p0) || !pt_finite(e.ctrl) || !pt_finite(e.p1) { return }
+        for p in [e.p0, e.ctrl, e.p1] {
+            hx = std.num.max<f32>(hx, (p.x - pivot.x).abs())
+            hy = std.num.max<f32>(hy, (p.y - pivot.y).abs())
+        }
+        count += 1u32
+    }
+    if count == 0u32 { return }
+    if pen.asked > ui.canvas.PATH_EDGES || c.n + 1u64 + count.to_u64() > ui.canvas.CTX_STROKES {
+        c.dropped = c.dropped + 1u64
+        return
+    }
+    let layer: u32 = if c.overlay { ui.canvas.STROKE_OVERLAY } else { 0u32 }
+    let flags: u32 = layer | (if st.fill { ui.engine.PATH_FILL } else { 0u32 })
+    let head = ui.engine.stroke_inst(
+        pivot.x, pivot.y, hx, hy, 0.0, 0.0, ui.nonneg_f32(st.width) * 0.5, st.angle,
+        0.0, 1.0, 0.0, 0.0, count, ui.engine.STROKE_PATH, flags, st.ink, alpha_mul, ui.engine.NO_CLIP,
+    )
+    if !ui.canvas.in_clip(head, 0.0, 0.0, c.clip) { return }
+    c.push_stroke(head, st.drift)
+    for i in 0u64..pen.n {
+        let e = pen.edges[i]
+        if !e.stroked && !st.fill { continue }
+        c.push_stroke(ui.engine.stroke_inst(
+            e.p0.x - pivot.x, e.p0.y - pivot.y, e.ctrl.x - pivot.x, e.ctrl.y - pivot.y, e.p1.x - pivot.x, e.p1.y - pivot.y,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, if e.stroked { 0u32 } else { 1u32 }, ui.engine.STROKE_EDGE, layer,
+            ui.Color.clear(), 0.0, ui.engine.NO_CLIP,
+        ), ui.canvas.Drift.Still)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Ctx.push_stroke(mut c: ui.canvas.Ctx, inst: ui.engine.StrokeInst, drift: ui.canvas.Drift) {
+    c.strokes[c.n] = inst
+    c.clips[c.n] = c.clip
+    c.drifts[c.n] = drift
+    c.n = c.n + 1u64
+}
+
+/// How many `STROKE_EDGE` instances follow `st` and belong to it: they are culled, clipped and banded
+/// with it.
+@budget(max_heap_allocs: 0)
+pub fn edges_after(st: ui.engine.StrokeInst) -> u64 {
+    let m = std.simd.u32x4.to_array(st.meta)
+    if m[META_KIND] == ui.engine.STROKE_PATH { m[META_DUTY].to_u64() } else { 0u64 }
 }
 
 /// Emits a Gouraud-shaded triangle in canvas coordinates, respecting `c.clip`, `c.alpha`, and `c.overlay`.
@@ -722,6 +889,16 @@ pub fn stroke_bounds(st: ui.engine.StrokeInst, dx: f32, dy: f32) -> (f32, f32, f
         let cy: f32 = c[1u64] + dy
         let r: f32 = ui.nonneg_f32(e[0u64]) + pad
         (cx - r, cy - r, cx + r, cy + r)
+    } else if kind == ui.engine.STROKE_PATH {
+        let cx: f32 = c[0u64] + dx
+        let cy: f32 = c[1u64] + dy
+        let hx: f32 = c[2u64]
+        let hy: f32 = c[3u64]
+        let (rx, ry) = if e[3u64] == 0.0 { (hx, hy) } else {
+            let r: f32 = std.f32.sqrt(hx * hx + hy * hy)
+            (r, r)
+        }
+        (cx - rx - pad, cy - ry - pad, cx + rx + pad, cy + ry + pad)
     } else {
         let x0: f32 = c[0u64] + dx
         let y0: f32 = c[1u64] + dy
@@ -776,7 +953,8 @@ pub fn drifted(st: ui.engine.StrokeInst, d: ui.canvas.Drift, t_ns: u64) -> ui.en
         ui.canvas.Drift.Spin { rad_per_s } => {
             let kind: u32 = std.simd.u32x4.to_array(st.meta)[META_KIND]
             let speed: f32 = rad_per_s.abs()
-            if kind != ui.engine.STROKE_ARC || !std.f32.is_finite(speed) || !(speed > 1.0e-9) { st } else {
+            let is_path = kind == ui.engine.STROKE_PATH
+            if !(kind == ui.engine.STROKE_ARC || is_path) || !std.f32.is_finite(speed) || !(speed > 1.0e-9) { st } else {
                 let speed_d: f64 = speed.to_f64()
                 let turn_d: f64 = (TAU_F64 / speed_d) * 1000000000.0
                 let turned: f32 = if turn_d >= 1.0 && turn_d < 1.8e19 {
@@ -788,8 +966,13 @@ pub fn drifted(st: ui.engine.StrokeInst, d: ui.canvas.Drift, t_ns: u64) -> ui.en
                     (frac * TAU_F64).to_f32()
                 }
                 let by: f32 = if rad_per_s < 0.0 { 0.0 - turned } else { turned }
-                let c = std.simd.f32x4.to_array(st.ctrl)
-                ui.engine.StrokeInst { ctrl: std.simd.f32x4.from_array([c[0u64], c[1u64], c[2u64] + by, c[3u64] + by]), ..st }
+                if is_path {
+                    let e = std.simd.f32x4.to_array(st.end_w)
+                    ui.engine.StrokeInst { end_w: std.simd.f32x4.from_array([e[0u64], e[1u64], e[2u64], e[3u64] + by]), ..st }
+                } else {
+                    let c = std.simd.f32x4.to_array(st.ctrl)
+                    ui.engine.StrokeInst { ctrl: std.simd.f32x4.from_array([c[0u64], c[1u64], c[2u64] + by, c[3u64] + by]), ..st }
+                }
             }
         }
         ui.canvas.Drift.Breathe { period_ns, low } => {
@@ -805,12 +988,14 @@ priv fn with_window(st: ui.engine.StrokeInst, s0: f32, s1: f32) -> ui.engine.Str
     ui.engine.StrokeInst { arc: std.simd.f16x4.from_array([s0.to_f16(), s1.to_f16(), a[2u64], a[3u64]]), ..st }
 }
 
-/// `st` moved by `dx, dy`: a curve moves all three of its points, an arc only its centre.
+/// `st` moved by `dx, dy`: a curve moves all three of its points, an arc or a path only its centre,
+/// which carries the path's edges along.
 pub fn shifted(st: ui.engine.StrokeInst, dx: f32, dy: f32) -> ui.engine.StrokeInst {
     let kind: u32 = std.simd.u32x4.to_array(st.meta)[META_KIND]
     let c = std.simd.f32x4.to_array(st.ctrl)
     let e = std.simd.f32x4.to_array(st.end_w)
-    if kind == ui.engine.STROKE_ARC {
+    if kind == ui.engine.STROKE_EDGE { return st }
+    if kind == ui.engine.STROKE_ARC || kind == ui.engine.STROKE_PATH {
         ui.engine.StrokeInst { ctrl: std.simd.f32x4.from_array([c[0u64] + dx, c[1u64] + dy, c[2u64], c[3u64]]), ..st }
     } else {
         ui.engine.StrokeInst {

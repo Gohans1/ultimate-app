@@ -4,13 +4,14 @@
 
 Put these files in one folder, then run `python tools/fonts/build.py <folder>`:
 
-- `Inter-Regular.ttf`, `-Medium`, `-SemiBold`, `-Italic` and `-SemiBoldItalic` from `extras/ttf` of [Inter 4.1](https://github.com/rsms/inter/releases/tag/v4.1).
+- `Inter-Regular.ttf`, `-Medium`, `-SemiBold`, `-Bold`, `-Italic` and `-SemiBoldItalic` from `extras/ttf` of [Inter 4.1](https://github.com/rsms/inter/releases/tag/v4.1).
 - `JetBrainsMono-Regular.ttf` from `fonts/ttf` of [JetBrains Mono 2.304](https://github.com/JetBrains/JetBrainsMono/releases/tag/v2.304).
 - `lucide/`: the files in the folder `icons` of the npm package `lucide-static` 0.460.
 
 SHA-256 of the fonts:
 
 ```text
+288316099b1e0a47a4716d159098005eef7c0066921f34e3200393dbdb01947f  Inter-Bold.ttf
 bbc051dd204b5019a1aa0bc0ae2aa8a05ab13e7a3f979fa357631dc7feb6833a  Inter-Italic.ttf
 97ad806f526e41546d46365bb3a393145f75b7b1568913db74549ad8b8dba872  Inter-Medium.ttf
 40d692fce188e4471e2b3cba937be967878f631ad3ebbbdcd587687c7ebe0c82  Inter-Regular.ttf

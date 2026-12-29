@@ -8,7 +8,9 @@
 // - Instanced 32-byte GlyphInst: DirectWrite grayscale R8 4-subpixel-bin atlas with
 //   fractional TextRun.shift coverage interpolation and linear-premultiplied blend.
 // - Instanced 64-byte StrokeInst: quadratic Bezier and circle-arc distance fields,
-//   arc-length window with feathered tail, dashes, and round caps.
+//   arc-length window with feathered tail, dashes, and round caps; paths whose
+//   following edges share one coverage, stroked and filled.
+// - Frosted backdrops: a separable Gaussian of what is already drawn under a quad.
 // - Instanced 64-byte ImageInst: uploaded RGBA8 sRGB or external texture stretched
 //   over a rect, clipped and tinted.
 // Struct layouts match pkg/ui/mac/ui_types.h byte-for-byte; f16x4 is packed as uint2
@@ -77,7 +79,7 @@ cbuffer DrawCB : register(b1) {
     uint base_instance;
     uint clip_count;
     uint image_flags;
-    uint draw_pad;
+    uint srgb_blend;
 };
 
 StructuredBuffer<QuadInst>   quads   : register(t0);
@@ -242,6 +244,18 @@ float3 ign_dither_srgb(float2 pixel_pos, float4 premul) {
     return max(premul.rgb + d * slope * premul.a, float3(0.0, 0.0, 0.0));
 }
 
+float txb_srgb_encode(float l) {
+    return (l <= 0.0031308) ? (l * 12.92) : (1.055 * pow(max(l, 0.0031308), 1.0 / 2.4) - 0.055);
+}
+
+// Linear-premultiplied ink as the bound target takes it. A target blended in sRGB holds encoded
+// values, so the ink is encoded before the blender mixes it with what is there, as CSS does.
+float4 to_target(float4 c) {
+    if (srgb_blend == 0u || c.a <= 0.0) { return c; }
+    float3 l = saturate(c.rgb / c.a);
+    return float4(txb_srgb_encode(l.r) * c.a, txb_srgb_encode(l.g) * c.a, txb_srgb_encode(l.b) * c.a, c.a);
+}
+
 // Corner vid of the two triangles (0,0) (1,0) (0,1) and (1,0) (1,1) (0,1) covering a unit square.
 float2 unit_quad(uint vid) {
     return float2((float)((0x1Au >> vid) & 1u), (float)((0x34u >> vid) & 1u));
@@ -304,7 +318,7 @@ float4 quad_fs(QuadVOut inp) : SV_Target0 {
     if (q.kind == 1u) {
         float vc = fill_cov * clip_cov;
         if (vc <= 0.0005) { discard; }
-        return fill * vc;
+        return to_target(fill * vc);
     }
     // Radial Gaussian glow (kind 4).
     if (q.kind == 4u) {
@@ -318,7 +332,7 @@ float4 quad_fs(QuadVOut inp) : SV_Target0 {
         float fall = saturate((exp(-k * d2) - edge) / max(1.0 - edge, 1e-5)) * (1.0 - d2);
         float4 out_col = fill * (fall * clip_cov);
         if (out_col.a <= 0.0005) { discard; }
-        return float4(ign_dither_srgb(inp.pos.xy, out_col), out_col.a);
+        return to_target(float4(ign_dither_srgb(inp.pos.xy, out_col), out_col.a));
     }
     // Glass surface (kind 2) or pill (kind 3).
     if (q.kind == 2u || q.kind == 3u) {
@@ -369,7 +383,7 @@ float4 quad_fs(QuadVOut inp) : SV_Target0 {
         }
         col *= clip_cov;
         if (col.a <= 0.0005) { discard; }
-        return float4(ign_dither_srgb(inp.pos.xy, col), col.a);
+        return to_target(float4(ign_dither_srgb(inp.pos.xy, col), col.a));
     }
     // Rounded 2-stop linear gradient (kind 5).
     if (q.kind == 5u) {
@@ -387,7 +401,7 @@ float4 quad_fs(QuadVOut inp) : SV_Target0 {
         }
         float4 gcol = (float4(ra, ra, ra, ra) + grad * max(fill_cov - ra, 0.0)) * clip_cov;
         if (gcol.a <= 0.0005) { discard; }
-        return float4(ign_dither_srgb(inp.pos.xy, gcol), gcol.a);
+        return to_target(float4(ign_dither_srgb(inp.pos.xy, gcol), gcol.a));
     }
     // 1. Wallace analytical Gaussian box shadow.
     float4 out_col = float4(0.0, 0.0, 0.0, 0.0);
@@ -414,7 +428,7 @@ float4 quad_fs(QuadVOut inp) : SV_Target0 {
     if (has_shadow && quad_col.a < 1.0) {
         out_col = float4(ign_dither_srgb(inp.pos.xy, out_col), out_col.a);
     }
-    return out_col;
+    return to_target(out_col);
 }
 
 // Vibrancy hole punch (kind 1): clears premultiplied RGB and alpha by (1 - fill_cov) under
@@ -444,6 +458,104 @@ float4 vibrancy_fs(QuadVOut inp) : SV_Target0 {
     fill_cov *= clip_cov;
     if (fill_cov <= 0.0005) { discard; }
     return float4(0.0, 0.0, 0.0, fill_cov);
+}
+
+// -----------------------------------------------------------------------------
+// Frosted backdrop: a Gaussian of what is already drawn under a quad, clipped to its rounded rect
+// -----------------------------------------------------------------------------
+
+struct FrostVOut {
+    float4 pos : SV_Position;
+    nointerpolation uint iid : TEXCOORD0;
+};
+
+// The quad's rect in whole pixels, grown outwards and cut to the target: left, top, right, bottom.
+float4 frost_box(QuadInst q) {
+    float2 target = ceil(viewport_pt * scale - 0.01);
+    float2 lo = clamp(floor(q.rect.xy * scale + 0.01), float2(0.0, 0.0), target);
+    float2 hi = clamp(ceil((q.rect.xy + q.rect.zw) * scale - 0.01), float2(0.0, 0.0), target);
+    return float4(lo, hi);
+}
+
+FrostVOut frost_vs(uint vid : SV_VertexID, uint inst_id : SV_InstanceID) {
+    FrostVOut outv;
+    outv.iid = base_instance + inst_id;
+    float4 box = frost_box(quads[outv.iid]);
+    outv.pos = to_ndc(lerp(box.xy, box.zw, unit_quad(vid)) / max(scale, 1e-4));
+    return outv;
+}
+
+// One direction of the Gaussian. Neighbouring taps share one bilinear fetch, and the backdrop is
+// mirrored at the quad's edges, as Chromium does it, so nothing beside the quad bleeds into it.
+float4 frost_blur(float2 px, float2 dir, float lo, float hi, float sigma) {
+    uint tw, th;
+    image_tex.GetDimensions(tw, th);
+    float2 texel = 1.0 / float2((float)tw, (float)th);
+    float2 across = float2(1.0, 1.0) - dir;
+    float at = dot(px, dir);
+    float span = max(hi - lo, 1.0);
+    float inv = 0.5 / max(sigma * sigma, 1e-4);
+    float4 acc = image_tex.SampleLevel(image_samp, px * texel, 0.0);
+    float total = 1.0;
+    int reach = min((int)ceil(sigma * 3.0), 256);
+    [loop]
+    for (int i = 1; i <= reach; i += 2) {
+        float w0 = exp(-(float)(i * i) * inv);
+        float w1 = exp(-(float)((i + 1) * (i + 1)) * inv);
+        float w = w0 + w1;
+        float off = (float)i + w1 / max(w, 1e-20);
+        float2 tap = float2(at + off, at - off) - lo;
+        tap = fmod(abs(tap), 2.0 * span);
+        tap = min(tap, 2.0 * span - tap);
+        tap = lo + clamp(tap, 0.5, max(span - 0.5, 0.5));
+        acc += (image_tex.SampleLevel(image_samp, (px * across + dir * tap.x) * texel, 0.0)
+              + image_tex.SampleLevel(image_samp, (px * across + dir * tap.y) * texel, 0.0)) * w;
+        total += 2.0 * w;
+    }
+    return acc / total;
+}
+
+// The blur's standard deviation in pixels: the quad's own, or the soft macOS frost when it names none.
+float frost_sigma(QuadInst q) {
+    float r = (q.kind == 2u || q.kind == 3u) ? 0.0 : unpack_f16x4(q.border).y;
+    return ((r > 0.0) ? r : 24.0) * scale;
+}
+
+float4 frost_x_fs(FrostVOut inp) : SV_Target0 {
+    QuadInst q = quads[inp.iid];
+    float4 box = frost_box(q);
+    return frost_blur(inp.pos.xy, float2(1.0, 0.0), box.x, box.z, frost_sigma(q));
+}
+
+// The second source keeps a see-through window see-through: alpha becomes the backdrop's own.
+struct FrostFOut {
+    float4 color  : SV_Target0;
+    float4 source : SV_Target1;
+};
+
+FrostFOut frost_y_fs(FrostVOut inp) {
+    QuadInst q = quads[inp.iid];
+    float2 pt = inp.pos.xy / max(scale, 1e-4);
+    float aa = 0.5 / max(scale, 1.0);
+    float clip_cov = 1.0;
+    if ((q.flags & 32u) != 0u) {
+        uint cslot = q.flags >> 16u;
+        if (cslot >= clip_count) { discard; }
+        clip_cov = clip_coverage(clips[cslot], pt, aa);
+    } else if (clipped(q.clip, pt)) {
+        discard;
+    }
+    float2 half_sz = q.rect.zw * 0.5;
+    float2 p = pt - (q.rect.xy + half_sz);
+    float d = sdf_rrect(p, half_sz, quad_corner_radius(p, unpack_f16x4(q.radii)), (q.flags & 1u) != 0u);
+    float k = saturate(0.5 - d / (2.0 * aa)) * clip_cov * saturate(unpack_f16x4(q.border).w);
+    if (k <= 0.0005) { discard; }
+    float4 box = frost_box(q);
+    float4 b = frost_blur(inp.pos.xy, float2(0.0, 1.0), box.y, box.w, frost_sigma(q));
+    FrostFOut outv;
+    outv.color = float4(b.rgb * k, k);
+    outv.source = float4(0.0, 0.0, 0.0, b.a);
+    return outv;
 }
 
 // -----------------------------------------------------------------------------
@@ -505,7 +617,7 @@ float4 tri_fs(QuadVOut inp) : SV_Target0 {
     if (!(all(ink_a == ink_b) && all(ink_a == ink_c))) {
         col = float4(ign_dither_srgb(inp.pos.xy, col), col.a);
     }
-    return col;
+    return to_target(col);
 }
 
 // -----------------------------------------------------------------------------
@@ -542,10 +654,6 @@ GlyphVOut glyph_vs(uint vid : SV_VertexID, uint inst_id : SV_InstanceID) {
     outv.frac_px = frac_px;
     outv.size = sz;
     return outv;
-}
-
-float txb_srgb_encode(float l) {
-    return (l <= 0.0031308) ? (l * 12.92) : (1.055 * pow(max(l, 0.0031308), 1.0 / 2.4) - 0.055);
 }
 
 float txb_srgb_decode(float c) {
@@ -606,9 +714,10 @@ float4 glyph_fs(GlyphVOut inp) : SV_Target0 {
     float4 lin = inp.color;
     float alpha = max(lin.a, 1e-6);
     float luminance = saturate(dot(lin.rgb / alpha, float3(0.2126, 0.7152, 0.0722)));
-    float boosted = txb_text_coverage(cov, luminance, pol) * coverage_scale;
+    // The transfer makes linear blending look like sRGB blending, which an sRGB target already does.
+    float boosted = ((srgb_blend != 0u) ? cov : txb_text_coverage(cov, luminance, pol)) * coverage_scale;
     if (boosted <= 0.002) { discard; }
-    return lin * boosted;
+    return to_target(lin * boosted);
 }
 
 // -----------------------------------------------------------------------------
@@ -627,7 +736,14 @@ StrokeVOut stroke_vs(uint vid : SV_VertexID, uint inst_id : SV_InstanceID) {
     float pad = s.end_w.z + 2.0;
     float2 lo;
     float2 hi;
-    if (s.meta.w == 2u) {
+    if (s.meta.w == 4u) {
+        // An edge is drawn by the path before it.
+        lo = hi = float2(0.0, 0.0);
+    } else if (s.meta.w == 3u) {
+        float2 reach = (s.end_w.w == 0.0) ? s.ctrl.zw : (float2(1.0, 1.0) * length(s.ctrl.zw));
+        lo = s.ctrl.xy - reach - pad;
+        hi = s.ctrl.xy + reach + pad;
+    } else if (s.meta.w == 2u) {
         float r = s.end_w.x + pad;
         lo = s.ctrl.xy - float2(r, r);
         hi = s.ctrl.xy + float2(r, r);
@@ -698,6 +814,98 @@ float bezier_t_for_s(float2 a, float2 b, float total, float target) {
     return t;
 }
 
+// Exact distance to a quadratic Bezier (or, when its control point is on the chord, a segment).
+float edge_distance(float2 p, float2 a, float2 c, float2 b) {
+    float2 k2 = a - 2.0 * c + b;
+    float2 d = a - p;
+    float2 k1 = c - a;
+    float kk = dot(k2, k2);
+    if (kk < 1e-6) {
+        float2 ab = b - a;
+        return length(d + ab * saturate(-dot(d, ab) / max(dot(ab, ab), 1e-12)));
+    }
+    kk = 1.0 / kk;
+    float kx = kk * dot(k1, k2);
+    float ky = kk * (2.0 * dot(k1, k1) + dot(d, k2)) / 3.0;
+    float kz = kk * dot(d, k1);
+    float q = ky - kx * kx;
+    float r = kx * (2.0 * kx * kx - 3.0 * ky) + kz;
+    float h = r * r + 4.0 * q * q * q;
+    float2 twice = 2.0 * k1;
+    if (h >= 0.0) {
+        float s = sqrt(h);
+        float2 x = (float2(s, -s) - r) * 0.5;
+        float2 uv = sign(x) * pow(abs(x), 1.0 / 3.0);
+        float t = saturate(uv.x + uv.y - kx);
+        return length(d + (twice + k2 * t) * t);
+    }
+    float z = sqrt(-q);
+    float v = acos(clamp(r / (q * z * 2.0), -1.0, 1.0)) / 3.0;
+    float m = cos(v);
+    float n = sin(v) * 1.732050808;
+    float2 t2 = saturate(float2(m + m, -n - m) * z - kx);
+    float2 d0 = d + (twice + k2 * t2.x) * t2.x;
+    float2 d1 = d + (twice + k2 * t2.y) * t2.y;
+    return sqrt(min(dot(d0, d0), dot(d1, d1)));
+}
+
+// How often the edge winds around p: its signed crossings of the ray from p towards +x. The curve is
+// split at the height where it turns, and each half-open piece crosses at most once.
+int edge_winding(float2 p, float2 a, float2 c, float2 b) {
+    float ay = a.y - 2.0 * c.y + b.y;
+    float by = c.y - a.y;
+    float turn = (abs(ay) > 1e-6) ? saturate(-by / ay) : 1.0;
+    float y0 = a.y;
+    float ym = bezier_at(a, c, b, turn).y;
+    int w = 0;
+    [unroll]
+    for (int i = 0; i < 2; i++) {
+        float t0 = (i == 0) ? 0.0 : turn;
+        float t1 = (i == 0) ? turn : 1.0;
+        float ya = (i == 0) ? y0 : ym;
+        float yb = (i == 0) ? ym : b.y;
+        if ((ya <= p.y) != (yb <= p.y)) {
+            float lo = t0;
+            float hi = t1;
+            // 16 halvings place the crossing within 1/65536 of the edge.
+            [loop]
+            for (int j = 0; j < 16; j++) {
+                float mid = 0.5 * (lo + hi);
+                if ((bezier_at(a, c, b, mid).y <= p.y) == (ya <= p.y)) { lo = mid; } else { hi = mid; }
+            }
+            if (bezier_at(a, c, b, lo).x > p.x) { w += (yb > ya) ? 1 : -1; }
+        }
+    }
+    return w;
+}
+
+float4 path_ink(StrokeInst s, uint iid, float2 pt, float clip_cov) {
+    float sn, cs;
+    sincos(s.end_w.w, sn, cs);
+    float2 v = pt - s.ctrl.xy;
+    float2 p = float2(cs * v.x + sn * v.y, cs * v.y - sn * v.x);
+    bool fill = (s.meta.z & 32u) != 0u;
+    float hw = s.end_w.z;
+    float outer = 1e6; // to the nearest stroke's rim, negative inside it
+    float inner = 1e6; // to the far rim of the nearest stroke
+    int winding = 0;
+    for (uint i = 1u; i <= s.meta.y; i++) {
+        StrokeInst e = strokes[iid + i];
+        if (e.meta.w != 4u) { break; }
+        float d = edge_distance(p, e.ctrl.xy, e.ctrl.zw, e.end_w.xy);
+        float half_w = (e.meta.y == 0u) ? hw : 0.0;
+        outer = min(outer, d - half_w);
+        inner = min(inner, d + half_w);
+        if (fill) { winding += edge_winding(p, e.ctrl.xy, e.ctrl.zw, e.end_w.xy); }
+    }
+    float k = max(scale, 1e-4);
+    // Both rims count, so a stroke thinner than a pixel covers only its share of it.
+    float cov = (winding != 0)
+        ? saturate(0.5 + inner * k)
+        : (saturate(0.5 - outer * k) - (fill ? 0.0 : saturate(0.5 - inner * k)));
+    return unpack_f16x4(s.ink) * (cov * clip_cov);
+}
+
 float4 stroke_fs(StrokeVOut inp) : SV_Target0 {
     StrokeInst s = strokes[inp.iid];
     float aa = 0.75 / max(scale, 1.0);
@@ -706,6 +914,11 @@ float4 stroke_fs(StrokeVOut inp) : SV_Target0 {
     if (cix != 0xFFFFFFFFu && cix < clip_count) {
         clip_cov = clip_coverage(clips[cix], inp.pt, 0.5 / max(scale, 1.0));
         if (clip_cov <= 0.0005) { discard; }
+    }
+    if (s.meta.w == 3u) {
+        float4 shape = path_ink(s, inp.iid, inp.pt, clip_cov);
+        if (shape.a <= 0.0005) { discard; }
+        return to_target(shape);
     }
     float hw = s.end_w.z;
     float len = s.end_w.w;
@@ -815,7 +1028,7 @@ float4 stroke_fs(StrokeVOut inp) : SV_Target0 {
     if (feather > 0.01) {
         out_col = float4(ign_dither_srgb(inp.pos.xy, out_col), a);
     }
-    return out_col;
+    return to_target(out_col);
 }
 
 // -----------------------------------------------------------------------------
@@ -856,5 +1069,5 @@ float4 image_fs(ImageVOut inp) : SV_Target0 {
     float4 premul = ((image_flags & 1u) != 0u) ? c : float4(c.rgb * c.a, c.a);
     float4 out_col = premul * unpack_f16x4(m.tint) * clip_cov;
     if (out_col.a <= 0.0005) { discard; }
-    return out_col;
+    return to_target(out_col);
 }

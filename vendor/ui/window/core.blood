@@ -26,6 +26,8 @@ pub const EV_COMMIT: u32 = 16u32
 pub const EV_A11Y_ACTION: u32 = 17u32
 /// Key released: `mods` = modifier bits, `a` = named `HOST_KEY_*` or lowercase unshifted scalar (0 if none), `b` = raw hardware key code.
 pub const EV_KEY_UP: u32 = 18u32
+/// Files dragged from another app: `mods` = modifier bits and `FILES_*`, `(a, b)` = pointer. Hosts repeat `FILES_OVER` for as long as the drag is over the window.
+pub const EV_FILES: u32 = 20u32
 /// `EV_COMMIT` `mods` bit set when active marked/preedit text preceded the commit.
 pub const COMMIT_COMPOSED: u32 = 1u32
 /// Auto-repeat flag on `EV_KEY`, `EV_TEXT`, and uncomposed `EV_COMMIT` (`UI_MOD_REPEAT` in `ui_host_abi.h`).
@@ -55,6 +57,13 @@ pub const WHEEL_PRECISE: u32 = 0x00400000u32
 /// `EV_DOWN` / `EV_UP` `mods` packing (bits 16..17; `0` = Left, `1` = Right, `2` = Middle).
 pub const BUTTON_SHIFT: u32 = 16u32
 pub const BUTTON_MASK: u32 = 0x00030000u32
+
+/// `EV_FILES` `mods` packing (bits 16..17): what the dragged files did at `(a, b)`.
+pub const FILES_SHIFT: u32 = 16u32
+pub const FILES_MASK: u32 = 0x00030000u32
+pub const FILES_OVER: u32 = 0u32
+pub const FILES_LEAVE: u32 = 1u32
+pub const FILES_DROP: u32 = 2u32
 
 /// Decodes the pointer button from `EV_DOWN` / `EV_UP` `HostEvent.mods`.
 @budget(max_heap_allocs: 0)
@@ -89,7 +98,7 @@ pub const A11Y_ACT_FOCUS: u32 = 2u32
 pub const A11Y_ACT_VOICE: u32 = 3u32
 
 /// Wire key codes carried in `HostEvent.a` (matching `UI_KEY_*` in `pkg/ui/ui_host_abi.h`).
-/// Arrows (`0xF700..0xF703`) and navigation/editing keys (`0xF727..0xF72D`) keep `HostEvent` unchanged.
+/// Arrows (`0xF700..0xF703`), navigation/editing keys (`0xF727..0xF72D`) and the menu key (`0xF735`) keep `HostEvent` unchanged.
 pub const HOST_KEY_TAB: i32 = 9
 pub const HOST_KEY_ENTER: i32 = 13
 pub const HOST_KEY_ESCAPE: i32 = 27
@@ -117,6 +126,7 @@ pub const HOST_KEY_HOME: i32 = 63273
 pub const HOST_KEY_END: i32 = 63275
 pub const HOST_KEY_PAGE_UP: i32 = 63276
 pub const HOST_KEY_PAGE_DOWN: i32 = 63277
+pub const HOST_KEY_MENU: i32 = 63285
 
 /// Reconstructs the 64-bit `ui.Id` packed into `EV_A11Y_ACTION`'s `(a, b)` low/high 32-bit halves.
 @budget(max_heap_allocs: 0)
@@ -505,6 +515,12 @@ pub fn HostEvent.input(ev: ui.engine.HostEvent, pointer_x: f32, pointer_y: f32) 
         Option<ui.Input>.Some { value: ui.Input.Key { key: ui.engine.mac_key(ev.b), mods: ui.engine.mac_mods(ev.mods) } }
     } else if ev.kind == ui.engine.EV_HOTKEY {
         Option<ui.Input>.Some { value: ui.Input.Key { key: ui.KeyIn.Hotkey { id: ev.a.to_u32() } } }
+    } else if ev.kind == ui.engine.EV_FILES {
+        match (ev.mods & ui.engine.FILES_MASK) >> ui.engine.FILES_SHIFT {
+            ui.engine.FILES_OVER => .Some(ui.Input.FilesOver { x: ev.a.to_f32() / 16.0, y: ev.b.to_f32() / 16.0 })
+            ui.engine.FILES_LEAVE => .Some(ui.Input.FilesLeave)
+            _ => .None
+        }
     } else if ev.kind == ui.engine.EV_BLUR {
         Option<ui.Input>.Some { value: ui.Input.Cancel }
     } else if ev.kind == ui.engine.EV_A11Y_ACTION {
@@ -552,15 +568,43 @@ pub struct WindowInfo {
     pub focused: bool = false
 }
 
-/// Decodes a host event into window input, reading the window's active preedit or draining its
-/// committed IME text when the event is `EV_PREEDIT` or `EV_COMMIT`.
+/// Decodes a host event into window input, reading what the host keeps beside the event: the
+/// active preedit (`EV_PREEDIT`), committed IME text (`EV_COMMIT`), or the paths of dropped files.
 pub fn Window.event_input(sh: ui.Window, ev: ui.engine.HostEvent, pointer_x: f32, pointer_y: f32) -> Option<ui.Input> needs { ui.WindowHost } {
     if ev.kind == ui.engine.EV_PREEDIT || ev.kind == ui.engine.EV_COMMIT {
         let text = ui.field_ime_text(sh.core.host_handle(), ev)
         ev.ime_input(move text)
+    } else if ev.kind == ui.engine.EV_FILES && (ev.mods & ui.engine.FILES_MASK) >> ui.engine.FILES_SHIFT == ui.engine.FILES_DROP {
+        .Some(ui.Input.FilesDropped { x: ev.a.to_f32() / 16.0, y: ev.b.to_f32() / 16.0, paths: sh.take_dropped_paths() })
     } else {
         ev.input(pointer_x, pointer_y)
     }
+}
+
+/// Takes the paths of the files last dropped on the window.
+priv fn Window.take_dropped_paths(sh: ui.Window) -> Vec<str> needs { ui.WindowHost } {
+    let host = sh.core.host_handle()
+    let paths: Vec<str> = []
+    if host == 0u64 { return paths }
+    let cap: u64 = 4096u64
+    let bytes: buf<u8> = std.buf.filled<u8>(cap, 0u8)
+    let n: u64 = 0u64
+    loop {
+        let out: [u8] = std.buf.slice_mut<u8>(mut bytes, 0u64, cap)
+        n = ui.WindowHost.take_dropped_paths(host, mut out)
+        if n <= cap { break }
+        cap = n
+        bytes = std.buf.filled<u8>(cap, 0u8)
+    }
+    let out: [u8] = std.buf.slice_mut<u8>(mut bytes, 0u64, n)
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        if out[i] == 0u8 {
+            paths.push(std.text.from_utf8_lossy(out[start..i]))
+            start = i + 1u64
+        }
+    }
+    paths
 }
 
 /// Reads UTF-8 text from the native system pasteboard when supported, non-empty, and at most
@@ -1278,7 +1322,7 @@ namespace ui.engine
 /// The key a host names by `code`: Tab 9, Enter 13, Escape 27, Backspace 127, Space 32, the
 /// arrow keys 0xF700..0xF703, function keys 0xF704..0xF70F (F1..F12), and navigation/editing keys
 /// 0xF727..0xF72D (Insert, Delete, Home, End, PageUp, PageDown — macOS, Linux, and Windows share the same
-/// wire codes), and any other code the character itself.
+/// wire codes), the menu key 0xF735, and any other code the character itself.
 pub fn mac_key(code: i32) -> ui.KeyIn {
     if code >= HOST_KEY_F1 && code <= HOST_KEY_F12 {
         return ui.KeyIn.F { n: (code - HOST_KEY_F1 + 1).to_u8() }
@@ -1291,7 +1335,7 @@ pub fn mac_key(code: i32) -> ui.KeyIn {
         63271 => ui.KeyIn.Insert,
         63272 => ui.KeyIn.Delete, 63273 => ui.KeyIn.Home,
         63275 => ui.KeyIn.End, 63276 => ui.KeyIn.PageUp,
-        63277 => ui.KeyIn.PageDown,
+        63277 => ui.KeyIn.PageDown, 63285 => ui.KeyIn.Menu,
         _ => ui.KeyIn.Char { ch: code.to_u32() }
     }
 }

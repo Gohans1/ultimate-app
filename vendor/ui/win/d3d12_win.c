@@ -2,10 +2,10 @@
 // - 1 shared ID3D12Device across windows, selected via IDXGIFactory6::EnumAdapterByGpuPreference
 //   (DXGI_GPU_PREFERENCE_MINIMUM_POWER) + IDXGIAdapter1::GetDesc1 before D3D12CreateDevice
 //   (zero Optimus dGPU wakes), with clean EnumWarpAdapter fallback for headless CI.
-// - Tightly bounded descriptor heaps: 340-slot shader-visible SRV heap, 8-slot RTV heap,
+// - Tightly bounded descriptor heaps: 342-slot shader-visible SRV heap, 8-slot RTV heap,
 //   2 static root-signature samplers (0 sampler heap).
-// - Triple-buffered persistently mapped UPLOAD ring, 6 fixed instanced PSOs
-//   (quad, vibrancy, tri, glyph, stroke, image) from offline-compiled signed DXIL bytecode
+// - Triple-buffered persistently mapped UPLOAD ring, 8 fixed instanced PSOs per blend space
+//   (quad, vibrancy, tri, glyph, stroke, image, 2 frost passes) from offline-compiled signed DXIL bytecode
 //   (0.0 ms runtime HLSL compile, 0 external DLLs).
 // - Odd-width BGRA readback respecting D3D12_TEXTURE_DATA_PITCH_ALIGNMENT (256), compressed
 //   PNG export, swapchain hooks (DirectComposition + HWND), and DXGI_ERROR_DEVICE_REMOVED recovery.
@@ -45,25 +45,30 @@
 #define MAX_GLYPHS         32768u
 #define MAX_CLIPS          16384u
 _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLIP_CAP");
-#define MAX_STROKES        4096u
+#define MAX_STROKES        16384u // a path of n edges takes n + 1
 #define MAX_IMAGE_INSTS    1024u
 #define MAX_IMAGES         256u
 #define MAX_IMAGE_DIM      16384u
 
-// Shader-visible SRV descriptor heap layout (340 slots total, 0 sampler heap):
+// Shader-visible SRV descriptor heap layout (342 slots total, 0 sampler heap):
 //   [0 .. 17]   : RING_COUNT(3) * 6 structured-buffer SRVs (t0..t5 per ring slot)
 //   [18]        : glyph atlas R8_UNORM SRV (t6)
 //   [19]        : dummy 1x1 transparent RGBA8 SRV (safe fallback for t7)
 //   [20 .. 275] : MAX_IMAGES(256) uploaded image SRVs (t7)
 //   [276 .. 339]: UI_MAX_EXTERNAL(64) external texture SRVs (t7)
+//   [340 .. 341]: the frosted backdrop and its horizontal blur (t7)
 #define SRV_RING_STRIDE    6u
 #define SRV_SLOT_ATLAS     (RING_COUNT * SRV_RING_STRIDE)
 #define SRV_SLOT_DUMMY     (SRV_SLOT_ATLAS + 1u)
 #define SRV_SLOT_IMAGES    (SRV_SLOT_DUMMY + 1u)
 #define SRV_SLOT_EXTERNALS (SRV_SLOT_IMAGES + MAX_IMAGES)
-#define SRV_HEAP_CAP       (SRV_SLOT_EXTERNALS + UI_MAX_EXTERNAL)
+#define SRV_SLOT_FROST     (SRV_SLOT_EXTERNALS + UI_MAX_EXTERNAL)
+#define SRV_HEAP_CAP       (SRV_SLOT_FROST + 2u)
 #define RTV_HEAP_CAP       8u
 #define RTV_SLOT_HEADLESS  3u
+#define RTV_SLOT_FROST     4u
+
+#define QUAD_FROST         16u // ui.engine.QUAD_FROST
 
 // 1280 = lcm(256, 80, 64, 32, 16), so every CBV address and StructuredBuffer FirstElement is exact.
 #define RING_ALIGN         1280uLL
@@ -90,19 +95,25 @@ static uint64_t now_us(void) {
 }
 
 // -----------------------------------------------------------------------------
-// Process-wide refcounted generation-based ID3D12Device + Root Signature + 6 PSOs
+// Process-wide refcounted generation-based ID3D12Device + Root Signature + PSOs
 // -----------------------------------------------------------------------------
+typedef struct UiPipelines {
+    ID3D12PipelineState *quad;
+    ID3D12PipelineState *vibrancy;
+    ID3D12PipelineState *tri;
+    ID3D12PipelineState *glyph;
+    ID3D12PipelineState *stroke;
+    ID3D12PipelineState *image;
+    ID3D12PipelineState *frost_x; // horizontal blur into the frost texture
+    ID3D12PipelineState *frost_y; // vertical blur onto the target, in the quad's shape
+} UiPipelines;
+
 typedef struct UiWinShared {
     IDXGIFactory6       *factory;
     ID3D12Device        *device;
     ID3D12CommandQueue  *queue;
     ID3D12RootSignature *root_sig;
-    ID3D12PipelineState *quad_pso;
-    ID3D12PipelineState *vibrancy_pso;
-    ID3D12PipelineState *tri_pso;
-    ID3D12PipelineState *glyph_pso;
-    ID3D12PipelineState *stroke_pso;
-    ID3D12PipelineState *image_pso;
+    UiPipelines          pipes[2];   // [0] linear blending, [1] sRGB; built on first use under g_dev_lock
     bool                 is_warp;
     uint32_t             ref_count;  // Live UiGpu owners; guarded by g_dev_lock
     uint64_t             generation; // Monotonic generation ID (> 0)
@@ -114,14 +125,21 @@ static uint64_t     g_next_gen[2] = { 1uLL, 1uLL };
 static bool         g_debug_layer_init = false;
 static bool         g_debug_layer_on = false;
 
+static void pipelines_release(UiPipelines *p) {
+    COM_RELEASE(p->frost_y);
+    COM_RELEASE(p->frost_x);
+    COM_RELEASE(p->image);
+    COM_RELEASE(p->stroke);
+    COM_RELEASE(p->glyph);
+    COM_RELEASE(p->tri);
+    COM_RELEASE(p->vibrancy);
+    COM_RELEASE(p->quad);
+}
+
 static void shared_destroy(UiWinShared *s) {
     if (!s) return;
-    COM_RELEASE(s->image_pso);
-    COM_RELEASE(s->stroke_pso);
-    COM_RELEASE(s->glyph_pso);
-    COM_RELEASE(s->tri_pso);
-    COM_RELEASE(s->vibrancy_pso);
-    COM_RELEASE(s->quad_pso);
+    pipelines_release(&s->pipes[1]);
+    pipelines_release(&s->pipes[0]);
     COM_RELEASE(s->root_sig);
     COM_RELEASE(s->queue);
     COM_RELEASE(s->device);
@@ -129,11 +147,18 @@ static void shared_destroy(UiWinShared *s) {
     free(s);
 }
 
+typedef enum PsoBlend {
+    PSO_BLEND_OVER,     // premultiplied ink over the target
+    PSO_BLEND_PUNCH,    // fades the target out by the source's alpha
+    PSO_BLEND_REPLACE,  // writes the source as it is
+    PSO_BLEND_BACKDROP, // mixes towards the source, whose own alpha comes from SV_Target1
+} PsoBlend;
+
 static ID3D12PipelineState *make_pso(
-    ID3D12Device *dev, ID3D12RootSignature *rs,
+    ID3D12Device *dev, ID3D12RootSignature *rs, DXGI_FORMAT target_fmt,
     const uint8_t *vs, size_t vs_len,
     const uint8_t *ps, size_t ps_len,
-    bool vibrancy_blend
+    PsoBlend blend
 ) {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d;
     memset(&d, 0, sizeof(d));
@@ -143,12 +168,14 @@ static ID3D12PipelineState *make_pso(
     d.BlendState.AlphaToCoverageEnable = FALSE;
     d.BlendState.IndependentBlendEnable = FALSE;
     D3D12_RENDER_TARGET_BLEND_DESC *rt = &d.BlendState.RenderTarget[0];
-    rt->BlendEnable = TRUE;
+    rt->BlendEnable = blend != PSO_BLEND_REPLACE;
     rt->LogicOpEnable = FALSE;
-    rt->SrcBlend = vibrancy_blend ? D3D12_BLEND_ZERO : D3D12_BLEND_ONE;
+    rt->SrcBlend = blend == PSO_BLEND_PUNCH ? D3D12_BLEND_ZERO : D3D12_BLEND_ONE;
     rt->DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
     rt->BlendOp = D3D12_BLEND_OP_ADD;
-    rt->SrcBlendAlpha = vibrancy_blend ? D3D12_BLEND_ZERO : D3D12_BLEND_ONE;
+    rt->SrcBlendAlpha = blend == PSO_BLEND_PUNCH    ? D3D12_BLEND_ZERO
+                      : blend == PSO_BLEND_BACKDROP ? D3D12_BLEND_SRC1_ALPHA
+                                                    : D3D12_BLEND_ONE;
     rt->DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
     rt->BlendOpAlpha = D3D12_BLEND_OP_ADD;
     rt->LogicOp = D3D12_LOGIC_OP_NOOP;
@@ -165,7 +192,7 @@ static ID3D12PipelineState *make_pso(
     d.DepthStencilState.StencilEnable = FALSE;
     d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     d.NumRenderTargets = 1u;
-    d.RTVFormats[0] = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    d.RTVFormats[0] = target_fmt;
     d.SampleDesc.Count = 1u;
     d.SampleDesc.Quality = 0u;
 
@@ -178,7 +205,7 @@ static ID3D12PipelineState *make_pso(
     return pso;
 }
 
-static bool shared_create_pipelines(UiWinShared *s) {
+static bool shared_create_root_signature(UiWinShared *s) {
     D3D12_DESCRIPTOR_RANGE range_bufs = {
         .RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
         .NumDescriptors = 6u,
@@ -203,7 +230,7 @@ static bool shared_create_pipelines(UiWinShared *s) {
 
     D3D12_ROOT_PARAMETER params[5];
     memset(params, 0, sizeof(params));
-    // [0] Root constants b1: base_instance, clip_count, image_flags, pad.
+    // [0] Root constants b1: base_instance, clip_count, image_flags, srgb_blend.
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants.ShaderRegister = 1u;
     params[0].Constants.RegisterSpace = 0u;
@@ -272,13 +299,38 @@ static bool shared_create_pipelines(UiWinShared *s) {
     COM_RELEASE(blob);
     if (FAILED(hr) || !s->root_sig) return false;
 
-    s->quad_pso     = make_pso(s->device, s->root_sig, ui_dxil_quad_vs, sizeof(ui_dxil_quad_vs), ui_dxil_quad_fs, sizeof(ui_dxil_quad_fs), false);
-    s->vibrancy_pso = make_pso(s->device, s->root_sig, ui_dxil_quad_vs, sizeof(ui_dxil_quad_vs), ui_dxil_vibrancy_fs, sizeof(ui_dxil_vibrancy_fs), true);
-    s->tri_pso      = make_pso(s->device, s->root_sig, ui_dxil_tri_vs, sizeof(ui_dxil_tri_vs), ui_dxil_tri_fs, sizeof(ui_dxil_tri_fs), false);
-    s->glyph_pso    = make_pso(s->device, s->root_sig, ui_dxil_glyph_vs, sizeof(ui_dxil_glyph_vs), ui_dxil_glyph_fs, sizeof(ui_dxil_glyph_fs), false);
-    s->stroke_pso   = make_pso(s->device, s->root_sig, ui_dxil_stroke_vs, sizeof(ui_dxil_stroke_vs), ui_dxil_stroke_fs, sizeof(ui_dxil_stroke_fs), false);
-    s->image_pso    = make_pso(s->device, s->root_sig, ui_dxil_image_vs, sizeof(ui_dxil_image_vs), ui_dxil_image_fs, sizeof(ui_dxil_image_fs), false);
-    return s->quad_pso && s->vibrancy_pso && s->tri_pso && s->glyph_pso && s->stroke_pso && s->image_pso;
+    return true;
+}
+
+static bool pipelines_create(UiWinShared *s, DXGI_FORMAT fmt, UiPipelines *p) {
+#define UI_PSO(vs, fs, blend) make_pso(s->device, s->root_sig, fmt, ui_dxil_##vs, sizeof(ui_dxil_##vs), ui_dxil_##fs, sizeof(ui_dxil_##fs), blend)
+    p->quad     = UI_PSO(quad_vs, quad_fs, PSO_BLEND_OVER);
+    p->vibrancy = UI_PSO(quad_vs, vibrancy_fs, PSO_BLEND_PUNCH);
+    p->tri      = UI_PSO(tri_vs, tri_fs, PSO_BLEND_OVER);
+    p->glyph    = UI_PSO(glyph_vs, glyph_fs, PSO_BLEND_OVER);
+    p->stroke   = UI_PSO(stroke_vs, stroke_fs, PSO_BLEND_OVER);
+    p->image    = UI_PSO(image_vs, image_fs, PSO_BLEND_OVER);
+    p->frost_x  = UI_PSO(frost_vs, frost_x_fs, PSO_BLEND_REPLACE);
+    p->frost_y  = UI_PSO(frost_vs, frost_y_fs, PSO_BLEND_BACKDROP);
+#undef UI_PSO
+    return p->quad && p->vibrancy && p->tri && p->glyph && p->stroke && p->image && p->frost_x && p->frost_y;
+}
+
+// The view format of every target. A target blended in sRGB is viewed without the sRGB transfer, so
+// the blender mixes the encoded values.
+static DXGI_FORMAT target_format(bool srgb_blend) {
+    return srgb_blend ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+}
+
+static const UiPipelines *shared_pipelines(UiWinShared *s, bool srgb_blend) {
+    AcquireSRWLockExclusive(&g_dev_lock);
+    UiPipelines *p = &s->pipes[srgb_blend ? 1u : 0u];
+    if (!p->quad && !pipelines_create(s, target_format(srgb_blend), p)) {
+        pipelines_release(p);
+        p = NULL;
+    }
+    ReleaseSRWLockExclusive(&g_dev_lock);
+    return p;
 }
 
 static bool env_is_one(const char *name) {
@@ -372,7 +424,7 @@ static UiWinShared *shared_create_new(bool prefer_warp, uint64_t generation) {
         .NodeMask = 0u,
     };
     hr = ID3D12Device_CreateCommandQueue(s->device, &qd, &IID_ID3D12CommandQueue, (void **)&s->queue);
-    if (FAILED(hr) || !s->queue || !shared_create_pipelines(s)) {
+    if (FAILED(hr) || !s->queue || !shared_create_root_signature(s)) {
         shared_destroy(s);
         return NULL;
     }
@@ -482,6 +534,7 @@ typedef struct TexSlot {
 
 struct UiGpu {
     UiWinShared                *shared;
+    const UiPipelines          *pipes;
     uint64_t                    dev_gen;
     UiWinSurface                surf;
     bool                        headless;
@@ -496,7 +549,7 @@ struct UiGpu {
     bool                        device_lost;
     uint64_t                    swapchain_gen;
 
-    // Descriptor heaps (tightly bounded: 340 SRV + 8 RTV, 0 sampler heap).
+    // Descriptor heaps (tightly bounded: 342 SRV + 8 RTV, 0 sampler heap).
     ID3D12DescriptorHeap       *srv_heap;
     ID3D12DescriptorHeap       *rtv_heap;
     uint32_t                    srv_inc;
@@ -544,6 +597,11 @@ struct UiGpu {
     bool                        swapchain_waitable;
     bool                        frame_latency_ready;
     ID3D12Resource             *sc_bufs[SWAPCHAIN_BUFFERS];
+    ID3D12Resource             *frame_res; // the target of the frame being recorded, and its view
+    D3D12_CPU_DESCRIPTOR_HANDLE frame_rtv;
+
+    // What lies under a frosted quad and its horizontal blur, as large as the target; made on first use.
+    ID3D12Resource             *frost_tex[2];
 
     // CPU staging buffers + DirectWrite text engine.
     UiText                     *text;
@@ -711,6 +769,7 @@ static void write_tex_srv(ID3D12Device *dev, ID3D12Resource *tex, DXGI_FORMAT fm
 static void drop_targets(UiGpu *g) {
     for (uint32_t i = 0u; i < SWAPCHAIN_BUFFERS; i++) COM_RELEASE(g->sc_bufs[i]);
     COM_RELEASE(g->target_tex);
+    for (uint32_t i = 0u; i < 2u; i++) COM_RELEASE(g->frost_tex[i]);
     COM_RELEASE(g->readback_buf);
     g->readback_cap = 0uLL;
     g->target_state = D3D12_RESOURCE_STATE_COMMON;
@@ -755,6 +814,15 @@ static void wait_frame_latency(UiGpu *g, DWORD timeout_ms) {
     }
 }
 
+// The clear colour of an opaque window (sRGB 22, 22, 24) in the values the target stores.
+static void backing_color(const UiGpu *g, float out[4]) {
+    static const uint8_t srgb[3] = { 22u, 22u, 24u };
+    for (uint32_t i = 0u; i < 3u; i++) {
+        out[i] = g->surf.srgb_blend ? (float)srgb[i] / 255.0f : ui_win_srgb_to_lin(srgb[i]);
+    }
+    out[3] = 1.0f;
+}
+
 static bool configure_targets(UiGpu *g) {
     uint32_t pw = (uint32_t)lroundf((float)g->width_pt * g->scale);
     uint32_t ph = (uint32_t)lroundf((float)g->height_pt * g->scale);
@@ -775,17 +843,14 @@ static bool configure_targets(UiGpu *g) {
     ID3D12Device *dev = g->shared->device;
     D3D12_RENDER_TARGET_VIEW_DESC rtvd;
     memset(&rtvd, 0, sizeof(rtvd));
-    rtvd.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    rtvd.Format = target_format(g->surf.srgb_blend);
     rtvd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
 
     if (g->headless) {
         D3D12_CLEAR_VALUE cv;
         memset(&cv, 0, sizeof(cv));
-        cv.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
-        cv.Color[0] = ui_win_srgb_to_lin(22u);
-        cv.Color[1] = ui_win_srgb_to_lin(22u);
-        cv.Color[2] = ui_win_srgb_to_lin(24u);
-        cv.Color[3] = 1.0f;
+        cv.Format = target_format(g->surf.srgb_blend);
+        backing_color(g, cv.Color);
         g->target_tex = create_tex2d(
             dev, pw, ph, DXGI_FORMAT_B8G8R8A8_TYPELESS,
             D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, &cv
@@ -965,11 +1030,28 @@ static void release_gpu_objects(UiGpu *g, bool skip_wait) {
     COM_RELEASE(g->srv_heap);
 }
 
+// Draws from the next frame on as a browser does: ink mixes on sRGB-encoded values, emoji have their colours.
+bool ui_gpu_set_browser_look(UiGpu *g, bool on) {
+    if (!g) return false;
+    if (g->surf.srgb_blend == on) return true;
+    ui_text_set_browser_look(g->text, on);
+    g->surf.srgb_blend = on;
+    if (!g->shared || g->device_lost) return true;
+    const UiPipelines *pipes = shared_pipelines(g->shared, on);
+    if (!pipes) return false;
+    wait_gpu_idle(g);
+    drop_targets(g);
+    g->pipes = pipes;
+    return configure_targets(g);
+}
+
 static bool create_gpu_objects(UiGpu *g) {
     ID3D12Device *dev = g->shared->device;
     g->dev_gen = g->shared->generation;
+    g->pipes = shared_pipelines(g->shared, g->surf.srgb_blend);
+    if (!g->pipes) return false;
 
-    // 1. Tightly bounded SRV heap (340 slots) & RTV heap (8 slots). 0 sampler heap!
+    // 1. Tightly bounded SRV heap (342 slots) & RTV heap (8 slots). 0 sampler heap!
     D3D12_DESCRIPTOR_HEAP_DESC srvd = {
         .Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
         .NumDescriptors = SRV_HEAP_CAP,
@@ -1212,20 +1294,82 @@ static bool settle(UiGpu *g) {
 }
 
 // -----------------------------------------------------------------------------
-// Draw helpers (6 fixed instanced PSOs, DrawInstanced(6, count, 0, first))
+// Draw helpers (fixed instanced PSOs, DrawInstanced(6, count, 0, first))
 // -----------------------------------------------------------------------------
 static void set_draw_cb(ID3D12GraphicsCommandList *cmd, uint32_t base_inst, uint32_t clip_cnt, uint32_t img_flags) {
-    uint32_t vals[4] = { base_inst, clip_cnt, img_flags, 0u };
-    ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstants(cmd, 0u, 4u, vals, 0u);
+    uint32_t vals[3] = { base_inst, clip_cnt, img_flags };
+    ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstants(cmd, 0u, 3u, vals, 0u);
+}
+
+static bool ensure_frost(UiGpu *g) {
+    if (g->frost_tex[0] && g->frost_tex[1]) return true;
+    DXGI_FORMAT fmt = target_format(g->surf.srgb_blend);
+    for (uint32_t i = 0u; i < 2u; i++) {
+        COM_RELEASE(g->frost_tex[i]);
+        g->frost_tex[i] = create_tex2d(
+            g->shared->device, g->px_w, g->px_h, DXGI_FORMAT_B8G8R8A8_TYPELESS,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, NULL
+        );
+        if (!g->frost_tex[i]) return false;
+        write_tex_srv(g->shared->device, g->frost_tex[i], fmt, srv_cpu(g, SRV_SLOT_FROST + i));
+    }
+    D3D12_RENDER_TARGET_VIEW_DESC rtvd;
+    memset(&rtvd, 0, sizeof(rtvd));
+    rtvd.Format = fmt;
+    rtvd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    ID3D12Device_CreateRenderTargetView(g->shared->device, g->frost_tex[1], &rtvd, rtv_cpu(g, RTV_SLOT_FROST));
+    return true;
+}
+
+// One whole pixel edge of a frosted rect, as frost_box in shaders.hlsl rounds it.
+static LONG frost_edge(float v, uint32_t limit) {
+    return (LONG)fminf(fmaxf(v, 0.0f), (float)limit);
+}
+
+// Lays the blur of everything drawn so far under quads[ix] into its rounded rect.
+static void draw_frost(UiGpu *g, ID3D12GraphicsCommandList *cmd, uint32_t ix, uint32_t clip_cnt) {
+    const QuadInst *q = &g->quads[ix];
+    D3D12_BOX box = {
+        .left   = (UINT)frost_edge(floorf(q->rect[0] * g->scale + 0.01f), g->px_w),
+        .top    = (UINT)frost_edge(floorf(q->rect[1] * g->scale + 0.01f), g->px_h),
+        .front  = 0u,
+        .right  = (UINT)frost_edge(ceilf((q->rect[0] + q->rect[2]) * g->scale - 0.01f), g->px_w),
+        .bottom = (UINT)frost_edge(ceilf((q->rect[1] + q->rect[3]) * g->scale - 0.01f), g->px_h),
+        .back   = 1u,
+    };
+    if (box.left >= box.right || box.top >= box.bottom || !ensure_frost(g)) return;
+
+    barrier_transition(cmd, g->frame_res, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    barrier_transition(cmd, g->frost_tex[0], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    D3D12_TEXTURE_COPY_LOCATION dst = { .pResource = g->frost_tex[0], .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0u };
+    D3D12_TEXTURE_COPY_LOCATION src = { .pResource = g->frame_res, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0u };
+    ID3D12GraphicsCommandList_CopyTextureRegion(cmd, &dst, box.left, box.top, 0u, &src, &box);
+    barrier_transition(cmd, g->frame_res, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    barrier_transition(cmd, g->frost_tex[0], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+    set_draw_cb(cmd, ix, clip_cnt, 0u);
+    barrier_transition(cmd, g->frost_tex[1], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    D3D12_CPU_DESCRIPTOR_HANDLE blur_rtv = rtv_cpu(g, RTV_SLOT_FROST);
+    ID3D12GraphicsCommandList_OMSetRenderTargets(cmd, 1u, &blur_rtv, FALSE, NULL);
+    ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(cmd, 4u, srv_gpu(g, SRV_SLOT_FROST));
+    ID3D12GraphicsCommandList_SetPipelineState(cmd, g->pipes->frost_x);
+    ID3D12GraphicsCommandList_DrawInstanced(cmd, 6u, 1u, 0u, ix);
+    barrier_transition(cmd, g->frost_tex[1], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+    ID3D12GraphicsCommandList_OMSetRenderTargets(cmd, 1u, &g->frame_rtv, FALSE, NULL);
+    ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(cmd, 4u, srv_gpu(g, SRV_SLOT_FROST + 1u));
+    ID3D12GraphicsCommandList_SetPipelineState(cmd, g->pipes->frost_y);
+    ID3D12GraphicsCommandList_DrawInstanced(cmd, 6u, 1u, 0u, ix);
 }
 
 static void draw_quads(UiGpu *g, ID3D12GraphicsCommandList *cmd, uint32_t first, uint32_t count, uint32_t clip_cnt) {
     uint32_t i = first, end = first + count;
     while (i < end) {
         bool is_vib = (g->quads[i].kind == 1u);
+        if (!is_vib && (g->quads[i].flags & QUAD_FROST) != 0u) draw_frost(g, cmd, i, clip_cnt);
         uint32_t j = i + 1u;
-        while (j < end && (g->quads[j].kind == 1u) == is_vib) j++;
-        ID3D12GraphicsCommandList_SetPipelineState(cmd, is_vib ? g->shared->vibrancy_pso : g->shared->quad_pso);
+        while (j < end && (g->quads[j].kind == 1u) == is_vib && (g->quads[j].flags & QUAD_FROST) == 0u) j++;
+        ID3D12GraphicsCommandList_SetPipelineState(cmd, is_vib ? g->pipes->vibrancy : g->pipes->quad);
         set_draw_cb(cmd, i, clip_cnt, 0u);
         ID3D12GraphicsCommandList_DrawInstanced(cmd, 6u, j - i, 0u, i);
         i = j;
@@ -1244,7 +1388,7 @@ static void draw_simple(
 
 static void draw_images(UiGpu *g, ID3D12GraphicsCommandList *cmd, uint32_t first, uint32_t count, uint32_t clip_cnt) {
     if (count == 0u) return;
-    ID3D12GraphicsCommandList_SetPipelineState(cmd, g->shared->image_pso);
+    ID3D12GraphicsCommandList_SetPipelineState(cmd, g->pipes->image);
     uint32_t i = first, end = first + count;
     while (i < end) {
         uint32_t raw = g->imgs[i].image;
@@ -1366,11 +1510,11 @@ static void draw_layer(
 ) {
     if (max_band == 0u) {
         draw_quads(g, cmd, q_first, q_count, clip_cnt);
-        draw_simple(cmd, g->shared->tri_pso, t_first, t_count, clip_cnt);
+        draw_simple(cmd, g->pipes->tri, t_first, t_count, clip_cnt);
         draw_images(g, cmd, i_first, i_count, clip_cnt);
-        draw_simple(cmd, g->shared->stroke_pso, s_first, s_count, clip_cnt);
-        draw_simple(cmd, g->shared->glyph_pso, ig_first, ig_count, clip_cnt);
-        draw_simple(cmd, g->shared->glyph_pso, g_first, g_count, clip_cnt);
+        draw_simple(cmd, g->pipes->stroke, s_first, s_count, clip_cnt);
+        draw_simple(cmd, g->pipes->glyph, ig_first, ig_count, clip_cnt);
+        draw_simple(cmd, g->pipes->glyph, g_first, g_count, clip_cnt);
         return;
     }
     uint32_t qi = q_first, qe = q_first + q_count;
@@ -1386,7 +1530,7 @@ static void draw_layer(
         }
         if (ti < te && ui_tri_band(&g->tris[ti]) == b) {
             uint32_t t_end = ui_tri_band_end(g->tris, ti, te, b);
-            draw_simple(cmd, g->shared->tri_pso, ti, t_end - ti, clip_cnt);
+            draw_simple(cmd, g->pipes->tri, ti, t_end - ti, clip_cnt);
             ti = t_end;
         }
         if (ii < ie && ui_draw_band(g->imgs[ii].flags) == b) {
@@ -1396,15 +1540,15 @@ static void draw_layer(
         }
         if (si < se && ui_stroke_band(&s_src[si]) == b) {
             uint32_t s_end = ui_stroke_band_end(s_src, si, se, b);
-            draw_simple(cmd, g->shared->stroke_pso, si, s_end - si, clip_cnt);
+            draw_simple(cmd, g->pipes->stroke, si, s_end - si, clip_cnt);
             si = s_end;
         }
         if (igi < ig_band_n && ig_bands[igi].band == b) {
-            draw_simple(cmd, g->shared->glyph_pso, ig_bands[igi].first, ig_bands[igi].count, clip_cnt);
+            draw_simple(cmd, g->pipes->glyph, ig_bands[igi].first, ig_bands[igi].count, clip_cnt);
             igi++;
         }
         if (gi < g_band_n && g_bands[gi].band == b) {
-            draw_simple(cmd, g->shared->glyph_pso, g_bands[gi].first, g_bands[gi].count, clip_cnt);
+            draw_simple(cmd, g->pipes->glyph, g_bands[gi].first, g_bands[gi].count, clip_cnt);
             gi++;
         }
     }
@@ -1606,11 +1750,8 @@ uint64_t ui_gpu_render(
     if (use_offscreen && !g->target_tex && g->px_w > 0u && g->px_h > 0u) {
         D3D12_CLEAR_VALUE cv;
         memset(&cv, 0, sizeof(cv));
-        cv.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
-        cv.Color[0] = ui_win_srgb_to_lin(22u);
-        cv.Color[1] = ui_win_srgb_to_lin(22u);
-        cv.Color[2] = ui_win_srgb_to_lin(24u);
-        cv.Color[3] = 1.0f;
+        cv.Format = target_format(g->surf.srgb_blend);
+        backing_color(g, cv.Color);
         g->target_tex = create_tex2d(
             g->shared->device, g->px_w, g->px_h, DXGI_FORMAT_B8G8R8A8_TYPELESS,
             D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, &cv
@@ -1618,7 +1759,7 @@ uint64_t ui_gpu_render(
         if (g->target_tex) {
             D3D12_RENDER_TARGET_VIEW_DESC rtvd;
             memset(&rtvd, 0, sizeof(rtvd));
-            rtvd.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+            rtvd.Format = target_format(g->surf.srgb_blend);
             rtvd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
             g->target_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
             ID3D12Device_CreateRenderTargetView(g->shared->device, g->target_tex, &rtvd, rtv_cpu(g, RTV_SLOT_HEADLESS));
@@ -1686,11 +1827,10 @@ uint64_t ui_gpu_render(
     if (g->surf.kind == UI_WIN_SURFACE_DCOMP && !use_offscreen) {
         clear_rgba[0] = 0.0f; clear_rgba[1] = 0.0f; clear_rgba[2] = 0.0f; clear_rgba[3] = 0.0f;
     } else {
-        clear_rgba[0] = ui_win_srgb_to_lin(22u);
-        clear_rgba[1] = ui_win_srgb_to_lin(22u);
-        clear_rgba[2] = ui_win_srgb_to_lin(24u);
-        clear_rgba[3] = 1.0f;
+        backing_color(g, clear_rgba);
     }
+    g->frame_res = rt_res;
+    g->frame_rtv = rtv;
     ID3D12GraphicsCommandList_OMSetRenderTargets(g->cmd, 1u, &rtv, FALSE, NULL);
     ID3D12GraphicsCommandList_ClearRenderTargetView(g->cmd, rtv, clear_rgba, 0u, NULL);
 
@@ -1703,6 +1843,7 @@ uint64_t ui_gpu_render(
     ID3D12DescriptorHeap *heaps[1] = { g->srv_heap };
     ID3D12GraphicsCommandList_SetDescriptorHeaps(g->cmd, 1u, heaps);
     ID3D12GraphicsCommandList_SetGraphicsRootSignature(g->cmd, g->shared->root_sig);
+    ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstant(g->cmd, 0u, g->surf.srgb_blend ? 1u : 0u, 3u);
     ID3D12GraphicsCommandList_SetGraphicsRootConstantBufferView(g->cmd, 1u, slot_gpu + g->off_uni);
     ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(g->cmd, 2u, srv_gpu(g, ri * SRV_RING_STRIDE));
     ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(g->cmd, 3u, srv_gpu(g, SRV_SLOT_ATLAS));

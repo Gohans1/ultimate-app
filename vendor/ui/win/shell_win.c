@@ -25,6 +25,9 @@
 #endif
 #include <windows.h>
 #include <objbase.h>
+#include <ole2.h>
+#include <shellapi.h>
+#include <shlobj_core.h>
 #include <dwmapi.h>
 #include <imm.h>
 #include <math.h>
@@ -374,6 +377,10 @@ typedef struct WinShell {
     UiGpu            *gpu;
     UiWinA11y        *a11y;
     bool              com_init;
+    bool              ole_init;    // Set while files may be dropped on the window
+    // UTF-8 paths of the last file drop, a NUL after each (guarded by mu).
+    uint8_t          *dropped_paths;
+    size_t            dropped_paths_len;
 
     // Animation, live --frames limit & headless script
     bool              animating;
@@ -753,6 +760,7 @@ int32_t ui_win_vk_to_key(uint32_t vk) {
         case VK_END:    return UI_KEY_END;
         case VK_PRIOR:  return UI_KEY_PAGE_UP;
         case VK_NEXT:   return UI_KEY_PAGE_DOWN;
+        case VK_APPS:   return UI_KEY_MENU;
         default:        return 0;
     }
 }
@@ -1165,6 +1173,163 @@ static void push_wheel_pointer(WinShell *s, HWND hwnd, LPARAM lp, uint32_t mods,
         .b = clamp_fp16((double)pt.y / (double)es),
         .t_ns = ts,
     });
+}
+
+// -----------------------------------------------------------------------------
+// Files dropped from Explorer (IDropTarget)
+// -----------------------------------------------------------------------------
+typedef struct WinFileDrop {
+    IDropTarget        iface;
+    LONG               refs;
+    HWND               hwnd;
+    IDropTargetHelper *ghost;     // Draws Explorer's drag picture over the window.
+    bool               has_files; // The current drag carries a file list.
+} WinFileDrop;
+
+static void push_files(HWND hwnd, uint32_t what, POINTL pt) {
+    UiHostBorrow wb __attribute__((cleanup(ui_host_borrow_end))) = { &g_shells, 0uLL, NULL };
+    WinShell *s = borrow_shell_for_hwnd(hwnd, &wb.handle);
+    wb.ptr = s;
+    if (!s) return;
+    POINT at = { pt.x, pt.y };
+    (void)ScreenToClient(hwnd, &at);
+    float es = effective_scale(s);
+    (void)push_event_shell(s, (HostEvent){
+        .kind = UI_EV_FILES,
+        .mods = win_current_mods() | (what << UI_FILES_SHIFT),
+        .a = clamp_fp16((double)at.x / (double)es),
+        .b = clamp_fp16((double)at.y / (double)es),
+        .t_ns = mono_ns(),
+    });
+}
+
+static bool read_file_list(IDataObject *data, uint8_t **out, size_t *out_len) {
+    FORMATETC fmt = { CF_HDROP, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+    STGMEDIUM med = { 0 };
+    if (FAILED(IDataObject_GetData(data, &fmt, &med))) return false;
+    HDROP drop = (HDROP)med.hGlobal;
+    UINT n = DragQueryFileW(drop, 0xFFFFFFFFu, NULL, 0u);
+    uint8_t *paths = NULL;
+    size_t len = 0u;
+    bool ok = n > 0u;
+    for (UINT i = 0u; ok && i < n; i++) {
+        UINT wn = DragQueryFileW(drop, i, NULL, 0u) + 1u;
+        wchar_t *w = malloc((size_t)wn * sizeof(wchar_t));
+        ok = w && DragQueryFileW(drop, i, w, wn) != 0u;
+        int un = ok ? WideCharToMultiByte(CP_UTF8, 0u, w, (int)wn, NULL, 0, NULL, NULL) : 0;
+        uint8_t *grown = un > 0 ? realloc(paths, len + (size_t)un) : NULL;
+        if (grown) {
+            paths = grown;
+            len += (size_t)WideCharToMultiByte(CP_UTF8, 0u, w, (int)wn, (char *)paths + len, un, NULL, NULL);
+        }
+        ok = grown != NULL;
+        free(w);
+    }
+    ReleaseStgMedium(&med);
+    if (!ok) {
+        free(paths);
+        return false;
+    }
+    *out = paths;
+    *out_len = len;
+    return true;
+}
+
+static HRESULT STDMETHODCALLTYPE file_drop_query(IDropTarget *self, REFIID iid, void **out) {
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!IsEqualIID(iid, &IID_IUnknown) && !IsEqualIID(iid, &IID_IDropTarget)) return E_NOINTERFACE;
+    *out = self;
+    (void)IDropTarget_AddRef(self);
+    return S_OK;
+}
+
+static ULONG STDMETHODCALLTYPE file_drop_add_ref(IDropTarget *self) {
+    return (ULONG)InterlockedIncrement(&((WinFileDrop *)self)->refs);
+}
+
+static ULONG STDMETHODCALLTYPE file_drop_release(IDropTarget *self) {
+    WinFileDrop *d = (WinFileDrop *)self;
+    LONG left = InterlockedDecrement(&d->refs);
+    if (left == 0) {
+        if (d->ghost) (void)IDropTargetHelper_Release(d->ghost);
+        free(d);
+    }
+    return (ULONG)left;
+}
+
+static HRESULT STDMETHODCALLTYPE file_drop_enter(IDropTarget *self, IDataObject *data, DWORD keys, POINTL pt, DWORD *effect) {
+    (void)keys;
+    WinFileDrop *d = (WinFileDrop *)self;
+    FORMATETC fmt = { CF_HDROP, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+    d->has_files = IDataObject_QueryGetData(data, &fmt) == S_OK;
+    *effect = d->has_files ? (*effect & DROPEFFECT_COPY) : DROPEFFECT_NONE;
+    POINT at = { pt.x, pt.y };
+    if (d->ghost) (void)IDropTargetHelper_DragEnter(d->ghost, d->hwnd, data, &at, *effect);
+    if (d->has_files) push_files(d->hwnd, UI_FILES_OVER, pt);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE file_drop_over(IDropTarget *self, DWORD keys, POINTL pt, DWORD *effect) {
+    (void)keys;
+    WinFileDrop *d = (WinFileDrop *)self;
+    *effect = d->has_files ? (*effect & DROPEFFECT_COPY) : DROPEFFECT_NONE;
+    POINT at = { pt.x, pt.y };
+    if (d->ghost) (void)IDropTargetHelper_DragOver(d->ghost, &at, *effect);
+    if (d->has_files) push_files(d->hwnd, UI_FILES_OVER, pt);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE file_drop_leave(IDropTarget *self) {
+    WinFileDrop *d = (WinFileDrop *)self;
+    if (d->ghost) (void)IDropTargetHelper_DragLeave(d->ghost);
+    if (d->has_files) push_files(d->hwnd, UI_FILES_LEAVE, (POINTL){ 0 });
+    d->has_files = false;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE file_drop_drop(IDropTarget *self, IDataObject *data, DWORD keys, POINTL pt, DWORD *effect) {
+    (void)keys;
+    WinFileDrop *d = (WinFileDrop *)self;
+    uint8_t *paths = NULL;
+    size_t len = 0u;
+    bool got = d->has_files && read_file_list(data, &paths, &len);
+    *effect = got ? (*effect & DROPEFFECT_COPY) : DROPEFFECT_NONE;
+    POINT at = { pt.x, pt.y };
+    if (d->ghost) (void)IDropTargetHelper_Drop(d->ghost, data, &at, *effect);
+    if (got) {
+        UiHostBorrow wb __attribute__((cleanup(ui_host_borrow_end))) = { &g_shells, 0uLL, NULL };
+        WinShell *s = borrow_shell_for_hwnd(d->hwnd, &wb.handle);
+        wb.ptr = s;
+        if (s) {
+            AcquireSRWLockExclusive(&s->mu);
+            uint8_t *old = s->dropped_paths;
+            s->dropped_paths = paths;
+            s->dropped_paths_len = len;
+            ReleaseSRWLockExclusive(&s->mu);
+            paths = old;
+        }
+        free(paths);
+    }
+    if (d->has_files) push_files(d->hwnd, got ? UI_FILES_DROP : UI_FILES_LEAVE, pt);
+    d->has_files = false;
+    return S_OK;
+}
+
+static IDropTargetVtbl g_file_drop_vtbl = {
+    file_drop_query, file_drop_add_ref, file_drop_release,
+    file_drop_enter, file_drop_over, file_drop_leave, file_drop_drop,
+};
+
+static void register_file_drop(HWND hwnd) {
+    WinFileDrop *d = calloc(1u, sizeof(WinFileDrop));
+    if (!d) return;
+    d->iface.lpVtbl = &g_file_drop_vtbl;
+    d->refs = 1;
+    d->hwnd = hwnd;
+    (void)CoCreateInstance(&CLSID_DragDropHelper, NULL, CLSCTX_INPROC_SERVER, &IID_IDropTargetHelper, (void **)&d->ghost);
+    (void)RegisterDragDrop(hwnd, &d->iface);
+    (void)IDropTarget_Release(&d->iface);
 }
 
 // -----------------------------------------------------------------------------
@@ -2085,6 +2250,7 @@ static void destroy_shell(WinShell *s, bool save_png) {
     }
 
     if (s->hwnd) {
+        if (s->ole_init) (void)RevokeDragDrop(s->hwnd);
         DestroyWindow(s->hwnd);
         s->hwnd = NULL;
         win_wndclass_release();
@@ -2095,6 +2261,10 @@ static void destroy_shell(WinShell *s, bool save_png) {
         s->wake_event = NULL;
     }
 
+    if (s->ole_init) {
+        OleUninitialize();
+        s->ole_init = false;
+    }
     if (s->com_init) {
         CoUninitialize();
         s->com_init = false;
@@ -2103,6 +2273,7 @@ static void destroy_shell(WinShell *s, bool save_png) {
     free(s->icon_runs);
     free(s->icon_text);
     free(s->icon_clips);
+    free(s->dropped_paths);
     free(s);
 }
 
@@ -2221,6 +2392,81 @@ uint64_t ui_win_post_wake(uint64_t host) {
     return 1uLL;
 }
 
+// The open and closed hands browsers show for `grab` and `grabbing`, which Windows has no system
+// cursor for: X is the black outline, o the white inside.
+#define HAND_DIM 16
+#define HAND_HOT 8
+static const char *const g_hand_open[HAND_DIM] = {
+    "       XX       ",
+    "   XX XooXXX    ",
+    "  XooXXooXooX   ",
+    "  XooXXooXooXX  ",
+    "   XooXooXooXoX ",
+    "   XooXooXooXooX",
+    " XX XooooooXooX ",
+    "XooXXoooooooooX ",
+    "XoooXooooooooX  ",
+    " XooooooooooooX ",
+    "  XoooooooooooX ",
+    "  XooooooooooX  ",
+    "   XoooooooooX  ",
+    "    XoooooooX   ",
+    "     XoooooX    ",
+    "      XXXXX     ",
+};
+static const char *const g_hand_closed[HAND_DIM] = {
+    "                ",
+    "                ",
+    "                ",
+    "    XX XX XX    ",
+    "   XooXooXooXX  ",
+    "   XooooooooXoX ",
+    "    XoooooooooX ",
+    "   XXooooooooooX",
+    "  XoooooooooooX ",
+    "  XoooooooooooX ",
+    "  XoooooooooooX ",
+    "   XooooooooooX ",
+    "    XooooooooX  ",
+    "     XoooooooX  ",
+    "     XXXXXXXXX  ",
+    "                ",
+};
+
+static HCURSOR hand_cursor(const char *const rows[HAND_DIM]) {
+    int dim = GetSystemMetrics(SM_CXCURSOR);
+    if (dim < 32 || dim > 256) dim = 32;
+    int zoom = dim / 32; // Drawn at 16 of the 32 cells, like the arrow, then scaled with the system size.
+    size_t stride = ((size_t)dim + 15u) / 16u * 2u;
+    uint8_t *and_bits = malloc(stride * (size_t)dim);
+    uint8_t *xor_bits = calloc(stride, (size_t)dim);
+    HCURSOR made = NULL;
+    if (and_bits && xor_bits) {
+        memset(and_bits, 0xFF, stride * (size_t)dim);
+        for (int y = 0; y < HAND_DIM * zoom; y++) {
+            for (int x = 0; x < HAND_DIM * zoom; x++) {
+                char c = rows[y / zoom][x / zoom];
+                if (c == ' ') continue;
+                size_t at = (size_t)y * stride + (size_t)x / 8u;
+                uint8_t bit = (uint8_t)(0x80u >> (x % 8));
+                and_bits[at] &= (uint8_t)~bit;
+                if (c == 'o') xor_bits[at] |= bit;
+            }
+        }
+        made = CreateCursor(GetModuleHandleW(NULL), HAND_HOT * zoom, HAND_HOT * zoom, dim, dim, and_bits, xor_bits);
+    }
+    free(and_bits);
+    free(xor_bits);
+    return made;
+}
+
+// Shared by every window and never destroyed, like the system cursors LoadCursorW returns.
+static HCURSOR shared_hand_cursor(bool closed) {
+    static HCURSOR made[2];
+    if (!made[closed]) made[closed] = hand_cursor(closed ? g_hand_closed : g_hand_open);
+    return made[closed] ? made[closed] : LoadCursorW(NULL, IDC_SIZEALL);
+}
+
 uint64_t ui_win_set_cursor(uint64_t host, uint32_t cursor) {
     BORROW_SHELL(s, host);
     if (!s) return 0uLL;
@@ -2236,7 +2482,8 @@ uint64_t ui_win_set_cursor(uint64_t host, uint32_t cursor) {
         default:                        idc = IDC_ARROW; break;
     }
     HCURSOR prev = s->hcursor;
-    s->hcursor = LoadCursorW(NULL, idc);
+    bool hand = cursor == UI_WIN_CURSOR_GRAB || cursor == UI_WIN_CURSOR_GRABBING;
+    s->hcursor = hand ? shared_hand_cursor(cursor == UI_WIN_CURSOR_GRABBING) : LoadCursorW(NULL, idc);
     if (!s->headless && s->hwnd && s->hcursor != prev) {
         SetCursor(s->hcursor);
     }
@@ -2677,6 +2924,9 @@ uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind) {
         case UI_CURSOR_TEXT:      win_kind = UI_WIN_CURSOR_IBEAM; break;
         case UI_CURSOR_RESIZE_EW: win_kind = UI_WIN_CURSOR_SIZE_WE; break;
         case UI_CURSOR_RESIZE_NS: win_kind = UI_WIN_CURSOR_SIZE_NS; break;
+        case UI_CURSOR_GRAB:        win_kind = UI_WIN_CURSOR_GRAB; break;
+        case UI_CURSOR_GRABBING:    win_kind = UI_WIN_CURSOR_GRABBING; break;
+        case UI_CURSOR_NOT_ALLOWED: win_kind = UI_WIN_CURSOR_NOT_ALLOWED; break;
         default:                  return 0uLL;
     }
     return ui_win_set_cursor(host, win_kind);
@@ -3879,10 +4129,50 @@ uint64_t blood_ui_unwatch_fd(uint64_t watch) {
     return 0uLL;
 }
 
-// 47. blood_ui_font_features (unsupported on Windows; returns 0 cleanly)
+// 46b. blood_ui_take_dropped_paths
+uint64_t blood_ui_take_dropped_paths(uint64_t host, uint8_t *out, uint64_t out_cap) {
+    BORROW_SHELL(s, host);
+    if (!s) return 0uLL;
+    AcquireSRWLockExclusive(&s->mu);
+    uint64_t n = (uint64_t)s->dropped_paths_len;
+    if (n > 0uLL && out && out_cap >= n) {
+        memcpy(out, s->dropped_paths, (size_t)n);
+        free(s->dropped_paths);
+        s->dropped_paths = NULL;
+        s->dropped_paths_len = 0u;
+    }
+    ReleaseSRWLockExclusive(&s->mu);
+    return n;
+}
+
+// 46c. blood_ui_accept_files
+uint64_t blood_ui_accept_files(uint64_t host, uint32_t on) {
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || !s->hwnd) return 0uLL;
+    if ((on != 0u) == s->ole_init) return 1uLL;
+    if (on != 0u) {
+        s->ole_init = SUCCEEDED(OleInitialize(NULL));
+        if (s->ole_init) register_file_drop(s->hwnd);
+        return s->ole_init ? 1uLL : 0uLL;
+    }
+    (void)RevokeDragDrop(s->hwnd);
+    OleUninitialize();
+    s->ole_init = false;
+    return 1uLL;
+}
+
+// 47. blood_ui_font_features
 uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *features, uint64_t features_len) {
-    (void)host; (void)face; (void)features; (void)features_len;
-    return 0uLL;
+    BORROW_SHELL(s, host);
+    if (!s || !s->gpu || face > 255uLL) return 0uLL;
+    return ui_text_set_face_features(ui_gpu_text(s->gpu), (uint32_t)face, features, features_len) ? 1uLL : 0uLL;
+}
+
+// 47b. blood_ui_set_browser_look
+uint64_t blood_ui_set_browser_look(uint64_t host, uint32_t on) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->gpu) return 0uLL;
+    return ui_gpu_set_browser_look(s->gpu, on != 0u) ? 1uLL : 0uLL;
 }
 
 // 48. blood_ui_wait

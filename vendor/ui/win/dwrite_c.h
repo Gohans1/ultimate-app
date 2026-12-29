@@ -164,6 +164,7 @@ typedef struct IDWriteTextAnalysisSource IDWriteTextAnalysisSource;
 typedef struct IDWriteTextAnalysisSink  IDWriteTextAnalysisSink;
 typedef struct IDWriteTextAnalyzer      IDWriteTextAnalyzer;
 typedef struct IDWriteFactory3          IDWriteFactory3;
+typedef struct IDWriteColorGlyphRunEnumerator IDWriteColorGlyphRunEnumerator;
 
 typedef struct DWRITE_GLYPH_RUN {
     IDWriteFontFace           *fontFace;
@@ -178,6 +179,38 @@ typedef struct DWRITE_GLYPH_RUN {
 _Static_assert(sizeof(DWRITE_GLYPH_RUN) == 48, "DWRITE_GLYPH_RUN size");
 _Static_assert(offsetof(DWRITE_GLYPH_RUN, glyphIndices) == 16, "DWRITE_GLYPH_RUN.glyphIndices");
 _Static_assert(offsetof(DWRITE_GLYPH_RUN, isSideways) == 40, "DWRITE_GLYPH_RUN.isSideways");
+
+typedef struct DWRITE_COLOR_F {
+    FLOAT r;
+    FLOAT g;
+    FLOAT b;
+    FLOAT a;
+} DWRITE_COLOR_F;
+
+// paletteIndex of a colour layer drawn in the text colour.
+#define DWRITE_NO_PALETTE_INDEX 0xFFFFu
+
+typedef struct DWRITE_COLOR_GLYPH_RUN {
+    DWRITE_GLYPH_RUN glyphRun;
+    const void      *glyphRunDescription;
+    FLOAT            baselineOriginX;
+    FLOAT            baselineOriginY;
+    DWRITE_COLOR_F   runColor;
+    UINT16           paletteIndex;
+} DWRITE_COLOR_GLYPH_RUN;
+_Static_assert(offsetof(DWRITE_COLOR_GLYPH_RUN, runColor) == 64, "DWRITE_COLOR_GLYPH_RUN.runColor");
+_Static_assert(sizeof(DWRITE_COLOR_GLYPH_RUN) == 88, "DWRITE_COLOR_GLYPH_RUN size");
+
+typedef struct DWRITE_FONT_FEATURE {
+    UINT32 nameTag; // Little-endian OpenType tag.
+    UINT32 parameter;
+} DWRITE_FONT_FEATURE;
+
+typedef struct DWRITE_TYPOGRAPHIC_FEATURES {
+    DWRITE_FONT_FEATURE *features;
+    UINT32               featureCount;
+} DWRITE_TYPOGRAPHIC_FEATURES;
+_Static_assert(sizeof(DWRITE_TYPOGRAPHIC_FEATURES) == 16, "DWRITE_TYPOGRAPHIC_FEATURES size");
 
 // IIDs (exact values from Windows SDK dwrite*.h).
 static const GUID UI_IID_IDWriteFactory3 = {
@@ -336,7 +369,7 @@ typedef struct IDWriteTextAnalyzerVtbl {
     HRESULT (STDMETHODCALLTYPE *GetGlyphs)(
         IDWriteTextAnalyzer *This, const WCHAR *text, UINT32 text_len, IDWriteFontFace *face,
         BOOL is_sideways, BOOL is_rtl, const DWRITE_SCRIPT_ANALYSIS *sa, const WCHAR *locale,
-        void *num_sub, const void **features, const UINT32 *feat_lens, UINT32 feat_ranges,
+        void *num_sub, const DWRITE_TYPOGRAPHIC_FEATURES **features, const UINT32 *feat_lens, UINT32 feat_ranges,
         UINT32 max_glyphs, UINT16 *cluster_map, DWRITE_SHAPING_TEXT_PROPERTIES *text_props,
         UINT16 *glyph_indices, DWRITE_SHAPING_GLYPH_PROPERTIES *glyph_props, UINT32 *actual_glyphs
     );                                                                                                 // 7
@@ -345,7 +378,7 @@ typedef struct IDWriteTextAnalyzerVtbl {
         DWRITE_SHAPING_TEXT_PROPERTIES *text_props, UINT32 text_len, const UINT16 *glyph_indices,
         const DWRITE_SHAPING_GLYPH_PROPERTIES *glyph_props, UINT32 glyph_count, IDWriteFontFace *face,
         FLOAT font_em_size, BOOL is_sideways, BOOL is_rtl, const DWRITE_SCRIPT_ANALYSIS *sa,
-        const WCHAR *locale, const void **features, const UINT32 *feat_lens, UINT32 feat_ranges,
+        const WCHAR *locale, const DWRITE_TYPOGRAPHIC_FEATURES **features, const UINT32 *feat_lens, UINT32 feat_ranges,
         FLOAT *glyph_advances, DWRITE_GLYPH_OFFSET *glyph_offsets
     );                                                                                                 // 8
 } IDWriteTextAnalyzerVtbl;
@@ -362,6 +395,14 @@ typedef struct IDWriteFontFallbackVtbl {
     );                                                                                                 // 3
 } IDWriteFontFallbackVtbl;
 struct IDWriteFontFallback { const IDWriteFontFallbackVtbl *lpVtbl; };
+
+// IDWriteColorGlyphRunEnumerator (MoveNext=3, GetCurrentRun=4).
+typedef struct IDWriteColorGlyphRunEnumeratorVtbl {
+    DW_IUNKNOWN_VTBL(IDWriteColorGlyphRunEnumerator);
+    HRESULT (STDMETHODCALLTYPE *MoveNext)(IDWriteColorGlyphRunEnumerator *This, BOOL *has_run);        // 3
+    HRESULT (STDMETHODCALLTYPE *GetCurrentRun)(IDWriteColorGlyphRunEnumerator *This, const DWRITE_COLOR_GLYPH_RUN **run); // 4
+} IDWriteColorGlyphRunEnumeratorVtbl;
+struct IDWriteColorGlyphRunEnumerator { const IDWriteColorGlyphRunEnumeratorVtbl *lpVtbl; };
 
 // IDWriteFactory3 (all called slots empirically verified against Windows SDK 10.0.26100.0).
 typedef struct IDWriteFactory3Vtbl {
@@ -391,7 +432,11 @@ typedef struct IDWriteFactory3Vtbl {
     void   *slot25_CreateCustomRenderingParams_F1;                                                     // 25
     HRESULT (STDMETHODCALLTYPE *GetSystemFontFallback)(IDWriteFactory3 *This, IDWriteFontFallback **out); // 26
     void   *slot27_CreateFontFallbackBuilder;                                                          // 27
-    void   *slot28_TranslateColorGlyphRun;                                                             // 28
+    HRESULT (STDMETHODCALLTYPE *TranslateColorGlyphRun)(
+        IDWriteFactory3 *This, FLOAT baseline_x, FLOAT baseline_y, const DWRITE_GLYPH_RUN *run,
+        const void *description, DWRITE_MEASURING_MODE measuring_mode, const DWRITE_MATRIX *transform,
+        UINT32 palette, IDWriteColorGlyphRunEnumerator **out
+    );                                                                                                 // 28
     void   *slot29_CreateCustomRenderingParams_F2;                                                     // 29
     void   *slot30_CreateGlyphRunAnalysis_F2;                                                          // 30
     HRESULT (STDMETHODCALLTYPE *CreateGlyphRunAnalysis)(

@@ -1736,7 +1736,7 @@ pub fn View.on_drag<Msg>(mut v: ui.View<Msg>, send: |ui.DragEvent| -> Option<Msg
 }
 
 /// Mouse button carried by `ui.InputKind.Down` and `ui.InputKind.Up`.
-/// Desktop hosts currently emit `Left`; `Right` and `Middle` are forwarded when encoded on the host wire.
+/// Windows emits all three; other desktop hosts currently emit `Left` only.
 @derive(Copy, Eq, Hash, Show)
 pub enum Button {
     Left
@@ -1787,6 +1787,10 @@ pub enum InputKind {
     Focus
     /// This node lost keyboard focus.
     Blur
+    /// A context menu was asked for. Goes to `View.on_right_click`, never to `View.on_input`.
+    RightClick { keyboard: bool }
+    /// Files are being dragged in. Goes to `View.on_file_drop`, never to `View.on_input`.
+    Files { drop: ui.FileDrop }
 }
 
 /// Snapshot of one input event delivered to `View.on_input`.
@@ -1830,7 +1834,7 @@ pub struct InputEvent {
 @inline
 pub fn View.on_input<Msg>(mut v: ui.View<Msg>, send: |move ui.InputEvent| -> ui.Reply<Msg>) {
     if ui.engine.mark_input_last(mut v) {
-        if ui.engine.take_input_event(mut v) is .Some(ev) {
+        if ui.engine.take_input_event(mut v, .InputHandler) is .Some(ev) {
             match send(move ev) {
                 .Send(msg) => {
                     v.reply = .Some(move msg)
@@ -1842,6 +1846,64 @@ pub fn View.on_input<Msg>(mut v: ui.View<Msg>, send: |move ui.InputEvent| -> ui.
         }
     }
 }
+
+/// A request for a context menu passed to `View.on_right_click`: where to open it, in the window's
+/// logical points, and `rect`, the node's unclipped presented rect.
+@derive(Copy, Eq)
+pub struct RightClick {
+    pub x: f32
+    pub y: f32
+    pub rect: ui.Rect
+    pub mods: ui.Mods
+    /// Asked for with the menu key or Shift+F10, so `(x, y)` is the focused control's centre.
+    pub keyboard: bool
+}
+
+/// Sends a message when the right button is released over the node just closed (see
+/// `View.on_input`), or when the menu key or Shift+F10 is pressed while focus is inside it. The
+/// nearest such node answers. The node takes no focus, hover or left click from what is around it.
+///
+/// An `on_input` that takes the right press gets the release itself, and no menu is asked for;
+/// so does a `key` binding on either chord.
+@inline
+pub fn View.on_right_click<Msg>(mut v: ui.View<Msg>, send: |ui.RightClick| -> Msg) {
+    if ui.engine.mark_right_click_last(mut v) {
+        if ui.engine.take_input_event(mut v, .RightClick) is .Some(e) && e.kind is .RightClick { keyboard } {
+            v.reply = .Some(send(ui.RightClick { x: e.rect.x + e.x, y: e.rect.y + e.y, rect: e.rect, mods: e.mods, keyboard }))
+            v.input_reply = ui.engine.INPUT_REPLY_SEND
+        }
+    }
+}
+
+/// What files dragged from another app did over a `View.on_file_drop` node.
+@derive(Eq, Show)
+pub enum FileDrop {
+    Enter
+    /// They moved off the node, or the drag was cancelled. Not sent after `Drop`.
+    Leave
+    /// They were dropped at `(x, y)` in the window's logical points; `paths` are absolute.
+    Drop { x: f32, y: f32, paths: Vec<str> }
+}
+
+/// Sends a message when files dragged from another app enter, leave or are dropped on the node just
+/// closed (see `View.on_input`). The nearest such node gets them, and like `View.on_right_click` it
+/// takes nothing else from what is around it. Needs a host with `ui.CAP_FILE_DROP`.
+@inline
+pub fn View.on_file_drop<Msg>(mut v: ui.View<Msg>, send: |move ui.FileDrop| -> Msg) {
+    if ui.engine.mark_file_drop_last(mut v) {
+        if ui.engine.take_input_event(mut v, .FileDrop) is .Some(e) {
+            if move e.kind is .Files { drop } {
+                v.reply = .Some(send(move drop))
+                v.input_reply = ui.engine.INPUT_REPLY_SEND
+            }
+        }
+    }
+}
+
+/// Shows `shape` while the pointer is over the node just closed or its children, disabled or not,
+/// unless a child declares its own. Without any `cursor` in the scene the app's own stays.
+@inline
+pub fn View.cursor<Msg>(mut v: ui.View<Msg>, shape: ui.PointerCursor) { ui.engine.mark_cursor_last(mut v, shape) }
 
 /// A headless toggle switch exposing `Role.Switch` and `CHECKED` state; sends
 /// `on_toggle(!checked)` when activated by pointer press, Enter or Space, or accessibility press.
@@ -1917,11 +1979,25 @@ pub struct InputRequest {
     event: ui.InputEvent
 }
 
-@derive(Copy)
-priv enum MarkKind {
+/// The kinds of handler and pointer declarations a `Mark` attaches to a node.
+@derive(Copy, Eq)
+pub enum MarkKind {
     Draggable
     InputHandler
     SkipTab
+    RightClick
+    FileDrop
+    Cursor { shape: ui.PointerCursor }
+}
+
+/// The kind of handler an event of this kind goes to.
+@budget(max_heap_allocs: 0)
+priv fn handler_of(kind: ui.InputKind) -> MarkKind {
+    match kind {
+        .RightClick { .. } => .RightClick
+        .Files { .. } => .FileDrop
+        _ => .InputHandler
+    }
 }
 
 /// Lower bound of `target` in preorder-sorted `d.marks`.
@@ -1944,15 +2020,26 @@ priv fn has_node_mark(d: ui.engine.Decl, node: u64, kind: MarkKind) -> bool {
     let i = mark_lower_bound(d, target)
     loop {
         if i >= n || d.marks[i].node != target { return false }
-        let matched = match kind {
-            .Draggable => d.marks[i].draggable
-            .InputHandler => d.marks[i].input_handler
-            .SkipTab => d.marks[i].skip_tab
-        }
-        if matched { return true }
+        if d.marks[i].is_kind(kind) { return true }
         i = i + 1u64
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn Mark.is_kind(m: Mark, kind: MarkKind) -> bool {
+    match kind {
+        .Draggable => m.draggable
+        .InputHandler => m.input_handler
+        .RightClick => m.right_click
+        .FileDrop => m.file_drop
+        .SkipTab => m.skip_tab
+        .Cursor { .. } => m.cursor is .Some(_)
+    }
+}
+
+/// Whether the node answers right clicks or dragged files: it needs a hit region, but is no control.
+@budget(max_heap_allocs: 0)
+fn Mark.is_asked(m: Mark) -> bool { m.right_click || m.file_drop }
 
 /// Returns `true` if `d.marks` marks `node` as draggable (O(log M) over preorder `d.marks`).
 @budget(max_heap_allocs: 0)
@@ -1970,6 +2057,18 @@ fn is_skip_tab_node(d: ui.engine.Decl, node: u64) -> bool {
 @budget(max_heap_allocs: 0)
 fn is_input_handler_node(d: ui.engine.Decl, node: u64) -> bool {
     has_node_mark(d, node, .InputHandler)
+}
+
+/// Returns `true` if `d.marks` marks `node` as answering right clicks (O(log M) over preorder `d.marks`).
+@budget(max_heap_allocs: 0)
+fn is_right_click_node(d: ui.engine.Decl, node: u64) -> bool {
+    has_node_mark(d, node, .RightClick)
+}
+
+/// Returns `true` if `d.marks` marks `node` as taking dropped files (O(log M) over preorder `d.marks`).
+@budget(max_heap_allocs: 0)
+fn is_file_drop_node(d: ui.engine.Decl, node: u64) -> bool {
+    has_node_mark(d, node, .FileDrop)
 }
 
 /// Inserts `m` into `d.marks` preserving non-decreasing `node` preorder (O(1) fast path when
@@ -2030,7 +2129,18 @@ pub fn take_drag_event<Msg>(mut v: ui.View<Msg>) -> Option<ui.DragEvent> {
 
 /// Marks the last closed node in `v` as an input handler if eligible; returns `false` before
 /// any node is closed in the current scope, on `Scroll` containers, and on nodes without an id.
-pub fn mark_input_last<Msg>(mut v: ui.View<Msg>) -> bool {
+pub fn mark_input_last<Msg>(mut v: ui.View<Msg>) -> bool { mark_last_closed(mut v, .InputHandler) }
+
+/// Marks the last closed node in `v` as answering right clicks, under `mark_input_last`'s rules.
+pub fn mark_right_click_last<Msg>(mut v: ui.View<Msg>) -> bool { mark_last_closed(mut v, .RightClick) }
+
+/// Marks the last closed node in `v` as taking dropped files, under `mark_input_last`'s rules.
+pub fn mark_file_drop_last<Msg>(mut v: ui.View<Msg>) -> bool { mark_last_closed(mut v, .FileDrop) }
+
+/// Marks the last closed node in `v` with the cursor to show over it, under `mark_input_last`'s rules.
+pub fn mark_cursor_last<Msg>(mut v: ui.View<Msg>, shape: ui.PointerCursor) { let _ = mark_last_closed(mut v, .Cursor { shape }) }
+
+priv fn mark_last_closed<Msg>(mut v: ui.View<Msg>, kind: MarkKind) -> bool {
     if v.last_closed == ui.NO_NODE { return false }
     let node = v.last_closed
     let ix = node.to_u64()
@@ -2041,14 +2151,18 @@ pub fn mark_input_last<Msg>(mut v: ui.View<Msg>) -> bool {
     let already = false
     loop {
         if pos >= n || v.decl.marks[pos].node != node { break () }
-        if v.decl.marks[pos].input_handler {
+        if v.decl.marks[pos].is_kind(kind) {
             already = true
             break ()
         }
         pos = pos + 1u64
     }
     if !already {
-        let fresh = ui.engine.Mark { node, input_handler: true, flags: 0u8, value_at: 0u32, value_len: 0u32 }
+        let fresh = ui.engine.Mark {
+            node, input_handler: kind is .InputHandler, right_click: kind is .RightClick, file_drop: kind is .FileDrop
+            cursor: if kind is .Cursor { shape } { .Some(shape) } else { .None }
+            flags: 0u8, value_at: 0u32, value_len: 0u32
+        }
         v.decl.marks.push(fresh)
         let k = n
         loop {
@@ -2058,7 +2172,7 @@ pub fn mark_input_last<Msg>(mut v: ui.View<Msg>) -> bool {
         }
         v.decl.marks[pos] = fresh
     }
-    v.decl.has_routes = true
+    if !(kind is .Cursor { .. }) { v.decl.has_routes = true }
     v.memo_edit(ix)
     true
 }
@@ -2087,17 +2201,17 @@ pub fn probe_enter<Msg>(v: ui.View<Msg>) -> bool {
     }
 }
 
-/// Consumes `v.input_request` if it targets the last closed node in `v`; sets
-/// `v.request_consumed = true` on a matching key so enclosing probes skip memo mutation.
+/// Consumes `v.input_request` if it targets the last closed node in `v` and is one for a `by`
+/// handler; sets `v.request_consumed = true` on a match so enclosing probes skip memo mutation.
 @budget(max_heap_allocs: 0)
-pub fn take_input_event<Msg>(mut v: ui.View<Msg>) -> Option<ui.InputEvent> {
+pub fn take_input_event<Msg>(mut v: ui.View<Msg>, by: MarkKind) -> Option<ui.InputEvent> {
     if v.last_closed == ui.NO_NODE { return .None }
     let ix = v.last_closed.to_u64()
     if ix < v.msg_floor || ix >= v.decl.len() { return .None }
     let want = v.decl.id[ix].bits
     let req = std.mem.replace(mut v.input_request, .None)
     match move req {
-        .Some(r) => if r.key == want {
+        .Some(r) => if r.key == want && handler_of(r.event.kind) == by {
             v.request_consumed = true
             .Some(move r.event)
         } else {
@@ -2690,7 +2804,7 @@ priv fn txc_insets(pad: ui.Insets) -> ui.Insets {
 
 /// Interns `s` into this frame's style palette (deduplicated via `StyleIndex`) and returns a
 /// 4-byte `StyleId` for reuse across `ui.Box { style: id, ... }` and leaf calls in the same draw.
-/// Sanitizes `pad` (when specified), `radius`, `border_w` (via `nonneg_f32`), `opacity`,
+/// Sanitizes `pad` (when specified), `radius`, `border_w`, `frost_blur` (via `nonneg_f32`), `opacity`,
 /// `hover_opacity`, and `pressed_opacity` (via `clamp01`), and `opacity_window` (via
 /// `OpacityWindow.normalize`); returns `StyleId.none()` when the normalized style equals
 /// `Style.plain()`.
@@ -2704,6 +2818,7 @@ pub fn View.style<Msg>(mut v: ui.View<Msg>, s: ui.Style) -> ui.StyleId {
         rotation: if std.f32.is_finite(s.rotation) { s.rotation } else { 0.0 }
         anchor_x: ui.clamp01(s.anchor_x)
         anchor_y: ui.clamp01(s.anchor_y)
+        frost_blur: ui.nonneg_f32(s.frost_blur)
         opacity: ui.clamp01(s.opacity)
         hover_opacity: match s.hover_opacity { .Some(a) => .Some(ui.clamp01(a)), .None => .None }
         pressed_opacity: match s.pressed_opacity { .Some(a) => .Some(ui.clamp01(a)), .None => .None }
@@ -3084,6 +3199,9 @@ pub struct Mark {
     draggable: bool = false
     input_handler: bool = false
     skip_tab: bool = false
+    right_click: bool = false
+    file_drop: bool = false
+    cursor: Option<ui.PointerCursor> = Option.None
     flags: u8
     value_at: u32
     value_len: u32

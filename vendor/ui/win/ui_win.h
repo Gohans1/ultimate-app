@@ -93,6 +93,8 @@ void           ui_text_destroy(UiText *t);
 void           ui_text_set_scale(UiText *t, float scale);
 void           ui_text_begin_frame(UiText *t);
 bool           ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
+void           ui_text_set_browser_look(UiText *t, bool on);
+bool           ui_text_set_face_features(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len);
 bool           ui_text_has_icon_face(const UiText *t);
 // Returns DWRITE_FONT_STYLE (0 normal, 1 oblique, 2 italic) for a registered slot, or UINT32_MAX if unset.
 uint32_t       ui_text_face_style(const UiText *t, uint32_t face);
@@ -142,6 +144,7 @@ typedef struct UiWinSurface {
     UiWinSurfaceKind kind;
     void            *hwnd;        // HWND when kind == UI_WIN_SURFACE_HWND
     bool             prefer_warp; // Force WARP software rasterizer (deterministic headless CI)
+    bool             srgb_blend;  // Blend on sRGB-encoded values, see ui_gpu_set_browser_look
 } UiWinSurface;
 
 typedef struct UiGpu UiGpu;
@@ -167,6 +170,7 @@ uint64_t ui_gpu_render(
     float sidebar_w_pt,
     uint64_t flags
 );
+bool     ui_gpu_set_browser_look(UiGpu *g, bool on);
 bool     ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h);
 void     ui_gpu_release_image(UiGpu *g, uint32_t image);
@@ -215,7 +219,8 @@ uint64_t ui_gpu_debug_error_count(const UiGpu *g);
     UI_CAP_LAYER_OVERLAY      | \
     UI_CAP_SCREEN_SHARE_PRIV  | \
     UI_CAP_A11Y               | \
-    UI_CAP_IME                  \
+    UI_CAP_IME                | \
+    UI_CAP_FILE_DROP            \
 )
 
 typedef enum UiWinCursor {
@@ -226,7 +231,9 @@ typedef enum UiWinCursor {
     UI_WIN_CURSOR_SIZE_NS     = 4,
     UI_WIN_CURSOR_WAIT        = 5,
     UI_WIN_CURSOR_CROSS       = 6,
-    UI_WIN_CURSOR_NOT_ALLOWED = 7
+    UI_WIN_CURSOR_NOT_ALLOWED = 7,
+    UI_WIN_CURSOR_GRAB        = 8,
+    UI_WIN_CURSOR_GRABBING    = 9
 } UiWinCursor;
 
 #define WM_APP_WAKE (WM_APP + 1u)

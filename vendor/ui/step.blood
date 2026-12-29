@@ -48,6 +48,8 @@ pub enum KeyIn {
     Right
     Up
     Down
+    /// The context-menu key beside the right Ctrl.
+    Menu
     F { n: u8 }
     Char { ch: u32 }
     Hotkey { id: u32 }
@@ -105,6 +107,12 @@ pub enum Input {
     Preedit { text: str, cursor_start: u32 = 0u32, cursor_end: u32 = 0u32 }
     /// Committed text for the focused field (`composed` is true when IME preedit preceded it).
     Commit { text: str, composed: bool = false }
+    /// Files dragged from another app are over the window. Hosts repeat it until the drag ends.
+    FilesOver { x: f32, y: f32 }
+    /// The dragged files left the window, or their drag was cancelled.
+    FilesLeave
+    /// The dragged files were dropped on the window.
+    FilesDropped { x: f32, y: f32, paths: Vec<str> }
     /// Drop pointer capture without committing a click (blur or pointer cancellation).
     Cancel
     /// Focus or activate an enabled control in the last presented frame by stable identity.
@@ -177,6 +185,8 @@ pub struct Scene<Msg> {
     surfaces_dirty: bool = false
     /// Set when wheel or pan changed a scroll offset so the next paint re-picks hover against post-scroll hits.
     scroll_moved: bool = false
+    /// What the pointer was on is gone, so what is there now has to be found.
+    hover_lost: bool = false
     /// At most one deferred `Effect.Focus` request waiting for a newly mounted route in this update.
     pending_focus: Option<ui.authority.Target> = .None
     /// Fingerprint of `members` after the latest live `Membership.sync`.
@@ -1294,6 +1304,7 @@ priv fn can_reuse_shown_pose<Msg>(
         && !w.motion.morph.pending
         && !w.motion.sizing && !w.motion.stretching && !w.motion.styling
         && !w.scroll_moved
+        && !w.hover_lost
         && !w.eph.scroll_busy(w.now_ns)
         && w.eph.scroll_clock == w.last_commit_scroll_clock
         // Quiescent fields are safe: `focus`, `press`, `pointer_focus`, and `edit_gen` are
@@ -1416,7 +1427,10 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
             w.scroll_moved = false
             // Whatever moved on its own may have left the pointer, or come under it.
             let slid = w.slab.v.springs.show() && w.eph.pointer is .Hovers
-            let repick = (scrolled || slid) && w.eph.pointer_x >= 0.0 && w.eph.pointer_y >= 0.0
+            // So may something that covered what is under it: a menu that closed as it was clicked beside.
+            let uncovered = w.hover_lost && w.eph.pointer is .Hovers
+            w.hover_lost = false
+            let repick = (scrolled || slid || uncovered) && w.eph.pointer_x >= 0.0 && w.eph.pointer_y >= 0.0
             ui.engine.project(w.slab.v.decl, w.slab.shown, projects_paint, mut w.slab.out)
             let picked_hover = w.routing.prepare_at(mut w.latch, w.members, w.slab.v.decl, w.slab.laid, w.slab.shown,
                 w.slab.out.hits, w.slab.v.fields, w.slab.v.field_stops, repick, w.eph.pointer_x, w.eph.pointer_y,
@@ -1505,9 +1519,14 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
                 || (w.eph.drag is .None && drag_leave_target is .Some(dt) && w.eph.input_hover == .Some(dt) && !(w.eph.pointer is .Touches { .. })) {
                 w.refresh_pending_input_leave()
             }
+            if clamp_scrolls(mut w) {
+                w.pending = w.pending.join(ui.engine.FrameKind.Paint)
+                w.scroll_moved = true
+            }
             w.refresh_input_focused_rect(w.latch.routes().stamp != prev_stamp && !w.staged)
             if !fast_hover && !w.eph.hover.is_none() && w.latch.routes().stamp != prev_stamp && w.control(w.eph.hover) is .None {
                 if w.eph.hover_to(ui.Id.none()) {
+                    w.hover_lost = true
                     let was_idle = w.pending is ui.engine.FrameKind.Idle
                     w.pending = w.pending.join(ui.engine.FrameKind.Paint)
                     if was_idle { w.hover_only_paint = true }
@@ -1766,7 +1785,10 @@ priv enum ProbeRole {
     MoveHover { target: InputTarget, x: f32, y: f32 }
     UpCaptured { target: InputTarget, button: ui.Button, started_on_top: bool, x: f32, y: f32 }
     CancelCaptured
-    Wheel { x: f32, y: f32 }
+    /// `order` is the node's place among the routes, for the one below when it passes.
+    Wheel { x: f32, y: f32, order: u64 }
+    /// A right click or dragged files: one question to one node, outside pointer capture.
+    Ask
     Key
     Composing { key: u64, empty: bool }
     CommitText { key: u64 }
@@ -2070,6 +2092,9 @@ priv fn clone_input(ev: ui.Input) -> ui.Input {
         ui.Input.Key { key, mods } => ui.Input.Key { key, mods }
         ui.Input.Preedit { text, cursor_start, cursor_end } => ui.Input.Preedit { text: text.clone(), cursor_start, cursor_end }
         ui.Input.Commit { text, composed } => ui.Input.Commit { text: text.clone(), composed }
+        ui.Input.FilesOver { x, y } => ui.Input.FilesOver { x, y }
+        ui.Input.FilesLeave => ui.Input.FilesLeave
+        ui.Input.FilesDropped { x, y, paths } => ui.Input.FilesDropped { x, y, paths: paths.clone() }
         ui.Input.Cancel => ui.Input.Cancel
         ui.Input.Focus { id } => ui.Input.Focus { id }
         ui.Input.Activate { id } => ui.Input.Activate { id }
@@ -2118,6 +2143,66 @@ priv fn start_probe<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, key: u64, rol
     d.phase = .AfterInputProbe
     ui.begin_input_request(mut w, key, move event)
     .Draw
+}
+
+@budget(max_heap_allocs: 0)
+priv fn node_at<Msg>(mut w: ui.Scene<Msg>, lane: ui.authority.Lane, x: f32, y: f32) -> ui.Id {
+    if w.pick(lane, x, y) is .Some(p) { ui.Id { bits: p.target.owner.key } } else { ui.Id.none() }
+}
+
+/// Asks node `id` for its message, unless it is no longer shown.
+priv fn probe_ask<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, id: ui.Id, x: f32, y: f32, move kind: ui.InputKind) -> Option<Pump<Msg>> {
+    if id.is_none() { return .None }
+    let .Some(rect) = w.rect_of(id) else { return .None }
+    let meta = d.input_meta
+    .Some(start_probe(mut d, mut w, id.bits, .Ask, make_pos_ev(move kind, x, y, rect, meta.mods, meta.time_ns)))
+}
+
+/// Asks the nearest `on_right_click` at `(x, y)` for its message.
+priv fn probe_right_click<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, x: f32, y: f32, keyboard: bool) -> Option<Pump<Msg>> {
+    let id = node_at(mut w, .Menu, x, y)
+    probe_ask(mut d, mut w, id, x, y, .RightClick { keyboard })
+}
+
+/// Follows files dragged over the window. One event reports one change: moving between two nodes
+/// sends `Leave` now and `Enter` with the next `FilesOver`, which hosts repeat.
+priv fn probe_files<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, ev: ui.Input) -> Option<Pump<Msg>> {
+    let was = w.eph.files_over
+    match ev {
+        ui.Input.FilesOver { x, y } => {
+            let at = node_at(mut w, .Files, x, y)
+            if at == was { return .None }
+            if was.is_none() {
+                w.eph.files_over = at
+                return probe_ask(mut d, mut w, at, x, y, .Files { drop: .Enter })
+            }
+            w.eph.files_over = ui.Id.none()
+            probe_ask(mut d, mut w, was, x, y, .Files { drop: .Leave })
+        }
+        ui.Input.FilesDropped { x, y, paths } => {
+            w.eph.files_over = ui.Id.none()
+            let at = node_at(mut w, .Files, x, y)
+            if at.is_none() { return probe_ask(mut d, mut w, was, x, y, .Files { drop: .Leave }) }
+            probe_ask(mut d, mut w, at, x, y, .Files { drop: .Drop { x, y, paths: paths.clone() } })
+        }
+        _ => {
+            w.eph.files_over = ui.Id.none()
+            probe_ask(mut d, mut w, was, w.eph.pointer_x, w.eph.pointer_y, .Files { drop: .Leave })
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_menu_chord(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if key is .Menu { mods == ui.Mods {} } else { key == ui.KeyIn.F { n: 10u8 } && mods == ui.Mods { shift: true } }
+}
+
+/// The centre of the focused control, where a menu asked for from the keyboard opens.
+@budget(max_heap_allocs: 0)
+priv fn focused_centre<Msg>(w: ui.Scene<Msg>) -> Option<(f32, f32)> {
+    if w.eph.focus.is_none() || w.routing.displayed.is_occluded(w.eph.focus) { return .None }
+    let at = w.rect_of(w.eph.focus)?
+    .Some((at.x + at.w * 0.5, at.y + at.h * 0.5))
 }
 
 priv fn try_sync_input_focus<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) -> Option<Pump<Msg>> from {} {
@@ -2746,6 +2831,15 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
     }
     ui.clear_stale_drag_cleared_leave_target(mut w)
     let d = InputDriver { floor: w.cmd_pending.len(), input_serial: serial, input_meta: meta }
+    if ev is ui.Input.FilesOver { .. } | ui.Input.FilesLeave | ui.Input.FilesDropped { .. } {
+        if probe_files(mut d, mut w, ev) is .Some(p) { return (move d, move p) }
+        ui.input_finish(mut w, .Idle)
+        return (InputDriver {}, .Done)
+    }
+    if ev is ui.Input.Key { key, mods } && is_menu_chord(key, mods) && ui.bound_key_slot(w, key, mods) is .None
+        && focused_centre(w) is .Some((x, y)) {
+        if probe_right_click(mut d, mut w, x, y, true) is .Some(p) { return (move d, move p) }
+    }
     let has_any = !w.eph.input_ancestors.is_empty() || w.has_input_handlers() || w.eph.input_grip is .Some(_) || w.eph.input_hover is .Some(_)
         || w.eph.input_focused is .Some(_) || !(w.routing.displayed.inputs.is_empty())
         || w.routing.displayed.focused_input is .Some(_)
@@ -2761,6 +2855,9 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
                 if w.eph.grip is .None || serial == w.eph.grip_serial {
                     w.eph.pointer_x = x
                     w.eph.pointer_y = y
+                }
+                if meta.button is .Right && w.eph.grip is .None {
+                    if probe_right_click(mut d, mut w, x, y, false) is .Some(p) { return (move d, move p) }
                 }
             }
             ui.input_finish(mut w, .Idle)
@@ -2885,6 +2982,9 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
                     if w.eph.input_hover is .Some(ih) { queue_input_leave(mut d, mut w, ih) }
                     if start_next_leave_probe(mut d, mut w) is .Some(lp) { return (move d, move lp) }
                 }
+                if meta.button is .Right && w.eph.grip is .None {
+                    if probe_right_click(mut d, mut w, x, y, false) is .Some(p) { return (move d, move p) }
+                }
                 ui.input_finish(mut w, .Idle)
                 return (InputDriver {}, .Done)
             }
@@ -2957,9 +3057,9 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
             return (move d, move p)
         }
         ui.Input.Wheel { x, y, dy, dx, precise, .. } => {
-            if w.pick_input_below(x, y, w.pointer_routes_len()) is .Some((p, rect, _)) {
+            if w.pick_input_below(x, y, w.pointer_routes_len()) is .Some((p, rect, order)) {
                 w.input_stashed = .Some(clone_input(ev))
-                let pr = start_probe(mut d, mut w, p.target.owner.key, .Wheel { x, y }, make_pos_ev(.Wheel { dx, dy, precise }, x, y, rect, meta.mods, meta.time_ns))
+                let pr = start_probe(mut d, mut w, p.target.owner.key, .Wheel { x, y, order }, make_pos_ev(.Wheel { dx, dy, precise }, x, y, rect, meta.mods, meta.time_ns))
                 return (move d, move pr)
             }
             let plan = ui.input_begin(mut w, ev, serial)
@@ -2967,9 +3067,9 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
             return (move d, move p)
         }
         ui.Input.Pan { x, y, dy } => {
-            if w.pick_input_below(x, y, w.pointer_routes_len()) is .Some((p, rect, _)) {
+            if w.pick_input_below(x, y, w.pointer_routes_len()) is .Some((p, rect, order)) {
                 w.input_stashed = .Some(clone_input(ev))
-                let pr = start_probe(mut d, mut w, p.target.owner.key, .Wheel { x, y }, make_pos_ev(.Wheel { dx: 0.0, dy, precise: true }, x, y, rect, meta.mods, meta.time_ns))
+                let pr = start_probe(mut d, mut w, p.target.owner.key, .Wheel { x, y, order }, make_pos_ev(.Wheel { dx: 0.0, dy, precise: true }, x, y, rect, meta.mods, meta.time_ns))
                 return (move d, move pr)
             }
             let plan = ui.input_begin(mut w, ev, serial)
@@ -3187,7 +3287,7 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
             }
             let handled = reply_kind == INPUT_REPLY_SEND || reply_kind == INPUT_REPLY_TAKE
             match role {
-                .None | .CancelOldDown | .CancelCaptured | .NotifyOnly => {
+                .None | .CancelOldDown | .CancelCaptured | .NotifyOnly | .Ask => {
                     if reply is .Some(msg) {
                         d.phase = .AfterDraw
                         return .On { msg: move msg }
@@ -3309,7 +3409,7 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
                         return .On { msg: move msg }
                     }
                 }
-                .Wheel { x, y } => {
+                .Wheel { x, y, order } => {
                     if handled {
                         let st = std.mem.replace(mut w.input_stashed, .None)
                         if st is .Some(ui.Input.Wheel { phase: wp, momentum_phase: mp, .. }) && wheel_ends_stretch(wp, mp) {
@@ -3326,6 +3426,16 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
                     } else {
                         let st = std.mem.replace(mut w.input_stashed, .None)
                         if st is .Some(ev) {
+                            let turned: Option<(f32, f32, bool)> = match ev {
+                                .Wheel { dx, dy, precise, .. } => .Some((dx, dy, precise))
+                                .Pan { dy, .. } => .Some((0.0, dy, true))
+                                _ => .None
+                            }
+                            if turned is .Some((dx, dy, precise)) && w.pick_input_below(x, y, order) is .Some((p, rect, next)) {
+                                let meta = d.input_meta
+                                w.input_stashed = .Some(clone_input(ev))
+                                return start_probe(mut d, mut w, p.target.owner.key, .Wheel { x, y, order: next }, make_pos_ev(.Wheel { dx, dy, precise }, x, y, rect, meta.mods, meta.time_ns))
+                            }
                             let plan = ui.input_begin(mut w, ev, d.input_serial)
                             return apply_input_plan(mut d, mut w, move plan)
                         }
@@ -4095,6 +4205,18 @@ priv fn sync_hover_state(mut shown: ui.engine.Shown, mut out: ui.engine.Projecte
     }
 }
 
+/// Brings scrolls back that rest past the end of content that got shorter. True when one was.
+@budget(max_heap_allocs: 0)
+priv fn clamp_scrolls<Msg>(mut w: Scene<Msg>) -> bool {
+    let moved = false
+    for i in 0..w.routing.displayed.scrolls.len() {
+        let s = w.routing.displayed.scrolls[i]
+        let id = ui.Id { bits: s.key }
+        if w.eph.scroll_of(id) > s.most && w.eph.scroll_by(id, 0.0, s.most, w.now_ns) { moved = true }
+    }
+    moved
+}
+
 @budget(max_heap_allocs: 0)
 priv fn on_wheel<Msg>(
     mut w: Scene<Msg>,
@@ -4410,6 +4532,8 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
                 (input_tick_need(w), .Done)
             }
         }
+        // `InputDriver` answers these with a probe.
+        ui.Input.FilesOver { .. } | ui.Input.FilesLeave | ui.Input.FilesDropped { .. } => (ui.engine.FrameKind.Idle, .Done)
     }
     .Ready { need, action: move action }
 }
