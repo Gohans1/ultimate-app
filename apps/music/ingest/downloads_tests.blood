@@ -4,13 +4,11 @@ priv fn song(id: str, title: str, seconds: u64) -> str {
     "{\"id\":\"$id\",\"title\":\"$title\",\"uploader\":\"Channel\",\"duration\":$seconds}"
 }
 
-priv fn add_link_and_wait(url: str, track_id: str, wanted: music.model.TrackStatus) -> music.model.IngestResult
-    needs { Ingest, Log, music.model.Events, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
-    fails { ExtractionError }
+priv fn add_link(url: str) -> music.model.IngestResult
+    needs { Ingest, Log, music.model.Events, sql.Db, music.media.WaveformJobs, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
 {
-    defer Ingest.stop_workers()
     let result = ingest_youtube_url(url)
-    wait_until({ => status_of(track_id) == .Some(wanted) })?
+    while download_next() {}
     result
 }
 
@@ -24,7 +22,7 @@ test "a video is queued, downloaded and becomes a ready track, in a folder with 
         tone(path_in(dir, "song.opus"), 3)?
         let program = fake_ytdlp(dir, song("vid00000001", "A Song", 3), .Download)?
         provide { Ingest.Memory(config_in(dir, program)) } {
-            let (_, result) = all { run_download_worker(), add_link_and_wait("youtube.com/watch?v=vid00000001", "yt_vid00000001", .Ready)? }
+            let result = add_link("youtube.com/watch?v=vid00000001")
 
             assert result.success
             let queued = (result.tracks ?? [])[0]
@@ -55,7 +53,7 @@ test "a failed download keeps yt-dlp's error line and leaves no file" {
         let dir = temp.path().clone()
         let program = fake_ytdlp(dir, song("vid00000002", "Broken", 60), .Fail)?
         provide { Ingest.Memory(config_in(dir, program)) } {
-            let _ = all { run_download_worker(), add_link_and_wait("https://youtu.be/vid00000002", "yt_vid00000002", .Error)? }
+            let _ = add_link("https://youtu.be/vid00000002")
             assert music.store.get_track("yt_vid00000002")?.get()?.error_message == .Some("youtube: ERROR: [youtube] Video unavailable")
             assert names_in(Ingest.config().paths.audio_dir).is_empty()
         }
@@ -73,7 +71,7 @@ test "a bot check is answered by the fallback client, without the cookies that f
         let program = fake_ytdlp(dir, song("vid00000003", "Retry", 1), .FailUntilFallback)?
         provide { Ingest.Memory(config_in(dir, program)) } {
             put(Ingest.config().paths.cookie_path, "# Netscape HTTP Cookie File\n")?
-            let _ = all { run_download_worker(), add_link_and_wait("https://youtu.be/vid00000003", "yt_vid00000003", .Ready)? }
+            let _ = add_link("https://youtu.be/vid00000003")
             let downloads: Vec<Vec<str>> = [call.clone() for call in calls_of_ytdlp(dir) if !call.contains("-J")]
             assert downloads.len() == 2
             assert downloads[0].contains("--cookies")
@@ -127,7 +125,6 @@ priv fn cancel_once_downloading(track_id: str, audio_dir: str)
     needs { Ingest, music.media.WaveformJobs, sql.Db, std.sys.Fs, std.sys.Clock }
     fails { ExtractionError }
 {
-    defer Ingest.stop_workers()
     wait_until({ => names_in(audio_dir).contains("$track_id.opus.part") })?
     cancel_download_if_active(track_id)
     // It would have copied the song if it had been left to finish.
@@ -145,7 +142,7 @@ test "cancelling a download kills yt-dlp and leaves no file" {
         let program = fake_ytdlp(dir, song("vid00000004", "Slow", 60), .Hang)?
         provide { Ingest.Memory(config_in(dir, program)) } {
             assert ingest_youtube_url("https://youtu.be/vid00000004").success
-            let _ = all { run_download_worker(), cancel_once_downloading("yt_vid00000004", Ingest.config().paths.audio_dir)? }
+            let _ = all { download_next(), cancel_once_downloading("yt_vid00000004", Ingest.config().paths.audio_dir)? }
             assert download_queue_order().is_empty()
             assert calls_of_ytdlp(dir).len() == 2
         }
