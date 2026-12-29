@@ -1,0 +1,77 @@
+/// The dialog of Windows in which the person chooses files or a folder.
+namespace win.desktop
+
+pub shareable service Picker {
+    /// Waits until the person has chosen; empty when they did not. `window` cannot be used meanwhile. `kinds` names what the
+    /// `endings`, such as ".mp3", have in common; with none, one folder is chosen.
+    fn pick(window: u64, kinds: str, endings: [str]) -> Vec<str> fails { win.sys.OsError };
+}
+
+/// `COMDLG_FILTERSPEC`.
+@repr(C)
+priv struct Kind { name: u64, pattern: u64 }
+
+priv shareable extern service PickApi {
+    fn create(class: win.sys.Guid, outer: u64, context: u32, iid: win.sys.Guid, mut out: u64) -> i32 = "CoCreateInstance";
+    fn free(address: u64) = "CoTaskMemFree";
+    fn length(text: u64) -> i32 = "lstrlenW";
+
+    @indirect fn call(f: u64, this: u64) -> i32;
+    @indirect fn set(f: u64, this: u64, value: u32) -> i32;
+    @indirect fn kinds(f: u64, this: u64, count: u32, kind: Kind) -> i32;
+    @indirect fn show(f: u64, this: u64, window: u64) -> i32;
+    @indirect fn get(f: u64, this: u64, mut out: u64) -> i32;
+    @indirect fn count(f: u64, this: u64, mut out: u32) -> i32;
+    @indirect fn at(f: u64, this: u64, which: u32, mut out: u64) -> i32;
+}
+
+priv fn drop_interface(this: u64) needs { PickApi, win.sys.Kernel } { if this != 0 { let _ = PickApi.call(win.sys.method(this, 2), this) } }
+
+priv fn text_block(text: str) -> win.sys.Block needs { win.sys.Kernel } {
+    let block = win.sys.Block.new((std.utf16.utf8_to_utf16(text).len() + 1) * 2)
+    win.sys.store_text(block.address, text)
+    block
+}
+
+priv fn path_of(item: u64) -> str needs { PickApi, win.sys.Kernel } fails { win.sys.OsError } {
+    let text: u64 = 0
+    win.sys.succeed(PickApi.at(win.sys.method(item, 5), item, 0x80058000, mut text))? // GetDisplayName, SIGDN_FILESYSPATH
+    defer PickApi.free(text)
+    std.utf16.utf16_to_utf8_lossy(win.sys.units_of(win.sys.load_bytes(text, PickApi.length(text).to_u64() * 2)))
+}
+
+pub layer Picker.Live: Picker needs { DesktopApi, PickApi, win.sys.Kernel } {
+    fn pick(window: u64, kinds: str, endings: [str]) -> Vec<str> fails { win.sys.OsError } {
+        let has_com = DesktopApi.start_com(0, 6) >= 0
+        defer if has_com { DesktopApi.end_com() }
+        let dialog: u64 = 0
+        win.sys.succeed(PickApi.create(win.sys.guid(0xDC1C5A9C, 0xE88A, 0x4DDE, 0xA5A160F82A20AEF7), 0, 1, win.sys.guid(0xD57C7288, 0xD4AD, 0x4768, 0xBE029D969532D960), mut dialog))?
+        defer drop_interface(dialog)
+        // FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR and FOS_PATHMUSTEXIST; FOS_PICKFOLDERS, or FOS_ALLOWMULTISELECT and FOS_FILEMUSTEXIST
+        win.sys.succeed(PickApi.set(win.sys.method(dialog, 9), dialog, 0x848 | if endings.len == 0 { 0x20 } else { 0x1200 }))?
+        let name = text_block(kinds)
+        defer win.sys.Block.free(move name)
+        let pattern = text_block(std.text.join(["*$one" for one in endings], ";"))
+        defer win.sys.Block.free(move pattern)
+        if endings.len > 0 { win.sys.succeed(PickApi.kinds(win.sys.method(dialog, 4), dialog, 1, Kind { name: name.address, pattern: pattern.address }))? }
+        let shown = PickApi.show(win.sys.method(dialog, 3), dialog, window)
+        if shown.to_u32() == 0x800704C7 { return [] } // ERROR_CANCELLED
+        win.sys.succeed(shown)?
+        let all: u64 = 0
+        win.sys.succeed(PickApi.get(win.sys.method(dialog, 27), dialog, mut all))? // GetResults
+        defer drop_interface(all)
+        let count: u32 = 0
+        win.sys.succeed(PickApi.count(win.sys.method(all, 7), all, mut count))?
+        let paths: Vec<str> = []
+        for i in 0..count {
+            let item: u64 = 0
+            win.sys.succeed(PickApi.at(win.sys.method(all, 8), all, i, mut item))?
+            defer drop_interface(item)
+            paths.push(path_of(item)?)
+        }
+        paths
+    }
+}
+
+/// What a program provides to get it on the real Windows, beside [[Live]] and [[win.sys.Kernel]].
+pub bundle PickerLive = { PickApi, Picker.Live }

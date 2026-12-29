@@ -1,0 +1,68 @@
+/// Files that the person drops on a window.
+namespace win.desktop
+
+pub service Drops {
+    /// Whether the window takes files. Only the thread of the window may call this and [[Drops.take]].
+    fn accept(window: u64, is: bool);
+    /// The paths of what was dropped since the last time.
+    fn take() -> Vec<str>;
+}
+
+priv shareable extern service DropApi {
+    fn accept(window: u64, is: i32) = "DragAcceptFiles";
+    fn name(drop: u64, which: u32, out: u64, room: u32) -> u32 = "DragQueryFileW";
+    fn finish(drop: u64) = "DragFinish";
+    fn listen(window: u64, heard: std.ffi.CFn<fn(u64, u32, u64, u64, u64, u64) -> u64>, id: u64, at: u64) -> i32 = "SetWindowSubclass";
+    fn pass(window: u64, message: u32, w: u64, l: u64) -> u64 = "DefSubclassProc";
+
+    @c_symbol("win_desktop_message")
+    fn heard() -> std.ffi.CFn<fn(u64, u32, u64, u64, u64, u64) -> u64>;
+}
+
+priv const DROPPED: u32 = 0x233 // WM_DROPFILES
+
+/// `at` is where [[Drops.Live]] looks for the files.
+@c_fn("win_desktop_message")
+priv fn window_heard(window: u64, message: u32, w: u64, l: u64, _id: u64, at: u64) -> u64 {
+    provide { std.Unsafe } { provide { DropApi, win.sys.Kernel } {
+        if message != DROPPED { return DropApi.pass(window, message, w, l) }
+        let before = win.sys.load_u64(at)
+        if before != 0 { DropApi.finish(before) }
+        win.sys.store_u64(at, w)
+        0
+    } }
+}
+
+priv fn close_drops(move dropped: win.sys.Block) needs { DropApi, win.sys.Kernel } {
+    let last = win.sys.load_u64(dropped.address)
+    if last != 0 { DropApi.finish(last) }
+    win.sys.Block.free(move dropped)
+}
+
+pub layer Drops.Live: Drops needs { DropApi, win.sys.Kernel } {
+    let dropped: win.sys.Block = win.sys.Block.new(8)
+    defer close_drops(move dropped)
+
+    fn accept(window: u64, is: bool) {
+        let _ = DropApi.listen(window, DropApi.heard(), 1, dropped.address)
+        DropApi.accept(window, if is { 1 } else { 0 })
+    }
+    fn take() -> Vec<str> {
+        let drop = win.sys.load_u64(dropped.address)
+        if drop == 0 { return [] }
+        win.sys.store_u64(dropped.address, 0)
+        defer DropApi.finish(drop)
+        [name_of(drop, i) for i in 0..DropApi.name(drop, std.u32.MAX, 0, 0)]
+    }
+}
+
+priv fn name_of(drop: u64, which: u32) -> str needs { DropApi, win.sys.Kernel } {
+    let units = DropApi.name(drop, which, 0, 0)
+    let room = win.sys.Block.new((units.to_u64() + 1) * 2)
+    defer win.sys.Block.free(move room)
+    let _ = DropApi.name(drop, which, room.address, units + 1)
+    std.utf16.utf16_to_utf8_lossy(win.sys.units_of(win.sys.load_bytes(room.address, units.to_u64() * 2)))
+}
+
+/// What a program provides to get it on the real Windows, beside [[win.sys.Kernel]].
+pub bundle DropsLive = { DropApi, Drops.Live }
