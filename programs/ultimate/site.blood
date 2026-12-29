@@ -18,6 +18,7 @@ priv const PAIR: server.Route = server.Route { area: 1, number: 0 }
 priv const PICTURE: server.Route = server.Route { area: 3, number: 0 }
 priv const DIAGRAM: server.Route = server.Route { area: 4, number: 0 }
 priv const EXPORT: server.Route = server.Route { area: 5, number: 0 }
+priv const SONG: server.Route = server.Route { area: 6, number: 0 }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -59,6 +60,8 @@ pub layer Site(move keys: Keys, move web: str): server.Site needs { std.sys.Fs, 
         server.add_route(mut b, DIAGRAM, .Get, "/api/diagram")
         server.add_area(mut b, EXPORT.area, 2)
         server.add_route(mut b, EXPORT, .Get, "/api/export")
+        server.add_area(mut b, SONG.area, 2)
+        server.add_route(mut b, SONG, .Get, "/api/song")
         server.add_route(mut b, PAGE, .Get, "/")
         server.add_route(mut b, PAGE, .Get, "/*place")
     }
@@ -68,6 +71,9 @@ pub layer Site(move keys: Keys, move web: str): server.Site needs { std.sys.Fs, 
         if route == PAGE { return page(web, std.text.from_utf8_lossy(request.path()), request) }
         if route == PICTURE {
             return match client_of(keys, request) { .Ok(client) => picture(client, std.text.from_utf8_lossy(request.query())), .Err(_) => http.Response.status(401) }
+        }
+        if route == SONG {
+            return match client_of(keys, request) { .Ok(client) => song(client, asked(std.text.from_utf8_lossy(request.query()), "id"), request.header("Range") ?? ""), .Err(_) => http.Response.status(401) }
         }
         if route == DIAGRAM { return if client_of(keys, request) is .Ok(_) { diagram_of(std.text.from_utf8_lossy(request.query())) } else { http.Response.status(401) } }
         if route == EXPORT {
@@ -103,6 +109,42 @@ priv fn picture(client: host.Client, query: str) -> http.Response needs { host.C
     let .Ok(bytes) = try std.enc.base64_decode_vec(std.bytes.of_str(found.data), .Standard) else { return http.Response.status(404) }
     if !found.kind.starts_with("image/") { return http.Response.status(404) }
     shown_safely(http.Response.bytes(200, bytes).with_content_type(found.kind))
+}
+
+@derive(std.Json)
+priv struct SongId { priv song: str }
+@derive(std.Json)
+priv struct SongAt { priv path: str }
+
+/// A browser that asks for the rest of a song gets so much of it, and asks again. So nobody waits for a whole one.
+priv const PIECE: u64 = 2 << 20
+
+/// `?id=...`: the sound of a song, for `<audio>`.
+priv fn song(client: host.Client, id: str, range: str) -> http.Response needs { std.sys.Fs, host.Crew, host.Apps, host.Guard, host.Notify, host.Guests } {
+    let .Done { output, .. } = host.answer_one(client, std.json.encode(wire.Ask.Call { id: 1, action: "music.file", input: std.json.encode(SongId { song: id.clone() }), confirm: "" })) else { return http.Response.status(404) }
+    let .Ok(at) = try std.json.decode<SongAt>(output) else { return http.Response.status(404) }
+    let kind = std.mime.from_path(at.path) ?? "application/octet-stream"
+    match try piece_of(at.path, range) {
+        .Ok(piece) => piece.with_content_type(kind).with_header("Accept-Ranges", "bytes").with_header("X-Content-Type-Options", "nosniff").with_header("Cache-Control", "private, no-cache")
+        .Err(_) => http.Response.status(404)
+    }
+}
+
+priv fn piece_of(path: str, range: str) -> http.Response needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer { let _ = try std.sys.Fs.close(move file) }
+    let size = std.sys.Fs.stat_fd(file)?.len
+    let (from, end, status): (u64, u64, u16) = match http.parse_byte_range(range, size) {
+        .Satisfied(part) => (part.start, std.num.min(part.end, part.start + PIECE), 206)
+        .Unsatisfiable => return http.Response.status(416).with_header("Content-Range", "bytes */$size")
+        .None | .Ignore => if size <= server.MAX_BODY { (0, size, 200) } else { return http.Response.status(413) }
+    }
+    let bytes = std.bytes.Bytes.with_capacity(end - from)
+    while bytes.len() < end - from {
+        if std.sys.Fs.read_at(file, from + bytes.len(), end - from - bytes.len(), mut bytes)? == 0 { break }
+    }
+    let whole = http.Response.bytes(status, std.bytes.Bytes.into_vec(move bytes))
+    if status == 206 { whole.with_header("Content-Range", "bytes $from-${end - 1}/$size") } else { whole }
 }
 
 priv fn asked(query: str, name: str) -> str { (try std.url.query_param(query, name)).ok() ?? "" }
