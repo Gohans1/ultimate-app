@@ -1,7 +1,6 @@
 // The hands of the page. What it shows and what a press means is decided in Blood, in `ui/web`; this does what the answer
 // says, see `web.Site.answer` and `dom.Tree.change`, and tells what the person does.
 import * as note from './note.js'
-import * as hands from './hands.js'
 
 const SVG = 'http://www.w3.org/2000/svg'
 const nodes = new Map([[0, document.body]])
@@ -75,7 +74,6 @@ function obey(orders) {
     document.getElementById('title')?.focus({ preventScroll: true })
     if (visiting) document.getElementById('scroll').scrollTop = scrolled.get(orders.go) ?? 0
   }
-  hands.look()
   for (const [key, value] of orders.keep) keep(`note:${key}`, value)
   note.follow(orders.note, orders.half)
   if (orders.studio) studio?.follow(orders)
@@ -87,22 +85,12 @@ function obey(orders) {
   if (orders.file) take(orders.file)
   if (orders.pair) pair(orders.pair)
   if (orders.notify !== null) notify(orders.notify)
-  if (orders.sound) play()
-  if (orders.choose) send(orders.choose)
   wait = orders.wait
   if (orders.dress) wear(orders.dress)
   if (orders.language !== document.documentElement.lang) document.documentElement.lang = localStorage.language = orders.language
   // A page that is still another version right after that is what the computer has.
   if (orders.reload && Date.now() - (sessionStorage.reloaded ?? 0) > 60_000) { sessionStorage.reloaded = Date.now(); location.reload() }
 }
-
-// While this browser plays the music, `sound.js` has a connection of its own.
-async function play() { (await import('./sound.js')).start(browser(), is => tell('page_sounds', is)) }
-
-// Sends the files that were dropped, or that the person is asked for.
-async function send(sending, dropped) { (await import('./files.js')).send(sending, dropped, (left, action, trouble) => tell('page_sends', left, action, trouble)) }
-
-const browser = () => `${navigator.userAgentData?.platform || 'Browser'} · ${navigator.userAgentData?.brands?.at(-1)?.brand || 'web'}`
 
 // `dress.js` puts it on again before anything is drawn the next time.
 function wear(dress) {
@@ -214,7 +202,7 @@ addEventListener('click', e => {
   if (node.dataset.hold) document.getElementById(node.dataset.hold)?.focus()
 })
 // A small picture that did not arrive is only its ground.
-addEventListener('error', e => { if (e.target.matches?.('.thumb img, .cover img')) e.target.src = 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=' }, true)
+addEventListener('error', e => { if (e.target.matches?.('.thumb img')) e.target.src = 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=' }, true)
 // A press in a list keeps the focus in the field it belongs to.
 addEventListener('pointerdown', e => { if (numbered(e, 'hold')) e.preventDefault() })
 addEventListener('mousedown', e => { if (numbered(e, 'hold')) e.preventDefault() })
@@ -229,12 +217,6 @@ addEventListener('contextmenu', e => {
 addEventListener('close', e => { if (e.target.isConnected && e.target.dataset?.close) event(e.target, 'close') }, true)
 addEventListener('toggle', e => { if (e.newState === 'closed' && e.target.isConnected && e.target.dataset?.close) event(e.target, 'close') }, true)
 
-addEventListener('dragover', e => { if (!e.defaultPrevented && e.dataTransfer.types.includes('Files') && e.target.closest?.('[data-drops]')) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy' } })
-addEventListener('drop', e => {
-  const page = !e.defaultPrevented && e.dataTransfer.files.length && e.target.closest?.('[data-drops]')
-  if (page) { e.preventDefault(); send(JSON.parse(page.dataset.drops), [...e.dataTransfer.files]) }
-})
-
 addEventListener('keydown', e => {
   if (e.isComposing) return
   const node = numbered(e, 'key')
@@ -245,7 +227,6 @@ addEventListener('keydown', e => {
     const place = document.querySelectorAll('.places .branch .place')[+e.key + 1]
     if (place) { e.preventDefault(); return place.click() }
   }
-  if (hands.shortcut(e)) return
   // Menus and groups of choices are one stop for Tab, and arrows go round in them.
   const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key]
   const group = step && e.target.closest?.('[role=menu],[role=radiogroup]')
@@ -277,7 +258,8 @@ function connect() {
 }
 
 async function pair(code) {
-  const answer = await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, name: browser() }) }).catch(() => null)
+  const name = `${navigator.userAgentData?.platform || 'Browser'} · ${navigator.userAgentData?.brands?.at(-1)?.brand || 'web'}`
+  const answer = await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, name }) }).catch(() => null)
   const wrong = !answer ? 'The computer does not answer. Try again.' : answer.ok ? '' : (await answer.json().catch(() => ({}))).message || 'This code is not right.'
   tell('page_paired', wrong)
   if (!wrong) connect()
@@ -309,7 +291,6 @@ const program = await WebAssembly.instantiateStreaming(fetch(document.getElement
 blood = program.instance.exports
 blood.__wasm_call_ctors?.()
 page = call('page_open', Date.now(), -new Date().getTimezoneOffset(), location.pathname, localStorage.language ?? 'en', navigator.language, JSON.stringify(Object.entries(localStorage).filter(([key]) => key.startsWith('note:')).map(([key, value]) => [key.slice(5), value])))
-hands.start(event)
 note.start(deed => deed ? tell('page_note', deed, Date.now()) : tell('page_tick', Date.now()))
 const phone = matchMedia('(max-width: 640.9px)')
 phone.onchange = () => tell('page_sized', phone.matches)
