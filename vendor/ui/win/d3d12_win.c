@@ -308,7 +308,7 @@ static UiWinShared *shared_create_new(bool prefer_warp, uint64_t generation) {
     UINT dxgi_flags = g_debug_layer_on ? DXGI_CREATE_FACTORY_DEBUG : 0u;
     if (env_is_one("BLOOD_UI_FORCE_WARP")) prefer_warp = true;
 
-    HRESULT hr = CreateDXGIFactory2(dxgi_flags, &IID_IDXGIFactory6, (void **)&s->factory);
+    ui_t("gpu: begin"); HRESULT hr = CreateDXGIFactory2(dxgi_flags, &IID_IDXGIFactory6, (void **)&s->factory);
     if (FAILED(hr) || !s->factory) {
         if (dxgi_flags != 0u) {
             hr = CreateDXGIFactory2(0u, &IID_IDXGIFactory6, (void **)&s->factory);
@@ -319,7 +319,7 @@ static UiWinShared *shared_create_new(bool prefer_warp, uint64_t generation) {
         }
     }
 
-    s->is_warp = false;
+    ui_t("factory"); s->is_warp = false;
     if (!prefer_warp) {
         // Select minimum-power adapter and inspect GetDesc1 BEFORE D3D12CreateDevice so Optimus
         // dGPUs are never woken by enumeration or device creation.
@@ -339,7 +339,7 @@ static UiWinShared *shared_create_new(bool prefer_warp, uint64_t generation) {
             bool is_basic_render = (desc.VendorId == 0x1414u && desc.DeviceId == 0x008cu);
             bool skip = FAILED(hd) || ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u) || is_basic_render;
             if (!skip) {
-                hr = D3D12CreateDevice((IUnknown *)adapter, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&s->device);
+                ui_t("adapter"); hr = D3D12CreateDevice((IUnknown *)adapter, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&s->device);
                 if (SUCCEEDED(hr) && s->device) {
                     COM_RELEASE(adapter);
                     break;
@@ -365,7 +365,7 @@ static UiWinShared *shared_create_new(bool prefer_warp, uint64_t generation) {
         s->is_warp = true;
     }
 
-    D3D12_COMMAND_QUEUE_DESC qd = {
+    ui_t("device"); D3D12_COMMAND_QUEUE_DESC qd = {
         .Type = D3D12_COMMAND_LIST_TYPE_DIRECT,
         .Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
         .Flags = D3D12_COMMAND_QUEUE_FLAG_NONE,
@@ -376,16 +376,41 @@ static UiWinShared *shared_create_new(bool prefer_warp, uint64_t generation) {
         shared_destroy(s);
         return NULL;
     }
-    return s;
+    ui_t("queue and pipelines"); return s;
 }
 
-static UiWinShared *shared_acquire(bool prefer_warp) {
+// The driver of a graphics card takes 150 ms and more to load, WARP 15. So the first pictures are drawn by WARP, and the
+// card takes over as another generation once it is there. `g_card` ends when it is, or when there is none.
+static HANDLE        g_card = NULL;
+
+static DWORD WINAPI load_card(void *hwnd) {
+    AcquireSRWLockExclusive(&g_dev_lock);
+    uint64_t gen = g_next_gen[0]++;
+    ReleaseSRWLockExclusive(&g_dev_lock);
+    UiWinShared *s = shared_create_new(false, gen);
+    if (!s) return 0u;
+    s->ref_count = 0u;
+    AcquireSRWLockExclusive(&g_dev_lock);
+    bool is_wanted = !s->is_warp && g_current[0] && g_current[0]->is_warp;
+    if (is_wanted) g_current[0] = s;
+    ReleaseSRWLockExclusive(&g_dev_lock);
+    if (is_wanted) (void)PostMessageW((HWND)hwnd, WM_APP_WAKE, 0u, 0); else shared_destroy(s);
+    return 0u;
+}
+
+static UiWinShared *shared_acquire(bool prefer_warp, HWND shown_in) {
     uint32_t idx = prefer_warp ? 1u : 0u;
     AcquireSRWLockExclusive(&g_dev_lock);
     UiWinShared *s = g_current[idx];
     if (!s) {
         uint64_t gen = g_next_gen[idx]++;
-        s = shared_create_new(prefer_warp, gen);
+        bool is_quick = shown_in && !prefer_warp && !g_card;
+        s = shared_create_new(prefer_warp || is_quick, gen);
+        if (is_quick && s) g_card = CreateThread(NULL, 0u, load_card, (void *)shown_in, 0u, NULL);
+        if (is_quick && !g_card) {
+            shared_destroy(s);
+            s = shared_create_new(false, gen);
+        }
         if (!s) {
             ReleaseSRWLockExclusive(&g_dev_lock);
             return NULL;
@@ -817,7 +842,7 @@ static bool configure_targets(UiGpu *g) {
                 }
             }
         }
-        g->swapchain_gen++;
+        g->swapchain_gen++; ui_t("swapchain");
     } else {
         UINT sc_flags = g->swapchain_waitable ? (UINT)DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0u;
         HRESULT hr = IDXGISwapChain3_ResizeBuffers(
@@ -1037,7 +1062,7 @@ UiGpu *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t heigh
     g->clips    = calloc(MAX_CLIPS, sizeof(ClipRect));
     g->imgs     = calloc(MAX_IMAGE_INSTS, sizeof(ImageInst));
     g->text     = ui_text_create(g->scale);
-    g->shared   = shared_acquire(g->surf.prefer_warp);
+    g->shared   = shared_acquire(g->surf.prefer_warp, g->headless ? NULL : (HWND)g->surf.hwnd);
 
     if (!g->fence_ev || !g->quads || !g->tris || !g->glyphs || !g->clips || !g->imgs || !g->text || !g->shared) {
         ui_gpu_destroy(g);
@@ -1174,6 +1199,14 @@ static bool check_device_ok(UiGpu *g) {
         return false;
     }
     return ui_gpu_recover_device_removed(g);
+}
+
+bool ui_gpu_card_came(const UiGpu *g) { return g && !g->device_lost && shared_has_newer_gen(g->dev_gen, g->surf.prefer_warp); }
+
+// An image lives on one device. What is uploaded before the card is there would be lost with WARP.
+static bool settle(UiGpu *g) {
+    if (g_card && g->shared && g->shared->is_warp) (void)WaitForSingleObject(g_card, INFINITE);
+    return check_device_ok(g);
 }
 
 // -----------------------------------------------------------------------------
@@ -1398,7 +1431,7 @@ uint64_t ui_gpu_render(
     if (!check_device_ok(g) || !configure_targets(g)) return 0uLL;
     bool use_offscreen = g->headless || ((flags & UI_PRESENT_OFFSCREEN) != 0u);
     if (!use_offscreen) {
-        wait_frame_latency(g, FRAME_LATENCY_WAIT_MS);
+        ui_t("render: begin"); wait_frame_latency(g, FRAME_LATENCY_WAIT_MS); ui_t("render: waited");
     }
     ui_text_begin_frame(g->text);
 
@@ -1699,7 +1732,7 @@ uint64_t ui_gpu_render(
     ID3D12CommandQueue_ExecuteCommandLists(g->shared->queue, 1u, lists);
 
     if (!use_offscreen && g->swapchain) {
-        HRESULT phr = IDXGISwapChain3_Present(g->swapchain, 1u, 0u);
+        ui_t("render: drawn"); HRESULT phr = IDXGISwapChain3_Present(g->swapchain, 1u, 0u); ui_t("render: presented");
         if (phr == DXGI_ERROR_DEVICE_REMOVED || phr == DXGI_ERROR_DEVICE_RESET) {
             g->frame_latency_ready = false;
             g->device_lost = true;
@@ -1758,6 +1791,7 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
     }
 
     ID3D12Resource *tex = NULL;
+    if (!settle(g)) return 0u;
     if (!upload_rgba_to_tex(g, rgba, w, h, w * 4u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, &tex)) return 0u;
     // upload_rgba_to_tex already synchronized the queue before returning.
     COM_RELEASE(g->images[slot - 1u].tex);
@@ -1785,6 +1819,7 @@ bool ui_gpu_upload_external_pixels(
     if ((uint64_t)rb * (uint64_t)h > pixels_len) return false;
     DXGI_FORMAT fmt = (order == PixelOrder_Bgra8) ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     ID3D12Resource *tex = NULL;
+    if (!settle(g)) return false;
     if (!upload_rgba_to_tex(g, pixels, w, h, rb, fmt, &tex)) return false;
     // upload_rgba_to_tex already synchronized the queue before returning.
     COM_RELEASE(g->externals[slot - 1u].tex);

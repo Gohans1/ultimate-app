@@ -680,7 +680,7 @@ UiText *ui_text_create(float scale) {
     t->scale = (isfinite(scale) && scale >= 0.5f) ? scale : 1.0f;
     t->next_face_id = 1u;
 
-    HRESULT hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, &UI_IID_IDWriteFactory3, (IUnknown **)&t->factory);
+    ui_t("text: begin"); HRESULT hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, &UI_IID_IDWriteFactory3, (IUnknown **)&t->factory);
     if (FAILED(hr) || !t->factory) {
         fprintf(stderr, "ui text_win: DWriteCreateFactory(IDWriteFactory3) failed (0x%08lx)\n", (unsigned long)hr);
         ui_text_destroy(t);
@@ -702,6 +702,7 @@ UiText *ui_text_create(float scale) {
         return NULL;
     }
 
+    ui_t("text: collection and fallback");
     // Default system faces: Segoe UI (regular/medium/semibold/bold/light) + Cascadia Mono / Consolas.
     static const DWRITE_FONT_WEIGHT sans_w[4] = {
         DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_MEDIUM,
@@ -743,7 +744,7 @@ UiText *ui_text_create(float scale) {
         ui_text_destroy(t);
         return NULL;
     }
-    forget_glyphs(t);
+    ui_t("text: slots"); forget_glyphs(t);
     return t;
 }
 

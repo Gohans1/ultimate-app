@@ -3,6 +3,7 @@
 #pragma once
 #include "../ui_host_abi.h"
 #include <math.h>
+void ui_t(const char *what);
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -185,6 +186,8 @@ bool     ui_gpu_save_png(UiGpu *g, const char *path);
 // DirectComposition hook: returns IDXGISwapChain3* (opaque void*) and monotonic generation.
 void    *ui_gpu_swapchain(UiGpu *g);
 uint64_t ui_gpu_swapchain_gen(const UiGpu *g);
+// The graphics card is ready, and the next picture moves to it.
+bool     ui_gpu_card_came(const UiGpu *g);
 // Frame-latency waitable swapchain hook: returns the DXGI waitable HANDLE (opaque void*) while
 // the next onscreen present still needs to consume a semaphore token (else NULL when headless,
 // device-lost, non-waitable, or already acquired), and marks that token acquired after a wait.
@@ -227,6 +230,7 @@ typedef enum UiWinCursor {
     UI_WIN_CURSOR_NOT_ALLOWED = 7
 } UiWinCursor;
 
+#define WM_APP_WAKE (WM_APP + 1u)
 // Posts a zero-polling wake signal (PostMessageW(hwnd, WM_APP + 1, 0, 0) + wake event)
 // to wake a UI thread blocked in blood_ui_poll / MsgWaitForMultipleObjectsEx.
 uint64_t ui_win_post_wake(uint64_t host);
