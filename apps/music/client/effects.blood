@@ -1,0 +1,146 @@
+/// What `update` asks of the program that runs it, and what comes back.
+namespace music.client
+
+/// When a message arrived.
+@derive(Copy, Eq, Show)
+pub struct Moment {
+    pub unix_ms: i64,
+    /// Milliseconds on a clock that only moves on, for measuring how long things take.
+    pub steady_ms: f64,
+}
+
+@derive(Eq)
+pub enum Effect {
+    /// Answered with `Msg.Answered`, which carries `asked` back. Calls run at the same time, and may be answered in any order.
+    /// A call that wants a yes gets it at once: the dialogs here have asked already.
+    Ask { asked: Asked, request: action.Request<action.Nothing> },
+    /// A stream whose items come as `Msg.Heard`, for as long as the page is open.
+    Follow { topic: Topic, request: action.Request<action.Nothing> },
+    /// Answered with `Msg.Elapsed` once. A timer nobody waits for any more is let run out.
+    StartTimer { timer: Timer, after_ms: u64 },
+    /// Puts text on the clipboard. Answered with `Msg.Copied`, which carries `copied` back, if it worked.
+    CopyText { text: str, copied: Copied },
+    /// Gives up a call nobody waits for any more. Its answer is dropped.
+    Abandon { asked: Asked },
+    /// Lets the user pick files. Answered with `Msg.Picked`, unless they pick none.
+    PickFiles { purpose: FilesFor },
+    /// Lets the user choose where to put a new file. Answered with `Msg.PickedPlace`, unless they choose none.
+    PickPlace { name: str },
+    /// Takes in a file of this device, and answers as `Ask` does.
+    Send { asked: Asked, file: PickedFile },
+    /// Scrolls the row at this place of `View.shown` into view.
+    ShowRow { row: u64 },
+    /// The language of the whole program, by its code.
+    SetLanguage { code: str },
+}
+
+/// What the program says by itself.
+@derive(Copy, Eq, Show)
+pub enum Topic { Now, Changes, Log, Settings, Kept }
+
+/// A file the user picked: a path of the engine's computer, or a number by which the page keeps it.
+@derive(Eq, Show)
+pub struct PickedFile { pub name: str, pub size: u64, pub source: str }
+
+/// What was put on the clipboard.
+@derive(Copy, Eq, Show)
+pub enum Copied { Logs, Link { menu: u64 } }
+
+/// The outcome of a call.
+@derive(Eq, Show)
+pub enum Outcome {
+    /// JSON.
+    Reply { answer: str },
+    /// The engine turned it down. `status` is the number its web page has for that.
+    Refused { status: u16, error: action.Error },
+    /// The engine never answered.
+    Unreachable { reason: str },
+}
+
+pub fn Outcome.of(result: Result<str, action.Error>) -> Outcome {
+    match result {
+        .Ok(answer) => .Reply { answer: answer.clone() },
+        .Err(error) if error.code.starts_with("wire.") => .Unreachable { reason: error.message.clone() },
+        .Err(error) => .Refused { error: error.clone(), status: match error.reason {
+            .Invalid => 400, .Denied | .Unconfirmed => 403, .NotFound => 404, .Conflict => 409, .Unavailable => 429, _ => 500,
+        } },
+    }
+}
+
+/// What the engine answered, unless it turned the call down.
+priv fn answer_of<T: std.Json>(o: Outcome) -> Option<T> {
+    let .Reply(answer) = o else { return .None }
+    (try action.read_json<T>(answer, "the answer")).ok()
+}
+
+/// Why it was turned down, in the person's language.
+priv fn refusal_words(l: music.i18n.Locale, error: action.Error) -> str { in_language(l, music.face.said(error)) }
+
+/// Why a song did not come, by its code.
+pub fn trouble_words(l: music.i18n.Locale, code: str) -> str { in_language(l, music.face.trouble(code)) }
+
+priv fn in_language(l: music.i18n.Locale, words: action.Words) -> str { if l.lang == .Vi { words.vi.clone() } else { words.en.clone() } }
+
+/// What a call was for, and what is left to do once it's answered.
+@derive(Eq)
+pub enum Asked {
+    /// Nothing depends on the answer.
+    Nothing,
+    Library { number: u64 },
+    Queue { number: u64 },
+    SavedMasterVolume,
+    SavedVolume { track_id: str, change: u64 },
+    Home { number: u64 },
+    Playlists { number: u64 },
+    OpenPlaylist { load: u64 },
+    PlayPlaylist(PlaylistPlay),
+    /// A playlist was renamed or got another cover.
+    ChangedPlaylist(Change),
+    Reordered(OrderBefore),
+    AddedToPlaylist { playlist_id: str, from: AddedFrom },
+    Memberships { menu: u64 },
+    /// Which playlists hold the song playing.
+    SongPlaylists { number: u64 },
+    CreatedPlaylist,
+    SavedMix { mix_id: Option<str> },
+    DeletedPlaylist { gone: Vec<str> },
+    /// `None` for all tracks that failed.
+    Retried { track_id: Option<str> },
+    Imported { kind: ImportKind, run: u64 },
+    /// `rest` waits for this one.
+    ScannedPaths { rest: Vec<str> },
+    Kept { is_restore: bool },
+    StudioTrack { track_id: str },
+    StudioSlices { track_id: str },
+    CreatedSlice { track_id: str },
+    SavedSlice { status: StudioStatus },
+    DeletedSlice { id: str },
+    /// `items_before` are the open playlist's, from before the change was shown there.
+    Deleted { deletion: Deletion, from: DeletedFrom, items_before: Vec<music.model.PlaylistItemWithDetails> },
+}
+
+@derive(Eq, Show)
+pub enum Timer {
+    /// The song went on a little.
+    PassTime { run: u64 },
+    /// The same for what the studio plays.
+    PassStudio { run: u64 },
+    SaveVolume { track_id: str, change: u64 },
+    ForgetCopied { copy: u64 },
+    CloseMenu { menu: u64 },
+    SaveSlice { change: u64 },
+    ForgetStudioStatus { number: u64 },
+}
+
+/// One message being handled: when, and the effects so far.
+priv struct Step {
+    at: Moment,
+    effects: Vec<Effect> = [],
+}
+
+priv fn ask<T>(mut c: Step, move asked: Asked, request: action.Request<T>) { c.effects.push(.Ask { asked, request: face.plain(request) }) }
+
+/// Nothing depends on the answer: what comes of it is heard.
+priv fn tell<T>(mut c: Step, request: action.Request<T>) { ask(mut c, .Nothing, request) }
+
+priv fn start_timer(mut c: Step, move timer: Timer, after_ms: u64) { c.effects.push(.StartTimer { timer, after_ms }) }

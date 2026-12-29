@@ -7,6 +7,8 @@ priv const MIN_BACKUP_BYTES: u64 = 50
 @derive(Eq)
 priv enum Keep { Write { path: str }, Read { path: str } }
 
+priv struct Keeping { work: Option<Keep> = .None, shown: music.Kept = music.Kept {} }
+
 priv fn keep(desk: Desk, what: Keep) needs { Works } fails { action.Error } {
     let path = match what { .Write { path } | .Read { path } => path.clone() }
     music.media.validate_safe_local_audio_path(path) catch { e => fail wrong("music.path", "this path cannot be used: ${e.message()}", "name a file on this computer") }
@@ -15,14 +17,25 @@ priv fn keep(desk: Desk, what: Keep) needs { Works } fails { action.Error } {
         let there = std.sys.Fs.stat(path) catch { _ => fail gone("music.no_backup", "there is no such file") }
         if there.len < MIN_BACKUP_BYTES { fail wrong("music.no_backup", "the file is no backup", "choose another one") }
     }
-    let is_free = desk.keeping.with { mut k => if k is .Some(_) { false } else { k = .Some(what.clone()); true } }
+    let is_free = desk.keeping.with { mut k =>
+        if k.work is .Some(_) { return false }
+        k.work = .Some(what.clone())
+        k.shown = music.Kept { number: k.shown.number + 1, is_running: true, is_reading: what is .Read { .. } }
+        music.KEPT.publish(k.shown.clone())
+        true
+    }
     if !is_free { fail action.Error { reason: .Conflict, message: "a backup is being written or read", next: "wait until it is done", code: "music.keeping" } }
     action.Host.start(music.Actions.Api.keeping())
 }
 
 priv fn keep_all(desk: Desk, stop: action.Stop) needs { Works, sql.Db, win.sqlite.LastError } {
-    let what = desk.keeping.with({ mut k => k.clone() }) ?? return
-    defer desk.keeping.with { mut k => k = .None }
+    let what = desk.keeping.with({ mut k => k.work.clone() }) ?? return
+    let trouble = "interrupted"
+    defer desk.keeping.with { mut k =>
+        k.work = .None
+        k.shown = music.Kept { is_running: false, trouble: trouble.clone(), ..k.shown.clone() }
+        music.KEPT.publish(k.shown.clone())
+    }
     let since = std.sys.Clock.wall().ns / 1_000_000
     show_kept(what, since, 0)
     let shown: u64 = 0
@@ -35,6 +48,7 @@ priv fn keep_all(desk: Desk, stop: action.Stop) needs { Works, sql.Db, win.sqlit
         }
     }
     let is_written = what is .Write { .. }
+    trouble = if result is .Err(why) { why.message() } else { "" }
     if result is .Err(why) { music.ingest.Log.add(.Error, .System, "${if is_written { "The backup was not written" } else { "The backup was not read" }}: ${why.message()}", .None) }
     action.NOTICES.publish(action.Notice { app: "music", text: outcome(is_written, result), mood: if result is .Ok(0) { .Good } else { .Alert } })
 }

@@ -1,0 +1,194 @@
+/// Starting to play from what the user looks at: a row, a whole page, a playlist, a shelf on Home.
+namespace music.client
+
+/// Play and Shuffle start now; the others queue. With nothing queued to follow, they play too.
+@derive(Copy, Eq, Show)
+pub enum PlayChoice { Play, Shuffle, Queue(Placement) }
+
+pub enum PlayMsg {
+    /// A click on a row of the page shown: plays it, or pauses or resumes it when it's the song playing.
+    Row { row: Row },
+    /// The songs of the page shown, only those the search left.
+    Page { choice: PlayChoice },
+    /// A library page from the sidebar or, `from_home`, from its tile on Home: all it lists.
+    LibraryPage { mode: music.text.PlaybackMode, choice: PlayChoice, from_home: bool },
+    Playlist { id: str, choice: PlayChoice, from_home: bool },
+    /// Shuffles a playlist behind the song playing, which goes on.
+    ShuffleBehindSong { playlist_id: str },
+    /// A song of a shelf on Home, followed by the ones after it.
+    ShelfSong { shelf: music.text.HomeShelf, index: u64 },
+    Shelf { shelf: music.text.HomeShelf, is_shuffle: bool },
+}
+
+/// The last row clicked. Rapid clicks on it again are double clicks, not requests to pause.
+priv struct RowClick {
+    row_id: str,
+    at_ms: f64,
+    /// The `Player.request` of the song it started. `None` when it paused or resumed one.
+    started: Option<u64>,
+}
+
+/// A second click this soon after starting a song doesn't pause it.
+priv const REPEAT_CLICK_MS: f64 = 600.0
+priv const TOGGLE_COOLDOWN_MS: f64 = 300.0
+/// From the moment the song is heard.
+priv const PLAY_COOLDOWN_MS: f64 = 500.0
+
+/// A playlist to play once its items are here.
+@derive(Eq)
+pub struct PlaylistPlay {
+    playlist_id: str,
+    choice: PlayChoice,
+    start: PlaylistStart,
+    from_home: bool = false,
+    /// Only what these words find in it plays. "" for all of it.
+    words: str = "",
+}
+
+priv fn update_plays(mut s: State, mut c: Step, msg: PlayMsg) {
+    match msg {
+        .Row(row) => click_row(mut s, mut c, row),
+        .Page(choice) => if s.view.playlist is .None && s.view.category is .Library(mode) {
+            play_chosen(mut s, mut c, page_listed(s, mode, s.view.shown, searched_words(s.view), false), choice)
+        }
+        .LibraryPage { mode, choice, from_home } => {
+            let rows = library_rows(s, mode)
+            play_chosen(mut s, mut c, page_listed(s, mode, rows, "", from_home), choice)
+        }
+        .Playlist { id, choice, from_home } => start_playlist(mut s, mut c, PlaylistPlay { playlist_id: id.clone(), choice, start: .First, from_home }),
+        .ShuffleBehindSong(id) => {
+            s.last_shuffled_playlist = .Some(id.clone())
+            change_settings(mut c, .{ last_shuffled: .Some(id.clone()) })
+            start_playlist(mut s, mut c, PlaylistPlay { playlist_id: id.clone(), choice: .Shuffle, start: .KeepSong })
+        }
+        .ShelfSong { shelf, index } => {
+            let listed = shelf_listed(s, shelf)
+            play_listed(mut s, mut c, listed, index, false)
+        }
+        .Shelf { shelf, is_shuffle } => {
+            let listed = shelf_listed(s, shelf)
+            play_listed(mut s, mut c, listed, 0, is_shuffle)
+        }
+    }
+}
+
+priv fn full_track_name(s: State) -> str { music.i18n.table.full_track(s.locale) }
+
+/// What is searched for, "" for nothing.
+priv fn searched_words(view: View) -> str { music.text.trim(view.query).clone() }
+
+/// The songs of a library page's rows that can play.
+priv fn page_listed(s: State, mode: music.text.PlaybackMode, rows: [Row], words: str, from_home: bool) -> Listed {
+    let full_track_name = full_track_name(s)
+    let items: Vec<music.text.QueueItem> = []
+    for row in rows {
+        let track = s.library.tracks[row_track(row)]
+        if is_playable(track) {
+            items.push(music.text.QueueItem {
+                queue_item_id: .Some(row_key(s.library, mode, row)),
+                track: track.clone(),
+                segment: if row is .Slice { segment, .. } { s.library.segments[segment].clone() } else { music.text.create_default_full_segment(track, full_track_name) },
+            })
+        }
+    }
+    Listed { list: music.List { what: what_of(mode), words: words.clone() }, items, from_home }
+}
+
+priv fn play_chosen(mut s: State, mut c: Step, move listed: Listed, choice: PlayChoice) {
+    if choice is .Queue(placement) && enqueue(s, mut c, listed, placement) { return }
+    play_listed(mut s, mut c, listed, 0, choice is .Shuffle)
+}
+
+priv fn shelf_listed(s: State, shelf: music.text.HomeShelf) -> Listed {
+    let shelves = s.home_shelves()
+    let places: Vec<u64> = match shelf {
+        .HeavyRotation => shelves.heavy_rotation.map({ song => song.track }),
+        .RecentlyAdded => shelves.recently_added,
+    }
+    let name = full_track_name(s)
+    let items = places.map { at => music.text.QueueItem { track: s.library.tracks[at].clone(), segment: music.text.create_default_full_segment(s.library.tracks[at], name) } }
+    Listed { list: music.List { what: .Songs, shelf: .Some(shelf_of(shelf)) }, items, from_home: true }
+}
+
+/// Plays the playlist now if its items are here, else once they are.
+priv fn start_playlist(mut s: State, mut c: Step, move play: PlaylistPlay) {
+    if s.view.playlist is .Some(open) && open.id == play.playlist_id && open.items.len() > 0 {
+        let items = open.items.clone()
+        play_playlist_items(mut s, mut c, play, items)
+    } else {
+        let id = play.playlist_id.clone()
+        ask(mut c, .PlayPlaylist(play), music.Actions.Api.held(music.OfPlaylist { playlist: id }))
+    }
+}
+
+priv fn on_playlist_to_play(mut s: State, mut c: Step, move play: PlaylistPlay, outcome: Outcome) {
+    if answer_of<music.Held>(outcome) is .Some(held) { play_playlist_items(mut s, mut c, play, items_of(s.library, held.items)) }
+}
+
+priv fn play_playlist_items(mut s: State, mut c: Step, move play: PlaylistPlay, listed: Vec<music.model.PlaylistItemWithDetails>) {
+    let playable = listed.filter { item => is_playable(item.track) }
+    if play.words != "" {
+        let found = music.text.search_items(mut s.search, playable, play.words, { (item: music.model.PlaylistItemWithDetails) -> music.text.SearchableFields => item_fields(item) })
+        playable = found.map { at => playable[at].clone() }
+    }
+    let name = full_track_name(s)
+    let items: Vec<music.text.QueueItem> = []
+    for at in playlist_order(s, play.playlist_id, playable) { items.push(playlist_queue_item(s.library, playable[at], name)) }
+    let index = if play.start is .Item(wanted) { items.find_index({ item => item.queue_item_id is .Some(own) && own == wanted }) ?? 0 } else { 0 }
+    let list = music.List { playlist: play.playlist_id.clone(), words: play.words.clone(), sort: sort_of(s.view.playlist_sort) }
+    let all = Listed { list, items, is_playlist: true, from_home: play.from_home }
+    if play.choice is .Queue(placement) && enqueue(s, mut c, all, placement) { return }
+    play_listed(mut s, mut c, all, index, play.choice is .Shuffle, play.start is .KeepSong)
+}
+
+/// At the library's volume: the item can be from before it was changed.
+priv fn playlist_queue_item(library: Library, item: music.model.PlaylistItemWithDetails, full_track_name: str) -> music.text.QueueItem {
+    let volume = if library.track(item.track.id) is .Some(known) { known.volume } else { item.track.volume }
+    music.text.QueueItem {
+        queue_item_id: .Some(item.id.clone()),
+        track: music.model.Track { volume, ..item.track.clone() },
+        segment: item.segment.clone() ?? music.text.create_default_full_segment(item.track, full_track_name),
+    }
+}
+
+priv fn click_row(mut s: State, mut c: Step, row: Row) {
+    let id = row_id(s, row) ?? return
+    if !is_row_playable(s, row) { return }
+    let now = c.at.steady_ms
+    let is_song = s.is_song_row(row)
+    if s.view.last_click is .Some(click) && click.row_id == id {
+        let is_busy = if click.started is .Some(request) {
+            request == s.player.request && (s.player.phase is .Starting || now < s.player.settled_ms + PLAY_COOLDOWN_MS)
+        } else {
+            now < click.at_ms + TOGGLE_COOLDOWN_MS
+        }
+        if is_busy { return }
+    }
+    // A double click on another row than the last one still counts from when that one started
+    if is_song && s.view.last_click is .Some(click) && click.started is .Some(_) && now < click.at_ms + REPEAT_CLICK_MS { return }
+    if is_song {
+        toggle_play(mut s, mut c)
+    } else {
+        play_row(mut s, mut c, row, id)
+    }
+    let started: Option<u64> = if is_song { .None } else { .Some(s.player.request) }
+    s.view.last_click = .Some(RowClick { row_id: id, at_ms: now, started })
+}
+
+priv fn is_row_playable(s: State, row: Row) -> bool {
+    if row is .Item(at) { return s.view.playlist is .Some(open) && is_playable(open.items[at].track) }
+    is_playable(s.library.tracks[row_track(row)])
+}
+
+priv fn play_row(mut s: State, mut c: Step, row: Row, id: str) {
+    let words = searched_words(s.view)
+    if s.view.playlist_id() is .Some(playlist_id) {
+        start_playlist(mut s, mut c, PlaylistPlay { playlist_id, choice: .Play, start: .Item { id: id.clone() }, words })
+        return
+    }
+    let .Library(mode) = s.view.category else { return }
+    let listed = page_listed(s, mode, s.view.shown, words, false)
+    let key = row_key(s.library, mode, row)
+    let index = listed.items.find_index({ item => item.queue_item_id is .Some(own) && own == key }) ?? return
+    play_listed(mut s, mut c, listed, index, false)
+}

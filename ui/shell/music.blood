@@ -1,0 +1,154 @@
+/// The page of Slice Player, which draws itself: `music.screen` as it is, from edge to edge beside the narrow sidebar.
+namespace shell
+
+pub struct Music {
+    /// Made when the page is opened for the first time, and kept with everything it knows.
+    priv model: Option<music.screen.Model> = .None
+    pub is_here: bool = false
+    /// Where it stands in the window.
+    priv rect: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    /// The calls on their way.
+    priv calls: Vec<MusicCall> = []
+    priv called: u64 = 0
+    priv is_connected: bool = false
+}
+
+priv struct MusicCall { number: u64, asked: music.client.Asked, request: action.Request<action.Nothing> }
+
+pub enum AtMusic {
+    Screen(music.screen.Msg),
+    Elapsed(music.client.Timer),
+    Picked { purpose: music.client.FilesFor, files: Vec<music.client.PickedFile> },
+    PickedPlace(str),
+    FilesOver(bool),
+    Dropped(Vec<music.client.PickedFile>),
+    /// The room it was given.
+    Placed(ui.Rect),
+}
+
+/// In front of the numbers and names of its calls.
+priv const OWN: str = "music "
+
+priv const TOPICS: [music.client.Topic; 5] = [.Now, .Changes, .Log, .Settings, .Kept]
+
+fn is_music(tag: str) -> bool { tag.starts_with(OWN) }
+
+fn Shell.is_music(s: Shell) -> bool { s.client.page.body.len() == 1 && s.client.page.body[0] is .Music }
+
+/// Where the page is drawn, to be measured by the window.
+pub fn music_id() -> ui.Id { frame_id().child("alarms").child("page").child("player") }
+
+pub fn Shell.shows_music(s: Shell) -> bool { s.music.is_here }
+
+fn Shell.music_page(s: Shell, mut v: ui.View<Msg>) {
+    let .Some(model) = s.music.model else { return }
+    v.stack("player", ui.Box { h: .Fill }) { mut v =>
+        v.scope("own", { move msg => Msg.Music(.Screen(move msg)) }, { mut v => music.screen.draw(model, mut v) })
+    }
+}
+
+fn Shell.at_music(mut s: Shell, move at: AtMusic, mut cmds: ui.Cmds<Msg>) {
+    if at is .Placed(rect) {
+        s.music.rect = rect
+        let .Some(model) = std.mem.take(mut s.music.model) else { return }
+        model.place(music_id().child("own"), rect.x, rect.y)
+        model.resize(rect.w, rect.h)
+        s.music.model = .Some(move model)
+        return
+    }
+    let msg: music.screen.Msg = match move at {
+        .Screen(msg) => move msg
+        .Elapsed(timer) => .Client(.Elapsed(timer))
+        .Picked { purpose, files } => .Client(.Picked { purpose, files })
+        .PickedPlace(path) => .Client(.PickedPlace { path })
+        .FilesOver(are_over) => .Client(.FilesOver { are_over })
+        .Dropped(files) => .Client(.Dropped { files })
+        .Placed(_) => return
+    }
+    s.tell_music(move msg, mut cmds)
+}
+
+fn Shell.tell_music(mut s: Shell, move msg: music.screen.Msg, mut cmds: ui.Cmds<Msg>) {
+    let .Some(model) = std.mem.take(mut s.music.model) else { return }
+    model.at = moment(s.client.facts.now)
+    let own: ui.Cmds<music.screen.Msg> = ui.Cmds.new()
+    music.screen.on(mut model, move msg, mut own)
+    let there: Vec<ui.Effect<Msg>> = []
+    while own.pop() is .Some(effect) { there.push(effect.map { move msg => Msg.Music(.Screen(move msg)) }) }
+    while there.try_pop() is .Some(effect) { cmds.push(move effect) }
+    let effects = std.mem.take(mut model.effects)
+    s.music.model = .Some(move model)
+    for effect in move effects { s.carry_out(move effect, mut cmds) }
+}
+
+priv fn moment(now: i64) -> music.client.Moment { music.client.Moment { unix_ms: now, steady_ms: now.to_f64() } }
+
+priv fn Shell.carry_out(mut s: Shell, move effect: music.client.Effect, mut cmds: ui.Cmds<Msg>) {
+    match move effect {
+        .Ask { asked, request } => s.call_music(asked, request)
+        .Follow { topic, request } => s.client.begin("$OWN$topic", request)
+        .StartTimer { timer, after_ms } => cmds.after(std.time.millis(after_ms.to_i64()), .Music(.Elapsed(timer)))
+        .CopyText { text, copied } => {
+            s.orders.push(.Copy(text))
+            cmds.send(.Music(.Screen(.Client(.Copied(copied)))))
+        }
+        .Abandon(asked) => if s.music.calls.find_index({ call => call.asked == asked }) is .Some(at) {
+            s.client.end("$OWN${s.music.calls[at].number}")
+            let _ = s.music.calls.try_remove(at)
+        }
+        .PickFiles(purpose) => s.orders.push(.PickSongs(purpose))
+        .PickPlace(name) => s.orders.push(.PickPlace(name))
+        .Send { asked, file } => s.call_music(asked, face.plain(music.Actions.Api.take_in(music.OneSource { path: file.source })))
+        .SetLanguage(code) => s.client.begin("${OWN}language", face.plain(app.Actions.Api.set(action.Patch<app.Settings> { fields: "{\"language\":\"$code\"}" })))
+        // The page scrolls by itself.
+        .ShowRow(_) => {}
+    }
+}
+
+priv fn Shell.call_music(mut s: Shell, move asked: music.client.Asked, move request: action.Request<action.Nothing>) {
+    s.music.called += 1
+    let number = s.music.called
+    s.client.begin("$OWN$number", request)
+    s.music.calls.push(MusicCall { number, asked, request })
+}
+
+/// Opens the page when it is wanted, and tells it what else has changed.
+fn Shell.follow_music(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
+    s.music.is_here = s.is_music()
+    let is_connected = s.client.is_connected()
+    if s.music.model is .None {
+        if !s.music.is_here || !is_connected { return }
+        let language = s.language_tag()
+        let model = music.screen.Model.new(std.num.max(s.music.rect.w, 1.0), std.num.max(s.music.rect.h, 1.0))
+        model.place(music_id().child("own"), s.music.rect.x, s.music.rect.y)
+        model.start(music.client.Start { language, languages: [language.clone()], seed: s.client.facts.now.to_u64(), utc_offset_minutes: s.client.facts.offset.to_i64() })
+        s.music.model = .Some(move model)
+        s.music.is_connected = true
+        s.tell_music(.Client(.Started), mut cmds)
+    }
+    if is_connected != s.music.is_connected {
+        s.music.is_connected = is_connected
+        s.tell_music(.Client(.Connected { is_connected }), mut cmds)
+    }
+    if s.music.model is .Some(model) && (model.client.locale.lang == .Vi) != (s.client.facts.language == .Vi) {
+        let code = s.language_tag()
+        s.tell_music(.Client(.Language { code }), mut cmds)
+    }
+}
+
+priv fn Shell.language_tag(s: Shell) -> str { match s.client.facts.language { .En => "en", .Vi => "vi" } }
+
+fn Shell.music_heard(mut s: Shell, tag: str, item: str, mut cmds: ui.Cmds<Msg>) {
+    for topic in TOPICS { if tag == "$OWN$topic" { return s.tell_music(.Client(.Heard { topic, item: item.clone() }), mut cmds) } }
+}
+
+fn Shell.music_ended(mut s: Shell, tag: str, result: Result<str, action.Error>, mut cmds: ui.Cmds<Msg>) {
+    let at = s.music.calls.find_index({ call => "$OWN${call.number}" == tag }) ?? return
+    let call = s.music.calls.try_remove(at) ?? return
+    if result is .Err(error) && error.reason == .Unconfirmed && error.confirm != "" {
+        s.client.begin(tag, call.request, error.confirm)
+        s.music.calls.push(move call)
+        return
+    }
+    s.tell_music(.Client(.Answered { asked: call.asked, outcome: music.client.Outcome.of(result) }), mut cmds)
+}

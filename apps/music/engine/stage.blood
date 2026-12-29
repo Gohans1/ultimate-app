@@ -19,6 +19,8 @@ priv struct Stage {
     /// How the list that plays was sorted, and which places it had: only when those change, the queue takes its order again.
     sort: music.rules.Sort = .Own,
     places: u64 = 0,
+    /// The order was sent with the list, and nothing here can make it again.
+    is_sent: bool = false,
     queue_as_of: u64 = 1,
     troubles: u32 = 0,
     trouble: Option<music.Trouble> = .None,
@@ -34,7 +36,9 @@ priv struct Stage {
 }
 
 /// What is left to do once nobody holds the stage.
-priv struct After { plays: Vec<music.model.PlayRecord> = [], failures: Vec<(music.rules.Song, music.playback.SongError)> = [] }
+priv struct Failure { song: music.rules.Song, at: music.playback.FailedAt, error: music.playback.SongError, stops_after: Option<u64> }
+
+priv struct After { plays: Vec<music.model.PlayRecord> = [], failures: Vec<Failure> = [] }
 
 priv fn now_ms() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1_000_000.0 }
 
@@ -62,13 +66,13 @@ priv fn carry_out(desk: Desk, mut s: Stage) -> After needs { Works } {
             .Tell { command } => pass_on(desk, mut s, command),
             .Changed => s.is_unsaved = true,
             .Heard { play } => after.plays.push(play.clone()),
-            .Failed { song, error, gives_up } => {
+            .Failed { song, at, error, failures, gives_up } => {
                 s.troubles += 1
                 s.trouble = .Some(music.Trouble {
                     title: song.shown(), gave_up: gives_up,
                     code: match error { .Unreadable => "unreadable", .Damaged => "damaged", .Unsupported => "unsupported", .TimedOut => "timed_out" },
                 })
-                after.failures.push((song.clone(), error))
+                after.failures.push(Failure { song: song.clone(), at, error, stops_after: if gives_up && at is .Loading { .Some(failures) } else { .None } })
             }
         }
     }
@@ -146,7 +150,7 @@ priv fn now_of(s: Stage) -> music.Now {
         phase: match deck.phase { .Paused => .Paused, .Playing if !deck.is_buffering => .Playing, _ => .Starting },
         seconds: deck.seconds,
         entry: if entry is .Some(one) { one.id } else { 0 },
-        from: if deck.origin is .Some(origin) { .Some(list_of(origin)) } else { .None },
+        from: if deck.origin is .Some(origin) { .Some(if deck.words == "" { list_of(origin) } else { music.List { words: deck.words.clone(), ..list_of(origin) } }) } else { .None },
         queue_as_of: s.queue_as_of,
         count: deck.entries.len().to_u32(),
         is_shuffled: deck.is_shuffled, loops_queue: deck.loops_queue, loops_song: deck.loops_song,
@@ -203,7 +207,7 @@ priv fn save_queue(desk: Desk) needs { Works } {
             s.deck.save()
         }
         // It only costs the place in the song, and the next one is saved again.
-        if json != "" { let _: Option<()> = (try std.sys.write_text(queue_file(), json)).ok() }
+        if json != "" { let _: Option<()> = (try std.sys.Fs.write_atomic(queue_file(), std.bytes.of_str(json))).ok() }
     }
 }
 
@@ -251,7 +255,9 @@ priv fn follow_library(desk: Desk, shelf: Shelf, new: [music.rules.Song]) needs 
         s.deck.refresh(now) { id, slice => shelf.library.song(id, slice) }
         s.deck.library_grew(new)
         if s.deck.origin.clone() is .Some(.Playlist { id }) {
-            if shelf.playlist(id) is .Some(playlist) {
+            if s.deck.words != "" {
+                if shelf.playlist(id) is .None { s.deck.playlist_gone(id, now) }
+            } else if shelf.playlist(id) is .Some(playlist) {
                 let items = playing_items(s)
                 let places = places_of(items)
                 if places != s.places {
@@ -259,6 +265,7 @@ priv fn follow_library(desk: Desk, shelf: Shelf, new: [music.rules.Song]) needs 
                     let order = shelf.library.arrange(items, playlist.is_custom_ordered, s.sort, music.rules.Query.of(""))
                     let picks: Vec<music.rules.Pick> = []
                     for i in order { if item_row(shelf.library, items[i]).pick is .Some(pick) { picks.push(pick) } }
+                    if s.is_sent && s.sort is .Random { in_order_of(mut picks, s.deck.entries) }
                     s.deck.playlist_changed(id, picks, now)
                 }
             } else {
@@ -268,6 +275,13 @@ priv fn follow_library(desk: Desk, shelf: Shelf, new: [music.rules.Song]) needs 
         s.queue_as_of += 1
         let _ = carry_out(desk, mut s)
     }
+}
+
+/// What is new comes last.
+priv fn in_order_of(mut picks: Vec<music.rules.Pick>, entries: [music.rules.Entry]) {
+    let places: Map<str, u64> = Map.new()
+    for i in 0..entries.len() { if entries[i].item is .Some(item) { places.insert(item.clone(), i) } }
+    picks.sort_by { a, b => (places.lookup(a.item ?? "") ?? std.u64.MAX).cmp(places.lookup(b.item ?? "") ?? std.u64.MAX) }
 }
 
 // Playing
@@ -280,11 +294,24 @@ priv fn origin_of(list: music.List) -> music.rules.Origin {
     if list.words != "" { .Search { what: what_of(list.what), words: list.words.clone() } } else { .Library { what: what_of(list.what) } }
 }
 
-/// What is searched for inside a playlist only finds the song: the whole playlist plays from there.
+/// Those that `order` names, without what cannot play or is gone.
+priv fn picks_in_order(desk: Desk, list: music.List, order: [str]) -> Vec<music.rules.Pick> needs { Works, sql.Db, win.sqlite.LastError } fails { action.Error } {
+    check_batch(order.len())?
+    let known: Map<str, music.rules.Pick> = Map.new()
+    for one in rows(desk, if list.playlist != "" { music.List { playlist: list.playlist.clone() } } else { music.List {} })? {
+        if one.pick is .Some(pick) { known.insert(pick.item.clone() ?? pick.song.key(), pick.clone()) }
+    }
+    let out: Vec<music.rules.Pick> = []
+    for id in order { if known.lookup(id) is .Some(pick) { out.push(pick) } }
+    out
+}
+
+/// Without `order`, what is searched for inside a playlist only finds the song: the whole playlist plays from there.
 priv fn play(desk: Desk, input: music.Play) needs { Works, sql.Db, win.sqlite.LastError } fails { action.Error } {
-    let list = if input.list.playlist != "" { music.List { words: "", ..input.list.clone() } } else { input.list.clone() }
-    let picks: Vec<music.rules.Pick> = []
-    for one in rows(desk, list)? { if one.pick is .Some(pick) { picks.push(pick.clone()) } }
+    let is_sent = !input.order.is_empty()
+    let list = if input.list.playlist != "" && !is_sent { music.List { words: "", ..input.list.clone() } } else { input.list.clone() }
+    let picks: Vec<music.rules.Pick> = if is_sent { picks_in_order(desk, list, input.order)? } else { [] }
+    if !is_sent { for one in rows(desk, list)? { if one.pick is .Some(pick) { picks.push(pick.clone()) } } }
     if picks.is_empty() { fail nothing_to_play() }
     let start: music.rules.Start = if input.behind { .BehindSong } else if input.which is .Some(which) {
         let at = place_of(picks, which, input.item) ?? fail no_song()
@@ -292,7 +319,9 @@ priv fn play(desk: Desk, input: music.Play) needs { Works, sql.Db, win.sqlite.La
     } else { .First }
     desk.stage.with { mut s =>
         s.deck.play(picks, origin_of(list), input.from_home, input.shuffle, start, now_ms())
+        if list.playlist != "" { s.deck.words = list.words.clone() }
         s.sort = sort_of(list)
+        s.is_sent = is_sent
         s.places = places_of(playing_items(s))
         s.queue_as_of += 1
         let _ = carry_out(desk, mut s)
@@ -320,16 +349,16 @@ priv fn queue_songs(desk: Desk, input: music.QueueSongs) needs { Works } fails {
         found
     }
     if songs.is_empty() { fail nothing_to_play() }
-    let source: music.model.PlaySource = if input.from != "" { .Playlist { id: input.from.clone() } } else { .Mixed }
+    let source: music.model.PlaySource = if input.from.playlist != "" { .Playlist { id: input.from.playlist.clone() } } else { music.rules.source_of(what_of(input.from.what)) }
     let place: music.rules.Place = match input.place { .Next => .Next, .Last => .Last }
     act_on_queue(desk) { mut deck, now =>
-        if !deck.add(songs.clone(), place, music.rules.Credit { source: source.clone(), via_home: false }) { deck.play(songs.clone(), .Library { what: .Mix }, false, false, .First, now) }
+        if !deck.add(songs.clone(), place, music.rules.Credit { source: source.clone(), via_home: input.from_home }) { deck.play(songs.clone(), .Library { what: .Mix }, input.from_home, false, .First, now) }
     }
 }
 
 priv fn listen(desk: Desk, input: music.Listen) needs { Works } fails { action.Error } {
     let song = desk.shelf.with({ mut s => s.library.song(input.song, some_id(input.slice)) }) ?? fail no_song()
-    act(desk) { mut deck, _now => deck.listen(song.clone(), input.from) }
+    act(desk) { mut deck, _now => deck.listen(song.clone(), input.from, input.until) }
 }
 
 // What is heard
@@ -342,14 +371,24 @@ priv fn hear(desk: Desk, events: [music.playback.Event]) needs { Works, sql.Db }
         s.deck.tick(now)
         carry_out(desk, mut s)
     }
-    for (song, error) in after.failures {
+    for one in after.failures {
         let details = std.json.object()
-        details.push("error", .Str { value: "$error" })
-        details.push("song", .Str { value: song.id.clone() })
-        music.ingest.Log.add(.Error, .Playback, "Could not play: ${song.title}", .Some(details.finish()))
+        details.push("trackId", .Str { value: one.song.id.clone() })
+        let title = if one.song.title == "" { "Unknown Title" } else { one.song.title.clone() }
+        music.ingest.Log.add(.Error, .Playback, "${if one.at is .Loading { "Playback failed" } else { "Mid-stream playback error" }} for [$title]: ${reason(one.error)}", .Some(details.finish()))
+        if one.stops_after is .Some(failures) { music.ingest.Log.add(.Error, .Playback, "Playback stopped after $failures consecutive failures", .None) }
     }
     if after.plays.is_empty() { return }
     for play in after.plays { let _ = try music.store.record_play(play) }
     // The first page shows what was played.
     desk.shelf.with { mut s => tell_change(desk, mut s) }
+}
+
+priv fn reason(error: music.playback.SongError) -> str {
+    match error {
+        .Unreadable => "the file is missing or can't be read"
+        .Damaged => "the file is damaged"
+        .Unsupported => "the format is not supported"
+        .TimedOut => "nothing was heard within ${music.playback.LOAD_TIMEOUT_MS / 1000} seconds"
+    }
 }

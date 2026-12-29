@@ -1,0 +1,123 @@
+/// The queue, which the engine keeps, and what is changed in it here.
+namespace music.client
+
+@derive(Copy)
+pub enum QueueMsg {
+    PlayAt { index: u64 },
+    /// Takes one entry out; the same song elsewhere in the queue stays.
+    RemoveAt { index: u64 },
+    Move { from: u64, to: u64 },
+    /// Shuffles, and plays from the new start.
+    Reshuffle,
+}
+
+/// Play Next puts songs right after the current one, Play Later after the rest of the queue.
+@derive(Copy, Eq, Show)
+pub enum Placement { Next, Later }
+
+priv fn update_queue(mut s: State, mut c: Step, msg: QueueMsg) {
+    match msg {
+        .PlayAt(index) => if s.player.items.get_cloned(index) is .Some(item) {
+            let entry = s.player.entries[index].entry
+            expect(mut s, c.at, item.track, item.segment)
+            s.player.index = .Some(index)
+            tell(mut c, music.Actions.Api.play_entry(music.AtEntry { entry }))
+        },
+        .RemoveAt(index) => if index < s.player.entries.len() {
+            let entry = s.player.entries[index].entry
+            let _ = s.player.entries.try_remove(index)
+            let _ = s.player.items.try_remove(index)
+            place_song(mut s)
+            tell(mut c, music.Actions.Api.remove_entries(music.Entries { entries: [entry] }))
+        },
+        .Move { from, to } => move_queue_item(mut s, mut c, from, to),
+        .Reshuffle => tell(mut c, music.Actions.Api.shuffle(music.Shuffle { on: true, from_top: true })),
+    }
+}
+
+priv fn move_queue_item(mut s: State, mut c: Step, from: u64, to: u64) {
+    let count = s.player.entries.len()
+    if from >= count || to >= count || from == to { return }
+    if s.player.entries.try_remove(from) is .Some(entry) && s.player.items.try_remove(from) is .Some(item) {
+        let id = entry.entry
+        s.player.entries.insert(to, entry) ?? {}
+        s.player.items.insert(to, item) ?? {}
+        tell(mut c, music.Actions.Api.move_entry(music.MoveEntry { entry: id, behind: if to == 0 { 0 } else { s.player.entries[to - 1].entry } }))
+    }
+    place_song(mut s)
+}
+
+priv fn load_queue(mut p: Player, mut c: Step) {
+    p.queue_load += 1
+    ask(mut c, .Queue { number: p.queue_load }, music.Actions.Api.queue(music.AsOf {}))
+}
+
+priv fn on_queue(mut s: State, number: u64, outcome: Outcome) {
+    if number != s.player.queue_load { return }
+    let .Some(queue) = answer_of<music.Queue>(outcome) else { return }
+    s.player.entries = queue.entries
+    if s.player.now is .Some(now) { s.player.queue_as_of = now.queue_as_of }
+    list_queue(mut s)
+}
+
+/// The entries with what the library knows of their songs.
+priv fn list_queue(mut s: State) {
+    let entries = std.mem.take(mut s.player.entries)
+    s.player.items = entries.map { one =>
+        let song = song_of(s, one.song)
+        music.text.QueueItem { queue_item_id: .Some(if one.song.item != "" { one.song.item.clone() } else { "${one.entry}" }), track: song.track, segment: song.segment, user_queued: one.is_added }
+    }
+    s.player.entries = entries
+    place_song(mut s)
+}
+
+// Playing something else
+
+/// Where a playlist starts playing.
+@derive(Eq, Show)
+pub enum PlaylistStart {
+    First,
+    Item { id: str },
+    /// The song playing goes on, or its track plays, and the rest of the playlist follows it.
+    KeepSong,
+}
+
+/// What is to play, in its order.
+priv struct Listed {
+    list: music.List,
+    items: Vec<music.text.QueueItem>,
+    /// Those of a playlist are told apart by the numbers of their places.
+    is_playlist: bool = false,
+    from_home: bool = false,
+}
+
+priv fn which_item(item: music.text.QueueItem) -> music.Which { which_of(item.track.id, .Some(item.segment.id.clone())) }
+
+/// Plays them as they are listed here, from the one at `index`.
+priv fn play_listed(mut s: State, mut c: Step, listed: Listed, index: u64, is_shuffle: bool, is_behind: bool = false) {
+    let first = listed.items.get_cloned(index) ?? return
+    let has_start = index > 0 && !is_shuffle && !is_behind
+    if !is_shuffle && !is_behind { expect(mut s, c.at, first.track, first.segment) }
+    tell(mut c, music.Actions.Api.play(music.Play {
+        list: listed.list.clone(),
+        which: if has_start { .Some(which_item(first)) } else { .None },
+        item: if has_start && listed.is_playlist { first.queue_item_id.clone() ?? "" } else { "" },
+        shuffle: is_shuffle,
+        behind: is_behind,
+        from_home: listed.from_home,
+        order: listed.items.map { item => if listed.is_playlist { item.queue_item_id.clone() ?? "" } else { which_item(item).key() } },
+    }))
+}
+
+/// Adds them to the queue as copies, so a song queued twice is two entries. False when there is no queue to follow: then they
+/// are to be played instead.
+priv fn enqueue(s: State, mut c: Step, listed: Listed, placement: Placement) -> bool {
+    if s.player.items.is_empty() { return false }
+    tell(mut c, music.Actions.Api.queue_songs(music.QueueSongs {
+        songs: listed.items.map(which_item),
+        place: match placement { .Next => .Next, .Later => .Last },
+        from: listed.list.clone(),
+        from_home: listed.from_home,
+    }))
+    true
+}

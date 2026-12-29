@@ -5,6 +5,8 @@ priv const COMING: str = "music.coming"
 priv const MAX_LINKS_AT_ONCE: u64 = 50
 priv const MAX_FILES_AT_ONCE: u64 = 50
 priv const MAX_WAITING: u64 = 100
+priv const MAX_DONE: u64 = 100
+priv const LOOK_AGAIN: std.time.Duration = std.time.Duration { ns: 100_000_000 }
 
 @derive(Eq, Show)
 priv enum Ask {
@@ -28,6 +30,8 @@ priv struct Asks {
     current: Option<Ask> = .None,
     /// What gave no song, and why.
     refused: Vec<(Ask, str)> = [],
+    /// What the last ones gave, by their id. For [[take_in]].
+    done: Vec<(str, music.Taken)> = [],
 }
 
 /// Puts it in line. False when it waits already.
@@ -81,6 +85,26 @@ priv fn line_up(desk: Desk, asks: [Ask], move troubles: Vec<music.Refused>) -> m
     music.Taken { count: asks.len().to_u32(), troubles }
 }
 
+priv fn take_in(desk: Desk, input: music.OneSource) -> music.Taken needs { Works } fails { action.Error } {
+    let id = if input.link != "" {
+        music.rules.youtube_links(input.link).get_cloned(0) ?? fail wrong("music.no_link", "there is no link of YouTube in it", "paste the link of a video or a playlist")
+    } else if input.sent != "" { std.path.join(sent_folder(), input.sent) } else { music.media.resolve_abs_path(music.ingest.clean_input(input.path)) }
+    if input.sent == "" {
+        desk.asks.with { mut a => a.done.retain { one => one.0 != id } }
+        let taken = if input.link != "" { add_links(desk, id)? } else { add_files(desk, [input.path.clone()])? }
+        if taken.count == 0 { return taken }
+    }
+    loop {
+        let (taken, is_coming) = desk.asks.with { mut a =>
+            let taken: Option<music.Taken> = if a.done.find_index({ one => one.0 == id }) is .Some(at) { a.done.try_remove(at).map({ move one => one.1 }) } else { .None }
+            (taken, a.waiting.any({ one => one.id() == id }) || a.current is .Some(one) && one.id() == id)
+        }
+        if taken is .Some(found) { return found.clone() }
+        if !is_coming { return music.Taken { count: 0, troubles: [music.Refused { what: id, trouble: "interrupted" }] } }
+        std.time.sleep(LOOK_AGAIN)
+    }
+}
+
 /// Runs `work` and, when it is stopped meanwhile, ends what it does.
 priv fn until_stopped(stop: action.Stop, work: || -> ()) needs { Works } {
     let done = std.tasks.CancelSource.new()
@@ -114,6 +138,9 @@ priv fn ask_in_turn(desk: Desk, stop: action.Stop) needs { Works } {
                 a.current = .None
                 // A folder that came in only in part says so too.
                 let trouble: Option<str> = if result.success { result.message.clone() } else { .Some(result.message ?? "unreadable") }
+                let titles: Vec<str> = if result.tracks is .Some(tracks) { [one.title.clone() for one in tracks] } else { [] }
+                a.done.push((ask.id(), music.Taken { count: titles.len().to_u32(), titles, troubles: if trouble is .Some(code) { [music.Refused { what: ask.title(), trouble: code.clone() }] } else { [] } }))
+                if a.done.len() > MAX_DONE { let _ = a.done.try_remove(0) }
                 if is_wanted && trouble is .Some(code) { a.refused.push((ask.clone(), code.clone())) }
                 is_wanted
             }

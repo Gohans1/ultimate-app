@@ -1,0 +1,277 @@
+/// The one player, as the engine tells of it: the song, the queue it plays from, and the buttons. What a button does is shown at
+/// once, and what the engine says next counts.
+namespace music.client
+
+/// A song, or a slice of it.
+@derive(Eq, Show)
+pub struct Song {
+    pub track: music.model.Track,
+    pub segment: music.model.Segment,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    /// Nothing plays. `Player.song` says whether there is something to go on with.
+    Paused,
+    /// The song was asked for and isn't heard yet.
+    Starting,
+    Playing,
+}
+
+pub struct Player {
+    pub song: Option<Song> = .None,
+    pub phase: Phase = .Paused,
+    pub is_buffering: bool = false,
+    /// Seconds into the song's file.
+    pub seconds: f64 = 0.0,
+    pub master_volume: f64 = DEFAULT_VOLUME,
+    pub is_crossfade: bool = true,
+
+    pub mode: music.text.PlaybackMode = .Mixed,
+    /// What started the queue: the player bar names it.
+    pub origin: Option<music.text.QueueOrigin> = .None,
+    /// The song's place in the queue.
+    pub index: Option<u64> = .None,
+    pub is_shuffle: bool = false,
+    pub is_loop_queue: bool = false,
+    pub is_loop_track: bool = false,
+
+    priv items: Vec<music.text.QueueItem> = [],
+    /// The queue as the engine told it, one for each of `items`.
+    priv entries: Vec<music.Entry> = [],
+    /// Which queue `entries` is.
+    priv queue_as_of: u64 = 0,
+    /// Numbers the times the queue was asked for.
+    priv queue_load: u64 = 0,
+    priv playlist: Option<str> = .None,
+    /// What was heard last.
+    priv now: Option<music.Now> = .None,
+    /// When `seconds` was right, and which `Timer.PassTime` moves it on.
+    priv timed_ms: f64 = 0.0,
+    priv run: u64 = 0,
+    /// Numbers the songs started here.
+    priv request: u64 = 0,
+    /// When the last song was heard.
+    priv settled_ms: f64 = 0.0,
+    /// A master volume on its way, and the one to send after it.
+    priv is_volume_sent: bool = false,
+    priv next_volume: Option<f64> = .None,
+}
+
+pub const DEFAULT_VOLUME: f64 = 0.5
+priv const PASS_MS: u64 = 100
+/// The engine tells the time once a second. A time so near to the one shown is the same.
+priv const SAME_SECONDS: f64 = 0.3
+
+pub fn Player.is_playing(p: Player) -> bool { p.phase is .Starting | .Playing }
+
+/// The volume of the song playing.
+pub fn Player.volume(p: Player) -> f64 { if p.song is .Some(song) { safe_volume(song.track.volume) } else { DEFAULT_VOLUME } }
+
+pub fn Player.queue(p: Player) -> view Vec<music.text.QueueItem> { p.items }
+
+/// The playlist the queue plays.
+pub fn Player.playlist_id(p: Player) -> Option<str> { p.playlist.clone() }
+
+priv fn safe_volume(volume: f64) -> f64 { if volume.is_finite() { std.num.clamp(volume, 0.0, 1.0) } else { DEFAULT_VOLUME } }
+
+@derive(Copy)
+pub enum PlayerMsg {
+    /// Plays or pauses. With no song yet, plays the queue.
+    Toggle,
+    Resume,
+    Pause,
+    Next,
+    /// Back to the start of the song, or near its start to the song before.
+    Previous,
+    /// Seconds into the song's file; the nearest place in the slice counts.
+    Seek { seconds: f64 },
+    ToggleShuffle,
+    ToggleLoopQueue,
+    ToggleLoopTrack,
+    ToggleCrossfade,
+    /// 0 to 1.
+    SetMasterVolume { volume: f64 },
+}
+
+priv fn update_player(mut s: State, mut c: Step, msg: PlayerMsg) {
+    match msg {
+        .Toggle => toggle_play(mut s, mut c),
+        .Resume => resume(mut s, mut c),
+        .Pause => pause(mut s, mut c),
+        .Next => tell(mut c, music.Actions.Api.next()),
+        .Previous => tell(mut c, music.Actions.Api.previous()),
+        .Seek(seconds) => if s.player.song is .Some(song) {
+            let target = std.num.clamp(seconds, song.segment.start_time, song.segment.end_time)
+            set_time(mut s.player, c.at, target)
+            tell(mut c, music.Actions.Api.seek(music.Seek { seconds: target }))
+        },
+        .ToggleShuffle => {
+            s.player.is_shuffle = !s.player.is_shuffle
+            tell(mut c, music.Actions.Api.shuffle(music.Shuffle { on: s.player.is_shuffle }))
+        }
+        .ToggleLoopQueue => {
+            s.player.is_loop_queue = !s.player.is_loop_queue
+            tell(mut c, music.Actions.Api.repeat(music.Repeat { queue: .Some(s.player.is_loop_queue) }))
+        }
+        .ToggleLoopTrack => {
+            s.player.is_loop_track = !s.player.is_loop_track
+            tell(mut c, music.Actions.Api.repeat(music.Repeat { song: .Some(s.player.is_loop_track) }))
+        }
+        .ToggleCrossfade => {
+            s.player.is_crossfade = !s.player.is_crossfade
+            change_settings(mut c, .{ crossfades: .Some(s.player.is_crossfade) })
+        }
+        .SetMasterVolume(volume) => {
+            s.player.master_volume = safe_volume(volume)
+            if s.player.is_volume_sent { s.player.next_volume = .Some(s.player.master_volume) } else { send_volume(mut s.player, mut c) }
+        }
+    }
+}
+
+/// A slider moves faster than the engine answers: one volume is on its way at a time, and the last one counts.
+priv fn send_volume(mut p: Player, mut c: Step) {
+    p.is_volume_sent = true
+    p.next_volume = .None
+    ask(mut c, .SavedMasterVolume, music.Actions.Api.set_volume(music.Volume { percent: percent(p.master_volume) }))
+}
+
+priv fn on_volume_sent(mut p: Player, mut c: Step) {
+    if p.next_volume is .Some(_) { send_volume(mut p, mut c) } else { p.is_volume_sent = false }
+}
+
+priv fn toggle_play(mut s: State, mut c: Step) { if s.player.is_playing() { pause(mut s, mut c) } else { resume(mut s, mut c) } }
+
+priv fn pause(mut s: State, mut c: Step) {
+    if !s.player.is_playing() { return }
+    log_client(mut s, c.at, .Info, .Playback, "Playback paused", .None)
+    pass_time(mut s.player, c.at)
+    s.player.phase = .Paused
+    s.player.is_buffering = false
+    tell(mut c, music.Actions.Api.pause())
+}
+
+priv fn resume(mut s: State, mut c: Step) {
+    if s.player.is_playing() || (s.player.song is .None && s.player.items.is_empty()) { return }
+    s.player.phase = .Starting
+    tell(mut c, music.Actions.Api.resume())
+}
+
+/// A song that was asked for with something else than the buttons.
+priv fn expect(mut s: State, at: Moment, track: music.model.Track, segment: music.model.Segment) {
+    s.player.request += 1
+    s.player.phase = .Starting
+    s.player.is_buffering = true
+    set_time(mut s.player, at, segment.start_time)
+    s.player.song = .Some(Song { track: track.clone(), segment: segment.clone() })
+}
+
+// The time between two words of the engine
+
+priv fn set_time(mut p: Player, at: Moment, seconds: f64) {
+    p.seconds = seconds
+    p.timed_ms = at.steady_ms
+}
+
+priv fn pass_time(mut p: Player, at: Moment) {
+    let .Some(song) = p.song else { return }
+    if !(p.phase is .Playing) { return }
+    set_time(mut p, at, std.num.min(p.seconds + (at.steady_ms - p.timed_ms) / 1000.0, song.segment.end_time))
+}
+
+priv fn keep_passing(mut p: Player, mut c: Step) {
+    p.run += 1
+    if p.phase is .Playing { start_timer(mut c, .PassTime { run: p.run }, PASS_MS) }
+}
+
+priv fn on_time_passed(mut s: State, mut c: Step, run: u64) {
+    if run != s.player.run { return }
+    pass_time(mut s.player, c.at)
+    if s.player.phase is .Playing { start_timer(mut c, .PassTime { run }, PASS_MS) }
+}
+
+// What the engine says
+
+priv fn on_now(mut s: State, mut c: Step, move now: music.Now) {
+    let had_song = if s.player.now is .Some(before) { (before.entry, before.song.clone()) } else { (0u64, Option<music.Song>.None) }
+    let is_other = had_song != (now.entry, now.song.clone())
+    let was_playing = s.player.phase is .Playing
+    let phase: Phase = match now.phase { .Paused => .Paused, .Starting => .Starting, .Playing => .Playing }
+    let is_first = s.player.now is .None
+    pass_time(mut s.player, c.at)
+    s.player.phase = phase
+    s.player.is_buffering = phase is .Starting
+    if is_other || !(phase is .Playing) || (now.seconds - s.player.seconds).abs() > SAME_SECONDS { set_time(mut s.player, c.at, now.seconds) }
+    if phase is .Playing && (is_other || !was_playing) { s.player.settled_ms = c.at.steady_ms }
+    s.player.is_shuffle = now.is_shuffled
+    s.player.is_loop_queue = now.loops_queue
+    s.player.is_loop_track = now.loops_song
+    if !s.player.is_volume_sent { s.player.master_volume = if now.is_muted { 0.0 } else { now.volume.to_f64() / 100.0 } }
+    take_origin(mut s.player, now)
+    hear_studio(mut s, c.at, now.listening)
+    let queue_as_of = now.queue_as_of
+    s.player.now = .Some(now)
+    place_song(mut s)
+    if is_other && !is_first && !(phase is .Paused) && s.player.song.clone() is .Some(song) { log_playback(mut s, c.at, .Info, "Started playback: ${description(song)}", song) }
+    if queue_as_of != s.player.queue_as_of { load_queue(mut s.player, mut c) }
+    if was_playing != (phase is .Playing) || is_first { keep_passing(mut s.player, mut c) }
+}
+
+priv fn take_origin(mut p: Player, now: music.Now) {
+    p.playlist = .None
+    p.origin = .None
+    let .Some(list) = now.from else { return }
+    p.mode = mode_of(list.what)
+    if now.count > 0 { p.playlist = some(list.playlist) }
+    p.origin = .Some(if list.words != "" {
+        .Search { query: list.words.clone(), count: .Some(now.count.to_u64()) }
+    } else if list.shelf is .Some(shelf) {
+        .Home { shelf: match shelf { .MostPlayed => .HeavyRotation, .RecentlyAdded => .RecentlyAdded } }
+    } else if list.playlist != "" { .Playlist { from_home: false } } else { .System { from_home: false } })
+}
+
+/// The song as the library has it now, and its place in the queue.
+priv fn place_song(mut s: State) {
+    let .Some(now) = s.player.now.clone() else { return }
+    s.player.song = if now.song is .Some(song) { .Some(song_of(s, song)) } else { .None }
+    if s.volumes.len() > 0 && std.mem.take(mut s.player.song) is .Some(song) {
+        if s.volumes.get_view(song.track.id) is .Some(pending) { song.track.volume = pending.volume }
+        s.player.song = .Some(song)
+    }
+    s.player.index = if now.entry == 0 { .None } else { s.player.entries.find_index { one => one.entry == now.entry } }
+}
+
+/// A song that the library does not have, because it is not here yet, is known by what the engine said of it.
+priv fn song_of(s: State, one: music.Song) -> Song {
+    let track = if s.library.track(one.song) is .Some(known) { known.to_owned() } else {
+        track_of(music.Track {
+            id: one.song.clone(), title: one.title.clone(), artist: one.artist.clone(), seconds: one.end, has_picture: true, state: .Ready,
+            volume: if s.player.now is .Some(now) { now.song_volume.to_f64() / 100.0 } else { 1.0 }, added: 0, place: .None,
+        })
+    }
+    let segment = if one.slice == "" {
+        music.text.create_default_full_segment(track, full_track_name(s))
+    } else if s.library.segment(one.slice) is .Some(known) {
+        known.to_owned()
+    } else {
+        segment_of(music.Cut { id: one.slice.clone(), song: one.song.clone(), name: one.name.clone(), start: one.start, end: one.end, color: one.color.clone(), added: 0 })
+    }
+    Song { track, segment }
+}
+
+/// For the log, which is in English.
+priv fn description(song: Song) -> str {
+    let title = if song.track.title == "" { "Unknown Title" } else { song.track.title.clone() }
+    if is_whole_track(song.segment) {
+        "track [$title] (${song.track.duration.round().to_u64()}s)"
+    } else {
+        let slice = song.segment
+        "slice \"${slice.name}\" (${tenths(slice.start_time)}s - ${tenths(slice.end_time)}s) from [$title]"
+    }
+}
+
+priv fn tenths(seconds: f64) -> str { std.text.fmt_f64_fixed(seconds, 1) }
+
+priv const WHOLE_TRACK: str = "fallback_"
+
+priv fn is_whole_track(segment: music.model.Segment) -> bool { segment.id.starts_with(WHOLE_TRACK) }

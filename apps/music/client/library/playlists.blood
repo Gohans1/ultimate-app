@@ -1,0 +1,102 @@
+/// The playlists, and what is changed in them.
+namespace music.client
+
+pub enum PlaylistMsg {
+    Rename { id: str, name: str },
+    /// `None` goes back to the mosaic.
+    SetCover { id: str, track_id: Option<str> },
+}
+
+/// Where songs were added to a playlist from.
+@derive(Copy, Eq, Show)
+pub enum AddedFrom { SongMenu, SelectionMenu, NewPlaylist }
+
+/// How a playlist was before its order changed here, for when the change doesn't save.
+@derive(Eq)
+pub struct OrderBefore { playlist_id: str, items: Vec<music.model.PlaylistItemWithDetails> }
+
+priv fn update_playlists(mut s: State, mut c: Step, msg: PlaylistMsg) {
+    match msg {
+        .Rename { id, name } => {
+            let trimmed = music.text.trim(name)
+            if trimmed == "" || find_playlist(s.playlists, id) is .Some(playlist) && playlist.name == trimmed { return }
+            ask(mut c, .ChangedPlaylist(.RenamePlaylist), music.Actions.Api.rename_playlist(music.Rename { playlist: id.clone(), name: trimmed }))
+        }
+        .SetCover { id, track_id } => {
+            ask(mut c, .ChangedPlaylist(.SetPlaylistCover), music.Actions.Api.set_playlist_cover(music.SetCover { playlist: id.clone(), song: track_id.clone() ?? "" }))
+        }
+    }
+}
+
+priv fn find_playlist(playlists: [music.model.Playlist], id: str) -> Option<view music.model.Playlist> {
+    let at = playlists.find_index({ playlist => playlist.id == id }) ?? return .None
+    .Some(playlists[at])
+}
+
+/// Only the answer to the last call counts.
+priv fn load_playlists(mut s: State, mut c: Step) {
+    s.playlists_load += 1
+    ask(mut c, .Playlists { number: s.playlists_load }, music.Actions.Api.playlists(music.AsOf {}))
+}
+
+priv fn on_playlists(mut s: State, mut c: Step, number: u64, outcome: Outcome) {
+    if number != s.playlists_load { return }
+    let .Some(found) = answer_of<music.Playlists>(outcome) else { return }
+    s.playlists = found.playlists.map(playlist_of)
+    // The engine lists those that belong to one below it.
+    s.playlists.sort_by { a, b => b.updated_at.cmp(a.updated_at).then_with { => b.created_at.cmp(a.created_at) } }
+    let ids: Set<str> = Set.new()
+    for playlist in s.playlists { let _ = ids.insert(playlist.id.clone()) }
+    if s.view.playlist_id() is .Some(id) && !ids.contains(id) { close_playlist(mut s, mut c) }
+    load_song_playlists(mut s, mut c)
+    if s.view.playlist is .Some(_) { s.view.outdated = .Rows }
+}
+
+priv fn on_playlist_changed(mut s: State, mut c: Step, change: Change, outcome: Outcome) { let _ = is_saved(mut s, c.at, outcome, change) }
+
+/// Adds songs and slices to a playlist: a single one at its top, several at its end.
+priv fn add_to_playlist(mut c: Step, playlist_id: str, items: Vec<music.model.BatchPlaylistItemInput>, from: AddedFrom) {
+    if items.is_empty() { return }
+    ask(mut c, .AddedToPlaylist { playlist_id: playlist_id.clone(), from }, music.Actions.Api.add_to_playlist(music.AddTo {
+        playlist: playlist_id.clone(),
+        songs: items.map { item => which_of(item.track_id, item.segment_id) },
+    }))
+}
+
+priv fn on_added(mut s: State, mut c: Step, playlist_id: str, from: AddedFrom, outcome: Outcome) {
+    let is_added = is_saved(mut s, c.at, outcome, .AddToPlaylist)
+    match from {
+        .SongMenu => on_membership_changed(mut s, mut c, is_added),
+        .SelectionMenu => on_selection_added(mut s, mut c, playlist_id, is_added),
+        .NewPlaylist => {}
+    }
+}
+
+/// Shows the new order at once; it goes back if it doesn't save.
+priv fn reorder_playlist(mut s: State, mut c: Step, playlist_id: str, moved: str, item_ids: Vec<str>) {
+    let .Some(open) = std.mem.take(mut s.view.playlist) else { return }
+    let before = OrderBefore { playlist_id: playlist_id.clone(), items: open.items.clone() }
+    let place = Map.with_capacity<str, u64>(item_ids.len())
+    for i in 0..item_ids.len() { place.insert(item_ids[i].clone(), i) }
+    open.items.sort_by { a, b => (place.lookup(a.id) ?? 0).cmp(place.lookup(b.id) ?? 0) }
+    s.view.playlist = .Some(open)
+    s.view.outdated = .Rows
+    if s.playlists.find_index({ playlist => playlist.id == playlist_id }) is .Some(at) { s.playlists[at].is_custom_ordered = true }
+    let to = place.lookup(moved) ?? 0
+    ask(mut c, .Reordered(before), music.Actions.Api.move_in_playlist(music.MoveIn {
+        playlist: playlist_id.clone(),
+        item: moved.clone(),
+        behind: if to == 0 { "" } else { item_ids[to - 1].clone() },
+    }))
+}
+
+priv fn on_reordered(mut s: State, at: Moment, move before: OrderBefore, outcome: Outcome) {
+    if is_saved(mut s, at, outcome, .ReorderPlaylist) { return }
+    if s.view.playlist_id() == .Some(before.playlist_id.clone()) { set_open_items(mut s.view, before.items) }
+}
+
+/// These playlists are gone.
+priv fn forget_playlists(mut s: State, mut c: Step, ids: Vec<str>) {
+    if s.view.playlist_id() is .Some(id) && ids.contains(id) { close_playlist(mut s, mut c) }
+    deselect_playlists(mut s.selection, ids)
+}

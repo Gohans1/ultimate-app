@@ -1,0 +1,100 @@
+/// The dialog that saves the whole library to a file, and brings it back from one.
+namespace music.client
+
+@derive(Copy, Eq, Show)
+pub enum BackupTab { Export, Restore }
+
+pub struct Backup {
+    pub tab: BackupTab = .Export,
+    pub is_exporting: bool = false,
+    pub exported: Option<Report> = .None,
+    /// The file to restore from.
+    pub picked: Option<PickedFile> = .None,
+    pub is_restoring: bool = false,
+    pub restored: Option<Report> = .None,
+    /// The backup the engine told of last.
+    priv heard: Option<music.Kept> = .None,
+}
+
+/// How it went.
+@derive(Eq, Show)
+pub struct Report { pub is_failure: bool, pub text: str }
+
+@derive(Copy)
+pub enum BackupMsg {
+    ShowTab { tab: BackupTab },
+    /// The program asks where to, or downloads it.
+    Export,
+    PickFile,
+    /// Replaces the library with the file picked.
+    Restore,
+}
+
+priv fn update_backup(mut s: State, mut c: Step, msg: BackupMsg) {
+    match msg {
+        .ShowTab(tab) => {
+            s.backup.tab = tab
+            if tab == .Export { s.backup.exported = .None } else { s.backup.restored = .None }
+        }
+        .Export => if !s.backup.is_exporting { c.effects.push(.PickPlace { name: BACKUP_NAME }) },
+        .PickFile => c.effects.push(.PickFiles { purpose: .Backup }),
+        .Restore => if !s.backup.is_restoring && s.backup.picked is .Some(file) {
+            s.backup.is_restoring = true
+            s.backup.restored = .None
+            ask(mut c, .Kept { is_restore: true }, music.Actions.Api.restore(music.At { path: file.source.clone() }))
+        },
+    }
+}
+
+priv fn pick_backup(mut s: State, move files: Vec<PickedFile>) {
+    let first = files.get_cloned(0) ?? return
+    s.backup.picked = .Some(first)
+    s.backup.restored = .None
+}
+
+priv const BACKUP_NAME: str = "slice-player-backup.tar.gz"
+
+priv fn write_backup(mut s: State, mut c: Step, path: str) {
+    s.backup.is_exporting = true
+    s.backup.exported = .None
+    ask(mut c, .Kept { is_restore: false }, music.Actions.Api.back_up(music.At { path: path.clone() }))
+}
+
+/// The engine only says whether it begins. How it went is told by [[on_kept]].
+priv fn on_backup_begun(mut s: State, is_restore: bool, outcome: Outcome) {
+    let reason = failure_of(s.locale, outcome) ?? return
+    finish_backup(mut s, is_restore, reason)
+}
+
+priv fn finish_backup(mut s: State, is_restore: bool, reason: str) {
+    let l = s.locale
+    if is_restore {
+        s.backup.is_restoring = false
+        s.backup.restored = .Some(Report { is_failure: reason != "", text: if reason == "" { music.i18n.backup_modal.import_success(l) } else { music.i18n.backup_modal.import_error(l, reason) } })
+        if reason == "" { s.backup.picked = .None }
+    } else {
+        s.backup.is_exporting = false
+        s.backup.exported = .Some(Report { is_failure: reason != "", text: if reason == "" { music.i18n.backup_modal.export_success(l) } else { music.i18n.backup_modal.export_error(l, reason) } })
+    }
+}
+
+/// Also of a backup that another page began.
+priv fn on_kept(mut s: State, mut c: Step, kept: music.Kept) {
+    let was_running = s.backup.heard is .Some(before) && before.number == kept.number && before.is_running
+    s.backup.heard = .Some(kept.clone())
+    if kept.is_running {
+        if kept.is_reading { s.backup.is_restoring = true } else { s.backup.is_exporting = true }
+    } else if was_running {
+        finish_backup(mut s, kept.is_reading, kept.trouble)
+        // A library that came back has its own plays.
+        if kept.is_reading { load_home(mut s, mut c) }
+    }
+}
+
+priv fn failure_of(l: music.i18n.Locale, outcome: Outcome) -> Option<str> {
+    match outcome {
+        .Reply(_) => .None,
+        .Refused { error, .. } => .Some(refusal_words(l, error)),
+        .Unreachable(reason) => .Some(reason.clone()),
+    }
+}
