@@ -1,0 +1,146 @@
+/// Search over titles, artists and names of slices, without marks, in any order of the words, best first.
+namespace music.rules
+
+/// `text` as searches compare it: without marks and invisible characters, with plain quotes and dashes and `d` for `đ`, in
+/// small letters.
+pub fn folded(text: str) -> str needs { win.icu.Text } {
+    let out: str = ""
+    for c in win.icu.Text.decomposed(text).chars() {
+        match c {
+            0x200B | 0x200C | 0x200D | 0xFEFF => {}
+            0x2019 | 0x2018 | 0x2BC | 0x2032 | 0x60 => out.push("'"),
+            0x2013 | 0x2014 | 0x2212 => out.push("-"),
+            // A$AP
+            0x24 => out.push("s"),
+            0x111 | 0x110 | 0xD0 => out.push("d"),
+            _ => if c < 0x300 || c > 0x36F { out.push_scalar(c) }
+        }
+    }
+    std.text.lower(out).trim()
+}
+
+/// The runs of letters and numbers, or with `keeps_signs` of anything but blanks.
+priv fn runs(text: str, keeps_signs: bool) -> Vec<str> {
+    let words: Vec<str> = []
+    let word: str = ""
+    for c in text.chars() {
+        if if keeps_signs { !std.text.is_whitespace(c) } else { std.text.is_alphanumeric(c) } {
+            word.push_scalar(c)
+        } else if word != "" {
+            words.push(word)
+            word = ""
+        }
+    }
+    if word != "" { words.push(word) }
+    words
+}
+
+/// The words a query asks for. One of signs alone is searched for as it is written.
+priv fn words_of_query(folded: str) -> Vec<str> {
+    let words = runs(folded, false)
+    if words.is_empty() { runs(folded, true) } else { words }
+}
+
+/// A text broken up for matching. `compact` is its words run together, and a match there counts only from one of
+/// `word_starts`, so "the" doesn't match "Hit Here".
+pub struct Field {
+    priv canonical: str,
+    priv words: Vec<str>,
+    priv compact: str,
+    priv word_starts: Vec<u64>,
+}
+
+pub fn Field.of(text: str) -> Field needs { win.icu.Text } {
+    let words = runs(folded(text), false)
+    let compact: str = ""
+    let word_starts: Vec<u64> = []
+    for word in words {
+        word_starts.push(compact.len())
+        compact.push(word)
+    }
+    Field { canonical: std.text.join(words, " "), words, compact, word_starts }
+}
+
+@derive(Copy)
+priv enum Match { Missing, Exact, Prefix, WordStart, Inside }
+
+priv fn match_word(word: str, compact: str, field: Field) -> Match {
+    if field.compact.len() == 0 { return .Missing }
+    if field.compact == compact || field.canonical == word { return .Exact }
+    if field.canonical.contains(word) {
+        if field.canonical.starts_with(word) { return .Prefix }
+        for own in field.words {
+            if own.starts_with(word) { return .WordStart }
+        }
+        return .Inside
+    }
+    if compact.len() == 0 { return .Missing }
+    let from: u64 = 0
+    loop {
+        let at = field.compact.find_from(compact, from) ?? return .Missing
+        if at == 0 { return .Prefix }
+        if field.word_starts.contains(at) { return .WordStart }
+        from = at + 1
+    }
+}
+
+/// What a match of a word is worth, by the field it is in.
+priv fn worth(found: Match, exact: u64, prefix: u64, word_start: u64, inside: u64) -> u64 {
+    match found {
+        .Missing => 0,
+        .Exact => exact,
+        .Prefix => prefix,
+        .WordStart => word_start,
+        .Inside => inside,
+    }
+}
+
+/// What the whole query is worth against the start of a title or artist.
+priv fn leading(field: Field, query: Query, same: u64, start: u64, compact_start: u64) -> u64 {
+    if query.compact != "" && field.compact == query.compact {
+        same
+    } else if query.canonical != "" && field.canonical.starts_with(query.canonical) {
+        start
+    } else if query.compact != "" && field.compact.starts_with(query.compact) {
+        compact_start
+    } else {
+        0
+    }
+}
+
+/// What somebody looks for.
+pub struct Query {
+    priv words: Vec<str>,
+    /// Each word without signs.
+    priv compact_words: Vec<str>,
+    priv canonical: str,
+    priv compact: str,
+}
+
+pub fn Query.of(typed: str) -> Query needs { win.icu.Text } {
+    let text = folded(typed)
+    let words = words_of_query(text)
+    let plain = runs(text, false)
+    Query {
+        compact_words: [std.text.join(runs(word, false), "") for word in words],
+        words,
+        canonical: std.text.join(plain, " "),
+        compact: std.text.join(plain, ""),
+    }
+}
+
+/// Then everything is found.
+pub fn Query.is_empty(q: Query) -> bool { q.words.is_empty() }
+
+/// How well a song or slice fits. `None` unless every word is in one of its texts.
+pub fn Query.score(q: Query, title: Field, artist: Field, slice: Option<view Field>) -> Option<u64> {
+    let score = leading(title, q, 1000, 500, 400) + leading(artist, q, 800, 450, 350)
+    for i in 0..q.words.len() {
+        let found = worth(match_word(q.words[i], q.compact_words[i], title), 200, 120, 80, 40)
+            + worth(match_word(q.words[i], q.compact_words[i], artist), 180, 100, 70, 30)
+            + if slice is .Some(field) { worth(match_word(q.words[i], q.compact_words[i], field), 150, 90, 60, 20) } else { 0 }
+        if found == 0 { return .None }
+        score += found
+    }
+    .Some(score)
+}

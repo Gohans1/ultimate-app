@@ -1,0 +1,288 @@
+/// The queue of the [[Deck]]: how it is made and changed, and how it keeps up with the library.
+namespace music.rules
+
+/// A song on its way into the queue.
+pub struct Pick { pub song: Song, pub item: Option<str> = .None }
+
+/// Where a new queue starts.
+@derive(Eq, Show)
+pub enum Start {
+    First,
+    At { index: u64 },
+    /// The song that plays goes on, and the rest follows it.
+    BehindSong,
+}
+
+priv fn Deck.enter(mut d: Deck, move picks: Vec<Pick>, added: Option<Credit>) -> Vec<Entry> {
+    let entries = Vec.with_capacity<Entry>(picks.len())
+    for pick in move picks {
+        d.last_id += 1
+        entries.push(Entry { id: d.last_id, song: pick.song, item: pick.item, added: added.clone() })
+    }
+    entries
+}
+
+/// A new queue, which plays at once.
+pub fn Deck.play(mut d: Deck, move picks: Vec<Pick>, move origin: Origin, via_home: bool, is_shuffled: bool, start: Start, now: f64) {
+    if picks.is_empty() { return }
+    let playing = d.song.clone()
+    let goes_on = d.is_playing()
+    d.entries = d.enter(picks, .None)
+    d.order = [one.id for one in d.entries]
+    d.origin = .Some(origin)
+    d.via_home = via_home
+    d.is_shuffled = is_shuffled
+    d.failures = 0
+    changed(mut d)
+    let first: Option<u64> = match start {
+        .First => .None,
+        .At { index } => .Some(std.num.min(index, d.entries.len() - 1)),
+        .BehindSong => if playing is .Some(song) { d.place_of_song(song) } else { .None },
+    }
+    if is_shuffled {
+        d.shuffle_behind(first)
+        d.at = .Some(0)
+    } else {
+        d.at = .Some(first ?? 0)
+    }
+    let at = d.at ?? 0
+    if start is .BehindSong && goes_on && playing is .Some(song) && d.entries[at].song.key() == song.key() { return }
+    d.play_at(at, .Cut, now)
+}
+
+/// Shuffles everything, with the entry at `first` in front.
+priv fn Deck.shuffle_behind(mut d: Deck, first: Option<u64>) {
+    let entries = std.mem.take(mut d.entries)
+    let front: Option<Entry> = if first is .Some(at) { entries.try_remove(at) } else { .None }
+    d.rng.shuffle(mut entries)
+    if front is .Some(one) { entries.insert(0, one) ?? {} }
+    d.entries = entries
+}
+
+/// The same slice or whole song, else any entry of its file.
+priv fn Deck.place_of_song(d: Deck, song: Song) -> Option<u64> {
+    let key = song.key()
+    let same = d.entries.find_index({ one => one.song.key() == key })
+    if same is .Some(_) { same } else { d.entries.find_index({ one => one.song.id == song.id }) }
+}
+
+/// Shuffles what the queue has, or puts it back into its own order. The song goes on.
+pub fn Deck.shuffle(mut d: Deck, on: bool) {
+    let playing = d.playing_id()
+    d.is_shuffled = on
+    if on {
+        d.shuffle_behind(if playing is .Some(id) { d.place_of(id) } else { .None })
+    } else {
+        d.sort_by_order()
+    }
+    d.follow(playing)
+    changed(mut d)
+}
+
+priv fn Deck.sort_by_order(mut d: Deck) {
+    let places: Map<u64, u64> = Map.new()
+    for i in 0..d.order.len() { places.insert(d.order[i], i) }
+    d.entries.sort_by { a, b => (places.lookup(a.id) ?? std.u64.MAX).cmp(places.lookup(b.id) ?? std.u64.MAX) }
+}
+
+priv fn Deck.playing_id(d: Deck) -> Option<u64> { if d.at is .Some(at) && at < d.entries.len() { .Some(d.entries[at].id) } else { .None } }
+
+priv fn Deck.place_of(d: Deck, id: u64) -> Option<u64> { d.entries.find_index({ one => one.id == id }) }
+
+/// Points at the entry with the number `id` again, after the queue around it changed.
+priv fn Deck.follow(mut d: Deck, id: Option<u64>) { if id is .Some(one) && d.place_of(one) is .Some(at) { d.at = .Some(at) } }
+
+/// Plays the entry with this number.
+pub fn Deck.play_entry(mut d: Deck, id: u64, now: f64) -> bool {
+    let at = d.place_of(id) ?? return false
+    d.play_at(at, .Cut, now)
+    true
+}
+
+/// Puts songs behind the one that plays, or at the end. False when there is no queue: then they are to be played.
+pub fn Deck.add(mut d: Deck, move picks: Vec<Pick>, place: Place, credit: Credit) -> bool {
+    if d.entries.is_empty() { return false }
+    let entries = d.enter(picks, .Some(credit.clone()))
+    let ids = [one.id for one in entries]
+    let playing = d.playing_id()
+    let at = match place { .Next => if d.at is .Some(now) { now + 1 } else { 0 }, .Last => d.entries.len() }
+    d.entries = spliced(std.mem.take(mut d.entries), at, entries)
+    let own = if place is .Next && playing is .Some(id) { (d.order.find_index({ one => one == id }) ?? d.order.len() - 1) + 1 } else { d.order.len() }
+    d.order = spliced(std.mem.take(mut d.order), own, ids)
+    changed(mut d)
+    true
+}
+
+priv fn spliced<T: std.Storable>(move list: Vec<T>, at: u64, move more: Vec<T>) -> Vec<T> {
+    let out = Vec.with_capacity<T>(list.len() + more.len())
+    let i: u64 = 0
+    let between: Option<Vec<T>> = .Some(more)
+    for one in move list {
+        if i == at { out.append_move(std.mem.take(mut between) ?? []) }
+        out.push(one)
+        i += 1
+    }
+    out.append_move(between ?? [])
+    out
+}
+
+/// Puts the entry behind the one with the number `behind`, or in front of all.
+pub fn Deck.move_entry(mut d: Deck, id: u64, behind: Option<u64>) -> bool {
+    let from = d.place_of(id) ?? return false
+    if behind == .Some(id) { return true }
+    if behind is .Some(other) && d.place_of(other) is .None { return false }
+    let playing = d.playing_id()
+    if d.entries.try_remove(from) is .Some(one) {
+        let to = if behind is .Some(other) { (d.place_of(other) ?? 0) + 1 } else { 0 }
+        d.entries.insert(to, one) ?? {}
+    }
+    if !d.is_shuffled { d.order = [one.id for one in d.entries] }
+    d.follow(playing)
+    changed(mut d)
+    true
+}
+
+/// Takes entries out. When the song that plays is among them, the one that comes to its place takes over.
+pub fn Deck.remove(mut d: Deck, ids: Vec<u64>, now: f64) -> u64 {
+    let count = d.entries.len()
+    d.keep_only({ one => !ids.contains(one.id) }, now)
+    count - d.entries.len()
+}
+
+priv fn Deck.keep_only(mut d: Deck, stays: |Entry| -> bool, now: f64) {
+    let playing = d.playing_id()
+    let before: u64 = 0
+    let is_playing_out = false
+    let kept = Vec.with_capacity<Entry>(d.entries.len())
+    let gone: Set<u64> = Set.new()
+    let entries = std.mem.take(mut d.entries)
+    for i in 0..entries.len() {
+        if stays(entries[i]) { kept.push(entries[i].clone()); continue }
+        let _ = gone.insert(entries[i].id)
+        if playing == .Some(entries[i].id) { is_playing_out = true } else if d.at is .Some(at) && i < at { before += 1 }
+    }
+    d.entries = kept
+    if gone.len() == 0 { return }
+    d.order.retain { id => !gone.contains(id) }
+    changed(mut d)
+    if d.at is .Some(at) {
+        d.at = if d.entries.is_empty() { .None } else { .Some(std.num.min(at - before, d.entries.len() - 1)) }
+    }
+    if is_playing_out { d.take_over(now) }
+}
+
+/// The song was taken out: the one at its place now plays, or waits as this one did.
+priv fn Deck.take_over(mut d: Deck, now: f64) {
+    let was_playing = d.is_playing()
+    d.stop_playing()
+    d.song = .None
+    d.seconds = 0.0
+    d.counting = .None
+    if d.loaded != 0 { tell(mut d, .Unload) }
+    d.loaded = 0
+    let at = d.at ?? return
+    if was_playing {
+        d.play_at(at, .Cut, now)
+    } else {
+        d.seconds = d.entries[at].song.start
+        d.song = .Some(d.entries[at].song.clone())
+    }
+}
+
+/// Empties the queue. The song that plays stays, alone.
+pub fn Deck.clear(mut d: Deck, now: f64) {
+    let playing = d.playing_id()
+    d.keep_only({ one => playing == .Some(one.id) }, now)
+}
+
+// The library changed
+
+/// Brings every song up to what the library says of it now. `find` answers `None` for one that is gone or cannot play.
+pub fn Deck.refresh(mut d: Deck, now: f64, find: |str, Option<str>| -> Option<Song>) {
+    let gone: Set<u64> = Set.new()
+    for i in 0..d.entries.len() {
+        if find(d.entries[i].song.id, d.entries[i].song.slice) is .Some(fresh) {
+            if fresh != d.entries[i].song { d.entries[i].song = fresh; changed(mut d) }
+        } else {
+            let _ = gone.insert(d.entries[i].id)
+        }
+    }
+    if d.song is .Some(song) && find(song.id, song.slice) is .Some(fresh) && fresh != song {
+        if d.loaded == d.request && d.loaded != 0 { tell_differences(mut d, song, fresh) }
+        d.seconds = std.num.clamp(d.seconds, fresh.start, fresh.end)
+        d.song = .Some(fresh)
+        changed(mut d)
+    }
+    if d.listening is .Some(one) {
+        if find(one.song.id, one.song.slice) is .Some(fresh) {
+            if one.song.slice is .Some(_) && fresh != one.song {
+                tell_differences(mut d, one.song, fresh)
+                d.listening = .Some(Listening { song: fresh, ..one })
+            }
+        } else {
+            d.stop_listening()
+        }
+    }
+    if gone.len() > 0 { d.keep_only({ one => !gone.contains(one.id) }, now) }
+}
+
+priv fn tell_differences(mut d: Deck, old: Song, fresh: Song) {
+    if fresh.start != old.start || fresh.end != old.end { tell(mut d, .SetSlice(slice_of(fresh))) }
+    if fresh.volume != old.volume { tell(mut d, .SetVolume(music.playback.safe_volume(fresh.volume))) }
+}
+
+/// Songs and slices that are new in the library join a queue that plays a part of it, at the end.
+pub fn Deck.library_grew(mut d: Deck, songs: [Song]) {
+    let what = match d.origin { .Some(.Library { what }) => what, _ => return }
+    let picks = [Pick { song: song.clone() } for song in songs if fits(what, song) && !d.has(song)]
+    if picks.is_empty() || d.entries.is_empty() { return }
+    let entries = d.enter(picks, .None)
+    for one in entries { d.order.push(one.id) }
+    d.entries.append_move(entries)
+    changed(mut d)
+}
+
+pub fn fits(what: What, song: Song) -> bool { match what { .Mix => true, .Slices => song.slice is .Some(_), .Songs => song.slice is .None } }
+
+priv fn Deck.has(d: Deck, song: Song) -> bool {
+    let key = song.key()
+    d.entries.any({ one => one.song.key() == key })
+}
+
+/// The playlist that plays was changed: what was taken out of it goes, what is new comes at the end, and without shuffling
+/// the queue takes its order. What was put into the queue by hand stays where it is.
+pub fn Deck.playlist_changed(mut d: Deck, id: str, move picks: Vec<Pick>, now: f64) {
+    if d.origin != .Some(.Playlist { id: id.clone() }) || d.entries.is_empty() { return }
+    let places: Map<str, u64> = Map.new()
+    for i in 0..picks.len() { if picks[i].item is .Some(item) { places.insert(item.clone(), i) } }
+    d.keep_only({ one => one.added is .Some(_) || (one.item is .Some(item) && places.contains(item)) }, now)
+    let known: Set<str> = Set.new()
+    for one in d.entries { if one.item is .Some(item) { let _ = known.insert(item.clone()) } }
+    picks.retain { pick => !(pick.item is .Some(item) && known.contains(item)) }
+    let entries = d.enter(picks, .None)
+    if !entries.is_empty() { changed(mut d) }
+    d.entries.append_move(entries)
+
+    // The slots of the playlist's own songs, filled in its order.
+    let own = [one.clone() for one in d.entries if one.added is .None]
+    own.sort_by { a, b => (places.lookup(a.item ?? "") ?? std.u64.MAX).cmp(places.lookup(b.item ?? "") ?? std.u64.MAX) }
+    let ordered = Vec.with_capacity<Entry>(d.entries.len())
+    let next: u64 = 0
+    for one in d.entries {
+        if one.added is .Some(_) { ordered.push(one.clone()) } else { ordered.push(own[next].clone()); next += 1 }
+    }
+    d.order = [one.id for one in ordered]
+    if d.is_shuffled { return }
+    let playing = d.playing_id()
+    if [one.id for one in d.entries] != d.order { changed(mut d) }
+    d.entries = ordered
+    d.follow(playing)
+}
+
+/// The playlist that plays was deleted: its queue goes with it.
+pub fn Deck.playlist_gone(mut d: Deck, id: str, now: f64) {
+    if d.origin != .Some(.Playlist { id: id.clone() }) { return }
+    d.stop_playing()
+    d.keep_only({ _one => false }, now)
+    d.origin = .None
+}

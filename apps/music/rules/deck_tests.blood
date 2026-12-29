@@ -1,0 +1,222 @@
+namespace music.rules
+
+priv fn song(id: str) -> Song { Song { id: id.clone(), title: "Song $id", start: 0.0, end: 100.0 } }
+
+priv fn slice(id: str, of: str) -> Song { Song { id: of.clone(), slice: .Some(id.clone()), title: "Song $of", name: id.clone(), start: 10.0, end: 30.0 } }
+
+priv fn picks(ids: str) -> Vec<Pick> { [Pick { song: song(id), item: .Some("item_$id") } for id in ids.split(" ")] }
+
+/// Plays the songs `ids`, the first one heard.
+priv fn playing(ids: str) -> Deck {
+    let d = Deck.new(1)
+    d.play(picks(ids), .Playlist { id: "list" }, false, false, .First, 0.0)
+    d.start_is_heard()
+    d
+}
+
+priv fn Deck.start_is_heard(mut d: Deck) {
+    let _ = d.take_effects()
+    d.hear(.Started { request: d.request }, 0.0)
+}
+
+priv fn queue(d: Deck) -> str { std.text.join([one.song.key() for one in d.entries], " ") }
+
+priv fn plays(d: Deck) -> str { if d.is_playing() && d.song is .Some(one) { one.key() } else { "" } }
+
+/// What the player was told to play since the last look.
+priv fn asked(mut d: Deck) -> Vec<str> {
+    let ids: Vec<str> = []
+    for effect in d.take_effects() { if effect is .Tell { command: .Play { segment, .. } } { ids.push(segment.source.clone()) } }
+    ids
+}
+
+test "a queue plays through and ends" {
+    let d = playing("a b")
+    d.hear(.Ended { request: d.request }, 0.0)
+    assert plays(d) == "b"
+    d.hear(.Ended { request: d.request }, 0.0)
+    assert !d.is_playing()
+    // Play starts the last one over.
+    d.resume(0.0)
+    assert plays(d) == "b" && d.seconds == 0.0
+}
+
+test "looping goes round, and one song over and over until Next" {
+    let d = playing("a b")
+    d.set_loops(true, false)
+    d.next(0.0)
+    d.next(0.0)
+    assert plays(d) == "a"
+    d.set_loops(true, true)
+    d.hear(.Ended { request: d.request }, 0.0)
+    assert plays(d) == "a"
+    d.next(0.0)
+    assert plays(d) == "b"
+}
+
+test "news of a song that was replaced changes nothing" {
+    let d = playing("a b c")
+    let old = d.request
+    d.next(0.0)
+    d.hear(.Ended { request: old }, 0.0)
+    d.hear(.Time { request: old, seconds: 77.0 }, 0.0)
+    assert plays(d) == "b" && d.seconds == 0.0
+}
+
+test "Previous restarts a song that was heard for a while" {
+    let d = playing("a b")
+    d.next(0.0)
+    d.hear(.Time { request: d.request, seconds: 2.0 }, 0.0)
+    d.previous(0.0)
+    assert plays(d) == "a"
+    d.next(0.0)
+    d.hear(.Time { request: d.request, seconds: 3.5 }, 0.0)
+    d.previous(0.0)
+    assert plays(d) == "b" && d.seconds == 0.0
+}
+
+test "three songs that fail one after the other end it, and one between good ones is skipped" {
+    let d = playing("a b c d e")
+    d.next(0.0)
+    d.hear(.Failed { request: d.request, at: .Loading, error: .Unreadable }, 1000.0)
+    d.tick(1499.0)
+    assert d.phase is .Skipping
+    d.tick(1500.0)
+    assert plays(d) == "c"
+    d.hear(.Started { request: d.request }, 2000.0)
+    for _ in 0..3 {
+        d.next(3000.0)
+        d.hear(.Failed { request: d.request, at: .Loading, error: .Unreadable }, 3000.0)
+    }
+    assert !d.is_playing()
+}
+
+test "shuffling keeps the song, and taking it back restores the order" {
+    let d = playing("a b c d e f g h")
+    d.next(0.0)
+    d.shuffle(true)
+    assert plays(d) == "b" && d.at == .Some(0) && queue(d) != "b a c d e f g h"
+    d.shuffle(false)
+    assert queue(d) == "a b c d e f g h" && d.at == .Some(1)
+}
+
+test "songs put into the queue stand behind the one that plays, or last, also in its own order" {
+    let d = playing("a b c")
+    let credit = Credit { source: .Mixed, via_home: false }
+    d.shuffle(true)
+    let shuffled = queue(d)
+    assert d.add([Pick { song: song("x") }], .Next, credit)
+    assert d.add([Pick { song: song("y") }], .Last, credit)
+    assert queue(d) == "a x${shuffled[1..]} y"
+    d.shuffle(false)
+    assert queue(d) == "a x b c y"
+    let empty = Deck.new(1)
+    assert !empty.add([Pick { song: song("x") }], .Next, credit)
+}
+
+test "taking out the song that plays goes on with the one at its place" {
+    let d = playing("a b c")
+    d.next(0.0)
+    let _ = d.remove([d.entries[0].id, d.entries[1].id], 0.0)
+    assert plays(d) == "c" && d.at == .Some(0)
+    d.pause()
+    d.clear(0.0)
+    assert queue(d) == "c"
+    let _ = d.remove([d.entries[0].id], 0.0)
+    assert d.song is .None && d.entries.is_empty() && !d.is_playing()
+}
+
+test "an entry is moved behind another one while the song goes on" {
+    let d = playing("a b c")
+    let (a, c) = (d.entries[0].id, d.entries[2].id)
+    assert d.move_entry(a, .Some(c))
+    assert queue(d) == "b c a" && d.at == .Some(2) && plays(d) == "a"
+    assert d.move_entry(a, .None)
+    assert queue(d) == "a b c" && asked(mut d).is_empty()
+}
+
+test "a playlist behind the song goes on without a gap" {
+    let d = playing("a")
+    d.play(picks("x a y"), .Playlist { id: "other" }, false, false, .BehindSong, 0.0)
+    assert asked(mut d).is_empty()
+    assert plays(d) == "a" && d.at == .Some(1)
+}
+
+test "the queue follows its playlist, and what was added by hand stays" {
+    let d = playing("a b c")
+    let _ = d.add([Pick { song: song("x") }], .Next, Credit { source: .Mixed, via_home: false })
+    d.playlist_changed("list", picks("c a d"), 0.0)
+    assert queue(d) == "c x a d" && plays(d) == "a"
+    d.playlist_changed("other", picks("z"), 0.0)
+    assert queue(d) == "c x a d"
+}
+
+test "a song that is gone from the library goes, and a slice that was cut anew plays on inside its new edges" {
+    let d = Deck.new(1)
+    d.play([Pick { song: slice("s", "a") }, Pick { song: song("b") }], .Library { what: .Mix }, false, false, .First, 0.0)
+    d.start_is_heard()
+    d.refresh(0.0, { id, _slice => if id == "b" { .None } else { .Some(Song { end: 25.0, ..slice("s", "a") }) } })
+    assert queue(d) == "s"
+    assert d.take_effects().contains(.Tell { command: .SetSlice(music.playback.Slice { start: 10.0, end: 25.0 }) })
+    d.library_grew([song("n"), slice("s", "a")])
+    assert queue(d) == "s n"
+}
+
+test "half of a song counts as a play of its playlist, once" {
+    let d = playing("a")
+    let heard: u64 = 0
+    for second in 1..=90 {
+        d.hear(.Time { request: d.request, seconds: second.to_f64() }, second.to_f64() * 1000.0)
+        for effect in d.take_effects() {
+            if effect is .Heard { play } {
+                heard += 1
+                assert second == 50 && play.source == .Playlist { id: "list" }
+            }
+        }
+    }
+    assert heard == 1
+}
+
+test "listening to a slice while it is cut lets the queue wait where it was" {
+    let d = playing("a b")
+    d.hear(.Time { request: d.request, seconds: 40.0 }, 0.0)
+    d.listen(slice("s", "z"), .None)
+    assert !d.is_playing() && asked(mut d) == ["z"]
+    let request = if d.listening is .Some(one) { one.request } else { 0 }
+    d.hear(.Time { request, seconds: 12.0 }, 0.0)
+    d.hear(.Ended { request }, 0.0)
+    assert d.seconds == 40.0 && !d.is_busy()
+    d.resume(0.0)
+    let effects = d.take_effects()
+    assert effects.any({ one => one is .Tell { command: .Play { segment, .. } } && segment.source == "a" && segment.from == 40.0 })
+}
+
+test "the queue comes back where it was left, without what is gone" {
+    let d = Deck.new(1)
+    d.play([Pick { song: song("a") }, Pick { song: slice("s", "b") }, Pick { song: song("c") }], .Search { what: .Slices, words: "chorus" }, false, false, .At { index: 1 }, 0.0)
+    d.hear(.Time { request: d.request, seconds: 12.5 }, 0.0)
+    d.set_loops(true, false)
+    d.shuffle(true)
+    let saved = d.save()
+
+    let back = Deck.new(2)
+    assert back.load(saved, { id, part => if id == "a" { .None } else if part is .Some(_) { .Some(slice("s", "b")) } else { .Some(song(id)) } })
+    assert queue(back) == "s c" && back.at == .Some(0) && back.seconds == 12.5 && !back.is_playing()
+    assert back.origin == .Some(.Search { what: .Slices, words: "chorus" }) && back.loops_queue && back.is_shuffled
+    let empty = Deck.new(3)
+    assert !empty.load(saved, { _id, _part => .None })
+    assert !empty.load("nonsense", { id, _part => .Some(song(id)) })
+}
+
+test "the queue of the older program is read" {
+    let old = """
+        {"playbackMode":"mixed","queueOrigin":{"type":"playlist","fromHome":true},"activePlaylistPlayingId":"pl_1",
+        "isShuffle":false,"isLoopQueue":true,"isLoopTrack":false,"activePlaylistOriginalQueue":[],"queueIndex":1,"currentTime":20.0,"queue":[
+        {"id":"pi_1","trackId":"a","segmentId":"fallback_a","userQueued":false},
+        {"id":"qi_2","trackId":"b","segmentId":"s","userQueued":true,"source":{"source_type":"mixed","playlist_id":null,"via_home":false}}]}
+        """
+    let d = Deck.new(1)
+    assert d.load(old, { id, part => if part is .Some(_) { .Some(slice("s", id)) } else { .Some(song(id)) } })
+    assert queue(d) == "a s" && d.at == .Some(1) && d.seconds == 20.0 && d.via_home
+    assert d.origin == .Some(.Playlist { id: "pl_1" }) && d.entries[0].item == .Some("pi_1") && d.entries[1].added is .Some(_)
+}

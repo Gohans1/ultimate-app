@@ -1,0 +1,476 @@
+/// The one player: the song, the queue behind it, and what becomes of both as songs start, end, fail and are skipped.
+///
+/// It makes no sound and knows no files. What has to happen outside is in the effects, which whoever changed something takes
+/// with [[Deck.take_effects]]. `now` is a clock in milliseconds that never goes back.
+namespace music.rules
+
+/// What of the library is meant: slices beside whole songs, or one of the two.
+@derive(Copy, Eq, Show)
+pub enum What { Mix, Slices, Songs }
+
+/// A song, or a slice of it, as it is played.
+@derive(Eq, Show)
+pub struct Song {
+    pub id: str,
+    pub slice: Option<str> = .None,
+    pub title: str,
+    pub artist: str = "",
+    /// Of the slice.
+    pub name: str = "",
+    /// Seconds into the file.
+    pub start: f64,
+    pub end: f64,
+    /// 0 to 1.
+    pub volume: f64 = 1.0,
+    /// See [[sound_check_gain]].
+    pub gain: f64 = 1.0,
+}
+
+/// What tells it from everything else in the library.
+pub fn Song.key(s: Song) -> str { s.slice.clone() ?? s.id.clone() }
+
+pub fn Song.length(s: Song) -> f64 { s.end - s.start }
+
+@derive(Copy, Eq, Show)
+pub enum Shelf { MostPlayed, RecentlyAdded }
+
+/// Where the queue comes from: its name in the bar, and what its plays are credited to.
+@derive(Eq, Show)
+pub enum Origin {
+    Library { what: What },
+    Search { what: What, words: str },
+    Playlist { id: str },
+    Shelf { shelf: Shelf },
+}
+
+/// What a play is credited to.
+@derive(Eq, Show)
+pub struct Credit { pub source: music.model.PlaySource, pub via_home: bool }
+
+/// A place in the queue. The same song can have several.
+@derive(Eq, Show)
+pub struct Entry {
+    pub id: u64,
+    pub song: Song,
+    /// The item of the playlist it came from.
+    pub item: Option<str> = .None,
+    /// Put into the queue by hand, from somewhere else than the rest.
+    pub added: Option<Credit> = .None,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    Paused,
+    /// Asked for and not heard yet.
+    Starting,
+    Playing,
+    /// It failed, and the next one is tried in a moment.
+    Skipping,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Place { Next, Last }
+
+@derive(Eq, Show)
+pub enum Effect {
+    Tell { command: music.playback.Command },
+    /// Enough was heard to count.
+    Heard { play: music.model.PlayRecord },
+    /// The queue, the song or its place is another than the one that was kept.
+    Changed,
+    /// A song could not be played.
+    Failed { song: Song, error: music.playback.SongError, gives_up: bool },
+}
+
+/// A part of a song listened to while it is cut. The queue waits.
+@derive(Eq, Show)
+pub struct Listening {
+    pub song: Song,
+    pub seconds: f64,
+    pub is_playing: bool,
+    priv request: u64,
+}
+
+priv struct Counting { entry: u64, counter: ListenCounter, play: music.model.PlayRecord }
+
+pub struct Deck {
+    pub entries: Vec<Entry> = [],
+    /// The place of the song in `entries`.
+    pub at: Option<u64> = .None,
+    pub song: Option<Song> = .None,
+    pub phase: Phase = .Paused,
+    pub is_buffering: bool = false,
+    /// Into the file of the song.
+    pub seconds: f64 = 0.0,
+    pub origin: Option<Origin> = .None,
+    pub via_home: bool = false,
+    pub is_shuffled: bool = false,
+    pub loops_queue: bool = false,
+    pub loops_song: bool = false,
+    pub crossfades: bool = true,
+    /// 0 to 1.
+    pub volume: f64 = 0.5,
+    pub is_muted: bool = false,
+    pub listening: Option<Listening> = .None,
+
+    /// The entries by their number in the order they have without shuffling.
+    priv order: Vec<u64> = [],
+    priv last_id: u64 = 0,
+    /// Numbers what is asked of the player, so that late news of a song that was replaced is told apart.
+    priv request: u64 = 0,
+    /// What the player holds now.
+    priv loaded: u64 = 0,
+    priv failures: u64 = 0,
+    priv counting: Option<Counting> = .None,
+    /// What the player was last told to make ready.
+    priv prepared: Option<(str, f64)> = .None,
+    priv skip_at: Option<f64> = .None,
+    priv effects: Vec<Effect> = [],
+    priv rng: std.rand.Rng,
+}
+
+/// How long two songs overlap. A slice is a chorus of 20 to 40 seconds, which a longer crossing would eat into.
+priv const CROSSFADE_SECONDS: f64 = 5.0
+priv const SKIP_UNPLAYABLE_MS: f64 = 500.0
+priv const SKIP_BROKEN_MS: f64 = 1000.0
+/// So many songs failing in a row end the playing, or as many as the queue has.
+priv const MAX_FAILURES: u64 = 3
+/// The next song is made ready once this one was heard for so long: skipping through a queue loads nothing ahead.
+priv const PREPARE_AFTER_SECONDS: f64 = 3.0
+/// A song this close to its end starts over instead of going on.
+priv const END_MARGIN_SECONDS: f64 = 0.05
+
+pub fn Deck.new(seed: u64) -> Deck { Deck { rng: std.rand.seeded(seed) } }
+
+pub fn Deck.is_playing(d: Deck) -> bool { d.phase is .Starting | .Playing | .Skipping }
+
+/// Whether the player has something to do.
+pub fn Deck.is_busy(d: Deck) -> bool { d.is_playing() || (d.listening is .Some(one) && one.is_playing) }
+
+/// What there is to do outside since the last time.
+pub fn Deck.take_effects(mut d: Deck) -> Vec<Effect> { std.mem.take(mut d.effects) }
+
+fn tell(mut d: Deck, move command: music.playback.Command) { d.effects.push(.Tell { command }) }
+
+fn changed(mut d: Deck) { if !d.effects.contains(.Changed) { d.effects.push(.Changed) } }
+
+/// A player that starts knows nothing yet.
+pub fn Deck.set_up(mut d: Deck) {
+    d.loaded = 0
+    d.prepared = .None
+    tell(mut d, d.crossfade_command())
+    tell(mut d, d.volume_command())
+}
+
+priv fn Deck.crossfade_command(d: Deck) -> music.playback.Command { .SetCrossfade { seconds: if d.crossfades { CROSSFADE_SECONDS } else { 0.0 } } }
+
+priv fn Deck.volume_command(d: Deck) -> music.playback.Command { .SetMasterVolume(if d.is_muted { 0.0 } else { d.volume }) }
+
+// The buttons
+
+/// Plays, or stops for a while. With no song yet it plays the queue.
+pub fn Deck.toggle(mut d: Deck, now: f64) { if d.is_playing() { d.pause() } else { d.resume(now) } }
+
+pub fn Deck.pause(mut d: Deck) {
+    if !d.is_playing() { return }
+    d.stop_playing()
+    tell(mut d, .Pause)
+}
+
+fn Deck.stop_playing(mut d: Deck) {
+    d.phase = .Paused
+    d.is_buffering = false
+    d.skip_at = .None
+    changed(mut d)
+}
+
+pub fn Deck.resume(mut d: Deck, now: f64) {
+    if d.is_playing() { return }
+    d.end_listening()
+    let song = d.song.clone() ?? {
+        if !d.entries.is_empty() { d.play_at(d.at ?? 0, .Cut, now) }
+        return
+    }
+    if d.seconds >= song.end - END_MARGIN_SECONDS || d.seconds < song.start {
+        d.start(song, .None, .Cut, now)
+    } else if d.loaded != d.request || d.loaded == 0 {
+        d.start(song, .Some(d.seconds), .Cut, now)
+    } else {
+        d.phase = .Playing
+        changed(mut d)
+        // Wherever it was moved to while it rested was not heard.
+        if std.mem.take(mut d.counting) is .Some(counting) {
+            let going_on = counting
+            going_on.counter.resume_from(d.seconds, now)
+            d.counting = .Some(going_on)
+        }
+        tell(mut d, .Resume)
+    }
+}
+
+pub fn Deck.next(mut d: Deck, now: f64) { d.advance(.Cut, false, now) }
+
+/// Back to the start of the song, or near its start to the one before.
+pub fn Deck.previous(mut d: Deck, now: f64) {
+    let song = d.song.clone() ?? return
+    // A short slice would never get past three seconds.
+    let restart_after = std.num.clamp(song.length() * 0.4, 0.5, 3.0)
+    let at = d.at ?? 0
+    let count = d.entries.len()
+    if d.seconds - song.start > restart_after || count == 0 {
+        d.seek(song.start)
+    } else if at > 0 {
+        d.play_at(at - 1, .Cut, now)
+    } else if d.loops_queue && count > 1 {
+        d.play_at(count - 1, .Cut, now)
+    } else {
+        d.seek(song.start)
+    }
+}
+
+/// Seconds into the file. The nearest place in the slice counts.
+pub fn Deck.seek(mut d: Deck, seconds: f64) {
+    let song = d.song.clone() ?? return
+    let target = music.playback.seek_target(slice_of(song), seconds) ?? return
+    d.seconds = target
+    changed(mut d)
+    if d.loaded == d.request { tell(mut d, .Seek { seconds: target }) }
+}
+
+pub fn Deck.seek_by(mut d: Deck, seconds: f64) { d.seek(std.num.max(d.seconds + seconds, 0.0)) }
+
+pub fn Deck.set_loops(mut d: Deck, queue: bool, song: bool) {
+    d.loops_queue = queue
+    d.loops_song = song
+    changed(mut d)
+}
+
+pub fn Deck.set_crossfades(mut d: Deck, on: bool) {
+    d.crossfades = on
+    tell(mut d, d.crossfade_command())
+}
+
+pub fn Deck.set_volume(mut d: Deck, volume: f64, is_muted: bool) {
+    d.volume = music.playback.safe_volume(volume)
+    d.is_muted = is_muted
+    tell(mut d, d.volume_command())
+}
+
+// Starting songs
+
+fn slice_of(song: Song) -> music.playback.Slice { music.playback.Slice { start: song.start, end: song.end } }
+
+fn Deck.play_at(mut d: Deck, at: u64, transition: music.playback.Transition, now: f64) {
+    d.at = .Some(at)
+    d.start(d.entries[at].song.clone(), .None, transition, now)
+}
+
+/// Plays `song`, the one at `at`, from its beginning or, going on, `from`.
+priv fn Deck.start(mut d: Deck, move song: Song, from: Option<f64>, transition: music.playback.Transition, now: f64) {
+    d.end_listening()
+    let start = if from is .Some(place) && place >= song.start && place < song.end { place } else { song.start }
+    d.request += 1
+    d.loaded = d.request
+    d.prepared = .None
+    d.skip_at = .None
+    d.phase = .Starting
+    d.is_buffering = true
+    d.seconds = start
+    changed(mut d)
+    d.count(song, start, from is .Some(_), now)
+    tell(mut d, .Play { request: d.request, segment: segment_of(song, start, transition) })
+    d.song = .Some(song)
+}
+
+priv fn segment_of(song: Song, from: f64, transition: music.playback.Transition) -> music.playback.Segment {
+    music.playback.Segment {
+        source: song.id.clone(), from, slice: slice_of(song), volume: music.playback.safe_volume(song.volume), sound_check_gain: song.gain, transition,
+    }
+}
+
+/// Counts what is heard of it. A song that goes on after a pause goes on with its count.
+priv fn Deck.count(mut d: Deck, song: Song, start: f64, goes_on: bool, now: f64) {
+    let entry = d.entry()
+    let id = if entry is .Some(one) { one.id } else { 0 }
+    if goes_on && std.mem.take(mut d.counting) is .Some(counting) && counting.entry == id {
+        let going_on = counting
+        going_on.counter.resume_from(start, now)
+        d.counting = .Some(going_on)
+        return
+    }
+    let credit = if entry is .Some(one) && one.added is .Some(own) { own } else { d.credit() }
+    d.counting = .Some(Counting {
+        entry: id,
+        counter: create_listen_counter(song.length(), start, now),
+        play: music.model.PlayRecord { track_id: song.id.clone(), segment_id: song.slice.clone(), source: credit.source, via_home: credit.via_home },
+    })
+}
+
+/// The place of the song in the queue, unless it was taken out.
+pub fn Deck.entry(d: Deck) -> Option<Entry> {
+    let song = d.song.clone() ?? return .None
+    let entry = d.entries.get_cloned(d.at ?? return .None) ?? return .None
+    if entry.song.key() == song.key() { .Some(entry) } else { .None }
+}
+
+/// What the plays of the queue are credited to.
+pub fn Deck.credit(d: Deck) -> Credit {
+    let source: music.model.PlaySource = match d.origin {
+        .None => .Mixed,
+        .Some(.Library { what }) | .Some(.Search { what, .. }) => source_of(what),
+        .Some(.Playlist { id }) => .Playlist { id: id.clone() },
+        .Some(.Shelf { .. }) => .Home,
+    }
+    Credit { via_home: d.via_home || source is .Home, source }
+}
+
+pub fn source_of(what: What) -> music.model.PlaySource { match what { .Mix => .Mixed, .Slices => .SlicesOnly, .Songs => .OriginalOnly } }
+
+/// The place of the next song. `None` at the end of the queue.
+priv fn Deck.next_at(d: Deck) -> Option<u64> {
+    let count = d.entries.len()
+    let next = if d.at is .Some(at) { at + 1 } else { 0 }
+    if next < count { .Some(next) } else if d.loops_queue && count > 1 { .Some(0) } else { .None }
+}
+
+priv fn Deck.repeats(d: Deck) -> bool { d.loops_song && d.failures == 0 }
+
+/// On to the next song. `is_over`: this one was heard to its end, or crosses into the next one.
+priv fn Deck.advance(mut d: Deck, transition: music.playback.Transition, is_over: bool, now: f64) {
+    if is_over && d.repeats() && d.song.clone() is .Some(song) {
+        d.start(song, .None, transition, now)
+    } else if d.next_at() is .Some(next) {
+        d.play_at(next, transition, now)
+    } else if d.is_playing() {
+        d.stop_playing()
+        // Its place stays at the end, from where Play starts it over.
+        if !is_over { tell(mut d, .Pause) }
+    }
+}
+
+// News of the player
+
+/// What it says of a song that was replaced since is left out.
+pub fn Deck.hear(mut d: Deck, event: music.playback.Event, now: f64) {
+    if event_request(event) is .Some(request) && request != d.request {
+        if d.listening.clone() is .Some(one) && one.request == request { d.hear_listening(one, event) }
+        return
+    }
+    match event {
+        .Started { .. } => {
+            if d.phase is .Starting { d.phase = .Playing }
+            d.is_buffering = false
+            d.failures = 0
+        }
+        .Time { seconds, .. } => d.pass(seconds, now),
+        .CrossfadeDue { .. } => if d.is_playing() && (d.repeats() || d.next_at() is .Some(_)) { d.advance(.Crossfade, true, now) },
+        .Ended { .. } => {
+            if d.song is .Some(song) { d.seconds = song.end }
+            if d.is_playing() { d.advance(.Cut, true, now) }
+        }
+        .Failed { at, error, .. } => d.fail_song(at, error, now),
+        .NothingLoaded => {
+            d.loaded = 0
+            if d.is_playing() && d.song.clone() is .Some(song) { d.start(song, .Some(d.seconds), .Cut, now) }
+        }
+        .Buffering { is_buffering } => d.is_buffering = is_buffering && d.is_playing(),
+        .Output(_) => {}
+    }
+}
+
+priv fn event_request(event: music.playback.Event) -> Option<u64> {
+    match event {
+        .Started { request } | .Time { request, .. } | .CrossfadeDue { request } | .Ended { request } | .Failed { request, .. } => .Some(request),
+        .NothingLoaded | .Buffering { .. } | .Output(_) => .None,
+    }
+}
+
+priv fn Deck.pass(mut d: Deck, seconds: f64, now: f64) {
+    d.seconds = seconds
+    if std.mem.take(mut d.counting) is .Some(counting) {
+        let going_on = counting
+        if going_on.counter.tick(seconds, now) { d.effects.push(.Heard { play: going_on.play.clone() }) }
+        d.counting = .Some(going_on)
+    }
+    if d.song is .Some(song) && seconds - song.start >= PREPARE_AFTER_SECONDS { d.prepare_next() }
+}
+
+/// Has the player make ready what follows, again whenever that changes.
+priv fn Deck.prepare_next(mut d: Deck) {
+    let next = d.upcoming()
+    if next == d.prepared { return }
+    if next is .Some((id, from)) { tell(mut d, .Prepare { source: id.clone(), from }) }
+    d.prepared = next
+}
+
+priv fn Deck.upcoming(d: Deck) -> Option<(str, f64)> {
+    if d.repeats() { return d.song.clone().map({ move song => (song.id.clone(), song.start) }) }
+    let entry = d.entries.get_cloned(d.next_at() ?? return .None) ?? return .None
+    .Some((entry.song.id.clone(), entry.song.start))
+}
+
+priv fn Deck.fail_song(mut d: Deck, at: music.playback.FailedAt, error: music.playback.SongError, now: f64) {
+    let song = d.song.clone() ?? return
+    d.loaded = 0
+    // Stopped before it was heard: nobody waits for it.
+    if !d.is_playing() { return }
+    d.stop_playing()
+    d.failures += 1
+    let gives_up = d.failures >= std.num.min(MAX_FAILURES, d.entries.len()) || d.next_at() is .None
+    d.effects.push(.Failed { song, error, gives_up })
+    if gives_up {
+        d.failures = 0
+    } else {
+        d.phase = .Skipping
+        d.skip_at = .Some(now + if at is .Loading { SKIP_UNPLAYABLE_MS } else { SKIP_BROKEN_MS })
+    }
+}
+
+/// Goes on behind a song that failed, once its moment has come.
+pub fn Deck.tick(mut d: Deck, now: f64) { if d.skip_at is .Some(at) && now >= at { d.skip_at = .None; d.advance(.Cut, false, now) } }
+
+// Listening while a song is cut
+
+/// Plays `song`, a part of the library that need not be in the queue, once. What plays rests until the person goes on.
+pub fn Deck.listen(mut d: Deck, move song: Song, from: Option<f64>) {
+    if d.is_playing() { d.stop_playing() }
+    let start = if from is .Some(place) && place >= song.start && place < song.end { place } else { song.start }
+    d.request += 2
+    // The song of the queue has a number that the player never hears of again.
+    let request = d.request - 1
+    d.loaded = 0
+    tell(mut d, .Play { request, segment: segment_of(song, start, .Cut) })
+    d.listening = .Some(Listening { song, seconds: start, is_playing: true, request })
+}
+
+pub fn Deck.pause_listening(mut d: Deck) {
+    if d.listening is .Some(one) && one.is_playing {
+        d.listening = .Some(Listening { is_playing: false, ..one })
+        tell(mut d, .Pause)
+    }
+}
+
+pub fn Deck.stop_listening(mut d: Deck) {
+    if d.listening is .Some(_) {
+        d.listening = .None
+        tell(mut d, .Unload)
+    }
+}
+
+priv fn Deck.end_listening(mut d: Deck) { d.listening = .None }
+
+priv fn Deck.hear_listening(mut d: Deck, move one: Listening, event: music.playback.Event) {
+    match event {
+        .Time { seconds, .. } => one.seconds = seconds,
+        .Ended { .. } => {
+            one.seconds = one.song.end
+            one.is_playing = false
+        }
+        .Failed { error, .. } => {
+            one.is_playing = false
+            d.effects.push(.Failed { song: one.song.clone(), error, gives_up: true })
+        }
+        _ => {}
+    }
+    d.listening = .Some(one)
+}
