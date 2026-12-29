@@ -42,6 +42,11 @@ Copyright (c) 2009-2015, Kevin Decker. The full text is in [licenses/jsdiff.txt]
 
 `core/markdown` follows them. Their notices are in [core/markdown/NOTICES.md](core/markdown/NOTICES.md).
 
+## ebur128 0.1.10 (MIT)
+
+`apps/music/media/r128.blood`, which measures how loud a song is, follows [ebur128](https://github.com/sdroege/ebur128).
+Copyright (c) 2011 Jan Kokemüller, copyright (c) 2020 Sebastian Dröge. The full text is in [licenses/ebur128.txt](licenses/ebur128.txt).
+
 ## Lumen
 
 `apps/lumen` is rewritten in Blood from [Lumen](https://github.com/williamzxng/lumen-studio-lighting), commit `e7b6bef`:
