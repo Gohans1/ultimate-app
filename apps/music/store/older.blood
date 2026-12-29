@@ -1,0 +1,95 @@
+/// Taking over what another library has.
+namespace music.store
+
+@derive(sql.Row, Eq, Show)
+pub struct Contents {
+    pub songs: i64,
+    pub slices: i64,
+    pub playlists: i64,
+    pub plays: i64,
+    /// When something was last added or played, in Unix seconds.
+    pub changed: i64,
+}
+
+pub fn contents() -> Contents needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT (SELECT count(*) FROM tracks) AS songs, (SELECT count(*) FROM segments) AS slices,
+               (SELECT count(*) FROM playlists) AS playlists, (SELECT count(*) FROM plays) AS plays,
+               max(ifnull((SELECT max(created_at) FROM tracks), 0), ifnull((SELECT max(updated_at) FROM playlists), 0),
+                   ifnull((SELECT max(played_at) FROM plays), 0)) AS changed
+        """.query_one<Contents>()?
+}
+
+@derive(Eq, Show)
+pub struct TakenOver {
+    pub songs: i64,
+    pub slices: i64,
+    pub playlists: i64,
+    pub items: i64,
+    pub plays: i64,
+    pub volumes: i64,
+}
+
+/// The volume a song has until somebody changes it.
+priv const DEFAULT_VOLUME: f64 = 0.5
+
+/// Adds everything from the library in the file at `path` that is not in this one. What is in both stays as it is here,
+/// but for a volume that nobody changed here. The other library has the same `SCHEMA_VERSION`, and is only read.
+pub fn take_over(path: str) -> TakenOver needs { sql.Db } fails { sql.Error } {
+    let _ = sql"ATTACH DATABASE $path AS older".exec()?
+    let taken = try sql.tx_write { tx => take_all(tx)? }
+    let _ = sql"DETACH DATABASE older".exec()?
+    taken?
+}
+
+priv fn take_all(tx: sql.Tx) -> TakenOver needs { sql.Db } fails { sql.Error } {
+    let volumes = tx.exec(sql"""
+        UPDATE tracks SET volume = o.volume FROM older.tracks o
+        WHERE o.id = tracks.id AND tracks.volume = $DEFAULT_VOLUME AND o.volume <> $DEFAULT_VOLUME
+        """)?
+    let songs = tx.exec(sql"""
+        INSERT INTO tracks (id, source_type, source_uri, title, artist, duration, thumbnail_url, file_path, peaks_json, status, error_message, created_at, volume, loudness, true_peak)
+        SELECT id, source_type, source_uri, title, artist, duration, thumbnail_url, file_path, peaks_json,
+               CASE WHEN status IN ('queued', 'downloading') THEN 'error' ELSE status END,
+               CASE WHEN status IN ('queued', 'downloading') THEN $INTERRUPTED_INGEST_ERROR_MESSAGE ELSE error_message END,
+               created_at, volume, loudness, true_peak
+        FROM older.tracks WHERE id NOT IN (SELECT id FROM tracks)
+        """)?
+    let slices = tx.exec(sql"""
+        INSERT OR IGNORE INTO segments (id, track_id, name, start_time, end_time, color, sort_order, created_at)
+        SELECT id, track_id, name, start_time, end_time, color, sort_order, created_at FROM older.segments WHERE track_id IN (SELECT id FROM tracks)
+        """)?
+    let playlists = tx.exec(sql"""
+        INSERT OR IGNORE INTO playlists (id, name, created_at, updated_at, is_custom_ordered, cover_track_id, is_mix, parent_id)
+        SELECT id, name, created_at, updated_at, is_custom_ordered, cover_track_id, is_mix, parent_id FROM older.playlists
+        """)?
+    let _ = tx.exec(sql"INSERT OR IGNORE INTO playlist_sources (mix_id, source_id, position) SELECT mix_id, source_id, position FROM older.playlist_sources")?
+    let items = tx.exec(sql"""
+        INSERT OR IGNORE INTO playlist_items (id, playlist_id, track_id, segment_id, sort_order, added_at)
+        SELECT id, playlist_id, track_id, segment_id, sort_order, added_at FROM older.playlist_items
+        """)?
+    let plays = tx.exec(sql"""
+        INSERT INTO plays (track_id, segment_id, source_type, playlist_id, via_home, played_at)
+        SELECT track_id, segment_id, source_type, playlist_id, via_home, played_at FROM older.plays o
+        WHERE NOT EXISTS (SELECT 1 FROM plays p WHERE p.track_id = o.track_id AND p.played_at = o.played_at AND p.source_type = o.source_type)
+        """)?
+    TakenOver { songs, slices, playlists, items, plays, volumes }
+}
+
+/// Points the songs of a library that is about to be taken over at where their sound is now: where it was, or in `audio_dir`
+/// under the same name. The rest can be loaded again. Returns how many that are.
+pub fn find_moved_files(audio_dir: str) -> u64 needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let missing: u64 = 0
+    for track in sql"SELECT id, file_path FROM tracks WHERE status = 'ready'".query_as<TrackFile>()? {
+        let path = track.file_path ?? ""
+        if path != "" && is_there(path) { continue }
+        let candidate = std.path.join_in(std.path.host_flavor(), audio_dir, get_cross_platform_basename(path))
+        if path != "" && is_audio_file(candidate) {
+            let _ = sql"UPDATE tracks SET file_path = $candidate WHERE id = ${track.id}".exec()?
+        } else {
+            missing += 1
+            let _ = sql"UPDATE tracks SET status = 'error', error_message = 'missing', file_path = NULL WHERE id = ${track.id}".exec()?
+        }
+    }
+    missing
+}
