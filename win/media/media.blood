@@ -1,0 +1,79 @@
+namespace win.media
+
+@derive(Copy, Eq, Show)
+pub enum Button { Play, Pause, Next, Previous }
+
+@derive(Eq)
+pub struct Shown {
+    pub title: str,
+    pub artist: str,
+    /// A PNG or JPEG file, or nothing.
+    pub picture: Vec<u8> = [],
+    pub is_playing: bool,
+}
+
+pub shareable service Panel {
+    /// The panel stands for as long as this runs, until [[Panel.close]]. `press` is called for every button and key.
+    fn run(press: Button -> ()) fails { win.sys.OsError };
+    /// `.None` takes the song away, and the keys go to other programs again. What is shown before [[Panel.run]] comes with it.
+    fn show(shown: Option<Shown>);
+    fn close();
+}
+
+/// Shows nothing and hears nothing.
+pub layer Panel.None: Panel {
+    fn run(_press: Button -> ()) fails { win.sys.OsError } {}
+    fn show(_shown: Option<Shown>) {}
+    fn close() {}
+}
+
+priv struct Desk { window: u64 = 0, shown: Option<Shown> = .None, is_closing: bool = false }
+
+priv fn drop_desk(move desk: std.sync.Mutex<Desk>) { let _ = std.sync.Mutex.into_inner(move desk) }
+
+pub layer Panel.Live: Panel needs { Api } {
+    let desk: std.sync.Mutex<Desk> = std.sync.Mutex.new(Desk {})
+    defer drop_desk(move desk)
+
+    fn run(press: Button -> ()) fails { win.sys.OsError } {
+        let is_entered = MediaApi.enter(0, 2) >= 0 // COINIT_APARTMENTTHREADED
+        defer if is_entered { MediaApi.leave() }
+        let window = make_window()?
+        defer MediaApi.destroy(window)
+        let controls = open_controls(window)?
+        defer close_controls(controls)
+        desk.with { mut d => d.window = window }
+        defer desk.with { mut d => d.window = 0; d.is_closing = false }
+        set_shown(controls, desk.with({ mut d => d.shown.clone() }))?
+        let message = win.sys.Block.new(48) // room for `MSG`
+        defer win.sys.Block.free(move message)
+        while !desk.with({ mut d => d.is_closing }) && MediaApi.get(message.address, 0, 0, 0) > 0 {
+            match win.sys.load_u32(message.address + 8) {
+                PRESSED => if button_of(win.sys.load_u64(message.address + 16)) is .Some(button) { press(button) },
+                CHANGED => set_shown(controls, desk.with({ mut d => d.shown.clone() }))?,
+                _ => { let _ = MediaApi.dispatch(message.address) },
+            }
+        }
+    }
+    fn show(shown: Option<Shown>) {
+        desk.with { mut d =>
+            if d.shown == shown { return }
+            d.shown = shown.clone()
+            if d.window != 0 { let _ = MediaApi.post(d.window, CHANGED, 0, 0) }
+        }
+    }
+    fn close() {
+        desk.with { mut d =>
+            d.is_closing = true
+            if d.window != 0 { let _ = MediaApi.post(d.window, CHANGED, 0, 0) }
+        }
+    }
+}
+
+/// `SystemMediaTransportControlsButton`.
+fn button_of(number: u64) -> Option<Button> {
+    match number { 0 => .Some(.Play), 1 => .Some(.Pause), 6 => .Some(.Next), 7 => .Some(.Previous), _ => .None }
+}
+
+/// What a program provides to get this package on the real Windows, beside [[win.sys.Kernel]].
+pub bundle Live = { MediaApi, Methods, Panel.Live }
