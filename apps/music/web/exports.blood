@@ -1,0 +1,370 @@
+/// What the scripts of the page call: `player.js`, `bridge.js` and those of `ui.web`.
+namespace music_web
+
+/// What the program waits for from the page, under the number the page answers with.
+priv enum Waiting {
+    Timer(music.client.Timer),
+    Copy(music.client.Copied),
+    File(music.client.Asked),
+}
+
+/// What is drawn: the page, or the capsule alone.
+priv struct Stage {
+    priv model: music.screen.Model,
+    priv is_capsule: bool = false,
+    /// Something was pressed in the capsule that is on the page.
+    priv wants_page: bool = false,
+}
+
+priv struct State {
+    priv stage: Stage,
+    priv surface: ui.web.Surface<music.screen.Msg>,
+    priv calls: Calls = Calls {},
+    priv waiting: Map<u64, Waiting> = Map.new(),
+    /// Numbers what the page is asked for.
+    priv asked: u64 = 0,
+    /// What the program hears next.
+    priv news: Vec<music.client.Msg> = [],
+    priv orders: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The frame that `link_read` hands over.
+    priv frame: Vec<u8> = [],
+    /// The Unix time at zero of the page's clock.
+    priv epoch_ms: f64 = 0.0,
+    /// It is connected for the first time.
+    priv is_started: bool = false,
+}
+
+priv fn draw(stage: Stage, mut v: ui.View<music.screen.Msg>) {
+    if stage.is_capsule { music.screen.draw_capsule(stage.model, mut v) } else { music.screen.draw(stage.model, mut v) }
+}
+
+priv fn on(mut stage: Stage, move msg: music.screen.Msg, move cmds: ui.Cmds<music.screen.Msg>) -> ui.Cmds<music.screen.Msg> {
+    if stage.is_capsule && msg.is_of_page() { stage.wants_page = true }
+    music.screen.on(mut stage.model, move msg, mut cmds)
+    cmds
+}
+
+@export("open_surface")
+pub fn open_surface(width: f32, height: f32, reduced: bool) -> u64 {
+    let model = music.screen.Model.new(width, height)
+    model.are_fields_covered = true
+    std.hot.box_new<State>(State { stage: Stage { model }, surface: ui.web.Surface.open<music.screen.Msg>(width, height, reduced) })
+}
+
+@export("close_surface")
+pub fn close_surface(handle: u64) -> bool { std.hot.try_box_drop<State>(handle) }
+
+priv fn set_clock(mut s: State, now_ns: u64) {
+    let steady_ms = now_ns.to_f64() / 1000000.0
+    s.stage.model.at = music.client.Moment { unix_ms: (s.epoch_ms + steady_ms).to_i64(), steady_ms }
+}
+
+@export("step_surface")
+pub fn step_surface(handle: u64, now_ns: u64, kind: u32, mods: u32, a: i32, b: i32, mut header: [u32]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    set_clock(mut s, now_ns)
+    if kind == ui.engine.EV_RESIZE { s.stage.model.resize(a.to_f32() / 16.0, b.to_f32() / 16.0) }
+    let h = s.surface.step_with(mut s.stage, music.kit.Metrics {}, now_ns, kind, mods, a, b, draw, on)
+    if settle(mut s) { order(mut s, .Step) }
+    ui.web.write_header(h, mut header)
+}
+
+@export("edit_surface")
+pub fn edit_surface(handle: u64, id: u64, time_ns: u64, basis: u64, command: u32, anchor: u32, caret: u32, data: [u8]) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    set_clock(mut s, time_ns)
+    s.surface.edit_with(mut s.stage, id, time_ns, basis, command, anchor, caret, data, draw, on)
+}
+
+/// Hands the program a message of the page, as JSON. False if it can't be read. A step has to follow.
+@export("tell")
+pub fn tell(handle: u64, now_ns: u64, message: [u8]) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    set_clock(mut s, now_ns)
+    let told: Told = std.json.decode(std.text.from_utf8_slice(message) catch { std.Malformed { .. } => return false }) catch { std.json.Bad { .. } => return false }
+    hear_page(mut s, move told)
+    let _ = settle(mut s)
+    true
+}
+
+priv fn hear_page(mut s: State, move told: Told) {
+    match move told {
+        .Start { language, seed, utc_offset_minutes, unix_ms, is_here } => {
+            s.epoch_ms = unix_ms.to_f64() - s.stage.model.at.steady_ms
+            s.stage.model.at.unix_ms = unix_ms
+            s.calls.is_here = is_here
+            s.stage.model.start(music.client.Start { language: language.clone(), languages: [language], seed, utc_offset_minutes })
+        }
+        // The page gives it its new room next.
+        .Shown { is_capsule } => {
+            s.stage.is_capsule = is_capsule
+            s.stage.model.shrink(is_capsule)
+        }
+        .Language { code } => s.news.push(.Language { code })
+        .Elapsed { id } => if s.waiting.remove(id) is .Some(.Timer(timer)) { s.news.push(.Elapsed(timer)) }
+        .Copied { id } => if s.waiting.remove(id) is .Some(.Copy(copied)) { s.news.push(.Copied(copied)) }
+        .Sent { id, file } => if s.waiting.remove(id) is .Some(.File(asked)) { ask(mut s, asked, face.plain(music.Actions.Api.take_in(music.OneSource { sent: file }))) }
+        .Unsent { id, error } => if s.waiting.remove(id) is .Some(.File(asked)) { s.news.push(.Answered { asked, outcome: music.client.Outcome.of(.Err(error)) }) }
+        .Speaks { is_on } => {
+            s.calls.is_speaker = is_on
+            // Nobody wants the computer to play aloud because this browser cannot.
+            if is_on { release(mut s) } else { s.calls.held = [] }
+        }
+        .Picked { files } => s.news.push(.Picked { purpose: .Songs, files: files_of(files) })
+        .FilesOver { are_over } => s.news.push(.FilesOver { are_over })
+        .Dropped { files } => s.news.push(.Dropped { files: files_of(files) })
+        .Leaving => s.news.push(.Leaving)
+    }
+}
+
+// What the program wants
+
+/// Carries out what the program wants, and tells it what comes of it at once. Whether there was something to tell.
+priv fn settle(mut s: State) -> bool {
+    let has_told = false
+    loop {
+        for effect in move std.mem.take(mut s.stage.model.effects) { carry_out(mut s, effect) }
+        if s.news.is_empty() { break }
+        has_told = true
+        for msg in move std.mem.take(mut s.news) { ui.dispatch_with(mut s.surface.win, mut s.stage, .Client(msg), draw, on) }
+    }
+    if std.mem.take(mut s.stage.wants_page) { order(mut s, .Visit) }
+    has_told
+}
+
+priv fn carry_out(mut s: State, move effect: music.client.Effect) {
+    match move effect {
+        .Ask { asked, request } => ask(mut s, asked, request)
+        .Follow { topic, request } => { let _ = s.calls.begin(.Hears(topic), request) }
+        .StartTimer { timer, after_ms } => order(mut s, .StartTimer { id: wait_for(mut s, .Timer(timer)), after_ms })
+        .CopyText { text, copied } => order(mut s, .CopyText { id: wait_for(mut s, .Copy(copied)), text })
+        .Abandon(asked) => if !s.calls.abandon(asked) && sending_of(s, asked) is .Some(id) {
+            let _ = s.waiting.remove(id)
+            order(mut s, .StopSending { id })
+        }
+        .PickFiles(purpose) => if purpose == .Songs { order(mut s, .PickFiles) } else { refuse_backup(mut s, true) }
+        .PickPlace(_) => refuse_backup(mut s, false)
+        .Send { asked, file } => order(mut s, .Send { id: wait_for(mut s, .File(asked)), source: file.source })
+        .SetLanguage(code) => { let _ = s.calls.begin(.Nothing, face.plain(app.Actions.Api.set(action.Patch<app.Settings> { fields: "{\"language\":\"$code\"}" }))) }
+        // The page scrolls by itself.
+        .ShowRow(_) => {}
+    }
+}
+
+/// Backups are files of many gigabytes on the computer, and none go through a browser.
+priv fn refuse_backup(mut s: State, is_restore: bool) {
+    let error = action.Error { reason: .Unavailable, message: "backups are made and read in the window on the computer", code: "music.only_there" }
+    s.news.push(.Answered { asked: .Kept { is_restore }, outcome: music.client.Outcome.of(.Err(error)) })
+}
+
+priv fn ask(mut s: State, move asked: music.client.Asked, move request: action.Request<action.Nothing>) {
+    if music.client.starts_sound(request) {
+        if s.calls.is_here && s.calls.speaker != "" {
+            s.calls.held.push(Held { asked, request })
+            if s.calls.begin(.Speaker, face.plain(music.Actions.Api.play_at_computer())) is .Some(_) { release(mut s) }
+            return
+        }
+        if !s.calls.is_here && !s.calls.is_speaker {
+            s.calls.held.push(Held { asked, request })
+            order(mut s, .Speak)
+            return
+        }
+    }
+    begin(mut s, asked, request)
+}
+
+/// The sound comes out of the right place now, or nothing can be done about it.
+priv fn release(mut s: State) { for held in move std.mem.take(mut s.calls.held) { begin(mut s, held.asked, held.request) } }
+
+priv fn begin(mut s: State, move asked: music.client.Asked, move request: action.Request<action.Nothing>, confirm: str = "") {
+    if s.calls.begin(.Answer(asked.clone()), request, confirm) is .Some(error) { s.news.push(.Answered { asked, outcome: music.client.Outcome.of(.Err(error)) }) }
+}
+
+priv fn sending_of(s: State, asked: music.client.Asked) -> Option<u64> {
+    for id in s.waiting.keys_view() { if s.waiting.get_view(id) is .Some(.File(waits)) && waits == asked { return .Some(id) } }
+    .None
+}
+
+priv fn wait_for(mut s: State, move what: Waiting) -> u64 {
+    s.asked += 1
+    s.waiting.insert(s.asked, what)
+    s.asked
+}
+
+/// One JSON object per line.
+priv fn order(mut s: State, move what: Order) {
+    s.orders.push_str(std.json.encode(what))
+    s.orders.push_byte('\n')
+}
+
+@export("orders_len")
+pub fn orders_len(handle: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.orders.len().to_u32()
+}
+
+/// Moves the orders to `out`, which has room for `orders_len`.
+@export("read_orders")
+pub fn read_orders(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let copied = std.slice.copy_bytes(mut out, s.orders.view_of())
+    s.orders.clear()
+    copied.to_u32()
+}
+
+// The connection, whose long messages come packed and in pieces: see `parcel`.
+
+@export("link_connected")
+pub fn link_connected(handle: u64) {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.calls.post = parcel.Post.new(MAX_ANSWER)
+}
+
+/// The computer said something. A step has to follow when it was a whole message.
+@export("link_hear")
+pub fn link_hear(handle: u64, now_ns: u64, is_binary: bool, bytes: [u8]) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    set_clock(mut s, now_ns)
+    let frame: parcel.Frame = if is_binary { .Binary { bytes: bytes.to_vec() } } else { .Text { text: std.text.from_utf8_lossy(bytes) } }
+    let .Some(text) = (try s.calls.post.take(move frame, now_ns)).ok() ?? .None else { return false }
+    let (events, asks) = s.calls.link.receive(text)
+    s.calls.post_all(0, asks)
+    for event in move events { hear(mut s, event) }
+    let _ = settle(mut s)
+    true
+}
+
+/// How long to wait before the next try to connect, in milliseconds. A step has to follow.
+@export("link_closed")
+pub fn link_closed(handle: u64, now_ns: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    set_clock(mut s, now_ns)
+    for event in move s.calls.link.closed() { hear(mut s, event) }
+    if s.is_started { s.news.push(.Connected { is_connected: false }) }
+    let _ = settle(mut s)
+    (s.calls.link.delay().ns / 1_000_000).to_u32()
+}
+
+/// How long the next frame to send is, with [[BINARY]] when it is one of bytes. 0 when there is nothing to send now.
+@export("link_frame")
+pub fn link_frame(handle: u64, now_ns: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    match s.calls.post.next(now_ns) {
+        .Some(.Text { text }) => {
+            s.frame = std.bytes.of_str(text)
+            s.frame.len().to_u32()
+        }
+        .Some(.Binary { bytes }) => {
+            s.frame = bytes
+            s.frame.len().to_u32() | BINARY
+        }
+        .None => 0
+    }
+}
+
+priv const BINARY: u32 = 1 << 31
+
+@export("link_read")
+pub fn link_read(handle: u64, mut out: [u8]) {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let _ = std.slice.copy_bytes(mut out, s.frame)
+}
+
+priv fn hear(mut s: State, move event: wire.Event) {
+    match move event {
+        .Open { .. } => {
+            s.news.push(if s.is_started { .Connected { is_connected: true } } else { .Started })
+            s.is_started = true
+        }
+        .Item { id, item } => {
+            let at = s.calls.open.find_index({ call => call.id == id }) ?? return
+            let .Hears(topic) = s.calls.open[at].what else { return }
+            if topic == .Now && music.client.speaker_in(item) is .Some(speaker) { s.calls.speaker = speaker }
+            s.news.push(.Heard { topic, item })
+        }
+        .Done { id, output } => end(mut s, id, .Ok(output))
+        .Failed { id, error } => end(mut s, id, .Err(error))
+        .Refused { .. } => {}
+    }
+}
+
+priv fn end(mut s: State, id: u64, move result: Result<str, action.Error>) {
+    let call = s.calls.take(id) ?? return
+    match call.what {
+        .Answer(asked) => {
+            // The dialogs here have asked already.
+            if result is .Err(error) && error.reason == .Unconfirmed && error.confirm != "" { return begin(mut s, asked, call.request, error.confirm) }
+            s.news.push(.Answered { asked, outcome: music.client.Outcome.of(result) })
+        }
+        .Speaker => release(mut s)
+        .Hears(_) | .Nothing => {}
+    }
+}
+
+// What the page asks about the picture
+
+/// 0 for the usual pointer, else 1 text, 2 grab, 3 grabbing, 4 not allowed, 5 hand, 6 left and right.
+@export("pointer_cursor")
+pub fn pointer_cursor(handle: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    match s.surface.win.cursor() ?? return 0u32 {
+        .Text => 1u32,
+        .Grab => 2u32,
+        .Grabbing => 3u32,
+        .NotAllowed => 4u32,
+        .Pointer => 5u32,
+        .ResizeEW => 6u32,
+        _ => 0u32,
+    }
+}
+
+/// Whether something is open over the capsule that a press beside it closes.
+@export("is_open")
+pub fn is_open(handle: u64) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.stage.model.is_covered()
+}
+
+/// Whether closing the page now would break something off.
+@export("is_busy")
+pub fn is_busy(handle: u64) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.stage.model.client.is_busy()
+}
+
+/// Whether Enter breaks the line in the field typed in, instead of doing what the dialog is for.
+@export("does_enter_break_lines")
+pub fn does_enter_break_lines(handle: u64) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.stage.model.client.dialog is .Import
+}
+
+/// Whether the program itself names what is under the pointer.
+@export("does_show_tip")
+pub fn does_show_tip(handle: u64) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.stage.model.tip is .Some(_)
+}
+
+/// Whether the wheel with Ctrl zooms something of the program's, instead of the page.
+@export("does_wheel_zoom")
+pub fn does_wheel_zoom(handle: u64) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.stage.model.client.studio is .Some(_)
+}

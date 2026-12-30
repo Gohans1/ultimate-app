@@ -369,13 +369,18 @@ class Player {
 const SPEAKER = 1, NOW = 2
 const GIVES_UP_MS = 30_000
 const device = crypto.getRandomValues(new Uint32Array(4)).join('-')
-let player, socket, number, called, said
+let player, socket, number, called
+let said = () => {}
 let isOn = false, isSpeaker = false, lostAt = 0, wasPlaying = false, now = null, shown
 
-// `said` hears false once the sound comes from somewhere else.
-export function start(name, hears) {
-  called = name
+// `hears` is told whether the sound comes out of this browser, now and whenever that changes.
+export function tell(hears) {
   said = hears
+  if (isSpeaker) said(true)
+}
+
+export function start(name) {
+  called = name
   player ??= new Player((news, request = 0, seconds = 0) => ask('music.report', { device, request, news, seconds }))
   player.open()
   void player.context.resume()

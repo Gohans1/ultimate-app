@@ -282,16 +282,14 @@ So a mini app is written once and looks the same in the window, in a browser on 
 
 **A page that nobody sees** closes its connection after a minute, or at once when the browser puts it aside.
 
-**A dock** (`face.Dock`) is what one mini app keeps in reach on every page, such as the song that plays: along the bottom of the window, and above the bar of a phone.
-
-**Files** are asked for by `Page.files` and `Does.Choose`. The window hands over their paths. Another device sends them in pieces of at most 1 MB as ordinary calls of the action named in `pieces`, so there is no second way in beside the actions.
-
 ### Slice Player
 
 It is the largest mini app, so its engine stands on packages of its own under `apps/music`: `model` and `store` (the library in SQLite), `rules` (queue, search and what counts as heard, without any files), `ingest` (links, files, backups), `media` (tags, covers, loudness), `playback` (the words between a player and its owner) and `sound` (decoding and mixing for Windows).
 
 - **The host plays**, so the music goes on when the window is closed. `sound` mixes two songs at a time and writes to WASAPI from a thread that allocates nothing.
 - **One device at a time is the speaker**: the computer, or a page that took it over with `speaker`. The queue stays in the host. The page gets orders through a stream, plays the file it is told, and reports how far it is with `report`. When that page goes, the queue pauses.
+- **It draws itself**, because its owner wants it to look and behave as the Slice Player it comes from. So the original interface came along: `client` (what a person can do, without looks), `screen` (what is drawn), `kit`, `icons`, `i18n` and `text`. Its page has all the room beside the narrow sidebar. Over the pages of the others it leaves a capsule in the lowest 80 points.
+- **In the window**, `ui/shell` draws `screen` like any page. **In a browser**, `apps/music/web` runs the same `screen` in a WASM module of its own and paints it on a canvas with 2D drawing, so it needs no graphics card. The module is loaded when the page or the capsule is shown, and has a connection of its own. The sound stays outside the canvas and goes on without it.
 - **An older Slice Player** is read from a copy of its database, never where it lies. Its sound files are played from where they are and not copied.
 - **A backup** is written beside its place and gets its name when it is whole. A restore is unpacked and checked beside the library, and the two change places by renames that a journal can undo after a crash.
 
@@ -306,5 +304,5 @@ Lumen is the one page that is not drawn from faces alone, because its two pictur
 
 - **Typed services, not a list built at run time.** Blood has no values that hold "any action". The derive reads the service at compile time, so a wrong input type is a compile error and calling by name costs one `match`.
 - **Adding a mini app** is its folder and one entry in `apps/catalogue/apps.blood`. The lists of the programs are written from it, so none can be forgotten, and a test compares them.
-- **The web page is made of elements, not drawn on a canvas.** Blood's `ui` also runs in a browser, on a canvas with WebGPU. A phone needs what elements bring by themselves: scrolling that feels right, selecting and copying, links that open in a new tab, finding in the page, the keyboard of the phone and its screen reader. The page is Blood all the same: it makes the tree, `core/dom` finds what changed, and 250 lines of script carry that out.
+- **The web page is made of elements, not drawn on a canvas.** Blood's `ui` also runs in a browser, on a canvas with WebGPU. A phone needs what elements bring by themselves: scrolling that feels right, selecting and copying, links that open in a new tab, finding in the page, the keyboard of the phone and its screen reader. The page is Blood all the same: it makes the tree, `core/dom` finds what changed, and 250 lines of script carry that out. Slice Player is the exception, see above: fields and buttons of the page lie unseen over its canvas for the keyboard and for screen readers, and `finger.js` does the scrolling and holding.
 - **Two builds from one repository.** The app is for its owner: window, web page and phone, behind pairing. The public page holds public games only. It is separated when it is built, not when it runs: it is made from the folders of those games and from nothing else, and the build looks for private words in the result.

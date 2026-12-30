@@ -6,7 +6,7 @@ We keep a copy because the window needs a few lines of the Windows host to be di
 
 ## Left out
 
-- The hosts for macOS, Linux, Android, iOS and the browser: `mac`, `linux`, `android`, `ios`, `web`. Three files stay because the Windows host includes them: `linux/ui_linux.h`, `linux/wayland_stubs.c`, `mac/ui_types.h`.
+- The hosts for macOS, Linux, Android and iOS: `mac`, `linux`, `android`, `ios`. Of the one for the browser, `web`, only `surface.blood` and the scripts are here. Three files stay because the Windows host includes them: `linux/ui_linux.h`, `linux/wayland_stubs.c`, `mac/ui_types.h`.
 - `terminal`, `desktop`, `inbox`, `examples`: nothing here uses them.
 - Tests, smoke programs, build scripts and `AGENTS.md`.
 
@@ -29,3 +29,12 @@ One commit each, so that a later version of Blood can be copied over and the cha
 11. **`win/shaders.hlsl`: shadows without seams.** The corner of a shadow was a guess that jumped where the straight edge begins, by up to a tenth of the shadow with a blur much larger than the corner: two lines below every dialog. Now the shadow is the exact one of a square box less what the corners leave out. `win/shaders_dxil.inc` is made from the shaders by `win/build-dxil.sh`, which is Blood's and unchanged. With the untouched shaders and `dxc` 1.10.2611 from Microsoft it gives Blood's file byte for byte.
 12. **`View.is_used(id)`**, beside `is_pressed` in `routing/held.blood`: the pointer has pressed this control and not left it since. The tip with a button's name goes away with the press, as in other programs, and does not lie over what the press opened.
 13. **`win/d3d12_win.c`: the first pictures do not wait for the graphics card.** Loading the card's driver took 150 ms of the 210 until a window stood. Now WARP, which needs 15, draws until the card is ready (`load_card`, another thread), and the next picture moves to it as after a lost device. An image is uploaded only once the card is there, because it lives on one device.
+
+The next ones came with Slice Player, whose interface was drawn over the same `ui` with them. Nothing changes for a page that does not ask for them.
+
+14. **`Ctx.path` with a `Pen`**: an outline of lines and curves painted as one shape, stroked and filled, and turned as a whole. Icons in translucent ink showed every joint.
+15. **`Style.frost` and `frost_blur`**: a blur of what lies under a box, as CSS `backdrop-filter`, on Windows and in the browser.
+16. **`Window.set_browser_look`**: translucent ink is mixed on sRGB values as in CSS, and emoji have their colours.
+17. **`View.on_right_click`**, also for the menu key and Shift+F10, **`View.on_file_drop`** with `Window.accept_files`, and **`View.cursor`** with the hands and the barred circle.
+18. **The wheel goes on to what lies below a node that ignores it, and the hover is found again** when something that covered the pointer's place is gone.
+19. **`web`, the other end of `ui` in a browser**: `surface.blood` and `js`. It hands over paths, frost and the cursor, shows a tall field as a text area, and its window has `wasm`, for the exports that a program adds. `apps/music/web` paints with it.

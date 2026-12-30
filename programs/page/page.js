@@ -6,7 +6,7 @@ const SVG = 'http://www.w3.org/2000/svg'
 const nodes = new Map([[0, document.body]])
 const encoder = new TextEncoder(), decoder = new TextDecoder()
 const scrolled = new Map(), games = new Map()
-let studio
+let studio, playing = null
 let blood, page, socket, wait = 0, visiting = false, asleep = 0
 
 // Texts and bytes go as their place in Blood's memory and their length.
@@ -67,6 +67,7 @@ function obey(orders) {
     if (made.localName === 'dialog') made.showModal()
     else if (made.popover) made.showPopover()
   }
+  play()
   document.querySelector('[role=option][aria-selected=true]')?.scrollIntoView({ block: 'nearest' })
   if (orders.title !== document.title) document.title = orders.title
   if (orders.go && orders.go !== from) {
@@ -189,6 +190,23 @@ async function light(root) {
   if (mine.last) studio.follow(mine.last)
 }
 
+// And Slice Player, `apps/music/web`, for as long as its page or its capsule is shown.
+async function play() {
+  const root = document.querySelector('[data-player]')
+  if (root === (playing?.root ?? null)) return
+  playing?.close()
+  const mine = playing = root && { root, close() {} }
+  if (!root) return
+  const player = await import('/player/player.js').catch(() => null)
+  if (playing !== mine) return
+  if (player) return void (mine.close = player.mount(root, { name: browser(), visit: () => tell('page_visit', '/music') }))
+  const says = document.createElement('p')
+  says.className = 'waits-for'
+  says.setAttribute('role', 'status')
+  says.textContent = root.dataset.missing
+  root.append(says)
+}
+
 // What the person does. `data-…` holds the number that `tell` hands back.
 
 const numbered = (event, name) => event.target.closest?.(`[data-${name}]`)
@@ -257,9 +275,10 @@ function connect() {
   }
 }
 
+const browser = () => `${navigator.userAgentData?.platform || 'Browser'} · ${navigator.userAgentData?.brands?.at(-1)?.brand || 'web'}`
+
 async function pair(code) {
-  const name = `${navigator.userAgentData?.platform || 'Browser'} · ${navigator.userAgentData?.brands?.at(-1)?.brand || 'web'}`
-  const answer = await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, name }) }).catch(() => null)
+  const answer = await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, name: browser() }) }).catch(() => null)
   const wrong = !answer ? 'The computer does not answer. Try again.' : answer.ok ? '' : (await answer.json().catch(() => ({}))).message || 'This code is not right.'
   tell('page_paired', wrong)
   if (!wrong) connect()
