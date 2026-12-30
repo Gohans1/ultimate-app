@@ -40,7 +40,7 @@ function made(name, parent, tag = 'div') {
 class Shell {
   constructor(root, ui, signal, { name, visit }) {
     Object.assign(this, { root, ui, signal })
-    this.stage = made('stage', root)
+    this.stage = made('player-stage', root)
     this.stage.tabIndex = -1
     const canvas = made('picture', this.stage, 'canvas')
     canvas.setAttribute('aria-hidden', 'true')
