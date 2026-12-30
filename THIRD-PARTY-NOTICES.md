@@ -6,6 +6,7 @@ All of these have to come with every copy of the app: this file, the texts in `l
 
 `core/js/unicode_data.blood` and `core/markdown/unicode_data.blood` are derived from the Unicode Character Database.
 So are the classes of text direction in `vendor/ui/tokens/bidi.blood`, which came with Blood.
+So are `apps/music/text/unicode_data.blood` and `collation_data.blood`; `apps/music/i18n/regions.blood` is from Unicode's CLDR.
 Copyright © 1991-2026 Unicode, Inc. The full text is in [licenses/unicode.txt](licenses/unicode.txt) and has to come with every copy of the app.
 
 ## Blood 0.0.23 (MIT)
@@ -24,6 +25,7 @@ In `ui/icons/fonts`, cut down to the letters and signs the app needs. The texts 
 - `text*.ttf` and `numbers*.ttf` are Inter 4.1, Copyright (c) 2016 The Inter Project Authors, SIL Open Font License 1.1: [licenses/inter.txt](licenses/inter.txt).
 - `code.ttf` is JetBrains Mono 2.304, Copyright 2020 The JetBrains Mono Project Authors, SIL Open Font License 1.1: [licenses/jetbrains-mono.txt](licenses/jetbrains-mono.txt).
 - `icons.ttf` is made from the drawings of Lucide 0.460, ISC License, partly from Feather, MIT License: [licenses/lucide.txt](licenses/lucide.txt).
+- `apps/music/icons/data.blood` has drawings of Lucide 1.46, under the same licences: [apps/music/icons/LICENSE.lucide](apps/music/icons/LICENSE.lucide).
 
 ## Colours
 

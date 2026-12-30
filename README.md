@@ -27,7 +27,7 @@ out/ultimate/ultimate.exe open
 
 `blood run build.main -- public` makes the other page: only the games that are marked as public, for any web server. There are none yet.
 
-Slice Player loads links with `yt-dlp` and reads some kinds of files with `ffmpeg`, when they are on the PATH. Its Settings say whether they are.
+Slice Player loads links with `yt-dlp` and reads some kinds of files with `ffmpeg`, when they are on the PATH. `ultimate music.tools` says whether they are.
 
 `blood test` and `blood lint` check everything. No test shuts a computer down or touches a real League: they run on fakes.
 
@@ -35,7 +35,7 @@ Slice Player loads links with `yt-dlp` and reads some kinds of files with `ffmpe
 
 | Folder | What |
 |---|---|
-| `apps/<name>` | one mini app each: `api` its actions, `engine` the work, `face` its pages as data |
+| `apps/<name>` | one mini app each: `api` its actions, `engine` the work, `face` its pages as data; Lumen and Slice Player draw themselves |
 | `apps/catalogue` | the list of the mini apps, which the sidebar, the search and the builds read |
 | `core` | actions, storage, server, access and client, shared by all mini apps |
 | `ui` | the design, and what draws a face in the window and on the page |
@@ -50,8 +50,7 @@ How it fits together: [docs/architecture.md](docs/architecture.md). Games: [docs
 | File | Why |
 |---|---|
 | `programs/page/page.js`, `note.js` | A browser hands events, sockets and its page only to JavaScript. They decide nothing: Blood says what to change. |
-| `programs/page/sound.js`, `ticker.js` | Plays the songs of Slice Player on this device. Which one, from where and how loud is decided in Blood. |
-| `programs/page/files.js` | Reads files that were chosen or dropped, and sends them in pieces. |
+| `apps/music/web/site` | The canvas, fingers, keys and files of Slice Player on a page, and the sound of its songs. What to draw, which song, from where and how loud is decided in Blood. |
 | `programs/page/worker.js` | A notification reaches a closed page only through a service worker. |
 | `apps/lumen/web/lumen.js`, `bridge.js` | WebGL, pointers and the two canvases of Lumen on a page. What to draw and what a hand means is decided in Blood. |
 | `apps/lumen/scene/glsl` | The shaders. A graphics card takes only GLSL here. |

@@ -371,7 +371,9 @@ export class Painter {
       const from = d.getUint32(p + RUN.byteOff, true)
       const text = decoder.decode(frame.text.subarray(from, from + d.getUint32(p + RUN.byteLen, true)))
       const size = d.getUint16(p + RUN.sizeMilli, true) / 16
-      const lineHeight = isIndexed && align & RUN_BANDED ? d.getFloat32(p + 24, true) : 0
+      // `Font.run_style` has the line height, and `text_run_is_wrapped` says which text has more than one line
+      const asked = isIndexed && align & RUN_BANDED ? (d.getUint32(p + RUN.clip + 4, true) >>> 19 & 4095) / 16 : 0
+      const lineHeight = asked && (h > size * 2.2 || h + 0.5 >= asked * 2) ? asked : 0
       const font = fontOf(d.getUint8(p + RUN.face), size)
       ink.font = font.css
       ink.textBaseline = 'alphabetic'
