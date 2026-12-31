@@ -1,0 +1,124 @@
+/// The role that has the device.
+namespace voice
+
+/// A running device that asks for nothing this long is gone, as after the PC slept.
+priv const DEVICE_SILENT_MS: u32 = 2000
+/// The device runs on without a sound this long, for the next press. Then it stops: a running one keeps the PC awake.
+priv const REST_AFTER_MS: i64 = 2000
+/// Louder than this, something else plays: -46 dB.
+priv const HEARD: f32 = 0.005
+/// So long after the end of a sound of ours what is measured may still be that sound.
+priv const OWN_END_MS: i64 = 50
+
+priv linear enum Link {
+    Missing
+    /// Open and stopped, at no cost.
+    Resting { device: win.speaker.Device }
+    /// `heard` is when there was something to play last. `is_sure`: sound still goes to this device by default.
+    Running { device: win.speaker.Device, heard: i64, is_sure: bool }
+}
+
+fn speak(mind: std.sync.Mutex<Mind>, pulse: win.speaker.Pulse) needs { win.speaker.Parts, std.sys.Clock } {
+    win.speaker.in_time("Pro Audio") {
+        win.speaker.with_com() {
+            let link: Link = .Missing
+            while !is_over(mind) {
+                link = match move link {
+                    .Missing => missing_step(mind, pulse)
+                    .Resting { device } => resting_step(mind, pulse, move device)
+                    .Running { device, heard, is_sure } => running_step(mind, pulse, move device, heard, is_sure)
+                }
+            }
+            drop_link(move link)
+        }
+    }
+}
+
+priv fn drop_link(move link: Link) needs { win.speaker.Parts } {
+    match move link { .Missing => {}, .Resting { device } | .Running { device, .. } => device.close() }
+}
+
+/// Without a device nothing is heard, and nothing waits to be: a sound of before would mean nothing.
+priv fn missing_step(mind: std.sync.Mutex<Mind>, pulse: win.speaker.Pulse) -> Link needs { win.speaker.Parts, std.sys.Clock } {
+    let _ = pulse.wait(std.u32.MAX)
+    if !is_on(mind) { return .Missing }
+    connect(mind, pulse)
+}
+
+priv fn connect(mind: std.sync.Mutex<Mind>, pulse: win.speaker.Pulse) -> Link needs { win.speaker.Parts, std.sys.Clock } {
+    match move (try win.speaker.Device.open(pulse, 0, cue.RATE.to_u32())) {
+        .Ok(device) => begin(mind, move device)
+        .Err(_) => {
+            mind.with { mut m => m.mouth.hush() }
+            .Missing
+        }
+    }
+}
+
+/// Finds out whether something else plays. Only while nothing of ours does.
+priv fn listen(mind: std.sync.Mutex<Mind>, device: win.speaker.Device) needs { win.speaker.Parts } {
+    let is_behind = device.peak() > HEARD
+    mind.with { mut m => m.mouth.is_behind = is_behind }
+}
+
+/// Starts the device if there is something to say.
+priv fn begin(mind: std.sync.Mutex<Mind>, move device: win.speaker.Device) -> Link needs { win.speaker.Parts, std.sys.Clock } {
+    if is_silent(mind) { return .Resting { device: move device } }
+    listen(mind, device)
+    let started = try {
+        fill(mind, device)?
+        device.start()?
+    }
+    if started is .Ok(_) { return .Running { device: move device, heard: now_ms(), is_sure: false } }
+    device.close()
+    mind.with { mut m => m.mouth.hush() }
+    .Missing
+}
+
+priv fn resting_step(mind: std.sync.Mutex<Mind>, pulse: win.speaker.Pulse, move device: win.speaker.Device) -> Link needs { win.speaker.Parts, std.sys.Clock } {
+    let _ = pulse.wait(std.u32.MAX)
+    if !is_on(mind) {
+        device.close()
+        return .Missing
+    }
+    if is_silent(mind) { return .Resting { device: move device } }
+    begin(mind, move device)
+}
+
+/// While it is quiet the device gets nothing, so the next sound has no silence to wait behind.
+priv fn running_step(mind: std.sync.Mutex<Mind>, pulse: win.speaker.Pulse, move device: win.speaker.Device, heard: i64, is_sure: bool) -> Link needs { win.speaker.Parts, std.sys.Clock } {
+    let is_alive = pulse.wait(DEVICE_SILENT_MS)
+    if !is_alive { return lose(mind, move device) }
+    let now = now_ms()
+    if !is_silent(mind) {
+        if (try fill(mind, device)) is .Err(_) { return lose(mind, move device) }
+        return .Running { device: move device, heard: now, is_sure }
+    }
+    if now - heard <= OWN_END_MS { return .Running { device: move device, heard, is_sure } }
+    // Nobody watches the devices while it rests. Windows can take long to answer, so it is asked after the sound, not before.
+    if !is_sure && win.speaker.default_device() != .Some(device.id.clone()) {
+        device.close()
+        return connect(mind, pulse)
+    }
+    listen(mind, device)
+    if now - heard < REST_AFTER_MS { return .Running { device: move device, heard, is_sure: true } }
+    if (try device.stop()) is .Err(_) { return lose(mind, move device) }
+    .Resting { device: move device }
+}
+
+priv fn is_silent(mind: std.sync.Mutex<Mind>) -> bool { mind.with { mut m => m.mouth.is_silent() } }
+
+priv fn lose(mind: std.sync.Mutex<Mind>, move device: win.speaker.Device) -> Link needs { win.speaker.Parts, std.sys.Clock } {
+    device.close()
+    mind.with { mut m => m.mouth.hush() }
+    .Missing
+}
+
+/// Fills the device's buffer up.
+priv fn fill(mind: std.sync.Mutex<Mind>, device: win.speaker.Device) needs { win.speaker.Parts } fails { win.sys.OsError } {
+    let frames = device.capacity - device.queued()?
+    if frames == 0 { return }
+    let block: Vec<f32> = Vec.filled(frames * 2, 0.0)
+    mind.with { mut m => m.mouth.pour(mut block) }
+    device.write(block)?
+}

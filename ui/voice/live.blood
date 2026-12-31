@@ -1,0 +1,173 @@
+/// The voice on the real speakers. One role makes the sounds ahead of time, the other keeps the device fed and has nothing to do
+/// but wait while it is quiet.
+namespace voice
+
+/// A sound that is ready, in a few playings that differ a little, as no two knocks on a table are the same.
+priv struct Ready { deed: cue.Deed, plays: Vec<Vec<f32>>, next: u64 = 0 }
+
+priv enum Want { Say { deed: cue.Deed, at: i64 }, Taste }
+
+struct Mind {
+    tuning: cue.Tuning = cue.Tuning { is_on: false }
+    mouth: Mouth = Mouth {}
+    ready: Vec<Ready> = []
+    /// What was asked for before it was ready.
+    want: Option<Want> = .None
+    is_over: bool = false
+}
+
+/// An answer to a press that comes later than this is worse than none.
+priv const LATE_MS: i64 = 120
+
+/// What is heard all day has more playings.
+priv fn playings(deed: cue.Deed) -> u64 { match deed { .Pressed | .Chosen | .Switched => 3, _ => 1 } }
+
+fn now_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
+
+/// Begins the sound if it is ready. True when it was.
+priv fn Mind.play(mut m: Mind, deed: cue.Deed) -> bool {
+    let gain = m.tuning.gain()
+    for one in mut m.ready {
+        if one.deed != deed || one.plays.is_empty() { continue }
+        m.mouth.begin(one.plays[one.next % one.plays.len()].clone(), gain)
+        one.next += 1
+        return true
+    }
+    false
+}
+
+/// The deed that has too few playings yet, the most frequent first.
+priv fn Mind.lacks(m: Mind) -> Option<cue.Deed> {
+    if !m.tuning.is_on { return .None }
+    for deed in cue.DEEDS {
+        let many = 0u64
+        for one in m.ready { if one.deed == deed { many = one.plays.len() } }
+        if many < playings(deed) { return .Some(deed) }
+    }
+    .None
+}
+
+priv fn Mind.add(mut m: Mind, deed: cue.Deed, move play: Vec<f32>) {
+    for one in mut m.ready { if one.deed == deed { one.plays.push(play); return } }
+    m.ready.push(Ready { deed, plays: [play] })
+}
+
+priv enum Job { Make { deed: cue.Deed, seed: u32 }, Taste, Rest }
+
+priv fn Mind.next_job(mut m: Mind, now: i64) -> Job {
+    match std.mem.take(mut m.want) {
+        .Some(.Taste) => return .Taste
+        .Some(.Say { deed, at }) => if now - at < LATE_MS {
+            m.want = .Some(.Say { deed, at })
+            return .Make { deed, seed: 1 }
+        }
+        .None => {}
+    }
+    let deed = m.lacks() ?? return .Rest
+    let seed = 1u32
+    for one in m.ready { if one.deed == deed { seed += one.plays.len().to_u32() } }
+    .Make { deed, seed }
+}
+
+/// A press, a switch and good news, one after the other.
+priv fn taste_of(theme: cue.Theme) -> Vec<f32> {
+    let all: Vec<f32> = []
+    for (deed, at) in [(cue.Deed.Pressed, 0u64), (cue.Deed.Switched, 300u64), (cue.Deed.Done, 600u64)] {
+        let (name, emphasis) = deed.cue()
+        let one = cue.render(theme, name, emphasis)
+        let begin = at * cue.RATE / 1000 * 2
+        while all.len() < begin + one.len() { all.push(0.0) }
+        for i in 0..one.len() { all[begin + i] += one[i] }
+    }
+    all
+}
+
+fn new_mind() -> std.sync.Mutex<Mind> { std.sync.Mutex.new(Mind {}) }
+
+// A layer takes only functions of its own package.
+priv fn bell_open() -> std.sync.Channel<()> { std.sync.Channel.new<()>(1) }
+priv fn bell_close(move bell: std.sync.Channel<()>) { bell.release() }
+priv fn pulse_open() -> win.speaker.Pulse needs { win.speaker.Calls } { win.speaker.Pulse.new() }
+priv fn pulse_close(move pulse: win.speaker.Pulse) needs { win.speaker.Calls } { pulse.close() }
+
+fn is_over(mind: std.sync.Mutex<Mind>) -> bool { mind.with { mut m => m.is_over } }
+
+fn is_on(mind: std.sync.Mutex<Mind>) -> bool { mind.with { mut m => m.tuning.is_on } }
+
+/// Nothing is heard and nothing is asked for.
+fn is_quiet(mind: std.sync.Mutex<Mind>) -> bool { mind.with { mut m => m.mouth.is_silent() && m.want is .None } }
+
+priv fn make(mind: std.sync.Mutex<Mind>, work: std.sync.Channel<()>, pulse: win.speaker.Pulse) needs { win.speaker.Calls, std.sys.Clock } {
+    loop {
+        let (job, theme) = mind.with { mut m => (if m.is_over { Job.Rest } else { m.next_job(now_ms()) }, m.tuning.theme) }
+        match job {
+            .Rest => {
+                if is_over(mind) { return }
+                if (try work.recv()) is .Err(_) { return }
+            }
+            .Taste => {
+                let phrase = taste_of(theme)
+                mind.with { mut m => if m.tuning.theme == theme { m.mouth.begin(move phrase, m.tuning.gain()) } }
+                pulse.beat()
+            }
+            .Make { deed, seed } => {
+                let (name, emphasis) = deed.cue()
+                let play = cue.render(theme, name, emphasis, seed)
+                let now = now_ms()
+                let is_said = mind.with { mut m =>
+                    if m.tuning.theme != theme { return false }
+                    m.add(deed, move play)
+                    let is_wanted = m.want is .Some(.Say { deed: wanted, at }) && wanted == deed && now - at < LATE_MS
+                    if is_wanted { m.want = .None }
+                    is_wanted && m.play(deed)
+                }
+                if is_said { pulse.beat() }
+            }
+        }
+    }
+}
+
+pub layer Voice.Live: Voice needs { win.speaker.Parts, std.sys.Clock } {
+    let mind: std.sync.Mutex<Mind> = new_mind()
+    let work: std.sync.Channel<()> = bell_open()
+    defer bell_close(move work)
+    let pulse: win.speaker.Pulse = pulse_open()
+    defer pulse_close(move pulse)
+
+    fn say(deed: cue.Deed) {
+        let now = now_ms()
+        let (is_said, is_wanted) = mind.with { mut m =>
+            if !m.tuning.is_on || m.tuning.volume == 0 || !m.mouth.admits(deed, now) { return (false, false) }
+            if m.play(deed) { return (true, false) }
+            m.want = .Some(.Say { deed, at: now })
+            (false, true)
+        }
+        if is_said { pulse.beat() }
+        if is_wanted { let _ = work.try_send(()) }
+    }
+    fn tune(tuning: cue.Tuning) {
+        mind.with { mut m =>
+            if m.tuning.theme != tuning.theme { m.ready = [] }
+            m.tuning = tuning
+        }
+        // One makes what is missing, the other opens the device or lets go of it.
+        let _ = work.try_send(())
+        pulse.beat()
+    }
+    fn taste() {
+        mind.with { mut m => m.want = .Some(.Taste) }
+        let _ = work.try_send(())
+    }
+    fn finish() {
+        for _ in 0..25 {
+            if is_quiet(mind) { return }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    fn run(role: u64) { if role == 0 { speak(mind, pulse) } else { make(mind, work, pulse) } }
+    fn stop() {
+        mind.with { mut m => m.is_over = true }
+        let _ = work.try_send(())
+        pulse.beat()
+    }
+}

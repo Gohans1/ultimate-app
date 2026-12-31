@@ -1,0 +1,80 @@
+namespace win.speaker
+
+/// `WAVEFORMATEX`.
+@repr(C) @derive(Copy)
+priv struct WaveFormat {
+    priv tag: u16
+    priv channels: u16
+    priv rate: u32
+    priv bytes_per_second: u32
+    priv bytes_per_frame: u16
+    priv bits: u16
+    priv extra: u16 = 0
+}
+
+/// Every op is package-private: other packages only pass the service on. `shareable` holds because the threads join COM's
+/// multithreaded apartment and each [[Device]] stays with the one that opened it.
+pub shareable extern service Calls {
+    priv fn co_initialize(reserved: u64, model: u32) -> i32 = "CoInitializeEx";
+    priv fn co_uninitialize() = "CoUninitialize";
+    priv fn co_create(class: win.sys.Guid, outer: u64, context: u32, iid: win.sys.Guid, mut out: u64) -> i32 = "CoCreateInstance";
+    priv fn co_free(p: u64) = "CoTaskMemFree";
+    priv fn length(text: u64) -> i32 = "lstrlenW";
+    priv fn task_enter(@ptr task: [u16], mut index: u32) -> u64 = "AvSetMmThreadCharacteristicsW";
+    priv fn task_leave(h: u64) -> i32 = "AvRevertMmThreadCharacteristics";
+    priv fn create_event(attributes: u64, manual: i32, initial: i32, name: u64) -> u64 = "CreateEventW";
+    priv fn set_event(h: u64) -> i32 = "SetEvent";
+    priv fn close_handle(h: u64) -> i32 = "CloseHandle";
+    priv fn wait(h: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    priv fn copy_frames(dst: u64, @ptr src: [f32], n: u64) -> u64 = "memcpy";
+    priv fn copy_units(@ptr mut dst: [u16], src: u64, n: u64) -> u64 = "memcpy";
+
+    @indirect priv fn call(f: u64, this: u64) -> i32;
+    @indirect priv fn call_u32_u32(f: u64, this: u64, a: u32, b: u32) -> i32;
+    @indirect priv fn call_u64(f: u64, this: u64, a: u64) -> i32;
+    @indirect priv fn get_u32(f: u64, this: u64, mut out: u32) -> i32;
+    @indirect priv fn get_f32(f: u64, this: u64, mut out: f32) -> i32;
+    @indirect priv fn get_u64(f: u64, this: u64, mut out: u64) -> i32;
+    @indirect priv fn get_u64_at(f: u64, this: u64, a: u32, mut out: u64) -> i32;
+    @indirect priv fn get_u64_at2(f: u64, this: u64, a: u32, b: u32, mut out: u64) -> i32;
+    @indirect priv fn get_service(f: u64, this: u64, iid: win.sys.Guid, mut out: u64) -> i32;
+    @indirect priv fn activate(f: u64, this: u64, iid: win.sys.Guid, context: u32, params: u64, mut out: u64) -> i32;
+    @indirect priv fn initialize(f: u64, this: u64, mode: u32, flags: u32, buffer: i64, period: i64, format: WaveFormat, session: u64) -> i32;
+}
+
+/// All that a device needs.
+pub bundle Parts = { Calls, win.sys.Kernel }
+
+/// `IUnknown.Release`. A zero address is an interface that was never opened.
+priv fn release(this: u64) needs { Parts } {
+    if this == 0 { return }
+    let _ = Calls.call(win.sys.method(this, 2), this)
+}
+
+/// Runs `work` with COM on the calling thread. A thread that already lives in an apartment of its own stays there.
+pub fn with_com(work: || -> () from { work }) needs { Calls } {
+    let is_entered = Calls.co_initialize(0, 0) >= 0
+    work()
+    if is_entered { Calls.co_uninitialize() }
+}
+
+/// Runs `work` ahead of ordinary threads, so that a busy machine does not delay a sound. `task` is a name that Windows knows,
+/// such as "Pro Audio".
+pub fn in_time(task: str, work: || -> () from { work }) needs { Calls } {
+    let index = 0u32
+    let priority = Calls.task_enter(win.sys.wide(task), mut index)
+    work()
+    if priority != 0 { let _ = Calls.task_leave(priority) }
+}
+
+/// What wakes the thread that feeds a device: the device, when it wants more, and anybody with [[Pulse.beat]].
+pub struct Pulse { priv event: u64 }
+
+pub fn Pulse.new() -> Pulse needs { Calls } { Pulse { event: Calls.create_event(0, 0, 0, 0) } }
+
+pub fn Pulse.beat(p: Pulse) needs { Calls } { let _ = Calls.set_event(p.event) }
+
+/// False when nothing came within `ms`; [[std.u32.MAX]] waits for ever.
+pub fn Pulse.wait(p: Pulse, ms: u32) -> bool needs { Calls } { Calls.wait(p.event, ms) == 0 }
+
+pub fn Pulse.close(move p: Pulse) needs { Calls } { let _ = Calls.close_handle(p.event) }

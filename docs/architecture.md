@@ -282,6 +282,16 @@ So a mini app is written once and looks the same in the window, in a browser on 
 
 **A page that nobody sees** closes its connection after a minute, or at once when the browser puts it aside.
 
+### Sounds of the interface
+
+Only the window on this computer and the tools that lie over the screen sound: `ui/cue` makes the sounds and decides, `ui/voice` plays them, `win/speaker` is the device.
+
+- **A mini app says nothing.** `Shell.sounded` compares what is on the screen with what was there before, and asks `ui` what kind of control was pressed. From these `cue.deed_of` finds the one thing to be heard: something opened, was refused, asks before it deletes. So a new page sounds right by saying in its data what it is: `danger`, `Switch`, `Choice`.
+- **What draws itself** uses the same place: Slice Player tells what is open with `Model.seen`, and a tool over the screen, which has no controls of `ui`, calls `voice.Voice.say` with a `cue.Deed`.
+- **A sound is never the only sign** of something, and hovering, scrolling, typing and dragging have none.
+- **One at a time.** Of what happens within 150 ms only the most important is heard. The window is silent behind another one and while a game runs, and steps back by 12 dB while anything else plays on the speakers.
+- **Nothing runs while it is quiet.** The sounds of the chosen theme are made ahead in the background, and the device stops after two seconds without one.
+
 ### Slice Player
 
 It is the largest mini app, so its engine stands on packages of its own under `apps/music`: `model` and `store` (the library in SQLite), `rules` (queue, search and what counts as heard, without any files), `ingest` (links, files, backups), `media` (tags, covers, loudness), `playback` (the words between a player and its owner) and `sound` (decoding and mixing for Windows).

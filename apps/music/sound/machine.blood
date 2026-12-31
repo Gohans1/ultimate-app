@@ -21,7 +21,7 @@ priv struct Desk {
     /// Counts the mixers: another rate takes a new one, and commands meant for the old one are void.
     priv mixer: u64 = 0
     /// The device that plays.
-    priv device: Option<DeviceId> = .None
+    priv device: Option<win.speaker.DeviceId> = .None
     /// That device isn't the default one any more.
     priv is_device_outdated: bool = false
 }
@@ -29,8 +29,8 @@ priv struct Desk {
 /// The parts that need no lock.
 priv struct Gear {
     priv rings: Vec<Ring>
-    /// A Windows event: the device wants more sound, or the desk has commands.
-    priv pulse: u64
+    /// The device wants more sound, or the desk has commands.
+    priv pulse: win.speaker.Pulse
     priv is_closing: Atomic<bool>
     /// The ffmpeg program.
     priv ffmpeg: str
@@ -57,20 +57,23 @@ priv fn desk_open() -> std.sync.Mutex<Desk> { std.sync.Mutex.new(desk_new()) }
 
 priv fn desk_new() -> Desk { Desk { news: Vec.with_capacity(MIX_NEWS_MAX), heads: [Head {} for _ in 0..DECKS] } }
 
-priv fn gear_open(ffmpeg: str) -> Gear needs { Win } {
+priv fn gear_open(ffmpeg: str) -> Gear needs { win.speaker.Parts } {
     Gear {
         rings: [ring_new() for _ in 0..DECKS],
-        pulse: Win.create_event(0, 0, 0, 0),
+        pulse: win.speaker.Pulse.new(),
         is_closing: Atomic.new(false),
         ffmpeg: ffmpeg.clone(),
     }
 }
 
-priv fn gear_close(move g: Gear) needs { Win } { let _ = Win.close_handle(g.pulse) }
+priv fn gear_close(move g: Gear) needs { win.speaker.Parts } {
+    let Gear { pulse, .. } = move g
+    pulse.close()
+}
 
-priv fn gear_stop(g: Gear) needs { Win } {
+priv fn gear_stop(g: Gear) needs { win.speaker.Parts } {
     g.is_closing.store(true, .Release)
-    let _ = Win.set_event(g.pulse)
+    g.pulse.beat()
 }
 
 priv fn reopen(g: Gear) { g.is_closing.store(false, .Release) }
@@ -91,7 +94,7 @@ priv fn bell_open() -> std.sync.Channel<()> { std.sync.Channel.new<()>(1) }
 priv fn bell_close(move bell: std.sync.Channel<()>) { bell.release() }
 
 /// Tells every role to return.
-priv fn machine_stop(m: Machine) needs { Win } {
+priv fn machine_stop(m: Machine) needs { win.speaker.Parts } {
     gear_stop(m.gear)
     let _ = m.work.try_send(())
     let _ = m.news.try_send(())
@@ -108,12 +111,12 @@ priv fn machine_reset(m: Machine) {
 
 /// Gives the engine something to deal with, after what the output thread left and before passing on
 /// what it decides.
-priv fn drive(m: Machine, input: Input) needs { Win, std.sys.Clock } {
+priv fn drive(m: Machine, input: Input) needs { win.speaker.Parts, std.sys.Clock } {
     let now = std.sys.Clock.now()
     m.engine.with { mut e => drive_engine(m, mut e, input, now) }
 }
 
-priv fn drive_engine(m: Machine, mut e: Engine, input: Input, now: u64) needs { Win } {
+priv fn drive_engine(m: Machine, mut e: Engine, input: Input, now: u64) needs { win.speaker.Parts } {
     collect(m, mut e, now)
     engine_input(mut e, input, now)
     while !hand_over(m, mut e) { collect(m, mut e, now) }
@@ -155,10 +158,10 @@ priv fn hand_over(m: Machine, mut e: Engine) -> bool {
 }
 
 /// Wakes those who have something to do now.
-priv fn dispatch(m: Machine, mut e: Engine) needs { Win } {
+priv fn dispatch(m: Machine, mut e: Engine) needs { win.speaker.Parts } {
     if e.mix.len() > 0 {
         e.mix.clear()
-        let _ = Win.set_event(m.gear.pulse)
+        m.gear.pulse.beat()
     }
     std.mem.take(mut e.orders).drain_with { move o =>
         let (slot, order) = move o
@@ -177,7 +180,7 @@ priv fn wait_events(m: Machine, timeout_ns: u64) -> Option<Vec<music.playback.Ev
     if is_closing(m.gear) { .None } else { .Some(move ready) }
 }
 
-priv fn take_snapshot(m: Machine) -> music.playback.Snapshot needs { Win, std.sys.Clock } {
+priv fn take_snapshot(m: Machine) -> music.playback.Snapshot needs { win.speaker.Parts, std.sys.Clock } {
     drive(m, .Tick)
     let now = std.sys.Clock.now()
     m.engine.with { mut e => engine_snapshot(e, now) }

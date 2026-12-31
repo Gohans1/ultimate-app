@@ -39,3 +39,7 @@ The next ones came with Slice Player, whose interface was drawn over the same `u
 18. **The wheel goes on to what lies below a node that ignores it, and the hover is found again** when something that covered the pointer's place is gone.
 19. **`web`, the other end of `ui` in a browser**: `surface.blood` and `js`. It hands over paths, frost and the cursor, shows a tall field as a text area, and its window has `wasm`, for the exports that a program adds. `apps/music/web` paints with it.
 20. **`win/d3d12_win.c`: an image is uploaded and released without waiting for the graphics card.** Each upload waited twice until the card had nothing left to do, on the thread that draws. With forty covers and a card that another program loads, the window stood still for seconds. Now every upload has a command list of its own, a released texture lives until the card is through with it, and its slot is given away only then. Replacing an image in its slot still waits, because the slot is in use.
+
+For the sounds of the interface:
+
+21. **`Scene.take_picked()`**: what `View.describe` and `View.describe_switch` said of the control whose message went out last. Every click, Enter and press of a screen reader comes through `take_pick_msg`, so one place can answer to all controls by their kind.
