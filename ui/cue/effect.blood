@@ -1,0 +1,139 @@
+/// What happens to a cue as a whole: the room it rings in, an echo, a little dirt, and the end of the chain.
+namespace cue
+
+@derive(Copy)
+struct Room {
+    /// The time it rings, and the time before it answers.
+    decay: f64
+    before: f64
+    damping: f64
+    tone: f64
+    mix: f64
+}
+
+priv const EARLY: u64 = 10
+priv const EARLY_WINDOW: f64 = 0.045
+
+/// What the room answers to one click, for one ear.
+fn Room.answer(room: Room, seed: u32) -> Vec<f64> {
+    let dice = Dice.new(seed)
+    let out = Vec.filled(((room.decay + room.before) * RATE_F).ceil().to_u64(), 0.0)
+    let start = (room.before * RATE_F).to_u64()
+    let low = 0.0
+    for i in start..out.len() {
+        let t = (i - start).to_f64() / RATE_F
+        low += (-(1.0 + room.damping * 12.0) * t / room.decay).exp() * (dice.swing() - low)
+        out[i] = low * (-FALL / room.decay * t).exp()
+    }
+    for i in 0..EARLY {
+        let at = start + (dice.roll() * EARLY_WINDOW * RATE_F).to_u64()
+        let x = dice.swing() * 0.6 * (1.0 - i.to_f64() / EARLY.to_f64())
+        if at < out.len() { out[at] += x }
+    }
+    let energy = 0.0
+    for x in out { energy += x * x }
+    let scale = 1.0 / energy.sqrt()
+    for x in mut out { x *= scale }
+    out
+}
+
+/// Adds what the room makes of `dry` to both ears.
+fn Room.send(room: Room, dry: Vec<f64>, amount: f64, mut left: Vec<f64>, mut right: Vec<f64>) {
+    let tone = Biquad.new(.Low, room.tone, 0.5)
+    // Both ears in one go: one is the real and one the imaginary part, and `dry` has no imaginary part.
+    let answer = Spectrum { re: room.answer(7), im: room.answer(7 + 7919) }
+    let size: u64 = 1
+    while size < dry.len() + answer.re.len() { size *= 2 }
+    let sound = Spectrum { re: [tone.run(x) * amount for x in dry], im: [] }
+    sound.turn(size, false)
+    answer.turn(size, false)
+    for i in 0..size {
+        let (a, b, c, d) = (sound.re[i], sound.im[i], answer.re[i], answer.im[i])
+        sound.re[i] = a * c - b * d
+        sound.im[i] = a * d + b * c
+    }
+    sound.turn(size, true)
+    for i in 0..left.len() {
+        left[i] += sound.re[i] / size.to_f64()
+        right[i] += sound.im[i] / size.to_f64()
+    }
+}
+
+struct Spectrum { re: Vec<f64>, im: Vec<f64> }
+
+/// The fast Fourier transform, filled up with silence to `size`, a power of two. `is_back` leaves it `size` times too loud.
+fn Spectrum.turn(mut s: Spectrum, size: u64, is_back: bool) {
+    while s.re.len() < size { s.re.push(0.0) }
+    while s.im.len() < size { s.im.push(0.0) }
+    let j: u64 = 0
+    for i in 1..size {
+        let bit = size >> 1
+        while j & bit != 0 { j ^= bit; bit >>= 1 }
+        j ^= bit
+        if i < j { s.re.swap(i, j); s.im.swap(i, j) }
+    }
+    let step = if is_back { std.f64.TAU } else { -std.f64.TAU } / size.to_f64()
+    let turns: Vec<(f64, f64)> = [std.f64.sin_cos(step * i.to_f64()) for i in 0..size / 2]
+    let half: u64 = 1
+    while half < size {
+        let stride = size / (half * 2)
+        for k in 0..half {
+            let (sin, cos) = turns[k * stride]
+            for block in 0..stride {
+                let a = block * half * 2 + k
+                let b = a + half
+                let (re, im) = (s.re[b] * cos - s.im[b] * sin, s.re[b] * sin + s.im[b] * cos)
+                s.re[b] = s.re[a] - re
+                s.im[b] = s.im[a] - im
+                s.re[a] += re
+                s.im[a] += im
+            }
+        }
+        half *= 2
+    }
+}
+
+/// Repeats, on the left and on the right in turns.
+@derive(Copy)
+struct Echo { time: f64, feedback: f64, tone: f64, mix: f64 }
+
+fn Echo.length(e: Echo) -> f64 { e.time * (-FALL / e.feedback.ln() + 1.0) }
+
+fn Echo.send(e: Echo, dry: Vec<f64>, mut left: Vec<f64>, mut right: Vec<f64>) {
+    let tone = Biquad.new(.Low, e.tone, 1.0)
+    let wait = (e.time * RATE_F).round().to_u64()
+    let sent = [tone.run(x) * e.mix for x in dry]
+    let (l, r): (Vec<f64>, Vec<f64>) = (Vec.filled(dry.len(), 0.0), Vec.filled(dry.len(), 0.0))
+    for i in wait..dry.len() {
+        l[i] = sent[i - wait] + r[i - wait] * e.feedback
+        r[i] = l[i - wait] * e.feedback
+        left[i] += l[i]
+        right[i] += r[i]
+    }
+}
+
+@derive(Copy)
+struct Saturate { drive: f64, tone: f64 }
+
+fn Saturate.run(s: Saturate, mut sound: Vec<f64>) {
+    let tone = Biquad.new(.Low, s.tone, 1.0)
+    let trim = 1.0 / (s.drive.tanh() * s.drive.sqrt())
+    for x in mut sound { x = tone.run((std.f64.clamp(x, -1.0, 1.0) * s.drive).tanh() * trim) }
+}
+
+/// The end of the chain: nothing below 35 Hz, loud peaks pressed down, and never above 1.
+fn master(mut left: Vec<f64>, mut right: Vec<f64>) {
+    let (a, b) = (Biquad.new(.High, 35.0, 0.5), Biquad.new(.High, 35.0, 0.5))
+    for x in mut left { x = a.run(x) }
+    for x in mut right { x = b.run(x) }
+    press(mut left, mut right)
+    for x in mut left { x = soft_clip(x) }
+    for x in mut right { x = soft_clip(x) }
+}
+
+priv const KNEE: f64 = 0.75
+
+priv fn soft_clip(x: f64) -> f64 {
+    let over = std.f64.min(x.abs(), 1.0) - KNEE
+    if over <= 0.0 { x } else { (KNEE + (1.0 - KNEE) * (over / (1.0 - KNEE)).tanh()).copysign(x) }
+}

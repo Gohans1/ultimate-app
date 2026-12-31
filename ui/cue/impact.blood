@@ -1,0 +1,104 @@
+/// A hard thing that meets another: hundreds of short tones at once, by bands measured on real keys and switches.
+namespace cue
+
+/// From `from` up to where the next band begins: how loud, in dB, and how long it takes to fall by 60 dB.
+@derive(Copy)
+struct Band { from: f64, level: f64, decay: f64 }
+
+/// One touch, `at` seconds after the first.
+struct Hit { at: f64, bands: Vec<Band> }
+
+/// `pitch` is in semitones.
+struct Impact { hits: Vec<Hit>, pitch: f64 = 0.0 }
+
+priv const CEILING: f64 = 16_000.0
+/// Tones in an octave.
+priv const DENSITY: f64 = 9.0
+/// Each playing is one of so many.
+priv const TAKES: u64 = 4
+/// How far a tone strays from the level of its band, in dB.
+priv const SPREAD: f64 = 3.0
+/// 1: all tones begin at the same point of their wave.
+priv const COHERENCE: f64 = 0.35
+/// How long the touch takes.
+priv const CONTACT: f64 = 0.00025
+priv const RING_OUT: f64 = 1.1
+priv const LONGEST: f64 = 0.5
+priv const SILENT: f64 = -80.0
+
+fn Impact.length(impact: Impact) -> f64 {
+    let longest = 0.0
+    for hit in impact.hits { for band in hit.bands { if band.level > SILENT { longest = std.f64.max(longest, hit.at + band.decay * RING_OUT) } } }
+    std.f64.min(LONGEST, longest)
+}
+
+@derive(Copy)
+struct Partial { band: u64, frequency: f64, share: f64 }
+
+/// The tones of a hit, the same in all takes.
+fn Hit.partials(hit: Hit, tune: f64, seed: u32) -> Vec<Partial> {
+    let dice = Dice.new(seed)
+    let out: Vec<Partial> = []
+    for band in 0..hit.bands.len() {
+        let from = hit.bands[band].from * tune
+        let to = if band + 1 < hit.bands.len() { hit.bands[band + 1].from } else { CEILING } * tune
+        if to <= from { continue }
+        let count = std.f64.max(2.0, (DENSITY * (to / from).log2() + 0.5).floor())
+        for i in 0..count.to_u64() {
+            let place = (i.to_f64() + 0.15 + dice.roll() * 0.7) / count
+            out.push(Partial { band, frequency: from * std.f64.pow(to / from, place), share: 1.0 / count.sqrt() })
+        }
+    }
+    out
+}
+
+fn Impact.takes(impact: Impact) -> Vec<Vec<f64>> {
+    let tune = std.f64.exp2(impact.pitch / 12.0)
+    let length = (impact.length() * RATE_F).ceil().to_u64()
+    let takes: Vec<Vec<f64>> = [Vec.filled(length, 0.0) for _ in 0..TAKES]
+    let fade = (CONTACT * RATE_F).round()
+    for index in 0..impact.hits.len() {
+        let hit = impact.hits[index].clone()
+        let partials = hit.partials(tune, 97 + index.to_u32())
+        let start = (hit.at * RATE_F).round().to_u64()
+        for take in 0..TAKES {
+            let dice = Dice.new((7919 + index * 131 + take * 17 + 1).to_u32())
+            for partial in partials {
+                let band = hit.bands[partial.band]
+                let nudge = dice.swing() * SPREAD
+                let phase = dice.swing() * std.f64.PI * (1.0 - COHERENCE)
+                let turn = std.f64.TAU * partial.frequency / RATE_F
+                if band.level <= SILENT || turn >= std.f64.PI { continue }
+                let loud = std.f64.pow(10.0, (band.level + nudge) / 20.0) * partial.share
+                let damp = (-FALL / (band.decay * RATE_F)).exp()
+                let (cos, sin) = (turn.cos() * damp, turn.sin() * damp)
+                let (re, im) = (loud * phase.cos(), loud * phase.sin())
+                let samples = std.num.min(length - start, (band.decay * RATE_F * RING_OUT).ceil().to_u64())
+                for n in 0..samples {
+                    let at = n.to_f64()
+                    takes[take][start + n] += if at < fade { re * (at + 0.5) / fade } else { re }
+                    let next = re * cos - im * sin
+                    im = re * sin + im * cos
+                    re = next
+                }
+            }
+        }
+    }
+    let loudest = 0.0
+    for take in takes { for x in take { loudest = std.f64.max(loudest, x.abs()) } }
+    if loudest > 0.0 { for take in mut takes { for x in mut take { x /= loudest } } }
+    takes
+}
+
+fn Impact.play(impact: Impact, offset: f64, gain: f64, pitch: f64, mut dice: Dice, mut out: Vec<f64>) {
+    let takes = impact.takes()
+    let which = (dice.roll() * TAKES.to_f64()).to_u64()
+    let first = (offset * RATE_F).ceil().to_u64()
+    for i in first..out.len() {
+        let at = (i.to_f64() - offset * RATE_F) * pitch
+        let k = at.to_u64()
+        if k + 1 >= takes[which].len() { break }
+        let x = takes[which][k]
+        out[i] += (x + (takes[which][k + 1] - x) * at.fract()) * gain
+    }
+}

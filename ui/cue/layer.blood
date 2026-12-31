@@ -1,0 +1,163 @@
+/// One layer of a cue: something that swings or hisses, through a filter, under an envelope.
+namespace cue
+
+priv const RATE_F: f64 = 48_000.0
+/// A layer that has ended goes on so long, below what anybody hears.
+priv const PADDING: f64 = 0.05
+/// The natural logarithm of 1000: what falls by it has fallen by 60 dB.
+priv const FALL: f64 = 6.907755278982137
+priv const SWAY_IN: f64 = 0.12
+
+@derive(Copy, Eq)
+enum Wave { Sine, Triangle, Square, Sawtooth }
+
+enum Source {
+    Tone(Wave)
+    /// One sine bends the pitch of another. `index` is how far, and goes to `index_to` within `index_time`.
+    Fm { ratio: f64, index: f64, index_to: f64, index_time: f64 }
+    Noise(Colour)
+    Impact(Impact)
+}
+
+/// A slow swing: `rate` times a second, `depth` in cents of pitch or as a part of the loudness.
+@derive(Copy)
+struct Sway { rate: f64, depth: f64, delay: f64 = 0.0 }
+
+@derive(Copy)
+struct Filter {
+    kind: FilterKind = .Low
+    frequency: f64
+    q: f64 = 1.0
+    glide_to: Option<f64> = .None
+    /// As long as the envelope when it is left out.
+    glide_time: Option<f64> = .None
+    /// It goes up and down with the pitch.
+    follows: bool = true
+}
+
+struct Layer {
+    source: Source
+    frequency: f64 = 0.0
+    /// In cents.
+    detune: f64 = 0.0
+    glide_to: Option<f64> = .None
+    glide_time: Option<f64> = .None
+    vibrato: Option<Sway> = .None
+    tremolo: Option<Sway> = .None
+    filter: Option<Filter> = .None
+    /// All times are in seconds.
+    attack: f64 = 0.002
+    decay: f64 = 0.2
+    /// The part of the peak at which it stays for `hold`, and then goes within `release`. With 0 it only decays.
+    sustain: f64 = 0.0
+    release: f64 = 0.15
+    hold: f64 = 0.4
+    peak: f64 = 0.2
+    offset: f64 = 0.0
+    /// It plays from this emphasis on.
+    from: Emphasis = .Subtle
+}
+
+fn Layer.is_in(l: Layer, emphasis: Emphasis) -> bool { l.from.rank() <= emphasis.rank() }
+
+fn Layer.length(l: Layer) -> f64 {
+    if l.source is .Impact(impact) { return impact.length() }
+    if l.sustain > 0.0 { l.attack + l.hold + l.release } else { l.attack + l.decay }
+}
+
+/// How loud it is `t` seconds after its start.
+fn Layer.envelope(l: Layer, t: f64) -> f64 {
+    if t < l.attack { return l.peak * t / l.attack }
+    let floor = l.sustain * l.peak
+    let let_go = l.attack + l.hold
+    let until = if l.sustain > 0.0 { std.f64.min(t, let_go) } else { t }
+    let decayed = floor + (l.peak - floor) * (-(until - l.attack) * FALL / l.decay).exp()
+    if until == t { decayed } else { decayed * (-(t - let_go) * FALL / l.release).exp() }
+}
+
+/// A frequency on its way to another one, evenly for the ear.
+@derive(Copy)
+struct Glide { from: f64, to: f64, time: f64 }
+
+priv fn audible(frequency: f64) -> f64 { std.f64.clamp(frequency, 10.0, RATE_F * 0.475) }
+
+fn Glide.new(from: f64, to: Option<f64>, time: f64) -> Glide { Glide { from: audible(from), to: audible(to ?? from), time: std.f64.max(time, 0.001) } }
+
+fn Glide.at(g: Glide, t: f64) -> f64 {
+    if g.from == g.to || t >= g.time { g.to } else { g.from * std.f64.pow(g.to / g.from, t / g.time) }
+}
+
+fn Sway.at(s: Sway, t: f64) -> f64 {
+    s.depth * std.f64.clamp((t - s.delay) / SWAY_IN, 0.0, 1.0) * (std.f64.TAU * s.rate * t).sin()
+}
+
+/// The corners of a wave drawn sample by sample would fold back as whistling: this rounds them (PolyBLEP).
+priv fn corner(phase: f64, step: f64) -> f64 {
+    if phase < step {
+        let x = phase / step
+        return x + x - x * x - 1.0
+    }
+    if phase > 1.0 - step {
+        let x = (phase - 1.0) / step
+        return x * x + x + x + 1.0
+    }
+    0.0
+}
+
+/// Browsers scale a wave by the highest point of its partial tones, which overshoot at a corner.
+priv const OVERSHOOT: f64 = 0.848
+
+/// `phase` goes from 0 to 1, `step` is what it goes in one sample.
+fn Wave.at(w: Wave, phase: f64, step: f64) -> f64 {
+    match w {
+        .Sine => (std.f64.TAU * phase).sin()
+        .Triangle => 4.0 * ((phase + 0.75).fract() - 0.5).abs() - 1.0
+        .Square => (if phase < 0.5 { 1.0 } else { -1.0 } + corner(phase, step) - corner((phase + 0.5).fract(), step)) * OVERSHOOT
+        .Sawtooth => {
+            let half = (phase + 0.5).fract()
+            (2.0 * half - 1.0 - corner(half, step)) * OVERSHOOT
+        }
+    }
+}
+
+/// Adds the layer to `out`.
+fn Layer.play(l: Layer, pitch: f64, force: f64, mut dice: Dice, mut out: Vec<f64>) {
+    if l.source is .Impact(impact) { return impact.play(l.offset, l.peak * force, pitch, mut dice, mut out) }
+    let whole = l.attack + l.decay
+    let glide = Glide.new(l.frequency * pitch, l.glide_to.map({ move to => to * pitch }), l.glide_time ?? whole)
+    let (biquad, way) = if l.filter is .Some(f) {
+        let scale = if f.follows { pitch * force } else { force }
+        let way = Glide.new(f.frequency * scale, f.glide_to.map({ move to => to * scale }), f.glide_time ?? whole)
+        (Biquad.new(f.kind, way.from, f.q), way)
+    } else { (Biquad.open(), Glide.new(0.0, .None, 0.0)) }
+    let (hiss, hiss_from) = if l.source is .Noise(colour) { (Noise.new(colour), dice.roll() * NOISE_FRAMES.to_f64()) } else { (Noise.new(.White), 0.0f64) }
+    let detune = std.f64.exp2(l.detune / 1200.0)
+    let (phase, bend_phase): (f64, f64) = (0.0, 0.0)
+    let first = (l.offset * RATE_F).ceil().to_u64()
+    let last = std.num.min(((l.offset + l.length() + PADDING) * RATE_F).to_u64(), out.len())
+    for i in first..last {
+        let t = i.to_f64() / RATE_F - l.offset
+        let bent = if l.vibrato is .Some(sway) { std.f64.exp2(sway.at(t) / 1200.0) } else { 1.0 }
+        let x = match l.source {
+            .Tone(wave) => {
+                let step = glide.at(t) * detune * bent / RATE_F
+                let x = wave.at(phase, step)
+                phase = (phase + step).fract()
+                x
+            }
+            .Fm { ratio, index, index_to, index_time } => {
+                let x = (std.f64.TAU * phase).sin()
+                let deep = (index_to + (index - index_to) * (-t * FALL / index_time).exp()) * l.frequency * pitch * ratio * force.sqrt()
+                phase += (glide.at(t) * bent + deep * (std.f64.TAU * bend_phase).sin()) / RATE_F
+                bend_phase += glide.at(t) * ratio * bent / RATE_F
+                x
+            }
+            .Noise(_) => hiss.at(hiss_from + t * RATE_F)
+            .Impact(_) => 0.0
+        }
+        if way.from != way.to && t <= way.time { biquad.tune(way.at(t)) }
+        x = biquad.run(x)
+        if l.tremolo is .Some(sway) { x *= 1.0 - sway.depth / 2.0 + sway.at(t) / 2.0 }
+        out[i] += x * l.envelope(t) * force
+    }
+}
