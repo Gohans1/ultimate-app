@@ -1,0 +1,198 @@
+/// How the grains look.
+namespace sand.engine
+
+/// A colour as `0xRRGGBB` and how much it hides, 0 to 255.
+@derive(Copy, Eq, Show)
+pub struct Look { pub colour: u32, pub opacity: u32 }
+
+/// Where a grain is and what lies around it, as far as it changes its look.
+@derive(Copy)
+pub struct Spot { pub x: u32, pub y: u32, pub step: u32, pub is_open_above: bool = false, pub is_open_below: bool = false, pub is_open_beside: bool = false }
+
+/// 128 + 127 sin(2 pi n / 256).
+fn make_waves() -> Vec<u32> { [std.f64.round(128.0 + 127.0 * std.f64.sin(n.to_f64() * std.f64.PI / 128.0)).to_u32() for n in 0u64..256] }
+
+/// `a` at 0, `b` at 256.
+@inline @overflow(wrap)
+pub fn mix(a: u32, b: u32, t: u32) -> u32 {
+    let rest = 256 - t
+    (((a & 0xFF00FF) * rest + (b & 0xFF00FF) * t) >> 8 & 0xFF00FF) | (((a & 0xFF00) * rest + (b & 0xFF00) * t) >> 8 & 0xFF00)
+}
+
+/// Lighter above 256, darker below.
+@inline @overflow(wrap)
+fn shaded(colour: u32, t: u32) -> u32 { if t > 256 { mix(colour, 0xFFFFFF, t - 256) } else { mix(0, colour, t) } }
+
+/// The colours of what is hot, 0 to 255: from a dark red to a yellow that is nearly white.
+@inline @overflow(wrap)
+fn ember(t: u32) -> u32 {
+    if t < 90 { mix(0x3A0A06, 0xC9260A, t * 256 / 90) } else if t < 180 { mix(0xC9260A, 0xFF8A14, (t - 90) * 256 / 90) } else { mix(0xFF8A14, 0xFFF0A8, (t - 180) * 256 / 76) }
+}
+
+/// A number for a place that stays the same.
+@inline @overflow(wrap)
+fn mark_of(x: u32, y: u32) -> u32 { let n = x * 374761393 + y * 668265263; n = (n ^ n >> 13) * 1274126177; n ^ n >> 16 }
+
+@overflow(wrap)
+pub fn look_of(waves: Vec<u32>, c: u32, at: Spot) -> Look {
+    let shade = c >> 8 & 255
+    let heat = heat_of(c)
+    let (x, y, step) = (at.x, at.y, at.step)
+    // Light comes from above: an upper edge is lighter, a lower one darker.
+    let edge = (if at.is_open_above { 40u32 } else { 0 }) + (if at.is_open_below { 0u32 } else { 24 })
+    match c & 255 {
+        WALL => {
+            // Bricks, 14 wide and 7 high, every other row half a brick further.
+            let row = y / 7
+            let along = x + row % 2 * 7
+            if y % 7 == 0 || along % 14 == 0 { return Look { colour: 0x34363F, opacity: 255 } }
+            let brick = mark_of(along / 14, row) & 31
+            let light = 190 + brick + (shade >> 4) + (if y % 7 == 1 || along % 14 == 1 { 34 } else { 0 }) + edge / 2
+            Look { colour: shaded(0x7E8496, light), opacity: 255 }
+        },
+        SAND => {
+            let base = if shade > 246 { 0xFFF3CF } else if shade < 14 { 0xB98A4B } else { mix(0xDDB26B, 0xF2D596, shade) }
+            hot(shaded(base, 214 + edge), heat)
+        },
+        WATER => {
+            if at.is_open_above { return Look { colour: 0xC4EEFF, opacity: 225 } }
+            let ripple = (waves[(x * 5 + step * 2 + (waves[(y * 7 + step) & 255] >> 1)) & 255] + waves[(y * 9 + x * 2 - step) & 255]) >> 1
+            Look { colour: mix(0x0F56C4, 0x3BA7F2, ripple), opacity: 172 + (if at.is_open_beside { 40 } else { 0 }) }
+        },
+        LAVA => {
+            let slow = step >> 1
+            let flow = (waves[(x * 6 + slow + (waves[(y * 5 - slow) & 255] >> 1)) & 255] * 2 + waves[(y * 13 + x * 3 + slow) & 255] + shade) >> 2
+            if at.is_open_above { return Look { colour: 0xFFC24E, opacity: 255 } }
+            Look { colour: ember(70 + flow * 170 / 256), opacity: 255 }
+        },
+        FIRE => Look { colour: ember(std.num.min(90 + heat * 3, 255)), opacity: std.num.min(70 + heat * 5, 240) },
+        STONE => {
+            let base = mix(0x5F6068, 0x9A9890, shade)
+            hot(shaded(base, 205 + edge), heat)
+        },
+        WOOD => {
+            let ring = waves[(y * 41 + (waves[(x * 3 + y * 11) & 255] >> 2)) & 255]
+            let base = mix(0x7A4A26, 0xB27A45, ring)
+            let fresh = shaded(base, 205 + (shade >> 4) + edge)
+            if heat == 0 { return Look { colour: fresh, opacity: 255 } }
+            // It turns to coal from outside, with embers that breathe.
+            let breath = waves[(mark_of(x, y) + step * 3) & 255]
+            Look { colour: mix(mix(0x1A1210, fresh, heat / 3), ember(120 + breath / 2), if shade > 120 { 60 + breath / 2 } else { 24 }), opacity: 255 }
+        },
+        OIL => {
+            if at.is_open_above { return Look { colour: 0xF0BE62, opacity: 235 } }
+            let sheen = (waves[(x * 3 + step + (waves[(y * 6 - step) & 255] >> 1)) & 255] + waves[(y * 8 + x) & 255]) >> 1
+            Look { colour: mix(0x3B1F0C, 0x9A5C1E, sheen), opacity: 226 }
+        },
+        ICE => {
+            if shade > 251 || at.is_open_above { return Look { colour: 0xF4FCFF, opacity: 240 } }
+            // Cloudy veins that bend, and a grain of frost.
+            let vein = waves[(x * 5 + y * 9 + (waves[(y * 7 - x * 2) & 255] >> 1)) & 255]
+            let clear = mix(0x6FB4E6, 0xCDEBFB, (vein * 3 + shade) >> 2)
+            Look { colour: if vein > 250 { 0xE8F8FF } else { clear }, opacity: if at.is_open_beside { 235 } else { 205 } }
+        },
+        ACID => {
+            if at.is_open_above { return Look { colour: 0xE6FF9A, opacity: 235 } }
+            let ripple = (waves[(x * 6 + step * 2 + (waves[(y * 5 - step) & 255] >> 1)) & 255] + waves[(y * 9 - x * 3 + step) & 255]) >> 1
+            let is_bubble = mark_of(x >> 1, (y + step / 3) >> 1) & 127 == 0
+            Look { colour: if is_bubble { 0xF0FFC0 } else { mix(0x37A010, 0xB4F53A, ripple) }, opacity: 205 }
+        },
+        GUNPOWDER => Look { colour: shaded(if shade > 232 { 0x9A9CA6 } else { mix(0x2A2B31, 0x51525C, shade) }, 215 + edge), opacity: 255 },
+        PLANT => {
+            let base = mix(0x2B7A2C, 0x7CCB4A, shade)
+            Look { colour: shaded(base, 205 + edge + (if at.is_open_beside { 14 } else { 0 })), opacity: 255 }
+        },
+        ASH => hot(shaded(mix(0x7D7A78, 0xC9C5C0, shade), 215 + edge), heat),
+        GLASS => {
+            let is_rim = at.is_open_above || at.is_open_beside || at.is_open_below
+            let is_sheen = (x + y) % 23 < 2
+            let clear = Look { colour: if is_rim || is_sheen { 0xF2FFFF } else { 0xA8DCE4 }, opacity: if is_rim { 210 } else if is_sheen { 150 } else { 70 } }
+            if heat == 0 { return clear }
+            Look { colour: mix(clear.colour, ember(heat), std.num.min(heat + 60, 256)), opacity: std.num.max(clear.opacity, std.num.min(heat + 70, 255)) }
+        },
+        SPARK => Look { colour: ember(std.num.min(170 + heat * 2, 255)), opacity: 255 },
+        _ => Look { colour: 0, opacity: 0 },
+    }
+}
+
+/// With the glow of its heat.
+@inline @overflow(wrap)
+fn hot(colour: u32, heat: u32) -> Look { Look { colour: if heat == 0 { colour } else { mix(colour, ember(heat), std.num.min(heat + heat / 3, 256)) }, opacity: 255 } }
+
+/// A piece of the world as it lies on the screen.
+pub struct Tile { column: u64, row: u64, picture: win.overlay.Picture, is_due: bool = true, lives: bool = false, was_lit: bool = false }
+
+/// Draws the piece anew. One grain is `scale` pixels wide and high. `phase` moves the waves: the same in every piece, or one
+/// would see where they meet.
+@overflow(wrap)
+pub fn Tile.paint(mut t: Tile, w: World, l: Light, waves: Vec<u32>, scale: u64, phase: u32) {
+    let is_lit = l.reaches(t.column, t.row)
+    t.was_lit = is_lit
+    let wide = PIECE * scale
+    for gy in 0..PIECE {
+        let y = t.row * PIECE + gy + 1
+        // Between the middles of four places of the light.
+        let down = gy + 2
+        let light_row = (t.row * 8 + down / PLACE) * l.across
+        let ty = (down % PLACE).to_f32() * 0.25 + 0.125
+        for gx in 0..PIECE {
+            let x = t.column * PIECE + gx + 1
+            let pixel = if x > w.width || y > w.height { 0u32 } else {
+                let i = y * w.stride + x
+                let c = w.cells[i]
+                let kind = c & 255
+                let look = if kind == EMPTY || kind == STEAM || kind == SMOKE { Look { colour: 0, opacity: 0 } } else {
+                    let (above, below) = (w.cells[i - w.stride], w.cells[i + w.stride])
+                    look_of(waves, c, Spot {
+                        x: x.to_u32(), y: y.to_u32(), step: phase,
+                        is_open_above: is_thin(above), is_open_below: is_thin(below), is_open_beside: is_thin(w.cells[i - 1]) || is_thin(w.cells[i + 1]),
+                    })
+                }
+                let red = (look.colour >> 16) * look.opacity / 255
+                let green = (look.colour >> 8 & 255) * look.opacity / 255
+                let blue = (look.colour & 255) * look.opacity / 255
+                if !is_lit { std.num.max(look.opacity, 1) << 24 | red << 16 | green << 8 | blue } else {
+                    let across = gx + 2
+                    let at = (light_row + t.column * 8 + across / PLACE) * PARTS
+                    let tx = (across % PLACE).to_f32() * 0.25 + 0.125
+                    let right = std.simd.f32x8.splat(tx)
+                    let left = std.simd.f32x8.splat(1.0 - tx)
+                    let upper = std.simd.f32x8.load_slice(l.seen, at) * left + std.simd.f32x8.load_slice(l.seen, at + PARTS) * right
+                    let under = at + l.across * PARTS
+                    let lower = std.simd.f32x8.load_slice(l.seen, under) * left + std.simd.f32x8.load_slice(l.seen, under + PARTS) * right
+                    let seen = std.simd.f32x8.to_array(upper * std.simd.f32x8.splat(1.0 - ty) + lower * std.simd.f32x8.splat(ty))
+                    lit(red, green, blue, look.opacity, seen)
+                }
+            }
+            let at = gy * scale * wide + gx * scale
+            for s in 0..scale { t.picture.pixels[at + s] = pixel }
+        }
+        for s in 1..scale { t.picture.pixels.copy_within((gy * scale + s) * wide, gy * scale * wide, wide) }
+    }
+}
+
+/// The body of a flame, steam and smoke over the grain, and light over all of it. A pixel may hold more colour than its opacity: then Windows adds
+/// the rest to what lies below, which is what light does.
+@inline @overflow(wrap)
+fn lit(red: u32, green: u32, blue: u32, opacity: u32, seen: [f32; 8]) -> u32 {
+    let steam = std.f32.min(seen[3], 185.0) / 255.0
+    let smoke = std.f32.min(seen[4], 200.0) / 255.0
+    let clear = (1.0 - steam) * (1.0 - smoke)
+    // Red where it is thin, nearly white in its middle.
+    let heat = std.f32.min(seen[5], 255.0)
+    let flame = std.f32.min(heat * 0.02, 0.95)
+    let burning = ember(std.num.min(108 + (heat * 0.8).to_u32(), 255))
+    let past = (1.0 - flame) * clear
+    let hidden = 255.0 - (255.0 - opacity.to_f32()) * past
+    let (r, g, b) = (
+        red.to_f32() * past + (burning >> 16).to_f32() * flame * clear + steam * 238.0 + smoke * 34.0,
+        green.to_f32() * past + (burning >> 8 & 255).to_f32() * flame * clear + steam * 244.0 + smoke * 32.0,
+        blue.to_f32() * past + (burning & 255).to_f32() * flame * clear + steam * 250.0 + smoke * 34.0,
+    )
+    // What is lit answers with its own colour, and the air glows a little.
+    let (lr, lg, lb) = (seen[0], seen[1], seen[2])
+    let r2 = std.f32.min(r * (1.0 + lr * 0.007) + lr * 0.62, 255.0)
+    let g2 = std.f32.min(g * (1.0 + lg * 0.007) + lg * 0.62, 255.0)
+    let b2 = std.f32.min(b * (1.0 + lb * 0.007) + lb * 0.62, 255.0)
+    std.num.max(hidden.to_u32(), 1) << 24 | r2.to_u32() << 16 | g2.to_u32() << 8 | b2.to_u32()
+}

@@ -1,0 +1,364 @@
+/// The grains and how they move. The ways to fall, to run and to rise are those of falling-sand games such as Sandspiel;
+/// that only pieces in which something happens are looked at is how Noita does it.
+namespace sand.engine
+
+/// The side of a piece of the world, in grains.
+pub const PIECE: u64 = 32
+/// How many steps a piece is still looked at after something happened in it.
+priv const AWAKE: u8 = 6
+
+/// A grain in the air, thrown by a blast or a splash. Places and speeds are in grains.
+@derive(Copy)
+pub struct Flying { pub x: f32, pub y: f32, pub dx: f32, pub dy: f32, pub grain: u32 }
+
+/// The light of a blast, `age` in steps.
+@derive(Copy)
+pub struct Flash { pub x: f32, pub y: f32, pub size: f32, pub age: u32 = 0 }
+
+/// Gunpowder that a flame has reached.
+@derive(Copy)
+struct Blast { x: u64, y: u64 }
+
+pub struct World {
+    pub width: u64,
+    pub height: u64,
+    /// `width + 2`: there is an edge on every side, so that no grain has to ask whether it has a neighbour. Row and column of
+    /// the first grain are 1.
+    pub stride: u64,
+    pub cells: Vec<u32>,
+    pub across: u64,
+    pub down: u64,
+    /// For each piece, for how many steps it is still looked at.
+    awake: Vec<u8>,
+    runs: Vec<bool>,
+    /// The pieces that look different since they were drawn last.
+    pub stale: Vec<bool>,
+    pub flying: Vec<Flying> = [],
+    pub flashes: Vec<Flash> = [],
+    blasts: Vec<Blast> = [],
+    pub step: u32 = 0,
+    chance: u32,
+}
+
+pub fn World.new(width: u64, height: u64, seed: u32) -> World {
+    let stride = width + 2
+    let cells = Vec.filled(stride * (height + 2), EMPTY)
+    for x in 0..stride {
+        cells[x] = EDGE
+        cells[(height + 1) * stride + x] = EDGE
+    }
+    for y in 0..height + 2 {
+        cells[y * stride] = EDGE
+        cells[y * stride + width + 1] = EDGE
+    }
+    let (across, down) = ((width + PIECE - 1) / PIECE, (height + PIECE - 1) / PIECE)
+    World {
+        width, height, stride, cells, across, down,
+        awake: Vec.filled(across * down, 0u8), runs: Vec.filled(across * down, false), stale: Vec.filled(across * down, true), chance: seed | 1,
+    }
+}
+
+/// The next number that nobody can foresee.
+@inline @overflow(wrap)
+pub fn World.roll(mut w: World) -> u32 {
+    let n = w.chance
+    n = n ^ n << 13
+    n = n ^ n >> 17
+    n = n ^ n << 5
+    w.chance = n
+    n
+}
+
+/// A new grain of this kind, with a shade of its own.
+pub fn World.grain(mut w: World, kind: u32) -> u32 {
+    let r = w.roll()
+    let heat = match kind {
+        WATER | LAVA | OIL | ACID => RESTLESS,
+        FIRE => 30 + r % 40,
+        STEAM => 120 + r % 100,
+        SMOKE => 70 + r % 110,
+        SPARK => 20 + r % 50,
+        _ => 0,
+    }
+    kind | (r >> 16 & 255) << 8 | heat << 16 | (if r & 0x8000 != 0 { LEFT } else { 0 })
+}
+
+pub fn World.at(w: World, x: u64, y: u64) -> u32 { w.cells[y * w.stride + x] }
+
+/// Something changed at this place: its piece is looked at and drawn, and those that it touches.
+@inline
+fn World.touch(mut w: World, x: u64, y: u64) {
+    let (column, row) = ((x - 1) / PIECE, (y - 1) / PIECE)
+    let (left, top) = ((x - 1) % PIECE, (y - 1) % PIECE)
+    let k = row * w.across + column
+    w.mark(k)
+    if left == 0 && column > 0 { w.mark(k - 1) }
+    if left == PIECE - 1 && column + 1 < w.across { w.mark(k + 1) }
+    if top == 0 && row > 0 { w.mark(k - w.across) }
+    if top == PIECE - 1 && row + 1 < w.down { w.mark(k + w.across) }
+}
+
+@inline
+fn World.mark(mut w: World, piece: u64) {
+    w.awake[piece] = AWAKE
+    w.stale[piece] = true
+}
+
+/// Nothing changed there yet, but it may soon.
+@inline
+fn World.stay_awake(mut w: World, x: u64, y: u64) {
+    let k = (y - 1) / PIECE * w.across + (x - 1) / PIECE
+    if w.awake[k] < 2 { w.awake[k] = 2 }
+}
+
+@inline
+pub fn World.put(mut w: World, x: u64, y: u64, grain: u32) {
+    w.cells[y * w.stride + x] = if grain & 255 == EMPTY { EMPTY } else { grain & ~TURN | w.turn() }
+    w.touch(x, y)
+}
+
+/// The grain at `x`, `y` goes to `to_x`, `to_y` as `grain`, and what was there comes back in its place.
+@inline
+fn World.trade(mut w: World, x: u64, y: u64, to_x: u64, to_y: u64, grain: u32) {
+    let turn = w.turn()
+    let (from, to) = (y * w.stride + x, to_y * w.stride + to_x)
+    let other = w.cells[to]
+    w.cells[from] = if other & 255 == EMPTY { EMPTY } else { other & ~TURN | turn }
+    w.cells[to] = grain & ~TURN | turn
+    w.touch(x, y)
+    w.touch(to_x, to_y)
+}
+
+@inline
+fn World.turn(w: World) -> u32 { if w.step & 1 == 0 { 0 } else { TURN } }
+
+/// Whether nothing moves and nothing will, until somebody pours.
+pub fn World.is_still(w: World) -> bool { w.flying.is_empty() && w.flashes.is_empty() && !w.awake.view_of().any { a => a != 0 } }
+
+/// A sixtieth of a second.
+@overflow(wrap)
+pub fn World.advance(mut w: World) {
+    w.step += 1
+    for k in 0..w.awake.len() {
+        let is_awake = w.awake[k] > 0
+        w.runs[k] = is_awake
+        if is_awake { w.awake[k] -= 1 }
+    }
+    let turn = w.turn()
+    let is_right = w.step & 2 == 0
+    for up in 0..w.height {
+        let y = w.height - up
+        let row = (y - 1) / PIECE * w.across
+        for n in 0..w.across {
+            let column = if is_right { n } else { w.across - 1 - n }
+            if !w.runs[row + column] { continue }
+            let first = column * PIECE + 1
+            let last = std.num.min(first + PIECE - 1, w.width)
+            for m in 0..last + 1 - first {
+                let x = if is_right { first + m } else { last - m }
+                let c = w.cells[y * w.stride + x]
+                if c & 255 <= WALL || c & TURN == turn { continue }
+                // It has had its turn, also when it stays where it is.
+                w.cells[y * w.stride + x] = c ^ TURN
+                w.live(x, y, c ^ TURN)
+            }
+        }
+    }
+    w.boil()
+    w.explode()
+    w.fly()
+    for i in 0..w.flashes.len() { w.flashes[i].age += 1 }
+    w.flashes = [f for f in w.flashes if f.age < 24]
+}
+
+/// One step of one grain.
+@overflow(wrap)
+fn World.live(mut w: World, x: u64, y: u64, c: u32) {
+    match c & 255 {
+        FIRE => w.flame(x, y, c),
+        STEAM | SMOKE => w.rise(x, y, c),
+        WOOD => if heat_of(c) > 0 { w.smoulder(x, y, c) },
+        PLANT => w.grow(x, y, c),
+        ICE | WALL => {},
+        GLASS => if heat_of(c) > 0 { w.cool(x, y, c) },
+        LAVA => if !w.burn(x, y, c) { w.run(x, y, c) },
+        ACID => if !w.eat(x, y, c) { w.run(x, y, c) },
+        WATER | OIL => w.run(x, y, c),
+        _ => {
+            if heat_of(c) > 0 { w.cool(x, y, c) }
+            w.trickle(x, y, w.at(x, y))
+        },
+    }
+}
+
+/// Lets it fall. False when something holds it.
+@overflow(wrap)
+fn World.fall(mut w: World, x: u64, y: u64, c: u32) -> bool {
+    let stuff = STUFF[(c & 255).to_u64()]
+    let speed = speed_of(c)
+    let far = std.num.min(1 + speed / 2, stuff.falls).to_u64()
+    let n: u64 = 0
+    let below = (y + 1) * w.stride + x
+    while n < far && is_thin(w.cells[below + n * w.stride]) { n += 1 }
+    if n > 0 {
+        let faster = with_speed(c, std.num.min(speed + 1, 15))
+        w.trade(x, y, x, y + n, if stuff.state is .Liquid { with_heat(faster, RESTLESS) } else { faster })
+        return true
+    }
+    let under = w.cells[below]
+    let other = STUFF[(under & 255).to_u64()]
+    if other.state is .Liquid && other.weight < stuff.weight {
+        // The thicker the liquid, the longer it takes to sink.
+        if w.roll() & 255 < other.slides / 3 { w.trade(x, y, x, y + 1, with_speed(c, 0)) } else { w.stay_awake(x, y) }
+        return true
+    }
+    false
+}
+
+/// A place beside it below which there is nothing either: the x of it.
+@overflow(wrap)
+fn World.slope(mut w: World, x: u64, y: u64) -> Option<u64> {
+    let i = y * w.stride + x
+    let is_left = is_thin(w.cells[i - 1]) && is_thin(w.cells[i - 1 + w.stride])
+    let is_right = is_thin(w.cells[i + 1]) && is_thin(w.cells[i + 1 + w.stride])
+    if is_left && (!is_right || w.roll() & 1 == 0) { return .Some(x - 1) }
+    if is_right { .Some(x + 1) } else { .None }
+}
+
+/// Powders.
+@overflow(wrap)
+fn World.trickle(mut w: World, x: u64, y: u64, c: u32) {
+    if w.fall(x, y, c) { return }
+    if w.slope(x, y) is .Some(to) {
+        if w.roll() & 255 < STUFF[(c & 255).to_u64()].slides { w.trade(x, y, to, y + 1, c) } else { w.stay_awake(x, y) }
+    } else if speed_of(c) > 0 { w.cells[y * w.stride + x] = with_speed(c, 0) }
+}
+
+/// Liquids.
+@overflow(wrap)
+fn World.run(mut w: World, x: u64, y: u64, c: u32) {
+    if w.fall(x, y, c) { return }
+    let stuff = STUFF[(c & 255).to_u64()]
+    if speed_of(c) >= 10 && w.roll() % 5 == 0 && w.at(x, y - 1) & 255 == EMPTY {
+        w.splash(x, y, c)
+        return
+    }
+    if w.roll() & 255 >= stuff.slides { w.stay_awake(x, y); return }
+    if w.slope(x, y) is .Some(to) {
+        w.trade(x, y, to, y + 1, with_heat(c, RESTLESS))
+        return
+    }
+    let rest = heat_of(c)
+    let is_left = c & LEFT != 0
+    let i = y * w.stride + x
+    let n: u64 = 0
+    let has_drop = false
+    while n < stuff.runs && !has_drop {
+        let next = if is_left { i - n - 1 } else { i + n + 1 }
+        if !is_thin(w.cells[next]) { break }
+        n += 1
+        has_drop = is_thin(w.cells[next + w.stride])
+    }
+    if n > 0 && (has_drop || rest > 0) {
+        w.trade(x, y, if is_left { x - n } else { x + n }, y, with_heat(with_speed(c, 0), if has_drop { RESTLESS } else { rest - 1 }))
+        return
+    }
+    // The other way in the next step, if that leads anywhere.
+    w.cells[i] = with_speed(c, 0) ^ LEFT
+    if is_thin(w.cells[if is_left { i + 1 } else { i - 1 }]) && rest > 0 { w.stay_awake(x, y) }
+}
+
+/// Gases: up, a little to and fro, through liquids as bubbles, until they are gone.
+@overflow(wrap)
+fn World.rise(mut w: World, x: u64, y: u64, c: u32) {
+    let r = w.roll()
+    let left = if r & 3 == 0 { heat_of(c) - 1 } else { heat_of(c) }
+    if left == 0 {
+        let is_drop = c & 255 == STEAM && r >> 8 & 3 == 0
+        let next = if is_drop { w.grain(WATER) } else { EMPTY }
+        w.put(x, y, next)
+        return
+    }
+    w.climb(x, y, with_heat(c, left), r >> 4)
+}
+
+/// To a place above or beside it that is free, or stays with what `c` has become.
+@overflow(wrap)
+fn World.climb(mut w: World, x: u64, y: u64, c: u32, r: u32) {
+    // The sky is open.
+    if y == 1 { w.put(x, y, EMPTY); return }
+    let above = w.at(x, y - 1)
+    if is_liquid(above) || above & 255 == EMPTY && r & 7 < 4 {
+        w.trade(x, y, x, y - 1, c)
+        return
+    }
+    let to = if r & 8 == 0 { x - 1 } else { x + 1 }
+    if w.at(to, y - 1) & 255 == EMPTY { w.trade(x, y, to, y - 1, c) } else if w.at(to, y) & 255 == EMPTY { w.trade(x, y, to, y, c) } else { w.put(x, y, c) }
+}
+
+/// Lets a grain fly from where it lies.
+pub fn World.throw(mut w: World, x: u64, y: u64, dx: f32, dy: f32, grain: u32) {
+    if w.flying.len() < 6000 { w.flying.push(Flying { x: x.to_f32(), y: y.to_f32(), dx, dy, grain: with_speed(grain, 0) }) }
+}
+
+/// A number from -1 to 1.
+pub fn World.either_way(mut w: World) -> f32 { (w.roll() >> 8 & 0xFFFF).to_f32() / 32768.0 - 1.0 }
+
+fn World.splash(mut w: World, x: u64, y: u64, c: u32) {
+    let dx = w.either_way() * 1.3
+    let dy = -0.7 - (w.either_way() + 1.0) * 0.7
+    w.throw(x, y, dx, dy, c)
+    w.put(x, y, EMPTY)
+}
+
+/// What flies comes down where it meets something.
+fn World.fly(mut w: World) {
+    let kept: Vec<Flying> = Vec.with_capacity(w.flying.len())
+    let flying = std.mem.take(mut w.flying)
+    for f in flying {
+        let one = f
+        one.dy += 0.09
+        one.dx *= 0.992
+        let is_spark = one.grain & 255 == SPARK
+        if is_spark {
+            let left = heat_of(one.grain)
+            if left == 0 { w.touch_near(one.x, one.y); continue }
+            one.grain = with_heat(one.grain, left - 1)
+            one.dy -= 0.05
+            one.dx += w.either_way() * 0.04
+        }
+        let steps = std.num.max(std.f32.ceil(std.f32.max(std.f32.abs(one.dx), std.f32.abs(one.dy))), 1.0)
+        let is_down = false
+        for _ in 0..steps.to_i32() {
+            let (x, y) = (one.x + one.dx / steps, one.y + one.dy / steps)
+            // Beyond the upper edge it may still come back.
+            if y < 1.0 && x >= 1.0 && x < w.width.to_f32() + 1.0 && y > -200.0 { one.x = x; one.y = y; continue }
+            let is_outside = x < 1.0 || y < 1.0 || x >= w.width.to_f32() + 1.0 || y >= w.height.to_f32() + 1.0
+            if is_outside || !is_thin(w.at(x.to_u64(), y.to_u64())) { is_down = true; break }
+            one.x = x
+            one.y = y
+        }
+        w.touch_near(f.x, f.y)
+        if !is_down { kept.push(one); w.touch_near(one.x, one.y); continue }
+        if is_spark || one.y < 1.0 { continue }
+        let (x, y) = (one.x.to_u64(), one.y.to_u64())
+        if is_thin(w.at(x, y)) { w.put(x, y, one.grain) }
+    }
+    // What was thrown meanwhile is in `w.flying` again.
+    for f in w.flying { kept.push(f) }
+    w.flying = kept
+}
+
+/// Draws the piece anew, without looking at its grains.
+fn World.touch_near(mut w: World, x: f32, y: f32) {
+    if x < 1.0 || y < 1.0 || x >= w.width.to_f32() + 1.0 || y >= w.height.to_f32() + 1.0 { return }
+    w.stale[(y.to_u64() - 1) / PIECE * w.across + (x.to_u64() - 1) / PIECE] = true
+}
+
+pub fn World.clear(mut w: World) {
+    for y in 1..w.height + 1 { for x in 1..w.width + 1 { w.cells[y * w.stride + x] = EMPTY } }
+    for k in 0..w.stale.len() { w.stale[k] = true }
+    w.flying = []
+    w.flashes = []
+    w.blasts = []
+}

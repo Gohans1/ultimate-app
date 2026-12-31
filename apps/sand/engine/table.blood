@@ -1,0 +1,242 @@
+/// The tool: a process of its own that lies over the screen while the person plays.
+namespace sand.engine
+
+/// The first line that the tool reads.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Order { language: sand.Language }
+
+/// What the tool says to the program, one JSON value in each line.
+@derive(Eq, Show, std.Json)
+pub enum Word {
+    Failed { message: str },
+    /// What lies there could not be written down.
+    NotKept,
+}
+
+pub fn say(word: Word) needs { std.sys.Stdio } {
+    // It fails when the program is gone. Then this process is about to end as well.
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(word)}\n"))
+}
+
+pub struct Table {
+    world: World,
+    scene: Scene,
+    bar: Bar,
+    chosen: Chosen = Chosen {},
+    /// What the bar on the screen shows, and where it is.
+    shown: Option<(Chosen, win.overlay.Area)> = .None,
+    /// The pointer moved, or the brush has another size.
+    is_moved: bool = true,
+    at: win.overlay.Point,
+    /// Where the last step poured.
+    from: win.overlay.Point,
+    is_pouring: bool = false,
+    is_erasing: bool = false,
+}
+
+pub fn Table.new(screen: win.overlay.Screen, language: sand.Language, at: win.overlay.Point, seed: u32) -> Table needs { win.overlay.Overlay } {
+    let scale = scale_of(screen.area)
+    let world = World.new(((screen.area.width() + scale - 1) / scale).to_u64(), ((screen.area.height() + scale - 1) / scale).to_u64(), seed)
+    let scene = Scene.new(screen.area, scale, world)
+    Table { world, scene, bar: Bar.new(screen, language), at, from: at }
+}
+
+/// Lays the bar and the outline of the brush over the world as they are now.
+fn Table.cover(mut t: Table) needs { win.overlay.Overlay } {
+    let now: Option<(Chosen, win.overlay.Area)> = .Some((t.chosen, t.bar.area))
+    if t.shown != now {
+        t.scene.cover(t.bar.drawn(t.chosen))
+        t.shown = now
+        t.is_moved = true
+    }
+    if !t.is_moved { return }
+    t.is_moved = false
+    t.scene.surround(if t.bar.area.has(t.at.x, t.at.y) { .None } else { .Some(outline(t.at, t.chosen.size * t.scene.scale)) })
+}
+
+/// A circle that shows on light and on dark: a light line in a dark one.
+fn outline(at: win.overlay.Point, radius: i32) -> win.overlay.Picture {
+    let area = win.overlay.circle(at.x, at.y, radius + 3)
+    let p = win.overlay.Picture.clear(area)
+    for y in area.top..area.bottom {
+        for x in area.left..area.right {
+            let off = std.f32.abs(std.f32.hypot((x - at.x).to_f32() + 0.5, (y - at.y).to_f32() + 0.5) - radius.to_f32())
+            p.put(x, y, 0x000000, (std.f32.clamp(2.2 - off, 0.0, 1.0) * 90.0).to_u32())
+            p.put(x, y, 0xFFFFFF, (std.f32.clamp(1.1 - off, 0.0, 1.0) * 210.0).to_u32())
+        }
+    }
+    p
+}
+
+/// How likely a place under the brush gets a grain in one step, of 256. What is solid is drawn as a line without holes.
+fn density(kind: u32) -> u32 {
+    match kind {
+        WALL | WOOD | ICE | EMPTY => 256,
+        PLANT => 90,
+        FIRE => 60,
+        STEAM => 30,
+        _ => 26,
+    }
+}
+
+/// Fills the way of the brush since the last step.
+fn Table.pour(mut t: Table) {
+    let kind = if t.is_erasing { EMPTY } else { t.chosen.kind }
+    let ((ax, ay), (bx, by)) = (t.scene.grain_at(t.from), t.scene.grain_at(t.at))
+    t.from = t.at
+    let size = t.chosen.size
+    let chance = density(kind)
+    let far = std.num.max(std.i32.abs(bx - ax), std.i32.abs(by - ay))
+    // Solid lines need a stamp at every third of the brush. What is loose would become denser from more stamps, so it gets fewer.
+    let stamps = if chance == 256 { far * 3 / size + 1 } else { far / size + 1 }
+    for n in 1..stamps + 1 {
+        let (mx, my) = (ax + (bx - ax) * n / stamps, ay + (by - ay) * n / stamps)
+        for y in std.num.max(my - size, 1)..std.num.min(my + size, t.world.height.to_i32()) + 1 {
+            for x in std.num.max(mx - size, 1)..std.num.min(mx + size, t.world.width.to_i32()) + 1 {
+                if (x - mx) * (x - mx) + (y - my) * (y - my) > size * size + size / 2 { continue }
+                let (gx, gy) = (x.to_u64(), y.to_u64())
+                let there = t.world.at(gx, gy)
+                if kind == EMPTY { if there & 255 != EMPTY { t.world.put(gx, gy, EMPTY) }; continue }
+                // A wall can be drawn through water, and a plant set in it.
+                if kind == FIRE && t.world.roll() & 255 < STUFF[(there & 255).to_u64()].catches { t.world.light(gx, gy, there); continue }
+                let is_free = is_thin(there) || is_liquid(there) && STUFF[kind.to_u64()].state is .Solid
+                if !is_free || there & 255 == kind || t.world.roll() & 255 >= chance { continue }
+                let grain = t.world.grain(kind)
+                t.world.put(gx, gy, grain)
+            }
+        }
+    }
+}
+
+/// One step of the world, and of the hand over it.
+pub fn Table.step(mut t: Table) {
+    if t.is_pouring || t.is_erasing { t.pour() }
+    if !t.chosen.is_paused { t.world.advance() }
+}
+
+/// Brings onto the screen what has changed.
+pub fn Table.show(mut t: Table) needs { win.overlay.Overlay, std.tasks.Tasks } {
+    t.cover()
+    let changed = t.scene.draw(mut t.world)
+    if !changed.is_empty() { win.overlay.Overlay.show(changed) }
+}
+
+/// Whether nothing happens until the person does something.
+pub fn Table.is_still(t: Table) -> bool { !t.is_pouring && !t.is_erasing && (t.chosen.is_paused || t.world.is_still() && !t.scene.lives()) }
+
+/// What a button or its key does. True when the person has finished.
+pub fn Table.press(mut t: Table, button: Button) -> bool {
+    match button {
+        .Pour { kind } => t.chosen.kind = kind,
+        .Erase => t.chosen.kind = EMPTY,
+        .Size { size } => t.chosen.size = size,
+        .Pause => t.chosen.is_paused = !t.chosen.is_paused,
+        .Clear => t.world.clear(),
+        .Done => return true,
+    }
+    false
+}
+
+fn Table.resize(mut t: Table, by: i32) {
+    let step = std.num.max(t.chosen.size / 5, 1)
+    t.chosen.size = std.num.clamp(t.chosen.size + by * step, 1, LARGEST)
+}
+
+pub fn Table.take(mut t: Table, event: win.overlay.Event) -> bool {
+    match event {
+        .Pressed { x, y, shift: _ } => {
+            t.at = win.overlay.Point { x, y }
+            if t.bar.button_at(t.at) is .Some(button) { return t.press(button) }
+            if t.bar.area.has(x, y) { return false }
+            t.from = t.at
+            t.is_pouring = true
+        },
+        .SecondPressed { x, y } => {
+            t.at = win.overlay.Point { x, y }
+            if t.bar.area.has(x, y) { return false }
+            t.from = t.at
+            t.is_erasing = true
+        },
+        .Moved { x, y, shift: _ } => {
+            t.at = win.overlay.Point { x, y }
+            t.chosen.hovered = if t.is_pouring || t.is_erasing { .None } else { t.bar.button_at(t.at) }
+            // The bar makes room for whoever pours towards it.
+            if (t.is_pouring || t.is_erasing) && t.bar.area.grown(t.bar.screen.scaled(28)).has(x, y) { t.bar.put(!t.bar.is_up()) }
+            t.is_moved = true
+        },
+        .Released { x, y } => {
+            if !t.is_pouring { return false }
+            t.at = win.overlay.Point { x, y }
+            // A short click may lie between two steps.
+            t.pour()
+            t.is_pouring = false
+        },
+        .SecondReleased { x, y } => {
+            if !t.is_erasing { return false }
+            t.at = win.overlay.Point { x, y }
+            t.pour()
+            t.is_erasing = false
+        },
+        .Wheeled { notches } => t.resize(notches),
+        .Key { key, shift: _, control: _ } => match key {
+            0xDB => t.resize(-1),
+            0xDD => t.resize(1),
+            _ => if button_of(key) is .Some(button) { return t.press(button) },
+        },
+        .Typed { .. } | .Tick | .Stopped => {},
+    }
+    false
+}
+
+/// The world goes on 60 times a second, however often the screen shows it.
+priv const STEP_NS: u64 = 16_666_667
+
+/// Lets the person play until they have finished or the window has to go.
+fn play_on(mut t: Table) needs { win.overlay.Overlay, std.tasks.Tasks, std.sys.Clock } {
+    let last = std.sys.Clock.now()
+    let owed: u64 = 0
+    t.show()
+    loop {
+        // Nothing moves until the person does something. A mouse says that it moved many times in one frame.
+        if t.is_still() {
+            let first = win.overlay.Overlay.next()
+            if first == .Stopped || t.take(first) { return }
+        }
+        let events = win.overlay.Overlay.frame()
+        for event in events { if event == .Stopped || t.take(event) { return } }
+        let now = std.sys.Clock.now()
+        // After a long wait it does not have to catch up.
+        owed = std.num.min(owed + (now - last), 2 * STEP_NS)
+        last = now
+        while owed >= STEP_NS {
+            owed -= STEP_NS
+            t.step()
+        }
+        t.show()
+    }
+}
+
+pub fn first_line() -> str needs { std.sys.Stdio } {
+    let told = std.bytes.Bytes.new()
+    while std.bytes.find_byte_opt(told.view_of(), 10) is .None && (std.sys.Stdio.read_in(mut told) ?? 0) > 0 {}
+    std.text.from_utf8_lossy(told.view_of()).trim().clone()
+}
+
+/// The whole life of the tool, for the arguments [[win.overlay.ROLE]] and [[sand.engine.TOOL]]. What lies there is kept in
+/// `folder`. The answer is the exit code.
+pub fn play(folder: str) -> u8 needs { win.overlay.Overlay, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    let .Ok(order) = try std.json.decode<Order>(first_line()) else { return 2 }
+    win.overlay.Overlay.open(.Live) catch { e => {
+        say(.Failed { message: "$e" })
+        return 1
+    } }
+    let at = win.overlay.Overlay.pointer()
+    let t = Table.new(win.overlay.Overlay.screen(at.x, at.y), order.language, at, (std.sys.Clock.now() & 0xFFFFFFFF).to_u32())
+    let path = "$folder\\sandbox.world"
+    if (try std.sys.Fs.read(path)) is .Ok(bytes) { let _ = t.world.take_bytes(bytes) }
+    play_on(mut t)
+    // The person wants the screen back at once.
+    win.overlay.Overlay.close()
+    if (try keep(t.world, path)) is .Err(_) { say(.NotKept) }
+    0
+}

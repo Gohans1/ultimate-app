@@ -1,0 +1,98 @@
+namespace sand.engine
+
+pub const SMALL: win.overlay.Screen = win.overlay.Screen { area: win.overlay.Area { left: 0, top: 0, right: 1200, bottom: 540 }, work: win.overlay.Area { left: 0, top: 0, right: 1200, bottom: 540 }, dpi: 96 }
+
+/// What lies there after `events`, one in each step.
+@inline pub fn after(events: Vec<win.overlay.Event>) -> Table needs { std.test.Asserts } {
+    let screens: Vec<win.overlay.Screen> = [SMALL]
+    provide { win.overlay.Overlay.Test(screens, win.overlay.Picture.clear(SMALL.area), win.overlay.Point { x: 600, y: 100 }, []) } {
+        let t = Table.new(SMALL, .En, win.overlay.Point { x: 600, y: 100 }, 7)
+        for event in events { assert !t.take(event); t.step() }
+        t
+    }
+}
+
+pub fn key(key: u32) -> win.overlay.Event { .Key { key, shift: false, control: false } }
+
+pub fn line(from: (i32, i32), to: (i32, i32)) -> Vec<win.overlay.Event> {
+    [.Pressed { x: from.0, y: from.1, shift: false }, .Moved { x: to.0, y: to.1, shift: false }, .Released { x: to.0, y: to.1 }]
+}
+
+test "a wall that is drawn fast has no holes, and the right button takes it away" {
+    let events: Vec<win.overlay.Event> = [key(0x35)]
+    for one in line((100, 200), (500, 200)) { events.push(one) }
+    let t = after(events)
+    std.test.assert_eq("without holes", [x for x in 101u64..500 if t.world.at(x, 201) & 255 != WALL].len(), 0)
+    let _ = t.take(.SecondPressed { x: 300, y: 200 })
+    t.step()
+    let _ = t.take(.SecondReleased { x: 300, y: 200 })
+    std.test.assert_eq("a gap", (t.world.at(301, 201) & 255, t.world.at(201, 201) & 255), (EMPTY, WALL))
+}
+
+test "a click on the bar chooses and pours nothing" {
+    let bar = after([]).bar
+    let at = for p in bar.buttons { if p.button == (Button.Pour { kind: LAVA }) { break p.area } } else { SMALL.area }
+    let t = after(line((at.left + 5, at.top + 5), (at.left + 5, at.top + 5)))
+    std.test.assert_eq("lava, but only chosen", (t.chosen.kind, t.world.count(LAVA)), (LAVA, 0u64))
+}
+
+test "nothing falls while it is paused, but one can still pour" {
+    let events: Vec<win.overlay.Event> = [key(0x20)]
+    for one in line((300, 100), (300, 100)) { events.push(one) }
+    let t = after(events)
+    let before = t.world.count(SAND)
+    assert before > 0 && t.is_still()
+    let lowest = 0u64
+    for y in 1..t.world.height + 1 { if t.world.kinds(y).contains(SAND) { lowest = y } }
+    assert lowest < 115
+    let _ = t.take(key(0x20))
+    for _ in 0..200 { t.step() }
+    std.test.assert_eq("on the ground, and none is lost", (t.world.count(SAND), t.world.kinds(t.world.height).contains(SAND)), (before, true))
+}
+
+test "only what has changed is drawn, and it is what lies there" {
+    let screens: Vec<win.overlay.Screen> = [SMALL]
+    provide { std.tasks.PoolTasks, win.overlay.Overlay.Test(screens, win.overlay.Picture.clear(SMALL.area), win.overlay.Point { x: 600, y: 100 }, []) } {
+        let t = after([key(0x35)])
+        t.show()
+        std.test.assert_eq("the rest holds the clicks and is not seen", win.overlay.Overlay.TestControl.seen(SMALL.area).at(100, 200), win.overlay.HELD)
+        for one in line((100, 200), (100, 200)) { let _ = t.take(one); t.step() }
+        let changed = t.scene.draw(mut t.world)
+        assert changed.has(100, 200) && !changed.has(900, 200)
+        assert win.overlay.Overlay.read(SMALL.area).at(100, 200) >> 24 == 255
+    }
+}
+
+test "what lay there lies there again, also on a screen of another size" {
+    let w = from(["......", "......", "##ss##", "######"])
+    let kept = w.to_bytes()
+    let same = World.new(6, 4, 1)
+    assert same.take_bytes(kept)
+    std.test.assert_eq("the same", [same.kinds(y) for y in 1u64..5], [w.kinds(y) for y in 1u64..5])
+    let wide = World.new(10, 6, 1)
+    assert wide.take_bytes(kept)
+    std.test.assert_eq("on the ground, in the middle", wide.kinds(5), [EMPTY, EMPTY, WALL, WALL, SAND, SAND, WALL, WALL, EMPTY, EMPTY])
+    let narrow = World.new(2, 2, 1)
+    assert narrow.take_bytes(kept)
+    std.test.assert_eq("cut off at the sides", narrow.kinds(1), [SAND, SAND])
+    let empty = World.new(2, 2, 1)
+    assert !empty.take_bytes(std.bytes.of_str("something else"))
+}
+
+test "Esc closes the window and keeps the world, and the next time it is there" {
+    let screens: Vec<win.overlay.Screen> = [SMALL]
+    let events: Vec<win.overlay.Event> = [key(0x35)]
+    for one in line((100, 200), (300, 200)) { events.push(one) }
+    events.push(key(0x1B))
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, win.overlay.Overlay.Test(screens, win.overlay.Picture.clear(SMALL.area), win.overlay.Point { x: 600, y: 100 }, events) } {
+        std.sys.Fs.make_dir_all("D:\\home")?
+        let t = Table.new(SMALL, .En, win.overlay.Point { x: 600, y: 100 }, 7)
+        play_on(mut t)
+        t.step()
+        keep(t.world, "D:\\home\\sandbox.world")?
+        let again = World.new(t.world.width, t.world.height, 1)
+        assert again.take_bytes(std.sys.Fs.read("D:\\home\\sandbox.world")?)
+        assert again.count(WALL) > 0
+        std.test.assert_eq("all of it", again.count(WALL), t.world.count(WALL))
+    }
+}

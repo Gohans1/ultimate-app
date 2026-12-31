@@ -1,0 +1,93 @@
+/// The world on a screen: which pieces have to be drawn, and drawing them.
+namespace sand.engine
+
+pub struct Scene {
+    pub area: win.overlay.Area,
+    /// So many pixels is a grain wide and high.
+    pub scale: i32,
+    light: Light,
+    waves: Vec<u32>,
+    tiles: Vec<Tile>,
+    /// The step that the waves of the liquids show.
+    phase: u32 = 0,
+    /// What lies over the world: the bar with its name tip.
+    covers: Vec<win.overlay.Picture> = [],
+    /// And the outline of the brush, which moves far more often.
+    outline: Option<win.overlay.Picture> = .None,
+}
+
+/// About 540 rows of grains on any screen: finer ones are too small to see, and there would be too many of them.
+pub fn scale_of(area: win.overlay.Area) -> i32 { std.num.max((area.height() + 270) / 540, 1) }
+
+pub fn Scene.new(area: win.overlay.Area, scale: i32, w: World) -> Scene {
+    let side = PIECE.to_i32() * scale
+    let tiles: Vec<Tile> = []
+    for row in 0..w.down {
+        for column in 0..w.across {
+            let place = win.overlay.Area.sized(area.left + column.to_i32() * side, area.top + row.to_i32() * side, side, side)
+            tiles.push(Tile { column, row, picture: win.overlay.Picture.clear(place) })
+        }
+    }
+    Scene { area, scale, light: Light.new(w), waves: make_waves(), tiles }
+}
+
+/// The grain at a pixel. It may lie outside of the world.
+pub fn Scene.grain_at(s: Scene, at: win.overlay.Point) -> (i32, i32) { ((at.x - s.area.left) / s.scale + 1, (at.y - s.area.top) / s.scale + 1) }
+
+/// Puts `covers` in place of those that lie over the world now.
+pub fn Scene.cover(mut s: Scene, covers: Vec<win.overlay.Picture>) {
+    for c in s.covers { s.renew(c.area) }
+    for c in covers { s.renew(c.area) }
+    s.covers = [win.overlay.Picture { area: c.area, pixels: c.pixels.clone() } for c in covers]
+}
+
+pub fn Scene.surround(mut s: Scene, outline: Option<win.overlay.Picture>) {
+    if s.outline is .Some(before) { s.renew(before.area) }
+    if outline is .Some(now) { s.renew(now.area) }
+    s.outline = outline.clone()
+}
+
+/// What lies there is drawn with the next picture.
+fn Scene.renew(mut s: Scene, area: win.overlay.Area) { for t in mut s.tiles { if !area.shared(t.picture.area).is_empty() { t.is_due = true } } }
+
+/// Whether something in it moves by itself for ever, such as lava.
+pub fn Scene.lives(s: Scene) -> bool { s.tiles.view_of().any { t => t.lives } }
+
+/// Draws what has changed, and answers where.
+pub fn Scene.draw(mut s: Scene, mut w: World) -> win.overlay.Area needs { win.overlay.Overlay, std.tasks.Tasks } {
+    // What flies lies among the grains for as long as it is drawn.
+    let below: Vec<(u64, u32)> = []
+    for f in w.flying {
+        if f.y < 1.0 { continue }
+        let i = f.y.to_u64() * w.stride + f.x.to_u64()
+        if !is_thin(w.cells[i]) { continue }
+        below.push((i, w.cells[i]))
+        w.cells[i] = f.grain
+    }
+    // Lava and water that lie still are drawn anew only every fourth step.
+    let is_wave = w.step >= s.phase + 4
+    if is_wave { s.phase = w.step }
+    for i in 0..s.tiles.len() {
+        if w.stale[i] { s.tiles[i].lives = s.light.look(w, s.tiles[i].column, s.tiles[i].row) }
+        if w.stale[i] || is_wave && s.tiles[i].lives { s.tiles[i].is_due = true }
+        w.stale[i] = false
+    }
+    s.light.spread(w)
+    for t in mut s.tiles { if t.was_lit || s.light.reaches(t.column, t.row) { t.is_due = true } }
+    let tiles = std.mem.take(mut s.tiles)
+    let scale = s.scale.to_u64()
+    std.tasks.par_for_chunks_mut(mut tiles, 8, |_, mut some| -> () {
+        for i in 0..some.len() {
+            if !some[i].is_due { continue }
+            some[i].paint(w, s.light, s.waves, scale, s.phase)
+            for c in s.covers { some[i].picture.lay(c) }
+            if s.outline is .Some(outline) { some[i].picture.lay(outline) }
+            win.overlay.Overlay.write(some[i].picture)
+        }
+    })
+    let changed = win.overlay.Area {}
+    for t in mut tiles { if t.is_due { changed = changed.around(t.picture.area); t.is_due = false } }
+    s.tiles = tiles
+    while below.try_pop() is .Some((i, grain)) { w.cells[i] = grain }
+    changed.shared(s.area)
+}
