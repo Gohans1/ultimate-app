@@ -8,6 +8,8 @@ pub struct Music {
     /// Its page is open.
     pub is_here: bool = false
     is_capsule: bool = false
+    /// The first page of the program is open, with some of its shelves.
+    is_home: bool = false
     /// Where it stands in the window.
     priv rect: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
     /// The calls on their way.
@@ -48,32 +50,60 @@ fn Shell.is_music(s: Shell) -> bool { s.client.page.body.len() == 1 && s.client.
 /// Where it is drawn, to be measured by the window.
 pub fn Shell.music_id(s: Shell) -> ui.Id { (if s.music.is_here { frame_id().child("alarms").child("page") } else { window().child("over") }).child("player") }
 
-pub fn Shell.shows_music(s: Shell) -> bool { s.music.is_here || s.music.is_capsule }
+pub fn Shell.shows_music(s: Shell) -> bool { s.music.is_here || s.music.is_capsule || s.music.is_home }
+
+/// Whether lines that scroll to the side are on the page.
+pub fn Shell.has_shelves(s: Shell) -> bool { s.music.is_here || s.music.is_home }
+
+/// How wide its room is, or will be once the sidebar has come to rest.
+priv fn Shell.music_width(s: Shell, mut v: ui.View<Msg>) -> f32 { v.width() - s.side_width(v.width()) }
 
 fn Shell.music_page(s: Shell, mut v: ui.View<Msg>) {
     let .Some(model) = s.music.model else { return }
-    v.stack("player", ui.Box { h: .Fill }) { mut v =>
+    v.stack("player", ui.Box { w: .Fixed { pt: s.music_width(mut v) }, h: .Fill }) { mut v =>
         v.scope("own", { move msg => Msg.Music(.Screen(move msg)) }, { mut v => music.screen.draw(model, mut v) })
     }
 }
 
-fn capsule(s: Shell, mut v: ui.View<Msg>) {
+/// The shelves on the first page of the program.
+fn Shell.music_shelves(s: Shell, mut v: ui.View<Msg>, look: kit.Look) {
     let .Some(model) = s.music.model else { return }
-    v.col("over", ui.Box { h: .Fill, pad: ui.Insets { left: s.side_width(v.width()), top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-        v.stack("player", ui.Box { h: .Fill }) { mut v =>
-            v.scope("own", { move msg => Msg.Music(.Screen(move msg)) }, { mut v => music.screen.draw_capsule(model, mut v) })
+    // The colours of Slice Player are made for a dark ground.
+    let ground = if look.is_dark { ui.Style {} } else { ui.Style { bg: .Some(music.kit.ink(music.kit.BG)), radius: theme.CORNER_BOX.to_f32() } }
+    v.col("shelves place", ui.Box { style: v.style(ground), pad: ui.Insets.xy(shelf_pad(look), if look.is_dark { 0.0 } else { LIGHT_PAD }) }) { mut v =>
+        v.scope("own", { move msg => Msg.Music(.Screen(move msg)) }, { mut v => music.screen.draw_shelves(model, mut v) })
+    }
+}
+
+priv const LIGHT_PAD: f32 = 20.0
+
+priv fn shelf_pad(look: kit.Look) -> f32 { if look.is_dark { 0.0 } else { LIGHT_PAD } }
+
+fn capsule(s: Shell, mut v: ui.View<Msg>, side: f32) {
+    let .Some(model) = s.music.model else { return }
+    v.col("over", ui.Box { h: .Fill, pad: ui.Insets { left: side, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.stack("player", ui.Box { w: .Fixed { pt: s.music_width(mut v) }, h: .Fill }) { mut v =>
+            v.scope("own", { move msg => Msg.Music(.Screen(move msg)) }, { mut v => music.screen.draw_capsule(model, s.music.is_capsule, mut v) })
         }
     }
 }
 
 fn Shell.at_music(mut s: Shell, move at: AtMusic, mut cmds: ui.Cmds<Msg>) {
     if at is .Placed(rect) {
-        s.music.rect = rect
+        let was = std.mem.replace(mut s.music.rect, rect)
+        if (was.w, was.h) == (rect.w, rect.h) {
+            // The sidebar slides.
+            if std.mem.take(mut s.music.model) is .Some(model) {
+                model.place(s.music_id().child("own"), rect.x, rect.y)
+                s.music.model = .Some(move model)
+            }
+            return
+        }
         return s.fit_music()
     }
     let msg: music.screen.Msg = match move at {
         .Screen(msg) => {
-            if s.music.is_capsule && msg.is_of_page() { s.client.act(face.go("/music"), face.same("")) }
+            if !s.music.is_here && msg.is_of_page() { s.client.act(face.go("/music"), face.same("")) }
             move msg
         }
         .Elapsed(timer) => .Client(.Elapsed(timer))
@@ -91,8 +121,19 @@ priv fn Shell.fit_music(mut s: Shell) {
     let .Some(model) = std.mem.take(mut s.music.model) else { return }
     let rect = s.music.rect
     model.place(s.music_id().child("own"), rect.x, rect.y)
-    model.shrink(s.music.is_capsule)
+    model.shrink(!s.music.is_here)
     model.resize(std.num.max(rect.w, 1.0), std.num.max(rect.h, 1.0))
+    s.music.model = .Some(move model)
+    s.lend_shelves()
+}
+
+/// Tells the shelves of the first page how wide the body is, which changes when something comes to stand beside it.
+priv fn Shell.lend_shelves(mut s: Shell) {
+    let rect = s.music.rect
+    let (wide, _) = s.body_width(sheet_room(rect.x + rect.w, rect.w))
+    let room: Option<f32> = if s.music.is_home && rect.w > 0.0 { .Some(wide - 2.0 * shelf_pad(s.look)) } else { .None }
+    let .Some(model) = std.mem.take(mut s.music.model) else { return }
+    model.lend_shelves(room)
     s.music.model = .Some(move model)
 }
 
@@ -151,17 +192,16 @@ priv fn Shell.begin_music(mut s: Shell, move call: MusicCall) {
 /// Shows what is wanted of it, and tells it what else has changed.
 fn Shell.follow_music(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
     let (is_here, is_capsule) = (s.is_music(), !s.is_music() && s.client.over is .Some(_))
-    if (is_here, is_capsule) != (s.music.is_here, s.music.is_capsule) {
-        // The sidebar changes its width with it, and the window measures the room only after the next picture.
-        let end = s.music.rect.x + s.music.rect.w
+    let is_home = s.client.facts.place[0] == "home" && s.client.is_on("music")
+    if (is_here, is_capsule, is_home) != (s.music.is_here, s.music.is_capsule, s.music.is_home) {
+        let comes_home = is_home && !s.music.is_home
         s.music.is_here = is_here
         s.music.is_capsule = is_capsule
-        if end > 0.0 && (is_here || is_capsule) {
-            let left = s.side_width(end)
-            s.music.rect = ui.Rect.new(left, s.music.rect.y, end - left, s.music.rect.h)
-        }
+        s.music.is_home = is_home
         s.fit_music()
+        if comes_home { s.tell_music(.Client(.RefreshHome), mut cmds) }
     }
+    s.lend_shelves()
     let is_connected = s.client.is_connected()
     if s.music.model is .None {
         if !s.shows_music() || !is_connected { return }

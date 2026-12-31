@@ -6,6 +6,8 @@ namespace ultimate
 priv const MAX_COVERS: u64 = 160
 /// Covers on their way at once. The rest are asked for in a later frame, if they are still seen then.
 priv const MAX_LOADING: u64 = 32
+/// A cover that did not come is asked for again after so long: the network was away, or the computer too busy.
+priv const TRY_AGAIN_MS: f64 = 60_000.0
 
 /// A cover to be made: `source` is what [[music.Actions.picture]] takes.
 struct CoverJob {
@@ -22,7 +24,7 @@ struct PaintedCover { key: str, w: u32, h: u32, pixels: Vec<u8> }
 @derive(Copy, Eq)
 priv enum PlayerCover {
     Loading,
-    Missing,
+    Missing { asked_at: f64 },
     /// `seen` is the last frame it was in, `shape` its width over its height.
     Ready { image: ui.ImageId, seen: u64, shape: f32 },
 }
@@ -47,7 +49,7 @@ fn add_cover(mut c: PlayerCovers, mut sh: ui.Window, move cover: PaintedCover) n
     c.loading -= 1
     c.is_stale = true
     if cover.pixels.is_empty() {
-        c.known.insert(cover.key, .Missing)
+        c.known.insert(cover.key, .Missing { asked_at: now_ms() })
         return
     }
     if c.ready >= MAX_COVERS { drop_oldest(mut c, mut sh) }
@@ -88,12 +90,12 @@ fn place_covers(mut c: PlayerCovers, mut fb: ui.engine.FrameBuffers, text: [u8],
             c.is_moving = true
             if name == music.kit.SPINNER { draw_spinner(mut fb, spot, now_ms) } else { draw_equalizer(mut fb, spot, now_ms) }
         } else {
-            place_cover(mut c, mut fb, spot, name, scale)
+            place_cover(mut c, mut fb, spot, name, scale, now_ms)
         }
     }
 }
 
-priv fn place_cover(mut c: PlayerCovers, mut fb: ui.engine.FrameBuffers, spot: Spot, name: str, scale: f32) {
+priv fn place_cover(mut c: PlayerCovers, mut fb: ui.engine.FrameBuffers, spot: Spot, name: str, scale: f32, now_ms: f64) {
     let space = name.find(" ") catch { NotFound { .. } => return draw_disc(mut fb, spot) }
     let w = std.f32.round(spot.rect.w * scale).to_u32()
     let h = std.f32.round(spot.rect.h * scale).to_u32()
@@ -103,14 +105,22 @@ priv fn place_cover(mut c: PlayerCovers, mut fb: ui.engine.FrameBuffers, spot: S
         c.last_shown.insert(name.clone(), key)
         return
     }
-    if c.known.lookup(key) is .Some(.Missing) { return draw_disc(mut fb, spot) }
+    if c.known.lookup(key) is .Some(.Missing { asked_at }) {
+        draw_disc(mut fb, spot)
+        if now_ms - asked_at < TRY_AGAIN_MS || c.loading >= MAX_LOADING { return }
+        c.known.insert(key.clone(), .Missing { asked_at: now_ms })
+        return ask_for(mut c, key, name[space + 1..name.len()].clone(), name.starts_with("large"), w, h)
+    }
     // Another size of it stands in, or every picture would go blank while the window is resized
     if c.last_shown.lookup(name) is .Some(other) && has_shape(c, other, spot.rect.w / spot.rect.h) { let _ = draw_ready(mut c, mut fb, spot, other) }
     if c.known.contains(key) || c.loading >= MAX_LOADING { return }
-    c.loading += 1
     c.known.insert(key.clone(), .Loading)
-    let id = name[space + 1..name.len()].clone()
-    c.jobs.push(CoverJob { key, source: if name.starts_with("large") { "large:$id" } else { id }, w, h })
+    ask_for(mut c, key, name[space + 1..name.len()].clone(), name.starts_with("large"), w, h)
+}
+
+priv fn ask_for(mut c: PlayerCovers, key: str, id: str, is_large: bool, w: u32, h: u32) {
+    c.loading += 1
+    c.jobs.push(CoverJob { key: key.clone(), source: if is_large { "large:$id" } else { id.clone() }, w, h })
 }
 
 /// False if there is no such picture yet.

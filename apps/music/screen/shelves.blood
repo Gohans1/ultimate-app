@@ -1,0 +1,136 @@
+/// The shelves of Home, each a line that scrolls to the side.
+namespace music.screen
+
+/// Those that the first page of the program shows.
+pub fn draw_shelves(m: Model, mut v: ui.View<Msg>) {
+    v.col("shelves", ui.Box { gap: 36.0 }) { mut v =>
+        for shelf in LENT_SHELVES {
+            if shelf_len(m.shelves, shelf) == 0 { continue }
+            v.col_ix(shelf.place(), ui.Box {}) { mut v =>
+                v.col("above", ui.Box { h: .Fixed(shelf_head_height(m.client.locale, shelf)) }) { mut v => shelf_head(m, shelf, mut v) }
+                shelf_line(m, shelf, mut v)
+            }
+        }
+    }
+}
+
+fn shelf_head(m: Model, shelf: Shelf, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let name = shelf_name(l, shelf)
+    let description = shelf_description(l, shelf)
+    let (offset, travel) = (shelf_offset(m, shelf), shelf_travel(m, shelf))
+    v.row("head", ui.Box { h: .Fixed(if description == "" { 26.0 } else { 44.0 }), align: .End, gap: 10.0 }) { mut v =>
+        v.col("words", ui.Box {}) { mut v =>
+            music.kit.line(mut v, "name", name, .{ size: .Base, weight: .Bold })
+            if description != "" { music.kit.line(mut v, "description", description, .{ color: music.kit.ink(music.kit.SOFT) }) }
+        }
+        if shelf.songs() is .Some(which) {
+            if shelf == .Random { music.kit.icon_button(mut v, "again", music.i18n.home.draw_again(l), .RefreshCw, .{ height: 24.0 }, .Client(.DrawAgain)) }
+            music.kit.button(mut v, "play", music.i18n.playlist.play(l), .{ look: .Secondary, height: 24.0, icon: .Some(.Play), is_icon_solid: true }, .Client(.Play(.Shelf { shelf: which, is_shuffle: false })))
+            music.kit.button(mut v, "shuffle", music.i18n.playlist.shuffle(l), .{ look: .Secondary, height: 24.0, icon: .Some(.Shuffle) }, .Client(.Play(.Shelf { shelf: which, is_shuffle: true })))
+        }
+        if travel > 0.0 {
+            v.row("turn", ui.Box { w: .Hug }) { mut v =>
+                music.kit.icon_button(mut v, "back", music.i18n.home.previous_page(l, name), .ChevronLeft, .{ height: 24.0, is_disabled: offset < 1.0 }, .TurnShelf { shelf, is_back: true })
+                music.kit.icon_button(mut v, "on", music.i18n.home.next_page(l, name), .ChevronRight, .{ height: 24.0, is_disabled: offset > travel - 1.0 }, .TurnShelf { shelf, is_back: false })
+            }
+        }
+    }
+}
+
+const SHELF_GLIDE: ui.motion.Spring = ui.motion.Spring { duration: 0.3, bounce: 0.0 }
+
+fn shelf_line(m: Model, shelf: Shelf, mut v: ui.View<Msg>) {
+    let columns = m.shelf_columns(shelf)
+    let step = columns.width + columns.gap
+    // Up to the edge of the page, so that one sees that there is more.
+    let room = m.shelf_room() + if m.lent_room is .None { PAGE_PAD } else { 0.0 }
+    let clip = v.style(ui.Style { clip_children: true })
+    // `ui` moves nothing to the left. But what is too wide for a row that ends at its right edge stands out at the left.
+    v.row("line", ui.Box { style: clip, w: .Fixed(room), h: .Fixed(shelf_height(m, shelf)), justify: .End }) { mut v =>
+        let offset = std.num.max(v.spring("offset", shelf_offset(m, shelf), ui.motion.Token { enter: SHELF_GLIDE, exit: SHELF_GLIDE }), 0.0)
+        let first = (offset / step).to_u64()
+        let end = std.num.min(((offset + room) / step).ceil().to_u64(), shelf_count(m, shelf))
+        v.row("all", ui.Box { w: .Fixed(room + offset - step * first.to_f32()), gap: columns.gap }) { mut v =>
+            for i in first..end {
+                v.col_ix(i, ui.Box { w: .Fixed(columns.width) }) { mut v =>
+                    match shelf.look() {
+                        .Tiles => tile(m, m.shelves.top_playlists[i], columns.width, true, mut v),
+                        .Cards => shelf_card(m, i, columns.width, mut v),
+                        .Lines => {
+                            let start = i * SONGS_IN_COLUMN
+                            for at in start..std.num.min(start + SONGS_IN_COLUMN, shelf_len(m.shelves, shelf)) { shelf_song(m, shelf, at, columns.width, mut v) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v.on_input() { move ev =>
+        match ev.kind {
+            .Wheel { dx, .. } => if dx != 0.0 { .Send(.SlideShelf { shelf, by: dx }) } else { .Pass },
+            _ => .Pass,
+        }
+    }
+}
+
+/// What a song of a shelf shows, and what a press on it does.
+struct Shelved { song: SongLine, is_playing: bool, press: music.client.Msg }
+
+fn shelved(m: Model, shelf: music.text.HomeShelf, i: u64) -> Shelved {
+    let at = match shelf { .HeavyRotation => m.shelves.heavy_rotation[i].track, .RecentlyAdded => m.shelves.recently_added[i], .RecentlyPlayed => m.shelves.recently_played[i], .Random => m.shelves.random[i] }
+    let song = line_of(m.client.library.tracks[at], .None, m.client.locale)
+    let is_song = m.client.player.song is .Some(now) && now.track.id == song.track_id && music.text.is_full_track_segment(.Some(now.segment.id.clone()))
+    Shelved { is_playing: is_song && m.client.player.is_playing(), press: if is_song { .Player(.Toggle) } else { .Play(.ShelfSong { shelf, index: i }) }, song }
+}
+
+fn shelf_song(m: Model, shelf: Shelf, i: u64, w: f32, mut v: ui.View<Msg>) {
+    let .Some(which) = shelf.songs() else { return }
+    let one = shelved(m, which, i)
+    let style = v.style(ui.Style { radius: 8.0, hover_bg: .Some(music.kit.ink(music.kit.RAISED)) })
+    v.row_ix(i, ui.Box { style, w: .Fixed(w), h: .Fixed(SHELF_SONG_H), align: .Center, gap: 12.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        let is_over = v.hover_within(v.last_id())
+        v.on_click(.Client(one.press))
+        v.describe(0u8, music.i18n.track_card.play_title(m.client.locale, one.song.title))
+        row_cover(one.song, one.is_playing, is_over, mut v)
+        v.col("words", ui.Box {}) { mut v =>
+            music.kit.line(mut v, "title", one.song.title, .{ color: music.kit.ink(if one.is_playing { music.kit.RED } else { music.kit.TEXT }) })
+            music.kit.line(mut v, "artist", one.song.artist, .{ size: .Xs2, color: music.kit.ink(music.kit.SOFT) })
+        }
+    }
+}
+
+/// A song of Heavy Rotation: its cover, and how often it was played.
+fn shelf_card(m: Model, i: u64, w: f32, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let one = shelved(m, .HeavyRotation, i)
+    let h = w * 9.0 / 16.0
+    let cover = v.style(ui.Style { bg: .Some(music.kit.ink(music.kit.RAISED)), radius: 10.0, clip_children: true })
+    let shade = v.style(ui.Style { bg: .Some(music.kit.ink(music.kit.BG, 0.3)) })
+    v.col("card", ui.Box { gap: 8.0 }) { mut v =>
+        v.stack("cover", ui.Box { style: cover, w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+            let is_over = v.hover_within(v.last_id())
+            v.on_click(.Client(one.press))
+            v.describe(0u8, music.i18n.track_card.play_title(l, one.song.title))
+            music.kit.picture(mut v, "picture", one.song.cover_url, w, h, .Large)
+            if is_over || one.is_playing {
+                v.rect("shade", ui.Box { style: shade, w: .Fixed(w), h: .Fixed(h) })
+                place(mut v, "play place", 8.0, h - 44.0) { mut v => round_button_face(mut v, if one.is_playing { .Pause } else { .Play }, 36.0) }
+            }
+        }
+        v.col("words", ui.Box {}) { mut v =>
+            music.kit.line(mut v, "title", one.song.title, .{ color: music.kit.ink(if one.is_playing { music.kit.RED } else { music.kit.TEXT }) })
+            v.row("below", ui.Box { gap: 8.0 }) { mut v =>
+                music.kit.line(mut v, "artist", one.song.artist, .{ color: music.kit.ink(music.kit.SOFT) })
+                music.kit.words(mut v, "plays", music.i18n.home.plays(l, m.shelves.heavy_rotation[i].plays.to_u64()), .{ color: music.kit.ink(music.kit.SOFT), has_even_digits: true })
+            }
+        }
+    }
+}
+
+/// Recently Added is asked for seldom, so it stays away until then.
+fn added_button(m: Model, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let (label, icon): (str, music.icons.Icon) = if m.is_added_shown { (music.i18n.home.hide_added(l), .ChevronUp) } else { (music.i18n.home.show_added(l), .ChevronDown) }
+    v.row("added", ui.Box { justify: .Center }) { mut v => music.kit.button(mut v, "button", label, .{ height: 24.0, icon: .Some(icon) }, .ToggleAdded) }
+}

@@ -4,6 +4,7 @@ namespace music.engine
 priv const SMALL: u32 = 192
 priv const LARGE: u32 = 640
 priv const LARGE_MARK: str = "large:"
+priv const YOUTUBE_PICTURES: str = "https://i.ytimg.com/"
 /// A cover that could not be fetched is asked for again after so long.
 priv const TRY_AGAIN_NS: u64 = 600_000_000_000
 
@@ -12,8 +13,11 @@ priv fn picture(desk: Desk, source: str) -> music.Picture needs { Works, sql.Db,
     let id = if is_large { source[LARGE_MARK.len()..].clone() } else { source.clone() }
     // The id becomes a file name.
     if !music.media.is_safe_entity_id(id) { fail no_cover() }
-    let original = kept_cover(id) ?? fetched_cover(desk, id)? ?? fail no_cover()
-    let path = music.media.resized_thumbnail(original, if is_large { LARGE } else { SMALL }, sized_covers()) ?? original
+    let small: Option<str> = if is_large { .None } else { small_cover(desk, id)? }
+    let path = if small is .Some(one) { one.clone() } else {
+        let original = kept_cover(id) ?? fetched_cover(desk, id)? ?? fail no_cover()
+        music.media.resized_thumbnail(original, if is_large { LARGE } else { SMALL }, sized_covers()) ?? original
+    }
     let bytes = std.sys.Fs.read(path) catch { _ => fail no_cover() }
     let kind = match music.media.dotted_extension(path) { ".png" => "image/png", ".webp" => "image/webp", _ => "image/jpeg" }
     music.Picture { kind, data: std.enc.base64_str(bytes, .Standard) }
@@ -29,8 +33,51 @@ priv fn kept_cover(id: str) -> Option<str> needs { Works } {
     .None
 }
 
+/// YouTube's own small picture: a fiftieth of the large one, and sharper than what is left of that at the same width.
+priv fn small_cover(desk: Desk, id: str) -> Option<str> needs { Works, sql.Db, win.sqlite.LastError } fails { action.Error } {
+    let path = small_place(id)
+    if music.media.is_regular_non_symlink_file(path) { return .Some(path) }
+    if is_coverless(desk, id) { return .None }
+    let address = music.store.cover_address(id) catch { e => fail off(e) }
+    if !address.starts_with(YOUTUBE_PICTURES) { return .None }
+    let folder = address[0..std.text.rfind(address, "/") ?? address.len()].clone().replace("/vi_webp/", "/vi/")
+    let .Ok(bytes) = try win.http.Web.get("$folder/mqdefault.jpg") else { return .None }
+    let partial = "$path.${std.sys.Clock.now()}"
+    let is_kept = try {
+        std.sys.Fs.make_dir_all(cache_folder("thumbs-small"))?
+        std.sys.Fs.write(partial, bytes)?
+        std.sys.Fs.rename(partial, path)?
+        true
+    } catch { std.sys.IoError { .. } => { remove_file(partial); music.media.is_regular_non_symlink_file(path) } }
+    if is_kept { .Some(path) } else { .None }
+}
+
+fn small_place(id: str) -> str needs { music.ingest.Ingest } { std.path.join(cache_folder("thumbs-small"), "$id.jpg") }
+
+priv fn is_coverless(desk: Desk, id: str) -> bool needs { std.sys.Clock } { desk.coverless.with { mut c => c.lookup(id) is .Some(at) && std.sys.Clock.now() - at < TRY_AGAIN_NS } }
+
+/// So many covers in a row that did not come mean that there is no network.
+priv const MOST_MISSES: u64 = 20
+
+/// The small covers of all songs, one after the other, so that a list shows them as soon as it is opened.
+priv fn fetch_covers(desk: Desk, stop: action.Stop) needs { Works, sql.Db, win.sqlite.LastError } {
+    let tracks = music.store.list_tracks() catch { _ => return }
+    let misses: u64 = 0
+    for one in tracks {
+        if stop.is_stopped() || music.ingest.BackupLock.is_restoring() || misses == MOST_MISSES { return }
+        if !music.media.is_safe_entity_id(one.id) || is_coverless(desk, one.id) { continue }
+        if (try small_cover(desk, one.id)) is .Ok(.Some(_)) {
+            misses = 0
+        } else if kept_cover(one.id) is .Some(original) {
+            let _ = music.media.resized_thumbnail(original, SMALL, sized_covers())
+        } else if one.thumbnail_url.starts_with(YOUTUBE_PICTURES) {
+            misses += 1
+        }
+    }
+}
+
 priv fn fetched_cover(desk: Desk, id: str) -> Option<str> needs { Works, sql.Db, win.sqlite.LastError } fails { action.Error } {
-    if desk.coverless.with({ mut c => c.lookup(id) is .Some(at) && std.sys.Clock.now() - at < TRY_AGAIN_NS }) { return .None }
+    if is_coverless(desk, id) { return .None }
     for address in cover_addresses(music.store.cover_address(id) catch { e => fail off(e) }) {
         let .Ok(bytes) = try win.http.Web.get(address) else { continue }
         let .Ok(cover) = try music.media.scale_down(bytes, LARGE) else { continue }
@@ -44,7 +91,7 @@ priv fn fetched_cover(desk: Desk, id: str) -> Option<str> needs { Works, sql.Db,
 /// Only from YouTube: the address comes out of a file that anybody could have written. Not every video has the large
 /// picture, and all have the last one.
 fn cover_addresses(address: str) -> Vec<str> {
-    if !address.starts_with("https://i.ytimg.com/") { return [] }
+    if !address.starts_with(YOUTUBE_PICTURES) { return [] }
     let folder = address[0..std.text.rfind(address, "/") ?? address.len()].clone()
     let out: Vec<str> = [address.clone()]
     for name in ["hq720.jpg", "mqdefault.jpg"] { if !out.contains("$folder/$name") { out.push("$folder/$name") } }
