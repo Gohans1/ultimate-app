@@ -108,4 +108,4 @@ Tường, kính, than, thermite, muối, thuỷ ngân. Các chất rắn và b�
 
 ## Nguồn
 
-Tên chất và phản ứng tham khảo bảng của Elemental trong apps/elemental/core. Độ nặng, độ dễ cháy và tốc độ là số chỉnh cho đẹp và dễ chơi, không phải số đo thật.
+Tên chất và phản ứng tham khảo bảng của game Elemental. Độ nặng, độ dễ cháy và tốc độ là số chỉnh cho đẹp và dễ chơi, không phải số đo thật.
