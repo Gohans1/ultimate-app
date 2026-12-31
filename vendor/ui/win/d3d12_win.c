@@ -48,6 +48,7 @@ _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLI
 #define MAX_STROKES        16384u // a path of n edges takes n + 1
 #define MAX_IMAGE_INSTS    1024u
 #define MAX_IMAGES         256u
+#define MAX_UPLOADS        64u
 #define MAX_IMAGE_DIM      16384u
 
 // Shader-visible SRV descriptor heap layout (342 slots total, 0 sampler heap):
@@ -530,7 +531,22 @@ typedef struct TexSlot {
     uint32_t        w;
     uint32_t        h;
     bool            premul;
+    uint64_t        free_after; // an empty slot: the last submission that may still read its descriptor
 } TexSlot;
+
+// One texture on its way to the card, and what has to live until it is there.
+typedef struct Upload {
+    ID3D12CommandAllocator    *alloc;
+    ID3D12GraphicsCommandList *cmd;
+    ID3D12Resource            *stage;
+    uint64_t                   fence;
+} Upload;
+
+// A texture that nothing draws any more, except submissions up to `fence`.
+typedef struct Leaving {
+    ID3D12Resource *tex;
+    uint64_t        fence;
+} Leaving;
 
 struct UiGpu {
     UiWinShared                *shared;
@@ -585,6 +601,9 @@ struct UiGpu {
 
     // Uploaded & external image slots.
     TexSlot                     images[MAX_IMAGES];
+    Upload                      uploads[MAX_UPLOADS];
+    uint32_t                    upload_ix;
+    Leaving                     leaving[MAX_IMAGES];
     TexSlot                     externals[UI_MAX_EXTERNAL];
 
     // Render targets: headless offscreen target OR swapchain backbuffers.
@@ -924,6 +943,48 @@ static bool configure_targets(UiGpu *g) {
     return true;
 }
 
+static bool is_done(UiGpu *g, uint64_t fence) {
+    return fence == 0uLL || ID3D12Fence_GetCompletedValue(g->fence) >= fence;
+}
+
+// Releases the texture once the card has finished what was submitted so far.
+static void let_go(UiGpu *g, ID3D12Resource *tex) {
+    Leaving *place = NULL;
+    for (uint32_t i = 0u; i < MAX_IMAGES; i++) {
+        Leaving *one = &g->leaving[i];
+        if (one->tex && is_done(g, one->fence)) COM_RELEASE(one->tex);
+        if (!one->tex && !place) place = one;
+    }
+    if (!place) {
+        wait_gpu_idle(g);
+        COM_RELEASE(tex);
+        return;
+    }
+    *place = (Leaving){ .tex = tex, .fence = g->fence_next };
+}
+
+// The oldest of the uploads, ready to record; waits only when all of them are still on their way.
+static Upload *begin_upload(UiGpu *g) {
+    ID3D12Device *dev = g->shared->device;
+    Upload *up = &g->uploads[g->upload_ix];
+    g->upload_ix = (g->upload_ix + 1u) % MAX_UPLOADS;
+    wait_fence_value(g, up->fence);
+    COM_RELEASE(up->stage);
+    up->fence = 0uLL;
+    if (!up->alloc && FAILED(ID3D12Device_CreateCommandAllocator(
+            dev, D3D12_COMMAND_LIST_TYPE_DIRECT, &IID_ID3D12CommandAllocator, (void **)&up->alloc))) return NULL;
+    if (!up->cmd) {
+        // A list that is new is open already.
+        HRESULT hr = ID3D12Device_CreateCommandList(
+            dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, up->alloc, NULL, &IID_ID3D12GraphicsCommandList, (void **)&up->cmd);
+        return SUCCEEDED(hr) ? up : NULL;
+    }
+    if (FAILED(ID3D12CommandAllocator_Reset(up->alloc)) || FAILED(ID3D12GraphicsCommandList_Reset(up->cmd, up->alloc, NULL))) return NULL;
+    return up;
+}
+
+// Records and submits the copy without waiting for the card. The queue keeps the order, so whatever is drawn later finds the
+// texture filled.
 static bool upload_rgba_to_tex(
     UiGpu *g, const uint8_t *pixels, uint32_t w, uint32_t h, uint32_t src_row_bytes,
     DXGI_FORMAT tex_fmt, ID3D12Resource **out_tex
@@ -957,10 +1018,8 @@ static bool upload_rgba_to_tex(
     }
     ID3D12Resource_Unmap(stage, 0u, NULL);
 
-    // Wait for GPU idle and execute a quick copy+transition using ring slot 0 allocator.
-    wait_gpu_idle(g);
-    ID3D12CommandAllocator *alloc = g->allocs[0];
-    if (FAILED(ID3D12CommandAllocator_Reset(alloc)) || FAILED(ID3D12GraphicsCommandList_Reset(g->cmd, alloc, NULL))) {
+    Upload *up = begin_upload(g);
+    if (!up) {
         COM_RELEASE(stage);
         COM_RELEASE(tex);
         return false;
@@ -984,17 +1043,19 @@ static bool upload_rgba_to_tex(
             },
         },
     };
-    ID3D12GraphicsCommandList_CopyTextureRegion(g->cmd, &dst_loc, 0u, 0u, 0u, &src_loc, NULL);
-    barrier_transition(g->cmd, tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    if (FAILED(ID3D12GraphicsCommandList_Close(g->cmd))) {
+    ID3D12GraphicsCommandList_CopyTextureRegion(up->cmd, &dst_loc, 0u, 0u, 0u, &src_loc, NULL);
+    barrier_transition(up->cmd, tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    if (FAILED(ID3D12GraphicsCommandList_Close(up->cmd))) {
+        COM_RELEASE(up->cmd);
         COM_RELEASE(stage);
         COM_RELEASE(tex);
         return false;
     }
-    ID3D12CommandList *lists[1] = { (ID3D12CommandList *)g->cmd };
+    ID3D12CommandList *lists[1] = { (ID3D12CommandList *)up->cmd };
     ID3D12CommandQueue_ExecuteCommandLists(g->shared->queue, 1u, lists);
-    wait_gpu_idle(g);
-    COM_RELEASE(stage);
+    up->stage = stage;
+    up->fence = ++g->fence_next;
+    (void)ID3D12CommandQueue_Signal(g->shared->queue, g->fence, up->fence);
     *out_tex = tex;
     return true;
 }
@@ -1003,6 +1064,13 @@ static void release_gpu_objects(UiGpu *g, bool skip_wait) {
     if (!skip_wait) wait_gpu_idle(g);
     drop_targets(g);
     release_swapchain(g);
+    for (uint32_t i = 0u; i < MAX_UPLOADS; i++) {
+        COM_RELEASE(g->uploads[i].stage);
+        COM_RELEASE(g->uploads[i].cmd);
+        COM_RELEASE(g->uploads[i].alloc);
+        g->uploads[i].fence = 0uLL;
+    }
+    for (uint32_t i = 0u; i < MAX_IMAGES; i++) COM_RELEASE(g->leaving[i].tex);
     for (uint32_t i = 0u; i < MAX_IMAGES; i++) {
         COM_RELEASE(g->images[i].tex);
         memset(&g->images[i], 0, sizeof(g->images[i]));
@@ -1924,11 +1992,12 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
     uint32_t slot = 0u;
     if (image == 0u) {
         for (uint32_t i = 0u; i < MAX_IMAGES; i++) {
-            if (!g->images[i].tex) { slot = i + 1u; break; }
+            if (!g->images[i].tex && is_done(g, g->images[i].free_after)) { slot = i + 1u; break; }
         }
         if (slot == 0u) return 0u;
     } else if (image <= MAX_IMAGES) {
         slot = image;
+        wait_gpu_idle(g); // its descriptor is about to change
     } else {
         return 0u;
     }
@@ -1936,7 +2005,6 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
     ID3D12Resource *tex = NULL;
     if (!settle(g)) return 0u;
     if (!upload_rgba_to_tex(g, rgba, w, h, w * 4u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, &tex)) return 0u;
-    // upload_rgba_to_tex already synchronized the queue before returning.
     COM_RELEASE(g->images[slot - 1u].tex);
     g->images[slot - 1u] = (TexSlot){ .tex = tex, .w = w, .h = h, .premul = false };
     write_tex_srv(g->shared->device, tex, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, srv_cpu(g, SRV_SLOT_IMAGES + (slot - 1u)));
@@ -1944,10 +2012,9 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
 }
 
 void ui_gpu_release_image(UiGpu *g, uint32_t image) {
-    if (!g || image == 0u || image > MAX_IMAGES) return;
-    wait_gpu_idle(g);
-    COM_RELEASE(g->images[image - 1u].tex);
-    memset(&g->images[image - 1u], 0, sizeof(g->images[image - 1u]));
+    if (!g || image == 0u || image > MAX_IMAGES || !g->images[image - 1u].tex) return;
+    let_go(g, g->images[image - 1u].tex);
+    g->images[image - 1u] = (TexSlot){ .free_after = g->fence_next };
 }
 
 bool ui_gpu_upload_external_pixels(
@@ -1963,8 +2030,8 @@ bool ui_gpu_upload_external_pixels(
     DXGI_FORMAT fmt = (order == PixelOrder_Bgra8) ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     ID3D12Resource *tex = NULL;
     if (!settle(g)) return false;
+    wait_gpu_idle(g); // the descriptor of the slot is about to change
     if (!upload_rgba_to_tex(g, pixels, w, h, rb, fmt, &tex)) return false;
-    // upload_rgba_to_tex already synchronized the queue before returning.
     COM_RELEASE(g->externals[slot - 1u].tex);
     g->externals[slot - 1u] = (TexSlot){ .tex = tex, .w = w, .h = h, .premul = false };
     write_tex_srv(g->shared->device, tex, fmt, srv_cpu(g, SRV_SLOT_EXTERNALS + (slot - 1u)));
