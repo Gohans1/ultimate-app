@@ -24,6 +24,8 @@ blood run build.main     # out/ultimate: the program, its fonts and its web page
 out/ultimate/ultimate.exe open
 ```
 
+Every finished change ends with `blood run build.main -- install`: it checks, tests and builds, and only when all of that is good does the result replace the program that the desktop and the start of Windows open.
+
 `ultimate list` shows what the command line can do, and `ultimate mcp` is the server for an agent. Another device needs a code from Settings, Devices. The program listens on this computer only; Tailscale brings its page to the other devices.
 
 `blood run build.main -- public` makes the other page: only the games that are marked as public, for any web server. There are none yet.
