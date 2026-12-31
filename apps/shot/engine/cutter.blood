@@ -1,0 +1,203 @@
+/// The tool: a process of its own that lays the frozen screen over the living one until a part of it is chosen.
+namespace shot.engine
+
+/// The first line that the tool reads.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Order { language: shot.Language }
+
+/// What the tool says to the program, one JSON value in each line.
+@derive(Eq, Show, std.Json)
+pub enum Word {
+    Failed { message: str },
+    NotCopied { message: str },
+}
+
+/// After so many half seconds without mouse or keys it ends by itself.
+const PATIENCE: u32 = 120
+
+/// The line around the chosen part lies outside it, this many pixels thick.
+const EDGE: i32 = 2
+
+struct Cutter {
+    /// All screens as they were.
+    all: win.overlay.Picture,
+    at: win.overlay.Point,
+    /// Where the button went down.
+    from: Option<win.overlay.Point> = .None,
+    chosen: win.overlay.Area = win.overlay.Area {},
+    /// What it says over the picture: how to use it, and then the size.
+    label: win.overlay.Picture,
+}
+
+/// Both corners belong to it.
+fn between(a: win.overlay.Point, b: win.overlay.Point) -> win.overlay.Area {
+    win.overlay.Area { left: std.num.min(a.x, b.x), top: std.num.min(a.y, b.y), right: std.num.max(a.x, b.x) + 1, bottom: std.num.max(a.y, b.y) + 1 }
+}
+
+/// Five eighths as bright.
+fn dimmed(pixel: u32) -> u32 { ((pixel >> 1 & 0x7F7F7F) + (pixel >> 3 & 0x1F1F1F)) | 0xFF000000 }
+
+/// What the window shows there: the chosen part as it is, all else darker.
+fn Cutter.look(c: Cutter, area: win.overlay.Area) -> win.overlay.Picture {
+    let part = area.shared(c.all.area)
+    if part.is_empty() { return win.overlay.Picture.clear(win.overlay.Area {}) }
+    let pixels: Vec<u32> = Vec.with_capacity((part.width() * part.height()).to_u64())
+    let from = c.all.pixels.view_of()
+    for y in part.top..part.bottom {
+        let line = (y - c.all.area.top).to_u64() * c.all.area.width().to_u64()
+        let bright = c.chosen.shared(win.overlay.Area { left: part.left, top: y, right: part.right, bottom: y + 1 })
+        let (start, end) = if bright.is_empty() { (part.right, part.right) } else { (bright.left, bright.right) }
+        let (first, last) = ((part.left - c.all.area.left).to_u64(), (part.right - c.all.area.left).to_u64())
+        let (open, shut) = ((start - c.all.area.left).to_u64(), (end - c.all.area.left).to_u64())
+        for p in from[line + first..line + open] { pixels.push(dimmed(p)) }
+        for p in from[line + open..line + shut] { pixels.push(p) }
+        for p in from[line + shut..line + last] { pixels.push(dimmed(p)) }
+    }
+    let p = win.overlay.Picture { area: part, pixels }
+    if !c.chosen.is_empty() { p.outline(framed(c.chosen), EDGE, 0xFFFFFF) }
+    p.lay(c.label)
+    p
+}
+
+/// The area with its line.
+fn framed(area: win.overlay.Area) -> win.overlay.Area { if area.is_empty() { area } else { area.grown(EDGE) } }
+
+/// What has to be drawn anew when another part is chosen. What both hold stays as it is.
+fn strips(old: win.overlay.Area, new: win.overlay.Area) -> Vec<win.overlay.Area> {
+    let whole = framed(old).around(framed(new))
+    let same = old.shared(new)
+    if same.is_empty() { return [whole] }
+    [
+        win.overlay.Area { bottom: same.top, ..whole }, win.overlay.Area { top: same.bottom, ..whole },
+        win.overlay.Area { left: whole.left, top: same.top, right: same.left, bottom: same.bottom }, win.overlay.Area { left: same.right, top: same.top, right: whole.right, bottom: same.bottom },
+    ]
+}
+
+/// A line of words on a dark ground.
+fn label_at(words: str, screen: win.overlay.Screen, place: |i32, i32| -> (i32, i32)) -> win.overlay.Picture needs { win.overlay.Overlay } {
+    let letters = win.overlay.Overlay.letters(words, win.overlay.Font { face: .Text, size: screen.scaled(14), is_bold: false })
+    let (width, height) = (letters.width + screen.scaled(24), letters.height + screen.scaled(12))
+    let (left, top) = place(width, height)
+    let area = win.overlay.Area.sized(left, top, width, height)
+    let p = win.overlay.panel(area, screen.scaled(8))
+    p.write(area.left + screen.scaled(12), area.top + screen.scaled(6), letters, win.overlay.TEXT)
+    p
+}
+
+fn help(language: shot.Language, screen: win.overlay.Screen) -> win.overlay.Picture needs { win.overlay.Overlay } {
+    let words = match language { .Vi => "Kéo chuột để chọn vùng.  Bấm một cái: cả màn hình.  Esc: thôi.", .En => "Drag to choose a part.  Click: the whole screen.  Esc: cancel." }
+    label_at(words, screen, |width, _height| -> (i32, i32) { (screen.area.left + (screen.area.width() - width) / 2, screen.area.top + screen.scaled(24)) })
+}
+
+/// The size, below the lower right corner of the chosen part, or inside it where there is no room.
+fn size_label(chosen: win.overlay.Area, screen: win.overlay.Screen) -> win.overlay.Picture needs { win.overlay.Overlay } {
+    label_at("${chosen.width()} × ${chosen.height()}", screen, |width, height| -> (i32, i32) {
+        let gap = screen.scaled(8)
+        let below = chosen.bottom + gap
+        (std.num.max(chosen.right - width, screen.area.left), if below + height <= screen.area.bottom { below } else { chosen.bottom - gap - height })
+    })
+}
+
+/// Chooses the part from where the button went down to where the pointer is.
+fn Cutter.drag(mut c: Cutter) needs { win.overlay.Overlay } {
+    let .Some(from) = c.from else { return }
+    let new = between(from, c.at)
+    if new == c.chosen { return }
+    let changed = strips(c.chosen, new)
+    changed.push(c.label.area)
+    c.chosen = new
+    c.label = size_label(new, win.overlay.Overlay.screen(c.at.x, c.at.y))
+    changed.push(c.label.area)
+    let all = win.overlay.Area {}
+    for area in changed {
+        win.overlay.Overlay.write(c.look(area))
+        all = all.around(area)
+    }
+    win.overlay.Overlay.show(all)
+}
+
+/// What the person meant: a click, also a shaky one, is the whole screen.
+fn Cutter.meant(c: Cutter) -> win.overlay.Area needs { win.overlay.Overlay } {
+    let screen = win.overlay.Overlay.screen(c.at.x, c.at.y)
+    let least = screen.scaled(4)
+    if c.chosen.width() <= least && c.chosen.height() <= least { screen.area } else { c.chosen }
+}
+
+/// Waits until a part is chosen. None when the person wants no picture.
+fn Cutter.choose(mut c: Cutter) -> Option<win.overlay.Area> needs { win.overlay.Overlay } {
+    let quiet = 0u32
+    let is_given_up = false
+    loop {
+        // A mouse says that it moved many times in one picture of the screen.
+        let events: Vec<win.overlay.Event> = if c.from is .Some(_) { win.overlay.Overlay.frame() } else { [win.overlay.Overlay.next()] }
+        for event in events {
+            quiet = if event == .Tick { quiet + 1 } else { 0 }
+            if quiet >= PATIENCE { return .None }
+            match event {
+                .Moved { x, y, shift: _ } => c.at = win.overlay.Point { x, y },
+                .Pressed { x, y, shift: _ } => if !is_given_up {
+                    c.at = win.overlay.Point { x, y }
+                    c.from = .Some(c.at)
+                },
+                .Released { x, y } => if c.from is .Some(from) {
+                    c.at = win.overlay.Point { x, y }
+                    c.chosen = between(from, c.at)
+                    return .Some(c.meant())
+                },
+                // The window stays until the button is up, or that would open a menu in what lies below.
+                .SecondPressed { .. } => is_given_up = true,
+                .SecondReleased { .. } => return .None,
+                .Key { key: 0x1B, .. } | .Stopped => return .None, // Esc
+                .Key { key: 0x0D, .. } => return .Some(win.overlay.Overlay.screen(c.at.x, c.at.y).area), // Enter
+                .Key { .. } | .Typed { .. } | .Wheeled { .. } | .Tick => {},
+            }
+        }
+        if !is_given_up { c.drag() }
+    }
+}
+
+/// The part of the screen as the clipboard takes it.
+fn cut_out(all: win.overlay.Picture, area: win.overlay.Area) -> win.clipboard.Picture {
+    let part = area.shared(all.area)
+    let pixels: Vec<u32> = Vec.with_capacity((part.width() * part.height()).to_u64())
+    let width = part.width().to_u64()
+    for y in part.top..part.bottom {
+        let start = (y - all.area.top).to_u64() * all.area.width().to_u64() + (part.left - all.area.left).to_u64()
+        for p in all.pixels.view_of()[start..start + width] { pixels.push(p) }
+    }
+    win.clipboard.Picture { width: part.width().to_u32(), height: part.height().to_u32(), pixels }
+}
+
+fn say(word: Word) needs { std.sys.Stdio } {
+    // It fails when the program is gone. Then this process is about to end as well.
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(word)}\n"))
+}
+
+fn first_line() -> str needs { std.sys.Stdio } {
+    let told = std.bytes.Bytes.new()
+    while std.bytes.find_byte_opt(told.view_of(), 10) is .None && (std.sys.Stdio.read_in(mut told) ?? 0) > 0 {}
+    std.text.from_utf8_lossy(told.view_of()).trim().clone()
+}
+
+/// The whole life of the tool, for the arguments [[win.overlay.ROLE]] and [[shot.engine.TOOL]]. The answer is the exit code.
+pub fn cut_screen() -> u8 needs { win.overlay.Overlay, win.clipboard.Clipboard, std.sys.Stdio } {
+    let .Ok(order) = try std.json.decode<Order>(first_line()) else { return 2 }
+    cut_one(order)
+}
+
+fn cut_one(order: Order) -> u8 needs { win.overlay.Overlay, win.clipboard.Clipboard, std.sys.Stdio } {
+    win.overlay.Overlay.open(.Frozen) catch { e => {
+        say(.Failed { message: "$e" })
+        return 1
+    } }
+    let at = win.overlay.Overlay.pointer()
+    let area = win.overlay.Overlay.area()
+    let c = Cutter { all: win.overlay.Overlay.read(area), at, label: help(order.language, win.overlay.Overlay.screen(at.x, at.y)) }
+    win.overlay.Overlay.write(c.look(area))
+    win.overlay.Overlay.show(area)
+    let chosen = c.choose()
+    // First the screen is free again, then comes what takes time.
+    win.overlay.Overlay.close()
+    if chosen is .Some(part) { win.clipboard.Clipboard.put(.Picture(cut_out(c.all, part))) catch { e => say(.NotCopied { message: "$e" }) } }
+    0
+}

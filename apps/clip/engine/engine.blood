@@ -1,0 +1,73 @@
+namespace clip.engine
+
+/// Where the whole pictures lie.
+pub shareable service Home {
+    fn folder() -> str
+}
+
+pub layer Home.At(path: str): Home {
+    fn folder() -> str { path.clone() }
+}
+
+const HISTORY: store.Kept<History> = store.Kept { name: "clip.history" }
+const SHELF: action.Topic<clip.Shelf> = action.Topic { name: "clip.shelf" }
+
+pub bundle Whole = { Live }
+
+pub layer Live: clip.Actions needs { Home, host.Program, action.Host, store.Store, win.clipboard.Clipboard, std.Log, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    /// Held while the history and its files change, so that nobody takes away a file that somebody else just wrote.
+    let one: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+
+    fn shelf(out: action.Stream<clip.Shelf>) fails { action.Error } {
+        out.follow_or_fail(SHELF) { read_shelf() }?
+    }
+    fn open() fails { action.Error } { host.Program.open_window(app.OpenAt { place: "/clip" })? }
+    fn copy_again(input: clip.Which) fails { action.Error } {
+        let held = HISTORY.get()?.find(input.id) ?? fail gone()
+        let what: win.clipboard.Copied = if held.file == "" { .Text(held.text.clone()) } else { .Picture(picture_in(path_of(held.file)) ?? fail gone()) }
+        win.clipboard.Clipboard.put(what) catch { e => fail action.Error {
+            reason: .Unavailable, message: "it could not be copied: ${e.message}", next: "try again", code: "clip.busy",
+        } }
+    }
+    fn remove(input: clip.Which) fails { action.Error } { one.with { mut _o => change({ mut h => h.all.retain { held => held.id != input.id } })? } }
+    fn clear() fails { action.Error } { one.with { mut _o => change({ mut h => h.all.clear() })? } }
+    fn listen(stop: action.Stop) {
+        let heard = try win.clipboard.Clipboard.listen(|| -> bool { stop.is_stopped() }, |copied| -> () {
+            let kept: Result<(), action.Error> = one.with { mut _o => try keep(copied) }
+            if kept is .Err(e) { std.Log.log(.Warn, "clip", "what was copied is not kept", [.Str("why", e.message)]) }
+        })
+        if heard is .Err(e) { std.Log.log(.Error, "clip", "the clipboard cannot be heard", [.Str("why", e.message)]) }
+    }
+}
+
+fn read_shelf() -> Result<clip.Shelf, action.Error> needs { store.Store } {
+    match try HISTORY.get() { .Ok(h) => .Ok(h.shelf()), .Err(e) => .Err(e) }
+}
+
+fn gone() -> action.Error { action.Error { reason: .NotFound, message: "this is not kept any more", next: "copy it anew where it came from", code: "clip.gone" } }
+
+fn path_of(file: str) -> str needs { Home } { std.path.join(Home.folder(), file) }
+
+/// Changes the history, tells everybody, and takes away the files that nothing needs any more.
+fn change(body: |mut History| -> ()) needs { Home, action.Host, store.Store, std.sys.Fs } fails { action.Error } {
+    let before = HISTORY.or_default()
+    let after = HISTORY.edit { mut h => body(mut h) }?
+    SHELF.publish(after.shelf())
+    for file in after.dropped(before) { let _ = try std.sys.Fs.remove(path_of(file)) }
+}
+
+fn keep(copied: win.clipboard.Copied) needs { Home, action.Host, store.Store, std.sys.Fs, std.sys.Clock } fails { action.Error } {
+    let at = std.time.wall_ns() / 1_000_000
+    match copied {
+        .Text(text) => {
+            if text.trim() == "" || text.len() > LONGEST { return }
+            change({ mut h => h.add(Held { id: 0, at, text: text.clone() }) })?
+        },
+        .Picture(picture) => {
+            let (file, small) = write_picture(picture) catch {
+                _ => fail action.Error { reason: .Unavailable, message: "the picture cannot be written", next: "look whether there is room on the disk" }
+            }
+            change({ mut h => h.add(Held { id: 0, at, file: file.clone(), picture: .Some(clip.Picture { width: picture.width, height: picture.height, small: small.clone() }) }) })?
+        },
+    }
+}

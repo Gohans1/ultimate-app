@@ -12,6 +12,7 @@ One light Windows program for everything I need on my computer. The same app is 
 - **Localhost**: every server on this computer, with a button to share it on Tailscale.
 - **Slice Player**: your music, from YouTube links and files, with playlists, mixes and slices: parts of a song that play like songs. It plays on the computer, or on the phone or browser that asks for it.
 - **Colour** and **Draw**: take a colour from the screen, draw on it.
+- **Screenshot** and **Clipboard**: drag over a part of the screen and paste it; everything that was copied, to be copied again. Only on the computer itself.
 - **Sandbox**: sand, water, lava, fire and more, poured over whatever is on the screen. Only on the computer itself.
 - **Lumen**: a studio with a bust and lamps, to learn how a portrait is lit.
 

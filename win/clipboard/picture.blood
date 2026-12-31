@@ -1,0 +1,56 @@
+/// Pictures as the clipboard holds them: `CF_DIB`, a header and then rows of pixels.
+namespace win.clipboard
+
+/// The rows from top to bottom, each pixel `0xFFRRGGBB`.
+@derive(Eq)
+pub struct Picture { pub width: u32, pub height: u32, pub pixels: Vec<u32> }
+
+priv const HEADER: u64 = 40 // BITMAPINFOHEADER
+
+/// The most that is read, in pixels: larger than eight 4K screens.
+priv const MOST: u64 = 80_000_000
+
+/// 32 bits for each pixel, the bottom row first: every program reads this.
+fn dib_of(p: Picture) -> Vec<u8> {
+    let (width, height) = (p.width.to_u64(), p.height.to_u64())
+    let out = std.bytes.Bytes.with_capacity(HEADER + width * height * 4)
+    for word in [HEADER.to_u32(), p.width, p.height, 1 | 32 << 16, 0, p.width * p.height * 4, 0, 0, 0, 0] { out.push_u32_le(word) }
+    for row in 0..height {
+        let start = (height - 1 - row) * width
+        for i in start..start + width { out.push_u32_le(p.pixels[i] | 0xFF000000) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// None for what is damaged, and for the rare kinds with a palette or with packed colours.
+fn picture_of(dib: [u8]) -> Option<Picture> {
+    if dib.len < HEADER { return .None }
+    let header = std.bytes.load_u32_le(dib, 0).to_u64()
+    let (width, signed_height) = (std.bytes.load_u32_le(dib, 4), std.bytes.load_u32_le(dib, 8))
+    // A negative height means that the top row comes first.
+    let is_down = signed_height >= 0x80000000
+    let height = if is_down { (0x100000000 - signed_height.to_u64()).to_u32() } else { signed_height }
+    let bits = std.bytes.load_u16_le(dib, 14).to_u64()
+    let packing = std.bytes.load_u32_le(dib, 16)
+    let colours = std.bytes.load_u32_le(dib, 32).to_u64()
+    if header < HEADER || header > 1024 || colours > 256 || width == 0 || height == 0 || width.to_u64() * height.to_u64() > MOST { return .None }
+    if !(bits == 24 && packing == 0) && !(bits == 32 && (packing == 0 || packing == 3)) { return .None }
+    // BI_BITFIELDS: three masks stand behind the first 40 bytes, inside the header where it is longer.
+    let start = header + if packing == 3 && header == HEADER { 12 } else { 0 } + colours * 4
+    let stride = (width.to_u64() * bits + 31) / 32 * 4
+    if dib.len < start + stride * height.to_u64() { return .None }
+    if packing == 3 && (std.bytes.load_u32_le(dib, 40), std.bytes.load_u32_le(dib, 44), std.bytes.load_u32_le(dib, 48)) != (0xFF0000, 0xFF00, 0xFF) { return .None }
+    let pixels: Vec<u32> = Vec.with_capacity(width.to_u64() * height.to_u64())
+    for row in 0..height.to_u64() {
+        let at = start + stride * if is_down { row } else { height.to_u64() - 1 - row }
+        if bits == 32 {
+            for x in 0..width.to_u64() { pixels.push(std.bytes.load_u32_le(dib, at + x * 4) | 0xFF000000) }
+        } else {
+            for x in 0..width.to_u64() {
+                let i = at + x * 3
+                pixels.push(0xFF000000 | dib[i + 2].to_u32() << 16 | dib[i + 1].to_u32() << 8 | dib[i].to_u32())
+            }
+        }
+    }
+    .Some(Picture { width, height, pixels })
+}

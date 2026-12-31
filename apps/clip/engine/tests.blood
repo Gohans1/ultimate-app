@@ -1,0 +1,72 @@
+namespace clip.engine
+
+layer NoWindow: host.Program {
+    fn open_window(_at: app.OpenAt) fails { action.Error } {}
+    fn quit() {}
+    fn opens_notes() -> bool fails { action.Error } { false }
+    fn open_notes(_on: bool) fails { action.Error } {}
+    fn at_sign_in() -> app.AtSignIn fails { action.Error } { .Off }
+    fn start_at_sign_in(_on: bool) fails { action.Error } {}
+}
+
+layer InMemory: Home {
+    fn folder() -> str { "C:\\Clips" }
+}
+
+fn text(words: str) -> win.clipboard.Copied { .Text(words.clone()) }
+fn dots(width: u32, height: u32, colour: u32) -> win.clipboard.Copied { .Picture(win.clipboard.Picture { width, height, pixels: Vec.filled((width * height).to_u64(), 0xFF000000 | colour) }) }
+
+bundle Around = { std.tasks.PoolTasks, store.Store.Memory, action.Host.Live, std.sys.MemFs, std.sys.Clock.Live, std.Log.Null, NoWindow, InMemory, Live }
+
+/// Until nobody copies anything more.
+fn hear_all() needs { clip.Actions } {
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    clip.Actions.listen(action.Stop.of(source))
+}
+
+fn kept() -> Vec<str> needs { store.Store } { [if one.picture is .Some(p) { "${p.width} x ${p.height}" } else { one.text.clone() } for one in HISTORY.or_default().shelf().clips] }
+
+test "the newest is on top, and what is copied again moves there" {
+    provide { win.clipboard.Clipboard.Test([text("first"), dots(300, 100, 0xFF0000), text("  \n"), text("second"), text("first"), dots(300, 100, 0xFF0000)]), Around } {
+        hear_all()
+        std.test.assert_eq("kept", kept(), ["300 x 100", "first", "second"])
+    }
+}
+
+test "a press puts the whole thing into the clipboard again" {
+    let long = std.text.repeat("dài ", 2000)
+    provide { win.clipboard.Clipboard.Test([text(long), dots(300, 100, 0x336699)]), Around } {
+        hear_all()
+        let clips = HISTORY.or_default().shelf().clips
+        assert clips[1].text.len() < long.len()
+        for one in clips { clip.Actions.copy_again(clip.Which { id: one.id })? }
+        assert win.clipboard.Clipboard.TestControl.held() == [dots(300, 100, 0x336699), text(long)]
+    }
+}
+
+test "what is removed is gone from the disk too, and then it cannot be copied" {
+    provide { win.clipboard.Clipboard.Test([dots(3, 1, 0xFF0000), dots(5, 5, 0x00FF00), text("a")]), Around } {
+        hear_all()
+        std.test.assert_eq("two files", std.sys.Fs.list("C:\\Clips")?.len(), 2)
+        let picture = HISTORY.or_default().all[1].id
+        clip.Actions.remove(clip.Which { id: picture })?
+        std.test.assert_eq("kept", (kept(), std.sys.Fs.list("C:\\Clips")?.len()), (["a", "3 x 1"], 1u64))
+        let .Err(e) = try clip.Actions.copy_again(clip.Which { id: picture }) else { assert false; return }
+        std.test.assert_eq("copy", e.code, "clip.gone")
+        clip.Actions.clear()?
+        std.test.assert_eq("nothing", (kept().len(), std.sys.Fs.list("C:\\Clips")?.len()), (0u64, 0u64))
+    }
+}
+
+test "the oldest go when there is too much" {
+    let h = History {}
+    h.add(Held { id: 0, at: 0, text: "the first" })
+    for n in 0..MOST_PICTURES + 5 { h.add(Held { id: 0, at: 0, file: "$n.png" }) }
+    std.test.assert_eq("pictures, and the text stays", (h.all.len(), h.all[0].file.clone(), h.all[MOST_PICTURES].text.clone()), (MOST_PICTURES + 1, "${MOST_PICTURES + 4}.png", "the first"))
+    for n in 0..MOST { h.add(Held { id: 0, at: 0, text: "$n" }) }
+    std.test.assert_eq("texts", (h.all.len(), h.all[0].text.clone(), h.all[MOST - 1].text.clone()), (MOST, "${MOST - 1}", "0"))
+    for n in 0..6 { h.add(Held { id: 0, at: 0, text: "$n${std.text.repeat("x", 500_000)}" }) }
+    assert h.all.fold(0u64) { sum, one => sum + one.text.len() } <= MOST_TEXT
+    assert h.all[0].text.starts_with("5")
+}

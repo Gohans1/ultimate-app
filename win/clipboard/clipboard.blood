@@ -1,0 +1,160 @@
+namespace win.clipboard
+
+@derive(Eq)
+pub enum Copied { Text(str), Picture(Picture) }
+
+pub shareable service Clipboard {
+    fn put(what: Copied) fails { win.sys.OsError };
+    /// Tells what is in the clipboard now, and then each text and picture that anybody copies, until `is_over`, which is asked
+    /// twice a second. Leaves out what a program marks as not to be kept, as password managers do. Keeps its thread.
+    fn listen(is_over: || -> bool, heard: |Copied| -> ()) fails { win.sys.OsError };
+}
+
+priv shareable extern service ClipboardApi {
+    fn create(extended: u32, @ptr class: [u16], title: u64, style: u32, x: i32, y: i32, width: i32, height: i32, parent: u64, menu: u64, module: u64, data: u64) -> u64 = "CreateWindowExW";
+    fn destroy(window: u64) -> i32 = "DestroyWindow";
+    fn take(message: u64, window: u64, first: u32, last: u32, how: u32) -> i32 = "PeekMessageW";
+    fn wait(count: u32, handles: u64, all: i32, milliseconds: u32, which: u32) -> u32 = "MsgWaitForMultipleObjects";
+    fn follow(window: u64) -> i32 = "AddClipboardFormatListener";
+    fn unfollow(window: u64) -> i32 = "RemoveClipboardFormatListener";
+    fn open(window: u64) -> i32 = "OpenClipboard";
+    fn empty() -> i32 = "EmptyClipboard";
+    fn set(format: u32, memory: u64) -> u64 = "SetClipboardData";
+    fn data(format: u32) -> u64 = "GetClipboardData";
+    fn has(format: u32) -> i32 = "IsClipboardFormatAvailable";
+    fn format(@ptr name: [u16]) -> u32 = "RegisterClipboardFormatW";
+    fn close() -> i32 = "CloseClipboard";
+    fn alloc(flags: u32, size: u64) -> u64 = "GlobalAlloc";
+    fn lock(memory: u64) -> u64 = "GlobalLock";
+    fn unlock(memory: u64) -> i32 = "GlobalUnlock";
+    fn free(memory: u64) -> u64 = "GlobalFree";
+    fn size(memory: u64) -> u64 = "GlobalSize";
+    fn sleep(milliseconds: u32) = "Sleep";
+}
+
+/// What a program provides on the real Windows, beside [[win.sys.Kernel]].
+pub bundle Live = { ClipboardApi, Clipboard.Live }
+
+priv const TEXT: u32 = 13 // CF_UNICODETEXT
+priv const PICTURE: u32 = 8 // CF_DIB
+
+/// How long nothing may change before it is read, in milliseconds. Many programs put one thing in with several steps, and
+/// fail when somebody else has the clipboard open in between.
+priv const REST: u32 = 80
+
+/// A window that nobody sees: the clipboard belongs to a window, and news of it go to one.
+priv fn hidden_window() -> u64 needs { ClipboardApi, win.sys.Kernel } fails { win.sys.OsError } {
+    win.sys.check_handle(ClipboardApi.create(0, win.sys.wide("STATIC"), 0, 0, 0, 0, 0, 0, 0xFFFFFFFFFFFFFFFD, 0, 0, 0))? // HWND_MESSAGE
+}
+
+/// Another program may have it open at this moment.
+priv fn open_clipboard(window: u64) needs { ClipboardApi, win.sys.Kernel } fails { win.sys.OsError } {
+    for _ in 0..40 {
+        if ClipboardApi.open(window) != 0 { return }
+        ClipboardApi.sleep(10)
+    }
+    fail win.sys.OsError.of(win.sys.Kernel.last_error())
+}
+
+priv fn put_in(what: Copied) needs { ClipboardApi, win.sys.Kernel } fails { win.sys.OsError } {
+    let (format, bytes) = match what {
+        .Text(text) => (TEXT, bytes_of(text)),
+        .Picture(picture) => (PICTURE, dib_of(picture)),
+    }
+    let memory = win.sys.check_handle(ClipboardApi.alloc(2, bytes.len()))? // GMEM_MOVEABLE
+    errdefer ClipboardApi.free(memory)
+    win.sys.Kernel.store(win.sys.check_handle(ClipboardApi.lock(memory))?, bytes, bytes.len())
+    let _ = ClipboardApi.unlock(memory)
+    let window = hidden_window()?
+    defer ClipboardApi.destroy(window)
+    open_clipboard(window)?
+    defer ClipboardApi.close()
+    win.sys.check(ClipboardApi.empty())?
+    let _ = win.sys.check_handle(ClipboardApi.set(format, memory))? // From here on the memory is Windows's.
+}
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for unit in win.sys.wide(text) { out.push_u16_le(unit) }
+    out
+}
+
+/// The bytes in this format, or none.
+priv fn bytes_in(format: u32) -> Vec<u8> needs { ClipboardApi, win.sys.Kernel } {
+    let memory = ClipboardApi.data(format)
+    if memory == 0 { return [] }
+    let address = ClipboardApi.lock(memory)
+    if address == 0 { return [] }
+    defer ClipboardApi.unlock(memory)
+    win.sys.load_bytes(address, ClipboardApi.size(memory))
+}
+
+/// The marks by which a program asks that nobody keeps what it copied.
+@derive(Copy)
+priv struct Marks { excluded: u32, history: u32, ignored: u32 }
+
+priv fn read_out(window: u64, marks: Marks) -> Option<Copied> needs { ClipboardApi, win.sys.Kernel } {
+    if ClipboardApi.has(marks.excluded) != 0 || ClipboardApi.has(marks.ignored) != 0 { return .None }
+    if (try open_clipboard(window)) is .Err(_) { return .None }
+    defer ClipboardApi.close()
+    if ClipboardApi.has(marks.history) != 0 {
+        let allowed = bytes_in(marks.history)
+        if allowed.len() >= 4 && std.bytes.load_u32_le(allowed, 0) == 0 { return .None }
+    }
+    if ClipboardApi.has(TEXT) != 0 {
+        let bytes = bytes_in(TEXT)
+        return .Some(.Text(win.sys.from_wide(win.sys.units_of(bytes))))
+    }
+    if ClipboardApi.has(PICTURE) == 0 { return .None }
+    .Some(.Picture(picture_of(bytes_in(PICTURE))?))
+}
+
+/// Takes everything out of the queue. True when the clipboard changed.
+priv fn has_changed(message: u64) -> bool needs { ClipboardApi, win.sys.Kernel } {
+    let has = false
+    while ClipboardApi.take(message, 0, 0, 0, 1) != 0 { // PM_REMOVE
+        if win.sys.load_u32(message + 8) == 0x31D { has = true } // WM_CLIPBOARDUPDATE
+    }
+    has
+}
+
+priv const ALL_INPUT: u32 = 0x4FF // QS_ALLINPUT
+
+pub layer Clipboard.Live: Clipboard needs { ClipboardApi, win.sys.Kernel } {
+    fn put(what: Copied) fails { win.sys.OsError } { put_in(what)? }
+    fn listen(is_over: || -> bool, heard: |Copied| -> ()) fails { win.sys.OsError } {
+        let marks = Marks {
+            excluded: ClipboardApi.format(win.sys.wide("ExcludeClipboardContentFromMonitorProcessing")),
+            history: ClipboardApi.format(win.sys.wide("CanIncludeInClipboardHistory")),
+            ignored: ClipboardApi.format(win.sys.wide("Clipboard Viewer Ignore")),
+        }
+        let window = hidden_window()?
+        defer ClipboardApi.destroy(window)
+        win.sys.check(ClipboardApi.follow(window))?
+        defer ClipboardApi.unfollow(window)
+        let message = win.sys.Block.new(48) // room for `MSG`
+        defer win.sys.Block.free(move message)
+        let is_new = true
+        while !is_over() {
+            let _ = ClipboardApi.wait(0, 0, 0, if is_new { REST } else { 500 }, ALL_INPUT)
+            if has_changed(message.address) { is_new = true; continue }
+            if !is_new { continue }
+            is_new = false
+            if read_out(window, marks) is .Some(copied) { heard(copied) }
+        }
+    }
+}
+
+/// Reads back what was put into a [[win.clipboard.Clipboard.Test]].
+pub shareable service Clipboard.TestControl {
+    fn held() -> Vec<Copied>;
+}
+
+/// Somebody copies `all`, one after the other, and then the listening is over. What is `put` in only stays.
+pub layer Clipboard.Test(all: Vec<Copied>): Clipboard, Clipboard.TestControl {
+    let state: std.sync.Mutex<Vec<Copied>> = std.sync.Mutex.new<Vec<Copied>>([])
+
+    fn put(what: Copied) fails { win.sys.OsError } { state.with { mut s => s.push(what.clone()) } }
+    fn listen(is_over: || -> bool, heard: |Copied| -> ()) fails { win.sys.OsError } { for one in all { heard(one) } }
+    fn held() -> Vec<Copied> { state.with { mut s => s.clone() } }
+}
