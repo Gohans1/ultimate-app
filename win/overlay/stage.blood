@@ -9,7 +9,7 @@ pub shareable service Stage {
     /// Shows a tool until it ends, and gives `hear` each line that it says. `start` is the first line it reads.
     /// If it is there already, this call ends it instead and the answer is false; another tool ends first, unless it rests.
     fn show(tool: str, start: str, hear: |str| -> ()) -> bool fails { std.sys.IoError };
-    /// Keeps a process of this tool waiting for its first line, so that the next `show` need not start one. Once is for one show.
+    /// Keeps a process of this tool waiting for its first line, so that its next `show` need not start one. Once is for one show.
     fn prepare(tool: str);
     /// This tool only shows something from now on and is in nobody's way: others may come beside it.
     fn rest(tool: str);
@@ -65,8 +65,16 @@ priv fn is_taken(shown: std.sync.Mutex<Shows>, number: u64) -> bool {
 /// A process that has started and waits for its first line.
 priv struct Waiting { tool: str, child: std.sys.IoChild }
 
-priv fn drop_waiting(move waiting: std.sync.Mutex<Option<Waiting>>) needs { std.sys.Process } {
-    if std.sync.Mutex.into_inner(move waiting) is .Some(one) { end_waiting(move one) }
+priv fn drop_waiting(move waiting: std.sync.Mutex<Vec<Waiting>>) needs { std.sys.Process } {
+    std.Vec.drain_with(std.sync.Mutex.into_inner(move waiting), |move one| -> () { end_waiting(move one) })
+}
+
+/// Takes the process that waits for this tool out of the list.
+priv fn take_waiting(waiting: std.sync.Mutex<Vec<Waiting>>, tool: str) -> Option<Waiting> {
+    waiting.with { mut w =>
+        for i in 0..w.len() { if w[i].tool == tool { return w.try_remove(i) } }
+        .None
+    }
 }
 
 priv fn end_waiting(move one: Waiting) needs { std.sys.Process } {
@@ -78,7 +86,7 @@ priv fn end_waiting(move one: Waiting) needs { std.sys.Process } {
 /// otherwise start itself without end.
 pub layer Stage.Live(role: Option<str>): Stage needs { std.sys.Process, StageApi } {
     let shown: std.sync.Mutex<Shows> = std.sync.Mutex.new(Shows {})
-    let waiting: std.sync.Mutex<Option<Waiting>> = std.sync.Mutex.new<Option<Waiting>>(.None)
+    let waiting: std.sync.Mutex<Vec<Waiting>> = std.sync.Mutex.new<Vec<Waiting>>([])
     defer drop_waiting(move waiting)
 
     fn show(tool: str, start: str, hear: |str| -> ()) -> bool fails { std.sys.IoError } {
@@ -99,7 +107,8 @@ pub layer Stage.Live(role: Option<str>): Stage needs { std.sys.Process, StageApi
     fn prepare(tool: str) {
         if role == .Some(ROLE) { return }
         let .Ok(child) = try spawn_tool(tool) else { return }
-        if waiting.with({ mut w => std.mem.replace(mut w, .Some(Waiting { tool: tool.clone(), child: move child })) }) is .Some(before) { end_waiting(move before) }
+        if take_waiting(waiting, tool) is .Some(before) { end_waiting(move before) }
+        waiting.with { mut w => w.push(Waiting { tool: tool.clone(), child: move child }) }
     }
     fn rest(tool: str) { shown.with { mut s => for i in 0..s.tools.len() { if s.tools[i].tool == tool { s.tools[i].is_resting = true } } } }
     fn is_there(tool: str) -> bool { shown.with { mut s => [t.tool == tool && !t.is_over for t in s.tools].contains(true) } }
@@ -120,9 +129,8 @@ priv fn spawn_tool(tool: str) -> std.sys.IoChild needs { std.sys.Process } fails
 }
 
 /// The tool with its first line: the one that waits, or a new one.
-priv fn started(tool: str, start: str, waiting: std.sync.Mutex<Option<Waiting>>) -> std.sys.IoChild needs { std.sys.Process, StageApi } fails { std.sys.IoError } {
-    let ready: Option<Waiting> = waiting.with { mut w => if w is .Some(one) && one.tool == tool { std.mem.take(mut w) } else { Option<Waiting>.None } }
-    if move ready is .Some(one) {
+priv fn started(tool: str, start: str, waiting: std.sync.Mutex<Vec<Waiting>>) -> std.sys.IoChild needs { std.sys.Process, StageApi } fails { std.sys.IoError } {
+    if take_waiting(waiting, tool) is .Some(one) {
         let Waiting { child, .. } = move one
         if (try tell_start(mut child, start)).is_ok() { return child }
         // It has ended meanwhile.
