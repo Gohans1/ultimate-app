@@ -14,6 +14,7 @@ One light Windows program for everything I need on my computer. The same app is 
 - **Colour** and **Draw**: take a colour from the screen, draw on it.
 - **Screenshot** and **Clipboard**: drag over a part of the screen and paste it; everything that was copied, to be copied again. Only on the computer itself.
 - **Sandbox**: sand, water, lava, fire and more, poured over whatever is on the screen. Only on the computer itself.
+- **Films**: the films of Blood Studio on this computer, each a press away, and whether its links work.
 - **Lumen**: a studio with a bust and lamps, to learn how a portrait is lit.
 
 ## Build and run
