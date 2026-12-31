@@ -21,29 +21,66 @@ fn World.wait_for(mut w: World, x: u64, y: u64, works: |u32| -> bool) {
     }
 }
 
+/// A flame of the colour in which this burns.
+fn World.flame_of(mut w: World, fuel: u32) -> u32 { let flame = w.grain(FIRE); with_shade(flame, STUFF[(fuel & 255).to_u64()].hue) }
+
 /// Sets the grain on fire.
 fn World.light(mut w: World, x: u64, y: u64, c: u32) {
-    match c & 255 {
-        WOOD => w.put(x, y, with_heat(c, 255)),
-        GUNPOWDER => {
-            w.blasts.push(Blast { x, y })
-            let flame = w.grain(FIRE)
+    match STUFF[(c & 255).to_u64()].burns {
+        .Not => {},
+        .Slowly | .Fiercely => w.put(x, y, with_heat(c, 255)),
+        .Bursts { .. } => {
+            w.blasts.push(Blast { x, y, kind: c & 255 })
+            let flame = w.flame_of(c)
             w.put(x, y, flame)
         },
-        OIL | PLANT => {
-            let flame = w.grain(FIRE)
+        .Away => {
+            let flame = w.flame_of(c)
             w.put(x, y, with_heat(flame, 60 + (heat_of(flame) - 30)))
         },
-        _ => {},
+        .Launches => w.launch(x, y),
+    }
+}
+
+/// Most of a heap of fireworks only sprays, so that the sky does not fill up at once.
+fn World.launch(mut w: World, x: u64, y: u64) {
+    let hue = w.roll() % HUES.len().to_u32()
+    let flame = w.grain(FIRE)
+    w.put(x, y, flame)
+    if w.roll() & 7 != 0 { w.spark(x, y, hue); return }
+    let rocket = w.grain(ROCKET)
+    let (dx, dy) = (w.either_way() * 0.9, -4.6 - w.either_way() * 0.9)
+    w.throw(x, y, dx, dy, with_shade(rocket, hue))
+}
+
+/// Sparks fly to all sides, half of the time in a ring and half of the time as a ball.
+fn World.open_up(mut w: World, f: Flying) {
+    let hue = shade_of(f.grain)
+    if w.flashes.len() < 40 { w.flashes.push(Flash { x: f.x, y: f.y, size: 15.0, hue }) }
+    let is_ring = w.roll() & 1 == 0
+    let force = 2.4 + (w.either_way() + 1.0) * 0.6
+    for n in 0..80 {
+        let angle = n.to_f32() * std.f32.PI / 40.0
+        let speed = if is_ring && n % 4 != 0 { force } else { force * std.f32.sqrt((w.either_way() + 1.0) / 2.0) }
+        let spark = w.grain(SPARK)
+        w.flying.push(Flying { x: f.x, y: f.y, dx: std.f32.cos(angle) * speed, dy: std.f32.sin(angle) * speed, grain: with_shade(with_heat(spark, 45 + heat_of(spark) / 2), if n % 4 == 0 { WHITE } else { hue }) })
     }
 }
 
 /// Lights the neighbour, if it burns and chance wants it. `eager` times as likely as by a flame.
 @overflow(wrap)
 fn World.spread(mut w: World, x: u64, y: u64, other: u32, eager: u32) {
-    let catches = STUFF[(other & 255).to_u64()].catches
-    if catches == 0 || other & 255 == WOOD && heat_of(other) > 0 { return }
-    if w.roll() & 255 < catches * eager { w.light(x, y, other) } else { w.stay_awake(x, y) }
+    let stuff = STUFF[(other & 255).to_u64()]
+    if stuff.catches == 0 || heat_of(other) > 0 && (stuff.burns == .Slowly || stuff.burns == .Fiercely) { return }
+    if w.roll() & 255 < stuff.catches * eager { w.light(x, y, other) } else { w.stay_awake(x, y) }
+}
+
+/// Watery things boil away. What was in them stays behind.
+@overflow(wrap)
+fn World.vapour(mut w: World, x: u64, y: u64, wet: u32) {
+    let left = match wet & 255 { BRINE => SALT, COPPER_BATH => COPPER, _ => STEAM }
+    let next = w.grain(if w.roll() & 3 == 0 { left } else { STUFF[(wet & 255).to_u64()].boils })
+    w.put(x, y, next)
 }
 
 @overflow(wrap)
@@ -51,16 +88,21 @@ fn World.flame(mut w: World, x: u64, y: u64, c: u32) {
     let r = w.roll()
     let (nx, ny) = beside(x, y, r)
     let other = w.at(nx, ny)
+    let stuff = STUFF[(other & 255).to_u64()]
+    // The colour that copper or salt gives goes on from flame to flame.
+    let is_tinted = other & 255 == FIRE && (shade_of(other) == GREEN || shade_of(other) == YELLOW) && r >> 12 & 1 == 0
+    let flame = if is_tinted { with_shade(c, shade_of(other)) } else if stuff.tints != ORANGE { with_shade(c, stuff.tints) } else { c }
+    if stuff.boils != EMPTY {
+        let steam = w.grain(STEAM)
+        w.put(x, y, steam)
+        if r >> 4 & 3 == 0 { w.vapour(nx, ny, other) }
+        return
+    }
     match other & 255 {
         EMPTY | EDGE | WALL => {},
-        WATER => {
-            let steam = w.grain(STEAM)
-            w.put(x, y, steam)
-            if r >> 4 & 3 == 0 { let more = w.grain(STEAM); w.put(nx, ny, more) }
-            return
-        },
-        ICE => if r >> 4 & 31 == 0 { let melted = w.grain(WATER); w.put(nx, ny, melted) },
-        _ => w.spread(nx, ny, other, 1),
+        FOAM | CARBON_DIOXIDE | NITROGEN => { w.put(x, y, EMPTY); return },
+        IRON => if heat_of(other) < 150 && r >> 4 & 3 == 0 { w.put(nx, ny, with_heat(other, heat_of(other) + 6)) },
+        _ => if stuff.melts == EMPTY { w.spread(nx, ny, other, 1) } else if r >> 4 & 31 == 0 { let melted = w.grain(stuff.melts); w.put(nx, ny, melted) },
     }
     let heat = heat_of(c)
     let less = 1 + (r >> 9 & 1)
@@ -73,59 +115,87 @@ fn World.flame(mut w: World, x: u64, y: u64, c: u32) {
     if STUFF[(below & 255).to_u64()].catches > 0 && r >> 14 & 3 != 0 {
         // A flame clings to what feeds it.
         w.spread(x, y + 1, below, 1)
-        w.put(x, y, with_heat(c, heat - less))
+        w.put(x, y, with_heat(flame, heat - less))
         return
     }
-    w.climb(x, y, with_heat(c, heat - less), r >> 16)
+    w.climb(x, y, with_heat(flame, heat - less), r >> 16)
 }
 
-/// Wood that burns, from 255 down.
+/// Wood or coal that burns, from 255 down.
 @overflow(wrap)
 fn World.smoulder(mut w: World, x: u64, y: u64, c: u32) {
     let r = w.roll()
     let (nx, ny) = beside(x, y, r)
     let other = w.at(nx, ny)
+    let is_coal = c & 255 == COAL
+    if STUFF[(other & 255).to_u64()].boils != EMPTY {
+        w.vapour(nx, ny, other)
+        w.put(x, y, with_heat(c, 0))
+        return
+    }
     match other & 255 {
-        WATER => {
-            let steam = w.grain(STEAM)
-            w.put(nx, ny, steam)
-            w.put(x, y, with_heat(c, 0))
-            return
-        },
-        EMPTY => if r >> 4 & 15 < 10 { let flame = w.grain(FIRE); w.put(nx, ny, flame) } else if r >> 4 & 1023 == 700 { w.spark(nx, ny) },
+        FOAM | CARBON_DIOXIDE | NITROGEN => { w.put(x, y, with_heat(c, 0)); return },
+        EMPTY => if r >> 4 & 15 < (if is_coal { 2 } else { 10 }) { let flame = w.grain(FIRE); w.put(nx, ny, flame) } else if r >> 4 & 1023 == 700 { w.spark(nx, ny, ORANGE) },
         _ => w.spread(nx, ny, other, 1),
     }
     let heat = heat_of(c)
-    if r >> 14 & 1 == 0 { w.stay_awake(x, y); return }
+    if r >> 14 & (if is_coal { 7 } else { 1 }) == 0 { w.stay_awake(x, y); return }
+    if is_coal && r >> 17 & 3 != 0 { w.stay_awake(x, y); return }
     if heat > 1 { w.put(x, y, with_heat(c, heat - 1)); return }
-    let next = match r >> 16 & 3 { 0 => w.grain(ASH), 1 => w.grain(SMOKE), _ => EMPTY }
+    let next = match r >> 20 & 3 { 0 => w.grain(ASH), 1 => w.grain(SMOKE), _ => EMPTY }
     w.put(x, y, next)
 }
 
-/// Lava on its neighbours. True when it is lava no more.
+/// Magnesium and thermite that burn, from 255 down.
+@overflow(wrap)
+fn World.flare(mut w: World, x: u64, y: u64, c: u32) {
+    let r = w.roll()
+    let (nx, ny) = beside(x, y, r)
+    let other = w.at(nx, ny)
+    let is_thermite = c & 255 == THERMITE
+    let stuff = STUFF[(other & 255).to_u64()]
+    if stuff.boils != EMPTY {
+        // Magnesium takes the oxygen out of the water, and what is left burns as well.
+        if is_thermite { w.vapour(nx, ny, other) } else { let gas = w.grain(HYDROGEN); w.put(nx, ny, gas) }
+    } else if stuff.melts != EMPTY { let melted = w.grain(stuff.melts); w.put(nx, ny, melted) } else if other & 255 == EMPTY {
+        if r >> 4 & 15 < 5 { let flame = w.flame_of(c); w.put(nx, ny, flame) }
+    } else { w.spread(nx, ny, other, 3) }
+    if r >> 8 & 63 == 0 { w.spark(x, y, if is_thermite { YELLOW } else { WHITE }) }
+    let heat = heat_of(c)
+    let less = if is_thermite { 3 } else { 1 + (r >> 14 & 1) }
+    if heat > less { w.put(x, y, with_heat(c, heat - less)); return }
+    let next = if is_thermite { w.grain(if r >> 16 & 3 == 0 { SMOKE } else { MOLTEN_IRON }) } else { w.grain(ASH) }
+    w.put(x, y, next)
+}
+
+/// Lava or molten iron on its neighbours. True when it has set.
 @overflow(wrap)
 fn World.burn(mut w: World, x: u64, y: u64, c: u32) -> bool {
     let r = w.roll()
     let (nx, ny) = beside(x, y, r)
     let other = w.at(nx, ny)
+    let stuff = STUFF[(other & 255).to_u64()]
+    let sets_as = if c & 255 == LAVA { STONE } else { IRON }
+    if stuff.boils != EMPTY {
+        w.vapour(nx, ny, other)
+        if r >> 4 & 7 == 0 { w.spark(x, y, ORANGE) }
+        // It takes more than one drop.
+        if r >> 7 & 1 == 0 { w.stay_awake(x, y); return false }
+        let set = w.grain(sets_as)
+        w.put(x, y, with_heat(set, 255))
+        return true
+    }
     match other & 255 {
-        WATER => {
-            let steam = w.grain(STEAM)
-            w.put(nx, ny, steam)
-            if r >> 4 & 7 == 0 { w.spark(x, y) }
-            // It takes more than one drop to make stone.
-            if r >> 7 & 1 == 0 { w.stay_awake(x, y); return false }
-            let stone = w.grain(STONE)
-            w.put(x, y, with_heat(stone, 255))
-            return true
-        },
-        ICE => { let melted = w.grain(WATER); w.put(nx, ny, melted) },
         SAND => if r >> 4 & 127 == 0 { let glass = w.grain(GLASS); w.put(nx, ny, with_heat(glass, 255)) } else { w.stay_awake(x, y) },
         STONE => if heat_of(other) < 120 { w.put(nx, ny, with_heat(other, heat_of(other) + 20)) },
-        GLASS => if heat_of(other) < 180 { w.put(nx, ny, with_heat(other, heat_of(other) + 20)) },
-        _ => w.spread(nx, ny, other, 4),
+        GLASS | IRON | COPPER | CONCRETE => if heat_of(other) < 180 { w.put(nx, ny, with_heat(other, heat_of(other) + 20)) },
+        _ => if stuff.melts == EMPTY { w.spread(nx, ny, other, 4) } else { let melted = w.grain(stuff.melts); w.put(nx, ny, melted) },
     }
-    w.wait_for(x, y, |kind| -> bool { kind == SAND || kind == ICE || kind == WATER || STUFF[kind.to_u64()].catches > 0 })
+    if sets_as == IRON {
+        if r >> 12 & 511 == 0 { let iron = w.grain(IRON); w.put(x, y, with_heat(iron, 255)); return true }
+        w.stay_awake(x, y)
+    }
+    w.wait_for(x, y, |kind| -> bool { let s = STUFF[kind.to_u64()]; kind == SAND || s.melts != EMPTY || s.boils != EMPTY || s.catches > 0 })
     false
 }
 
@@ -135,12 +205,15 @@ fn World.cool(mut w: World, x: u64, y: u64, c: u32) {
     let r = w.roll()
     let (nx, ny) = beside(x, y, r)
     let heat = heat_of(c)
-    if w.at(nx, ny) & 255 == WATER && heat > 90 {
-        if r >> 4 & 15 == 0 { let steam = w.grain(STEAM); w.put(nx, ny, steam) }
+    let other = w.at(nx, ny)
+    let stuff = STUFF[(other & 255).to_u64()]
+    if stuff.boils != EMPTY && heat > 90 {
+        if r >> 4 & 15 == 0 { w.vapour(nx, ny, other) }
         w.put(x, y, with_heat(c, heat - 8))
         return
     }
-    if w.at(nx, ny) & 255 == ICE && heat > 60 && r >> 4 & 7 == 0 { let melted = w.grain(WATER); w.put(nx, ny, melted) }
+    if stuff.melts != EMPTY && heat > 60 && r >> 4 & 7 == 0 { let melted = w.grain(stuff.melts); w.put(nx, ny, melted) }
+    if heat > 140 && r >> 10 & 7 == 0 { w.spread(nx, ny, other, 1) }
     if r >> 4 & 1 == 0 { w.put(x, y, with_heat(c, heat - 1)) } else { w.stay_awake(x, y) }
 }
 
@@ -173,10 +246,61 @@ fn World.grow(mut w: World, x: u64, y: u64, c: u32) {
     w.put(nx, ny, if next == EMPTY { EMPTY } else { next & 0xFFFF00FF | (c & 0xFF00 ^ 0x1000) })
 }
 
-pub fn World.spark(mut w: World, x: u64, y: u64) {
+pub fn World.spark(mut w: World, x: u64, y: u64, hue: u32) {
     let (dx, dy) = (w.either_way() * 0.7, -0.5 - (w.either_way() + 1.0) * 0.55)
     let grain = w.grain(SPARK)
-    w.throw(x, y, dx, dy, grain)
+    w.throw(x, y, dx, dy, with_shade(grain, hue))
+}
+
+/// Foam goes flat, and very cold nitrogen boils away by itself.
+@overflow(wrap)
+fn World.fade(mut w: World, x: u64, y: u64, c: u32) -> bool {
+    let r = w.roll()
+    w.stay_awake(x, y)
+    let is_foam = c & 255 == FOAM
+    if r & 1023 >= (if is_foam { 3 } else { 2 }) { return false }
+    let next = if !is_foam { STEAM } else if r >> 10 & 7 == 0 { WATER } else if r >> 10 & 1 == 0 { CARBON_DIOXIDE } else { EMPTY }
+    let grain = w.grain(next)
+    w.put(x, y, grain)
+    true
+}
+
+/// Lightning from this place down to the first thing in its way.
+@overflow(wrap)
+pub fn World.strike(mut w: World, x: u64, y: u64) {
+    let (at, down) = (x, y)
+    let lean = 2u32
+    while down <= w.height && is_thin(w.at(at, down)) {
+        let bolt = w.grain(BOLT)
+        w.put(at, down, bolt)
+        let r = w.roll()
+        if r & 7 == 0 { lean = r >> 3 & 3 }
+        if r >> 5 & 31 == 0 { w.branch(at, down, r >> 10 & 1 == 0) }
+        let to = if lean == 0 { at - 1 } else if lean == 1 { at + 1 } else { at }
+        if to != at && is_thin(w.at(to, down)) { let more = w.grain(BOLT); w.put(to, down, more); at = to }
+        down += 1
+    }
+    if w.flashes.len() < 40 { w.flashes.push(Flash { x: at.to_f32(), y: down.to_f32(), size: 11.0, hue: BLUE }) }
+    for _ in 0..10 { w.spark(at, down - 1, if w.roll() & 1 == 0 { WHITE } else { BLUE }) }
+    for row in down..std.num.min(down + 5, w.height) + 1 {
+        for column in std.num.max(at, 3) - 2..std.num.min(at + 2, w.width) + 1 {
+            let c = w.at(column, row)
+            let stuff = STUFF[(c & 255).to_u64()]
+            if stuff.catches > 0 { w.light(column, row, c) } else if stuff.boils != EMPTY { w.vapour(column, row, c) } else if c & 255 == SAND { let glass = w.grain(GLASS); w.put(column, row, with_heat(glass, 255)) } else if c & 255 == IRON { w.put(column, row, with_heat(c, 230)) }
+        }
+    }
+}
+
+@overflow(wrap)
+fn World.branch(mut w: World, x: u64, y: u64, is_left: bool) {
+    let (at, down) = (x, y)
+    for _ in 0..8 + w.roll() % 22 {
+        if w.roll() & 3 != 0 { at = if is_left { at - 1 } else { at + 1 } }
+        if w.roll() & 3 != 0 { down += 1 }
+        if !is_thin(w.at(at, down)) { return }
+        let bolt = w.grain(BOLT)
+        w.put(at, down, bolt)
+    }
 }
 
 /// Lava that lies still throws sparks as well. Looking at a few places by chance costs the same however much there is.
@@ -185,35 +309,36 @@ fn World.boil(mut w: World) {
     for _ in 0..60 {
         let r = w.roll()
         let (x, y) = ((r & 0xFFFF).to_u64() * w.width / 65536 + 1, (r >> 16).to_u64() * w.height / 65536 + 1)
-        if w.at(x, y) & 255 == LAVA && w.at(x, y - 1) & 255 == EMPTY { w.spark(x, y - 1) }
+        if w.at(x, y) & 255 == LAVA && w.at(x, y - 1) & 255 == EMPTY { w.spark(x, y - 1, ORANGE) }
     }
 }
 
 priv const NEAR: u64 = 9
 
-/// Gunpowder that lies together goes off together, and the more of it, the wider.
+/// Gunpowder, TNT or hydrogen that is together goes off together, and the more of it, the wider.
 fn World.explode(mut w: World) {
     let blasts = std.mem.take(mut w.blasts)
     let done: u64 = 0
     for b in blasts {
         // The rest burns as flames, and lights what is left of it in the next steps.
         if done == 4 { break }
+        let .Bursts { force } = STUFF[b.kind.to_u64()].burns else { continue }
         let count = 1u64
         for y in std.num.max(b.y, NEAR + 1) - NEAR..std.num.min(b.y + NEAR, w.height) + 1 {
             for x in std.num.max(b.x, NEAR + 1) - NEAR..std.num.min(b.x + NEAR, w.width) + 1 {
-                if w.at(x, y) & 255 == GUNPOWDER { count += 1; w.put(x, y, EMPTY) }
+                if w.at(x, y) & 255 == b.kind { count += 1; w.put(x, y, EMPTY) }
             }
         }
         if count < 4 { continue }
         done += 1
-        w.blast(b.x, b.y, 7.0 + std.f32.sqrt(count.to_f32()) * 1.7)
+        w.blast(b.x, b.y, 7.0 + std.f32.sqrt(count.to_f32()) * force, STUFF[b.kind.to_u64()].hue)
     }
 }
 
 /// Everything within `size` is thrown outwards or burnt. Walls hold.
-pub fn World.blast(mut w: World, x: u64, y: u64, size: f32) {
+pub fn World.blast(mut w: World, x: u64, y: u64, size: f32, hue: u32) {
     let reach = size.to_u64()
-    w.flashes.push(Flash { x: x.to_f32(), y: y.to_f32(), size })
+    w.flashes.push(Flash { x: x.to_f32(), y: y.to_f32(), size, hue })
     for row in std.num.max(y, reach + 1) - reach..std.num.min(y + reach, w.height) + 1 {
         for column in std.num.max(x, reach + 1) - reach..std.num.min(x + reach, w.width) + 1 {
             let (dx, dy) = (column.to_f32() - x.to_f32(), row.to_f32() - y.to_f32())
@@ -230,7 +355,7 @@ pub fn World.blast(mut w: World, x: u64, y: u64, size: f32) {
                 continue
             }
             if STUFF[kind.to_u64()].catches > 0 && r & 1 == 0 { w.light(column, row, c); continue }
-            let piece = if kind == GLASS { w.grain(SAND) } else if kind == LAVA { c } else { with_heat(c, if STUFF[kind.to_u64()].state is .Powder { (near * 255.0).to_u32() } else { heat_of(c) }) }
+            let piece = if kind == GLASS { w.grain(SAND) } else if STUFF[kind.to_u64()].melts != EMPTY { w.grain(STUFF[kind.to_u64()].melts) } else if kind == LAVA { c } else { with_heat(c, if STUFF[kind.to_u64()].state is .Powder { (near * 255.0).to_u32() } else { heat_of(c) }) }
             if r >> 2 & 3 != 0 {
                 let push = (0.5 + near * 2.6) / std.f32.max(far, 1.0)
                 let (sx, sy) = (dx * push + w.either_way() * 0.5, dy * push - 0.6 + w.either_way() * 0.5)
@@ -243,6 +368,6 @@ pub fn World.blast(mut w: World, x: u64, y: u64, size: f32) {
     for _ in 0..(size * 2.5).to_i32() {
         let (dx, dy) = (w.either_way() * size * 0.12, w.either_way() * size * 0.12 - 0.5)
         let grain = w.grain(SPARK)
-        w.throw(x, y, dx, dy, with_heat(grain, 40 + (heat_of(grain))))
+        w.throw(x, y, dx, dy, with_shade(with_heat(grain, 40 + heat_of(grain)), hue))
     }
 }

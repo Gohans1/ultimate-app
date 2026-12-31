@@ -13,11 +13,11 @@ pub struct Flying { pub x: f32, pub y: f32, pub dx: f32, pub dy: f32, pub grain:
 
 /// The light of a blast, `age` in steps.
 @derive(Copy)
-pub struct Flash { pub x: f32, pub y: f32, pub size: f32, pub age: u32 = 0 }
+pub struct Flash { pub x: f32, pub y: f32, pub size: f32, pub hue: u32 = ORANGE, pub age: u32 = 0 }
 
-/// Gunpowder that a flame has reached.
+/// Something that goes off, and that a flame has reached.
 @derive(Copy)
-struct Blast { x: u64, y: u64 }
+struct Blast { x: u64, y: u64, kind: u32 }
 
 pub struct World {
     pub width: u64,
@@ -38,6 +38,8 @@ pub struct World {
     blasts: Vec<Blast> = [],
     pub step: u32 = 0,
     chance: u32,
+    /// See [[partners]].
+    partners: Vec<u64>,
 }
 
 pub fn World.new(width: u64, height: u64, seed: u32) -> World {
@@ -54,7 +56,7 @@ pub fn World.new(width: u64, height: u64, seed: u32) -> World {
     let (across, down) = ((width + PIECE - 1) / PIECE, (height + PIECE - 1) / PIECE)
     World {
         width, height, stride, cells, across, down,
-        awake: Vec.filled(across * down, 0u8), runs: Vec.filled(across * down, false), stale: Vec.filled(across * down, true), chance: seed | 1,
+        awake: Vec.filled(across * down, 0u8), runs: Vec.filled(across * down, false), stale: Vec.filled(across * down, true), chance: seed | 1, partners: partners(),
     }
 }
 
@@ -73,14 +75,18 @@ pub fn World.roll(mut w: World) -> u32 {
 pub fn World.grain(mut w: World, kind: u32) -> u32 {
     let r = w.roll()
     let heat = match kind {
-        WATER | LAVA | OIL | ACID => RESTLESS,
         FIRE => 30 + r % 40,
         STEAM => 120 + r % 100,
         SMOKE => 70 + r % 110,
         SPARK => 20 + r % 50,
-        _ => 0,
+        HYDROGEN | CHLORINE => 150 + r % 100,
+        CARBON_DIOXIDE => 60 + r % 60,
+        ROCKET => 34 + r % 30,
+        BOLT => 5 + r % 5,
+        _ => if STUFF[kind.to_u64()].state is .Liquid { RESTLESS } else { 0 },
     }
-    kind | (r >> 16 & 255) << 8 | heat << 16 | (if r & 0x8000 != 0 { LEFT } else { 0 })
+    let shade = if kind == FIRE || kind == SPARK { ORANGE } else { r >> 16 & 255 }
+    kind | shade << 8 | heat << 16 | (if r & 0x8000 != 0 { LEFT } else { 0 })
 }
 
 pub fn World.at(w: World, x: u64, y: u64) -> u32 { w.cells[y * w.stride + x] }
@@ -174,18 +180,27 @@ pub fn World.advance(mut w: World) {
 /// One step of one grain.
 @overflow(wrap)
 fn World.live(mut w: World, x: u64, y: u64, c: u32) {
+    if w.react(x, y, c) { return }
     match c & 255 {
         FIRE => w.flame(x, y, c),
-        STEAM | SMOKE => w.rise(x, y, c),
+        STEAM | SMOKE | HYDROGEN => w.rise(x, y, c),
+        CHLORINE | CARBON_DIOXIDE => w.sink(x, y, c),
+        BOLT => w.put(x, y, if heat_of(c) == 0 { EMPTY } else { with_heat(c, heat_of(c) - 1) }),
         WOOD => if heat_of(c) > 0 { w.smoulder(x, y, c) },
         PLANT => w.grow(x, y, c),
-        ICE | WALL => {},
-        GLASS => if heat_of(c) > 0 { w.cool(x, y, c) },
-        LAVA => if !w.burn(x, y, c) { w.run(x, y, c) },
+        STEM => if heat_of(c) > 0 { w.shoot(x, y, c) },
+        ICE | WALL | PETAL | TNT => {},
+        GLASS | IRON | RUST | CONCRETE => if heat_of(c) > 0 { w.cool(x, y, c) },
+        LAVA | MOLTEN_IRON => if !w.burn(x, y, c) { w.run(x, y, c) },
         ACID => if !w.eat(x, y, c) { w.run(x, y, c) },
-        WATER | OIL => w.run(x, y, c),
+        FOAM | NITROGEN => if !w.fade(x, y, c) { w.run(x, y, c) },
         _ => {
-            if heat_of(c) > 0 { w.cool(x, y, c) }
+            if STUFF[(c & 255).to_u64()].state is .Liquid { w.run(x, y, c); return }
+            if heat_of(c) > 0 {
+                match c & 255 { COAL => w.smoulder(x, y, c), MAGNESIUM | THERMITE => w.flare(x, y, c), _ => w.cool(x, y, c) }
+                // It may have become something else, which has its turn in the next step.
+                if w.at(x, y) & 255 != c & 255 { return }
+            }
             w.trickle(x, y, w.at(x, y))
         },
     }
@@ -282,6 +297,18 @@ fn World.rise(mut w: World, x: u64, y: u64, c: u32) {
     w.climb(x, y, with_heat(c, left), r >> 4)
 }
 
+/// Gases heavier than air: down and to the sides, and up often enough to stay a cloud.
+@overflow(wrap)
+fn World.sink(mut w: World, x: u64, y: u64, c: u32) {
+    let r = w.roll()
+    let left = if r & 3 == 0 { heat_of(c) - 1 } else { heat_of(c) }
+    if left == 0 { w.put(x, y, EMPTY); return }
+    let next = with_heat(c, left)
+    let to = if r & 8 == 0 { x - 1 } else { x + 1 }
+    let next_row = if r >> 4 & 15 < 6 { y - 1 } else { y + 1 }
+    if w.at(x, next_row) & 255 == EMPTY { w.trade(x, y, x, next_row, next) } else if w.at(to, next_row) & 255 == EMPTY { w.trade(x, y, to, next_row, next) } else if w.at(to, y) & 255 == EMPTY { w.trade(x, y, to, y, next) } else { w.put(x, y, next) }
+}
+
 /// To a place above or beside it that is free, or stays with what `c` has become.
 @overflow(wrap)
 fn World.climb(mut w: World, x: u64, y: u64, c: u32, r: u32) {
@@ -326,6 +353,16 @@ fn World.fly(mut w: World) {
             one.grain = with_heat(one.grain, left - 1)
             one.dy -= 0.05
             one.dx += w.either_way() * 0.04
+            // Those of fireworks shoot out, and then hang in the air.
+            if shade_of(one.grain) != ORANGE { one.dx *= 0.955; one.dy *= 0.955 }
+        }
+        if one.grain & 255 == ROCKET {
+            let left = heat_of(one.grain)
+            if left == 0 { w.touch_near(one.x, one.y); w.open_up(one); continue }
+            one.grain = with_heat(one.grain, left - 1)
+            one.dy -= 0.09
+            let trail = w.grain(SPARK)
+            w.flying.push(Flying { x: one.x, y: one.y, dx: w.either_way() * 0.15, dy: 0.4, grain: with_heat(trail, 14) })
         }
         let steps = std.num.max(std.f32.ceil(std.f32.max(std.f32.abs(one.dx), std.f32.abs(one.dy))), 1.0)
         let is_down = false
@@ -340,7 +377,8 @@ fn World.fly(mut w: World) {
         }
         w.touch_near(f.x, f.y)
         if !is_down { kept.push(one); w.touch_near(one.x, one.y); continue }
-        if is_spark || one.y < 1.0 { continue }
+        if one.grain & 255 == ROCKET && one.y >= 1.0 { w.open_up(one) }
+        if is_spark || one.grain & 255 == ROCKET || one.y < 1.0 { continue }
         let (x, y) = (one.x.to_u64(), one.y.to_u64())
         if is_thin(w.at(x, y)) { w.put(x, y, one.grain) }
     }
@@ -358,7 +396,7 @@ fn World.touch_near(mut w: World, x: f32, y: f32) {
 /// What is in the air stays where it is, as if it had come down there.
 pub fn World.land(mut w: World) {
     for f in std.mem.take(mut w.flying) {
-        if f.grain & 255 == SPARK || f.y < 1.0 { continue }
+        if f.grain & 255 == SPARK || f.grain & 255 == ROCKET || f.y < 1.0 { continue }
         let (x, y) = (f.x.to_u64(), f.y.to_u64())
         if is_thin(w.at(x, y)) { w.put(x, y, f.grain) }
     }
