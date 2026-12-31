@@ -9,6 +9,8 @@ pub shareable service Stage {
     /// Shows a tool until it ends, and gives `hear` each line that it says. `start` is the first line it reads.
     /// If it is there already, this call ends it instead and the answer is false; another tool ends first, unless it rests.
     fn show(tool: str, start: str, hear: |str| -> ()) -> bool fails { std.sys.IoError };
+    /// Keeps a process of this tool waiting for its first line, so that the next `show` need not start one. Once is for one show.
+    fn prepare(tool: str);
     /// This tool only shows something from now on and is in nobody's way: others may come beside it.
     fn rest(tool: str);
     fn is_there(tool: str) -> bool;
@@ -60,10 +62,24 @@ priv fn is_taken(shown: std.sync.Mutex<Shows>, number: u64) -> bool {
     }
 }
 
+/// A process that has started and waits for its first line.
+priv struct Waiting { tool: str, child: std.sys.IoChild }
+
+priv fn drop_waiting(move waiting: std.sync.Mutex<Option<Waiting>>) needs { std.sys.Process } {
+    if std.sync.Mutex.into_inner(move waiting) is .Some(one) { end_waiting(move one) }
+}
+
+priv fn end_waiting(move one: Waiting) needs { std.sys.Process } {
+    let Waiting { child, .. } = move one
+    child.abort()
+}
+
 /// `role` is the first argument of this program. A program that does not know [[win.overlay.ROLE]] would
 /// otherwise start itself without end.
 pub layer Stage.Live(role: Option<str>): Stage needs { std.sys.Process, StageApi } {
     let shown: std.sync.Mutex<Shows> = std.sync.Mutex.new(Shows {})
+    let waiting: std.sync.Mutex<Option<Waiting>> = std.sync.Mutex.new<Option<Waiting>>(.None)
+    defer drop_waiting(move waiting)
 
     fn show(tool: str, start: str, hear: |str| -> ()) -> bool fails { std.sys.IoError } {
         if role == .Some(ROLE) { fail std.sys.io(.Denied, "a tool on the screen cannot start another") }
@@ -77,8 +93,13 @@ pub layer Stage.Live(role: Option<str>): Stage needs { std.sys.Process, StageApi
         let number = mine ?? return false
         defer forget(shown, number)
         while patience(shown, number) is .Some(_) && is_taken(shown, number) && !std.tasks.scope_cancelled() { StageApi.sleep(10) }
-        if patience(shown, number) is .Some(_) && !std.tasks.scope_cancelled() { run_tool(tool, start, shown, number, hear)? }
+        if patience(shown, number) is .Some(_) && !std.tasks.scope_cancelled() { run_tool(started(tool, start, waiting)?, shown, number, hear)? }
         true
+    }
+    fn prepare(tool: str) {
+        if role == .Some(ROLE) { return }
+        let .Ok(child) = try spawn_tool(tool) else { return }
+        if waiting.with({ mut w => std.mem.replace(mut w, .Some(Waiting { tool: tool.clone(), child: move child })) }) is .Some(before) { end_waiting(move before) }
     }
     fn rest(tool: str) { shown.with { mut s => for i in 0..s.tools.len() { if s.tools[i].tool == tool { s.tools[i].is_resting = true } } } }
     fn is_there(tool: str) -> bool { shown.with { mut s => [t.tool == tool && !t.is_over for t in s.tools].contains(true) } }
@@ -93,14 +114,37 @@ priv shareable extern service StageApi {
 /// What the program provides on the real Windows, beside [[win.overlay.Stage.Live]] with its argument.
 pub bundle StageParts = { StageApi }
 
-priv fn run_tool(tool: str, start: str, shown: std.sync.Mutex<Shows>, number: u64, hear: |str| -> ()) needs { std.sys.Process, StageApi } fails { std.sys.IoError } {
+priv fn spawn_tool(tool: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
     let command = std.sys.argv_command([std.sys.Process.self_path()?, ROLE, tool.clone()])
-    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: false })?
-    defer child.abort()
-    // Windows lets a program take the keyboard only when the one in front allows it. The tool opens its
-    // window after it has read the first line, so this comes in time.
+    std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: false })?
+}
+
+/// The tool with its first line: the one that waits, or a new one.
+priv fn started(tool: str, start: str, waiting: std.sync.Mutex<Option<Waiting>>) -> std.sys.IoChild needs { std.sys.Process, StageApi } fails { std.sys.IoError } {
+    let ready: Option<Waiting> = waiting.with { mut w => if w is .Some(one) && one.tool == tool { std.mem.take(mut w) } else { Option<Waiting>.None } }
+    if move ready is .Some(one) {
+        let Waiting { child, .. } = move one
+        if (try tell_start(mut child, start)).is_ok() { return child }
+        // It has ended meanwhile.
+        child.abort()
+    }
+    let child = spawn_tool(tool)?
+    tell_start(mut child, start) catch { e => {
+        child.abort()
+        fail e
+    } }
+    child
+}
+
+/// Windows lets a program take the keyboard only when the one in front allows it. The tool opens its window after it has read
+/// the first line, so this comes in time.
+priv fn tell_start(mut child: std.sys.IoChild, start: str) needs { StageApi } fails { std.sys.IoError } {
     let _ = StageApi.allow_front(child.pid())
     child.write_all(std.bytes.of_str("$start\n"))?
+}
+
+priv fn run_tool(move child: std.sys.IoChild, shown: std.sync.Mutex<Shows>, number: u64, hear: |str| -> ()) needs { std.sys.Process, StageApi } fails { std.sys.IoError } {
+    defer child.abort()
     let told = std.bytes.Bytes.new()
     // In a cancelled scope the read below answers at once, and the loop would never end.
     while !std.tasks.scope_cancelled() {
@@ -120,7 +164,7 @@ priv fn run_tool(tool: str, start: str, shown: std.sync.Mutex<Shows>, number: u6
 pub shareable service Stage.TestControl {
     /// Each tool that was shown with the first line it got, such as `color {"language":"en"}`.
     fn started() -> Vec<str>;
-    /// Each tool that was told to rest, and each that was ended.
+    /// Each tool that was prepared, told to rest, or ended.
     fn told() -> Vec<str>;
 }
 
@@ -134,6 +178,7 @@ pub layer Stage.Test(lines: Vec<str>): Stage, Stage.TestControl {
         for line in lines { hear(line) }
         true
     }
+    fn prepare(tool: str) { orders.with { mut o => o.push("prepare $tool") } }
     fn rest(tool: str) { orders.with { mut o => o.push("rest $tool") } }
     fn is_there(tool: str) -> bool { false }
     fn end(tool: str) { orders.with { mut o => o.push("end $tool") } }
