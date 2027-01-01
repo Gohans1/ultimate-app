@@ -1,0 +1,119 @@
+/// What stands on the page, from what the engine says and what the person has pressed and typed.
+namespace clip.face
+
+priv const NOON: i64 = 1_800_014_400_000
+
+priv fn a_text(id: u64, text: str) -> clip.Clip { clip.Clip { id, at: NOON - id.to_i64() * 60_000, text: text.clone(), length: std.text.char_count(text), picture: .None, is_pinned: false } }
+
+priv fn facts_of(move clips: Vec<clip.Clip>) -> face.Facts {
+    let facts = face.Facts { place: ["clip"], now: NOON }
+    facts.take_in(clip.Actions.Api.shelf(), std.json.encode(clip.Shelf { clips }), 1)
+    facts
+}
+
+priv fn page_of(facts: face.Facts) -> face.Page { own(face.About { name: "clip", group: .Tools, icon: .Clipboard, title: face.same("Clipboard"), says: face.same("") }).page_of(facts) }
+
+priv fn shown(facts: face.Facts) -> Vec<face.Piece> { if page_of(facts).halves is .Some(halves) { halves.shown.clone() } else { [] } }
+
+priv fn row_keys(facts: face.Facts) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(halves) = page_of(facts).halves else { return out }
+    for piece in halves.list { match piece { .Rows(rows) => for row in rows { out.push("${row.key}${if row.is_chosen { "*" } else { "" }}") }, .Part { words, .. } => out.push(words.en.clone()), _ => {} } }
+    out
+}
+
+priv fn field(facts: face.Facts) -> (str, str, bool) {
+    for piece in shown(facts) { if piece is .Jotting { key, text, save, .. } { return (key.clone(), text.clone(), save.is_some()) } }
+    return ("", "", false)
+}
+
+priv fn names(facts: face.Facts) -> Vec<str> {
+    for piece in shown(facts) { if piece is .Buttons(all) { return [one.words.en.clone() for one in all] } }
+    return []
+}
+
+/// Does what only the page remembers.
+priv fn act(mut facts: face.Facts, does: face.Does) {
+    match does {
+        .Keep { key, value } | .Stay { key, value } => facts.kept.insert(key.clone(), value.clone())
+        .Several(all) => for one in all { act(mut facts, one) }
+        _ => {}
+    }
+}
+
+test "a press on a row shows it, and copies nothing" {
+    let facts = facts_of([a_text(1, "one"), a_text(2, "two\r\nlines"), clip.Clip { is_pinned: true, ..a_text(3, "pinned") }])
+    std.test.assert_eq("the first is shown", row_keys(facts), ["Pinned", "3*", "Today", "1", "2"])
+    let .Some(halves) = page_of(facts).halves else { assert false; return }
+    let .Rows(rows) = halves.list[3] else { assert false; return }
+    let press = rows[1].does.clone()
+    let .Several(steps) = press else { assert false; return }
+    assert !steps.any({ one => one is .Call(_) })
+    act(mut facts, press)
+    std.test.assert_eq("chosen", row_keys(facts), ["Pinned", "3", "Today", "1", "2*"])
+    std.test.assert_eq("its text, as a page breaks lines", field(facts), ("text 2", "two\nlines", false))
+    assert page_of(facts).halves is .Some(now) && now.is_asked
+}
+
+test "what is typed can be saved or dropped, also when all of it was taken away" {
+    let facts = facts_of([a_text(1, "one"), a_text(2, "two")])
+    std.test.assert_eq("at first", names(facts)[0], "Copy")
+    let typed = for piece in shown(facts) { if piece is .Jotting { typed, .. } { break typed.clone() } } else { assert false; return }
+    act(mut facts, typed.text("one!"))
+    std.test.assert_eq("changed", (field(facts), names(facts)[..3].to_vec()), (("text 1", "one!", true), ["Save and copy", "Save", "Undo all changes"]))
+    act(mut facts, typed.text(""))
+    std.test.assert_eq("empty", (field(facts).1, names(facts)[0].clone()), ("", "Save and copy"))
+    act(mut facts, typed.text("one"))
+    std.test.assert_eq("as it was", names(facts)[0], "Copy")
+}
+
+test "what is typed is counted on top of what the text had" {
+    let facts = facts_of([a_text(1, "a\r\nb")])
+    act(mut facts, face.keep("clip.draft.1", "=a\nbc"))
+    let .Heading { note, .. } = shown(facts)[0] else { assert false; return }
+    assert note.en.starts_with("5 characters")
+}
+
+test "a long text is not changed before all of it is there" {
+    let facts = facts_of([clip.Clip { length: 5000, ..a_text(1, "the beginning") }])
+    assert shown(facts).any({ one => one is .Looking(_) })
+    std.test.assert_eq("no field", field(facts).0, "")
+    facts.take_in(clip.Actions.Api.whole(clip.Which { id: 1 }), std.json.encode(clip.Whole { id: 1, text: "all of it" }), 1)
+    std.test.assert_eq("whole", field(facts).1, "all of it")
+}
+
+test "a picture is shown small until the large one has come, and a press shows it on the whole screen" {
+    let one = clip.Clip { picture: .Some(clip.Picture { width: 1920, height: 1080, small: "AAAA" }), length: 0, ..a_text(4, "") }
+    let facts = facts_of([one])
+    for piece in shown(facts) { if piece is .Picture { small, picture, does, .. } {
+        std.test.assert_eq("first", (small.clone(), picture.clone()), ("data:image/jpeg;base64,AAAA", ""))
+        assert does is .Call(request) && request.action == clip.Actions.Api.enlarge(clip.Enlarge { id: 4 }).action
+    } }
+    facts.take_in(clip.Actions.Api.whole(clip.Which { id: 4 }), std.json.encode(clip.Whole { id: 4, picture: "BBBB" }), 1)
+    assert shown(facts).any({ piece => piece is .Picture { picture, .. } && picture == "data:image/jpeg;base64,BBBB" })
+}
+
+test "the tabs are the kinds and the groups that hold something, and each shows its own" {
+    let facts = facts_of([a_text(1, "https://example.com/a"), a_text(2, "#ff8800"), clip.Clip { group: "Work", ..a_text(3, "http://a b") }])
+    let .Tabs { options, chosen } = page_of(facts).body[1] else { assert false; return }
+    std.test.assert_eq("tabs", ([one.words.en.clone() for one in options], chosen), (["All 3", "Texts 2", "Links 1", "Work 1"], 0u64))
+    act(mut facts, options[2].does)
+    std.test.assert_eq("links", row_keys(facts), ["Today", "1*"])
+    act(mut facts, options[3].does)
+    std.test.assert_eq("the group", row_keys(facts), ["Today", "3*"])
+    act(mut facts, face.keep("clip.typed", "WORK"))
+    std.test.assert_eq("found by its group", row_keys(facts), ["Today", "3*"])
+}
+
+test "the settings say what holds now, and change one thing at a time" {
+    let facts = facts_of([])
+    facts.place = ["clip", "settings"]
+    facts.take_in(clip.Actions.Api.shelf(), std.json.encode(clip.Shelf { rules: clip.Rules { days: 7, most: 500 } }), 1)
+    let asked: Vec<str> = []
+    for piece in page_of(facts).body { if piece is .Setting { control: .Choice { options, chosen }, .. } {
+        assert chosen < options.len()
+        if options[0].does is .Call(request) { asked.push(request.input.clone()) }
+    } }
+    std.test.assert_eq("days", asked[0], std.json.encode(clip.Rules { days: 1, most: 500 }))
+    std.test.assert_eq("copies", asked[1], std.json.encode(clip.Rules { days: 7, most: 100 }))
+}

@@ -1,0 +1,297 @@
+/// What was copied: a list at the left, and the chosen one at the right, where it is read, changed and sorted.
+namespace clip.face
+
+priv const TYPED: str = "clip.typed"
+/// Which part of the list shows: a [[clip.Kind]] or "pinned", or a group behind [[GROUP]]. Empty for all.
+priv const PART: str = "clip.part"
+priv const GROUP: str = "group "
+/// The number of the one that was pressed, or [[NEW]].
+const OPEN: str = "clip.open"
+const NEW: str = "new"
+priv const ORDER: str = "clip.order"
+/// How many rows more than [[ROWS]] were asked for.
+priv const MORE: str = "clip.more"
+/// The field that is open over the chosen one, "name" or "group", and what is typed in it.
+priv const ASKS: str = "clip.asks"
+priv const ANSWER: str = "clip.answer"
+priv const ROWS: u64 = 60
+
+/// What was typed into one of them and is not saved stays under this key, behind a `=`, so that an emptied text is one as well.
+fn draft_key(id: str) -> str { "clip.draft.$id" }
+
+priv fn draft_of(facts: face.Facts, id: str) -> Option<str> {
+    let kept = facts.kept(draft_key(id))
+    if kept == "" { .None } else { .Some(kept[1..].clone()) }
+}
+
+/// The list as it is asked for: what is searched, the part and the order. What is pinned comes first.
+priv fn listed(facts: face.Facts) -> Vec<clip.Clip> {
+    let (part, wanted) = (facts.kept(PART), std.text.lower(facts.kept(TYPED).trim()))
+    let found = [one.clone() for one in shelf_of(facts).clips if is_in(one, part) && (wanted == "" || std.text.lower("${one.name} ${one.group} ${one.text}").contains(wanted))]
+    match facts.kept(ORDER) {
+        "oldest" => found.sort_by_key { one => one.at }
+        "longest" => found.sort_by_key { one => std.u64.MAX - one.length }
+        _ => {}
+    }
+    let out = [one.clone() for one in found if one.is_pinned]
+    for one in found { if !one.is_pinned { out.push(one.clone()) } }
+    out
+}
+
+priv fn is_in(one: clip.Clip, part: str) -> bool {
+    match part {
+        "" => true
+        "pinned" => one.is_pinned
+        "texts" => one.kind() is .Text | .Colour(_)
+        "links" => one.kind() is .Link
+        "pictures" => one.kind() is .Picture
+        _ => one.group == part[GROUP.len()..]
+    }
+}
+
+priv fn groups_of(clips: Vec<clip.Clip>) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in clips { if one.group != "" && !out.contains(one.group) { out.push(one.group.clone()) } }
+    out.sort()
+    out
+}
+
+/// The one that is shown at the right: the one that was pressed, or one that somebody types in, or the first. None while a new one is written, and when there is none.
+priv fn shown_of(facts: face.Facts, all: Vec<clip.Clip>) -> Option<clip.Clip> {
+    let open = facts.kept(OPEN)
+    if open == NEW { return .None }
+    for one in shelf_of(facts).clips { if "${one.id}" == open { return .Some(one.clone()) } }
+    for one in all { if draft_of(facts, "${one.id}") is .Some(_) { return .Some(one.clone()) } }
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+/// The shelf has only the beginning of a long text, and pictures small.
+priv fn is_cut(one: clip.Clip) -> bool { one.picture is .Some(_) || std.text.char_count(one.text) < one.length }
+
+fn wanted_whole(facts: face.Facts) -> Option<u64> { if shown_of(facts, listed(facts)) is .Some(one) && is_cut(one) { .Some(one.id) } else { .None } }
+
+fn library(facts: face.Facts) -> face.Page {
+    let clips = shelf_of(facts).clips
+    let is_new = facts.kept(OPEN) == NEW
+    let tools: Vec<face.Button> = [
+        face.Button { words: face.words("Write a new one", "Viết đoạn mới"), does: .Several([face.keep(OPEN, NEW), face.keep(ASKS, ""), .Focus { key: text_key(NEW) }]), icon: .Some(.Plus), look: .Quiet, is_bare: true },
+        orders(facts),
+        face.Button { words: face.words("Open the small panel", "Mở bảng nhỏ"), does: .Call(open_panel(facts.language)), icon: .Some(.Maximize2), look: .Quiet, is_bare: true },
+    ]
+    if clips.is_empty() && !is_new {
+        return face.Page { tools, body: [
+            .Text { words: if shelf_of(facts).rules.is_on { face.words("What you copy from now on appears here, texts and pictures.", "Từ giờ bạn copy gì, chữ hay ảnh, đều hiện ở đây.") } else { face.words("Nothing new is kept, because that is switched off in the settings.", "Đang tắt ghi nhớ trong phần Cài đặt, nên không có gì mới được giữ.") }, tone: .Plain },
+            launch(facts),
+        ] }
+    }
+    let all = listed(facts)
+    let shown = shown_of(facts, all)
+    let id = if is_new { NEW } else if shown is .Some(one) { "${one.id}" } else { "" }
+    let body: Vec<face.Piece> = [
+        .Field { key: "typed", name: face.words("Search", "Tìm"), example: face.words("a word, a name or a group", "một từ, tên hoặc nhóm"), value: facts.kept(TYPED), icon: .Some(.Search), typed: .Keep { key: TYPED }, wrong: face.same(""), enter: .None, using: .Ready },
+        parts(facts, clips),
+    ]
+    let right: Vec<face.Piece> = if is_new { written(facts) } else if shown is .Some(one) { chosen(facts, one, all) } else { [face.Piece.Text { words: face.words("Nothing is chosen.", "Chưa chọn cái nào."), tone: .Plain }] }
+    face.Page { tools, body, width: .Whole, halves: .Some(face.Halves { list: rows(facts, all, id), shown: right, is_asked: facts.kept(OPEN) != "", back: face.keep(OPEN, "") }) }
+}
+
+fn text_key(id: str) -> str { "text $id" }
+
+priv fn orders(facts: face.Facts) -> face.Button {
+    let now = facts.kept(ORDER)
+    let entries = [face.Entry { words: words.clone(), does: face.stay(ORDER, value), icon: if value == now { .Some(.Check) } else { .None } }
+        for (value, words) in [("", face.words("Newest first", "Mới nhất trước")), ("oldest", face.words("Oldest first", "Cũ nhất trước")), ("longest", face.words("Longest first", "Dài nhất trước"))]]
+    face.Button { words: face.words("Order", "Sắp xếp"), does: .Nothing, icon: .Some(.ArrowUpDown), look: .Quiet, is_bare: true, menu: entries }
+}
+
+priv fn parts(facts: face.Facts, clips: Vec<clip.Clip>) -> face.Piece {
+    let now = facts.kept(PART)
+    let all: Vec<(str, action.Words)> = [("", face.words("All", "Tất cả")), ("pinned", face.words("Pinned", "Đã ghim")), ("texts", face.words("Texts", "Chữ")), ("links", face.words("Links", "Liên kết")), ("pictures", face.words("Pictures", "Ảnh"))]
+    for group in groups_of(clips) { all.push(("$GROUP$group", face.same(group))) }
+    let options: Vec<face.Pick> = []
+    let chosen: u64 = 0
+    for (value, words) in all {
+        let count: u64 = 0
+        for one in clips { if is_in(one, value) { count += 1 } }
+        // A part with nothing in it is no choice, unless the person is there.
+        if count == 0 && value != "" && value != now { continue }
+        if value == now { chosen = options.len() }
+        options.push(face.Pick { words: face.words("${words.en} $count", "${words.vi} $count"), does: .Several([face.keep(PART, value), face.keep(OPEN, ""), face.keep(MORE, "")]) })
+    }
+    .Tabs { options, chosen }
+}
+
+// The list
+
+priv fn rows(facts: face.Facts, all: Vec<clip.Clip>, open: str) -> Vec<face.Piece> {
+    let out: Vec<face.Piece> = []
+    if open == NEW { out.push(.Rows([face.Row { key: NEW, words: face.words("New text", "Đoạn mới"), below: face.words("not saved yet", "chưa lưu"), icon: .Some(.Pencil), is_chosen: true }])) }
+    if all.is_empty() {
+        out.push(.Text { words: face.words("Nothing fits.", "Không thấy gì."), tone: .Plain })
+        return out
+    }
+    let most = ROWS + (std.num.parse_u64(facts.kept(MORE)) ?? 0)
+    let (title, some): (action.Words, Vec<face.Row>) = (face.same(""), [])
+    for i in 0..std.num.min(all.len(), most) {
+        let here = part_of(facts, all[i])
+        if here != title {
+            if !some.is_empty() { out.push(.Rows(std.mem.take(mut some))) }
+            out.push(.Part { words: here.clone(), note: face.same("") })
+            title = here
+        }
+        some.push(row(facts, all[i], "${all[i].id}" == open))
+    }
+    out.push(.Rows(some))
+    if all.len() > most { out.push(.Buttons([face.Button { words: face.words("Show ${std.num.min(all.len() - most, ROWS)} more", "Hiện thêm ${std.num.min(all.len() - most, ROWS)}"), does: face.keep(MORE, "${most}"), look: .Quiet }])) }
+    out
+}
+
+/// The heading that it stands under.
+priv fn part_of(facts: face.Facts, one: clip.Clip) -> action.Words {
+    if one.is_pinned { return face.words("Pinned", "Đã ghim") }
+    if facts.kept(ORDER) == "longest" { return face.words("The others", "Còn lại") }
+    let day = facts.day(one.at)
+    if day == facts.day(facts.now) { face.words("Today", "Hôm nay") } else if day == facts.day(facts.now - 86_400_000) { face.words("Yesterday", "Hôm qua") } else { face.words("Earlier", "Trước đó") }
+}
+
+priv fn kind_words(one: clip.Clip) -> action.Words { match one.kind() { .Text => face.words("Text", "Chữ"), .Link => face.words("Link", "Liên kết"), .Colour(_) => face.words("Colour", "Màu"), .Picture => face.words("Picture", "Ảnh") } }
+
+/// How much it is: characters, or pixels.
+priv fn size_words(one: clip.Clip, length: u64) -> action.Words {
+    if one.picture is .Some(p) { return face.same("${p.width} × ${p.height}") }
+    if length == 1 { face.words("1 character", "1 ký tự") } else { face.words("$length characters", "$length ký tự") }
+}
+
+priv fn when_words(facts: face.Facts, at: i64) -> str {
+    let day = facts.day(at)
+    if day == facts.day(facts.now) || day == facts.day(facts.now - 86_400_000) { facts.clock(at) } else { day }
+}
+
+priv fn row(facts: face.Facts, one: clip.Clip, is_chosen: bool) -> face.Row {
+    let id = "${one.id}"
+    let size = size_words(one, one.length)
+    let when = when_words(facts, one.at)
+    let (en, vi) = if draft_of(facts, id) is .Some(_) { ("not saved · ", "chưa lưu · ") } else { ("", "") }
+    let group = if one.group == "" { "" } else { " · ${one.group}" }
+    let title = if one.name != "" { one.name.clone() } else { one_line(one.text) }
+    face.Row {
+        key: id, words: if title == "" { kind_words(one) } else { face.same(title) }, below: face.words("$en$when · ${size.en}$group", "$vi$when · ${size.vi}$group"),
+        icon: match one.kind() { .Picture => .None, .Link => .Some(.Link), .Colour(_) => .Some(.Palette), .Text => .Some(.Type) }, swatch: if one.kind() is .Colour(rgb) { .Some(rgb) } else { .None },
+        picture: if one.picture is .Some(p) { small_address(p) } else { "" }, is_chosen, does: .Several([face.keep(OPEN, id), face.keep(ASKS, "")]), buttons: [copy(one.id, true)],
+    }
+}
+
+priv fn small_address(p: clip.Picture) -> str { "data:image/jpeg;base64,${p.small}" }
+
+/// The beginning in one line.
+priv fn one_line(text: str) -> str {
+    let out = ""
+    for word in std.text.split_whitespace(text) {
+        if out != "" { out.push(" ") }
+        out.push(word)
+        if out.len() > 160 { break }
+    }
+    if out.len() <= 160 { return out }
+    "${out[..out.floor_char_boundary(160)]}…"
+}
+
+// The chosen one
+
+priv fn copy(id: u64, is_bare: bool) -> face.Button { face.Button { words: face.words("Copy", "Copy"), does: face.call(clip.Actions.Api.copy_again(clip.Which { id })), icon: .Some(.Copy), look: if is_bare { .Quiet } else { .Main }, is_bare } }
+
+priv fn quiet(move words: action.Words, icon: icons.Icon, move does: face.Does) -> face.Button { face.Button { words, does, icon: .Some(icon), look: .Quiet, is_bare: true } }
+
+/// The text as the field has it, with the line breaks of a page. None until all of it has come.
+priv fn text_of(facts: face.Facts, one: clip.Clip) -> Option<str> {
+    let whole = if is_cut(one) { (facts.heard(clip.Actions.Api.whole(clip.Which { id: one.id }))?).text } else { one.text.clone() }
+    .Some(whole.replace("\r\n", "\n"))
+}
+
+priv fn chosen(facts: face.Facts, one: clip.Clip, all: Vec<clip.Clip>) -> Vec<face.Piece> {
+    let id = "${one.id}"
+    let text = text_of(facts, one)
+    let draft: Option<str> = if text is .Some(now) && draft_of(facts, id) is .Some(typed) && typed != now { .Some(typed) } else { .None }
+    // The length counts a line break of Windows as two, and the field has it as one.
+    let size = size_words(one, if draft is .Some(typed) && text is .Some(now) { one.length + std.text.char_count(typed) - std.num.min(std.text.char_count(now), one.length + std.text.char_count(typed)) } else { one.length })
+    let when = when_words(facts, one.at)
+    let title = if one.name == "" { kind_words(one) } else { face.same(one.name) }
+    let (not_en, not_vi) = if draft is .Some(_) { (" · not saved", " · chưa lưu") } else { ("", "") }
+    let first: Vec<face.Button> = if draft is .Some(typed) {
+        [
+            face.Button { words: face.words("Save and copy", "Lưu và copy"), does: saving(one.id, typed, true), icon: .Some(.Copy), look: .Main },
+            save_button(one.id, typed),
+            quiet(face.words("Undo all changes", "Bỏ hết chỗ vừa sửa"), .Undo2, face.keep(draft_key(id), "")),
+        ]
+    } else { [copy(one.id, false)] }
+    first.push(quiet(if one.is_pinned { face.words("Unpin", "Bỏ ghim") } else { face.words("Pin", "Ghim") }, if one.is_pinned { .PinOff } else { .Pin }, face.call(clip.Actions.Api.pin(clip.Pin { id: one.id, is_on: !one.is_pinned }))))
+    first.push(group_button(facts, one))
+    first.push(quiet(face.words("Give it a name", "Đặt tên"), .Pencil, ask("name", one.name)))
+    first.push(quiet(face.words("Forget", "Xoá"), .Trash2, .Several([face.call(clip.Actions.Api.remove(clip.Which { id: one.id })), face.keep(draft_key(id), ""), face.keep(OPEN, next_to(one.id, all, facts.kept(OPEN)))])))
+    let out: Vec<face.Piece> = [
+        .Heading { words: title, note: face.words("${size.en} · $when${if one.group == "" { "" } else { " · ${one.group}" }}$not_en", "${size.vi} · $when${if one.group == "" { "" } else { " · ${one.group}" }}$not_vi") },
+        .Buttons(first),
+    ]
+    if asked(facts, one) is .Some(field) { for piece in field { out.push(piece.clone()) } }
+    if one.picture is .Some(p) {
+        let whole = facts.heard(clip.Actions.Api.whole(clip.Which { id: one.id }))
+        out.push(.Picture {
+            key: "picture $id", name: face.words("Show it on the whole screen", "Xem to cả màn hình"), small: small_address(p), picture: if whole is .Some(w) { "data:image/jpeg;base64,${w.picture}" } else { "" }, wide: p.width, high: p.height,
+            does: face.call(clip.Actions.Api.enlarge(clip.Enlarge { id: one.id, language: language_of(facts.language) })),
+        })
+    } else if text is .Some(now) {
+        let save: Option<face.Button> = if draft is .Some(typed) { .Some(save_button(one.id, typed)) } else { .None }
+        out.push(.Jotting { key: text_key(id), name: face.words("The text, to be changed", "Nội dung, sửa thẳng ở đây"), text: draft ?? now, typed: .KeepAfter { key: draft_key(id), before: "=" }, save })
+    } else { out.push(.Looking(face.words("Reading…", "Đang đọc…"))) }
+    out
+}
+
+priv fn save_button(id: u64, text: str) -> face.Button { face.Button { words: face.words("Save", "Lưu"), does: saving(id, text, false), icon: .Some(.Check) } }
+
+/// The whole text is asked for again before the draft goes, so that the old one never shows in between.
+priv fn saving(id: u64, text: str, then_copy: bool) -> face.Does {
+    .Several([face.call(clip.Actions.Api.rewrite(clip.Rewrite { id, text: text.clone(), then_copy })), face.call(clip.Actions.Api.whole(clip.Which { id })), face.keep(draft_key("$id"), "")])
+}
+
+/// What to show when this one is gone. Nothing was pressed in a narrow window, so the list stays there.
+priv fn next_to(id: u64, all: Vec<clip.Clip>, open: str) -> str {
+    if open == "" { return "" }
+    for i in 0..all.len() { if all[i].id == id { return if i + 1 < all.len() { "${all[i + 1].id}" } else if i > 0 { "${all[i - 1].id}" } else { "" } } }
+    ""
+}
+
+priv fn ask(what: str, now: str) -> face.Does { .Several([face.keep(ASKS, what), face.keep(ANSWER, now), .Focus { key: "answer" }]) }
+
+priv fn group_button(facts: face.Facts, one: clip.Clip) -> face.Button {
+    let entries: Vec<face.Entry> = [face.Entry { words: face.same(group), does: face.call(clip.Actions.Api.sort(clip.Sort { id: one.id, group: group.clone() })), icon: .Some(if group == one.group { .Check } else { .Folder }) } for group in groups_of(shelf_of(facts).clips)]
+    entries.push(face.Entry { words: face.words("New group…", "Nhóm mới…"), does: ask("group", ""), icon: .Some(.FolderPlus), is_parted: entries.len() > 0 })
+    if one.group != "" { entries.push(face.Entry { words: face.words("Take it out of the group", "Bỏ khỏi nhóm"), does: face.call(clip.Actions.Api.sort(clip.Sort { id: one.id, group: "" })), icon: .Some(.X) }) }
+    face.Button { words: face.words("Put it into a group", "Cho vào nhóm"), does: .Nothing, icon: .Some(.Folder), look: .Quiet, is_bare: true, menu: entries }
+}
+
+/// The field for a name or a new group, once one of the buttons has asked for it.
+priv fn asked(facts: face.Facts, one: clip.Clip) -> Option<Vec<face.Piece>> {
+    let (what, answer) = (facts.kept(ASKS), facts.kept(ANSWER))
+    if what == "" { return .None }
+    let is_name = what == "name"
+    let call = if is_name { face.call(clip.Actions.Api.rename(clip.Rename { id: one.id, name: answer.clone() })) } else { face.call(clip.Actions.Api.sort(clip.Sort { id: one.id, group: answer.clone() })) }
+    let set = face.Button { words: face.words("Done", "Xong"), does: .Several([call, face.keep(ASKS, "")]), icon: .Some(.Check) }
+    .Some([
+        .Field {
+            key: "answer", name: if is_name { face.words("Name, to find it by", "Tên, để dễ tìm") } else { face.words("Name of the new group", "Tên nhóm mới") }, example: if is_name { face.words("my address", "địa chỉ nhà") } else { face.words("Work", "Công việc") },
+            value: answer.clone(), icon: .None, typed: .Keep { key: ANSWER }, wrong: face.same(""), enter: .Some(set.clone()), using: .Ready,
+        },
+        .Buttons([set, face.Button { words: face.words("Cancel", "Huỷ"), does: face.keep(ASKS, ""), look: .Quiet }]),
+    ])
+}
+
+/// A text that the person writes here.
+priv fn written(facts: face.Facts) -> Vec<face.Piece> {
+    let text = draft_of(facts, NEW) ?? ""
+    let over: face.Does = .Several([face.call(clip.Actions.Api.write(clip.Write { text: text.clone() })), face.keep(draft_key(NEW), ""), face.keep(PART, ""), face.keep(TYPED, ""), face.keep(OPEN, "")])
+    let save = face.Button { words: face.words("Save", "Lưu"), does: over, icon: .Some(.Check), look: .Main, using: if text.trim() == "" { .Off(face.words("Type something first.", "Hãy gõ gì đó trước.")) } else { .Ready } }
+    [
+        .Heading { words: face.words("New text", "Đoạn mới"), note: face.words("It is pinned, and the small panel has it too.", "Lưu xong sẽ được ghim, bảng nhỏ cũng có.") },
+        .Buttons([save.clone(), face.Button { words: face.words("Cancel", "Huỷ"), does: .Several([face.keep(OPEN, ""), face.keep(draft_key(NEW), "")]), look: .Quiet }]),
+        .Jotting { key: text_key(NEW), name: face.words("The new text", "Nội dung đoạn mới"), text, typed: .KeepAfter { key: draft_key(NEW), before: "=" }, save: if text.trim() == "" { .None } else { .Some(save) } },
+    ]
+}
