@@ -33,6 +33,8 @@ pub struct Shell {
     pub pane: notepad.Pane
     /// The other half of a split note.
     pub half: notepad.Pane
+    /// The field of many lines on the page.
+    pub jot: Jot
     edges: Edges = Edges {}
     held_tab: Option<HeldTab> = .None
     pub studio: Studio = Studio {}
@@ -62,8 +64,8 @@ priv const SLIDER_RESTS: i64 = 250
 
 pub enum Order {
     Copy(str),
-    /// The text of the clipboard goes to [[Msg.Note]].
-    Paste,
+    /// The text of the clipboard is wanted there, as [[Msg.Note]] or [[Msg.Jot]].
+    Paste(Into),
     /// To be given to [[Shell.new]] the next time. An empty value is to be forgotten.
     Keep { key: str, value: str },
     ToFront,
@@ -85,6 +87,9 @@ pub enum Order {
     /// The program behind it ended, or is another version: both have to be started anew.
     Restart,
 }
+
+@derive(Copy, Eq)
+pub enum Into { Note, Jot }
 
 pub enum Msg {
     Nothing
@@ -113,6 +118,11 @@ pub enum Msg {
     Note(notepad.At)
     /// In the other half of a split one.
     Half(notepad.At)
+    /// In the field of many lines, and the room that it has.
+    Jot(notepad.At)
+    JotSized { wide: f32, high: f32 }
+    /// Ctrl+S in it.
+    JotSaved
     Edge(AtEdge)
     Tab(AtTab)
     /// The room that each half has; a note that is not split is the first.
@@ -139,7 +149,7 @@ pub enum Msg {
 pub fn Shell.new(move client: client.Client, move look: kit.Look, move kept: Map<str, str>) -> Shell {
     client.find_again(mut kept)
     Shell {
-        pane: notepad.Pane.new(move kept), half: notepad.Pane.new_half()
+        pane: notepad.Pane.new(move kept), half: notepad.Pane.new_half(), jot: Jot.new()
         client: move client, look: move look, menu: kit.Shown<kit.Menu> {}, question: kit.Shown<kit.Question> {}, large: kit.Shown<kit.Large> {}, notices: kit.Notices.new(), command: kit.Shown<kit.Command> {},
     }
 }
@@ -241,6 +251,9 @@ pub fn on(mut s: Shell, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .NoteSized { is_half, wide, high } => if is_half { s.half.sized(wide, high) } else { s.pane.sized(wide, high) }
         .Picture(one) => if !s.thumbs.came(one) { if !one.is_large && s.half.waits_for(one.key) { s.half.picture_came(one) } else { s.pane.picture_came(one) } }
+        .Jot(at) => s.in_jot(move at)
+        .JotSized { wide, high } => s.jot.pane.sized(wide, high)
+        .JotSaved => s.save_jot()
         .Edge(at) => s.at_edge(move at)
         .Tab(at) => s.at_tab(move at)
         .Studio(at) => s.at_studio(move at)
@@ -258,6 +271,7 @@ pub fn on(mut s: Shell, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             let _ = s.client.tick(now)
             s.pane.tick(s.is_front, now)
             s.half.tick(s.is_front, now)
+            s.jot.pane.tick(s.is_front, now)
         }
     }
     s.settle(mut cmds)
@@ -269,7 +283,10 @@ pub fn on(mut s: Shell, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
 }
 
 /// Where the piece with this key stands, see [[pieces]].
-priv fn place_id(s: Shell, key: str) -> ui.Id { (s.panel_id() ?? page_id(s.client.facts.place)).child("$key place") }
+priv fn place_id(s: Shell, key: str) -> ui.Id {
+    if s.client.page.halves is .Some(halves) && halves.shown.any({ piece => key_of(piece, 0) == key }) { return halves_id(s.client.facts.place).child("shown").child("$key place") }
+    (s.panel_id() ?? page_id(s.client.facts.place)).child("$key place")
+}
 
 /// Takes over what the client has for the window.
 fn Shell.settle(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
@@ -277,6 +294,7 @@ fn Shell.settle(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
     let _ = s.client.refresh()
     s.dress()
     s.write(mut cmds)
+    s.follow_jot()
     s.follow_studio()
     s.follow_thumbs()
     s.follow_music(mut cmds)
@@ -308,7 +326,11 @@ priv fn Shell.take_news(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
             .Item { tag, item } => if is_music(tag) { s.music_heard(tag, item, mut cmds) } else if lumen.room.is_own(tag) { s.studio_heard(tag, item) } else { s.pane.hear(tag, item, s.client.facts.now) }
             .Ended { tag, result } => if is_music(tag) { s.music_ended(tag, result, mut cmds) } else if lumen.room.is_own(tag) { s.studio_ended(tag, result) } else { s.pane.ended(tag, result, s.client.facts.now) }
             .Back => s.pane.back(s.client.facts.now)
-            .Focus(key) => cmds.focus(kit.field_text(place_id(s, key).child(key).child("field")))
+            .Focus(key) => {
+                // The same press may have brought the field to the page.
+                let _ = s.client.refresh()
+                cmds.focus(if s.jot_key() == key { jot_in(place_id(s, key), key) } else { kit.field_text(place_id(s, key).child(key).child("field")) })
+            }
             .Tell(word) => if word == SHOW { s.orders.push(.Show(s.studio.saved.clone())) } else if s.studio.is_here && word != face.APART { s.tell_studio(word) } else { s.pane.tell(word, s.client.facts.now) }
             .Failed(words) => s.notices.fail(kit.Notice { says: s.say(words) })
             .Stay(key, value) => s.orders.push(.Keep { key: key.clone(), value: value.clone() })
