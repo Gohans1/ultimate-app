@@ -17,14 +17,18 @@ priv const RAW: str = ":text"
 /// No folder has a name that begins with a colon either.
 priv const LOOK: str = ":look"
 
+/// What projects keep for the person.
+priv const PROJECTS: str = ":human"
+
 /// Before the path of a file on this computer, encoded as one name: somebody opened it from Explorer.
 const FILE: str = ":file"
 
-priv enum At { Home, Look, File(str), Folder(str), Note(str), Raw(str) }
+priv enum At { Home, Look, Projects, File(str), Folder(str), Note(str), Raw(str) }
 
 priv fn at(facts: face.Facts) -> At {
     if facts.place.len() < 2 { return .Home }
     if facts.place[1] == LOOK { return .Look }
+    if facts.place[1] == PROJECTS { return .Projects }
     if facts.place[1] == FILE { return .File(if facts.place.len() > 2 { notes.rules.last_name(facts.place[2]) } else { "" }) }
     let address = "/${std.text.join(facts.place[1..].to_vec(), "/")}"
     if (try address.strip_suffix(RAW)) is .Ok(file) { return .Raw(file.clone()) }
@@ -55,7 +59,7 @@ priv fn follows(move facts: face.Facts) -> Vec<face.Follow> {
     let all = [face.follow(notes.Actions.Api.watch_shelf())].to_vec()
     match at(facts) {
         .Home => if search(facts) is .Some(request) { all.push(face.follow(request)) }
-        .Look => {}
+        .Look | .Projects => {}
         .File(path) => all.push(face.follow(find_file(path)))
         .Folder(address) => all.push(face.follow(watch(address)))
         .Note(address) => if folder_of(address) != "" { all.push(face.follow(watch(folder_of(address)))) }
@@ -78,6 +82,7 @@ priv fn page(move facts: face.Facts) -> face.Page {
     let page = match at(facts) {
         .Home => home(facts)
         .Look => looks(facts)
+        .Projects => projects(facts)
         .File(path) => file(facts, path)
         .Folder(address) => folder(facts, address)
         .Note(address) => note(facts, address)
@@ -88,8 +93,9 @@ priv fn page(move facts: face.Facts) -> face.Page {
 }
 
 /// The names on the way to a folder or note, each with its page.
-priv fn way(address: str) -> Vec<(action.Words, str)> {
+priv fn way(facts: face.Facts, address: str) -> Vec<(action.Words, str)> {
     let out: Vec<(action.Words, str)> = []
+    if facts.heard(notes.Actions.Api.watch_shelf()) is .Some(shelf) && shelf.projects.any({ one => one.address == address || address.starts_with("${one.address}/") }) { out.push((FOR_PEOPLE, "/notes/$PROJECTS")) }
     let names = notes.rules.split_href(address)
     let place = ""
     let parts: Vec<str> = [part.clone() for part in address.split("/") if part != ""]
@@ -130,6 +136,12 @@ priv fn home(facts: face.Facts) -> face.Page {
             page.body = body
             return page
         }
+    }
+    body.push(.Heading { words: FOR_PEOPLE, note: WRITTEN })
+    if shelf.projects.is_empty() { body.push(none_yet()) } else {
+        body.push(.Rows([face.Row {
+            key: one.address.clone(), words: face.same(one.name), below: face.same(one.path), note: count(one.notes.len()), icon: .Some(.BookOpen), is_changed: one.notes.any({ note => note.is_changed }), does: face.go(place_of(one.address)), menu: project_menu(facts, one),
+        } for one in shelf.projects]))
     }
     let waiting: Vec<str> = [address.clone() for address in facts.kept(notes.WAITING).split("\n") if address != ""]
     if !waiting.is_empty() {
@@ -173,6 +185,36 @@ priv fn home(facts: face.Facts) -> face.Page {
         body.push(.Rows(rows))
     }
     page.body = body
+    page
+}
+
+priv const FOR_PEOPLE: action.Words = face.same("human/")
+priv const WRITTEN: action.Words = face.words("what your projects have written for you", "những gì các project viết cho bạn đọc")
+
+priv fn none_yet() -> face.Piece { .Text { words: face.words("No project on this computer has a folder human with notes in it yet. Once one has, it stands here by itself.", "Chưa project nào trên máy có folder human chứa ghi chú. Khi có, nó tự hiện ở đây."), tone: .Plain } }
+
+priv fn count(notes: u64) -> action.Words { if notes == 1 { face.words("1 note", "1 ghi chú") } else { face.words("$notes notes", "$notes ghi chú") } }
+
+priv fn project_menu(facts: face.Facts, one: notes.Project) -> Vec<face.Entry> {
+    let out: Vec<face.Entry> = []
+    show(facts, one.address, mut out)
+    out.push(copy_path(one.path))
+    out
+}
+
+/// The notes of all projects on one page, so that each is one press away.
+priv fn projects(facts: face.Facts) -> face.Page {
+    let page = face.Page { deeper: [(FOR_PEOPLE, "")], width: .Whole }
+    let .Some(shelf) = facts.heard(notes.Actions.Api.watch_shelf()) else {
+        page.body = [.Looking(face.words("Opening…", "Đang mở…"))]
+        return page
+    }
+    if shelf.projects.is_empty() { page.body = [none_yet()] }
+    for one in shelf.projects {
+        page.body.push(.Heading { words: face.same(one.name), note: face.same(one.path) })
+        let seen = notes.Folder { address: one.address.clone(), name: one.name.clone(), path: one.path.clone(), folders: one.folders.clone(), notes: one.notes.clone(), others: [] }
+        page.body.push(.Rows(rows_of(facts, seen, "", false)))
+    }
     page
 }
 
@@ -343,7 +385,7 @@ priv fn entry_menu(facts: face.Facts, one: notes.Entry, folder: str, is_note: bo
 // A folder
 
 priv fn folder(facts: face.Facts, address: str) -> face.Page {
-    let page = face.Page { deeper: way(address), width: .Whole, tools: [new_note(address)] }
+    let page = face.Page { deeper: way(facts, address), width: .Whole, tools: [new_note(address)] }
     let .Some(seen) = facts.heard(watch(address)) else {
         page.body = [.Looking(face.words("Opening…", "Đang mở…"))]
         return page
@@ -391,7 +433,7 @@ priv fn rows_of(facts: face.Facts, seen: notes.Folder, open: str, is_all: bool) 
 // A note, and a file that is none
 
 priv fn note(facts: face.Facts, address: str) -> face.Page {
-    let page = face.Page { deeper: way(address), width: .Whole }
+    let page = face.Page { deeper: way(facts, address), width: .Whole }
     // Without the note on the page its last words are saved under the old name.
     if facts.kept(notes.FORM) == "rename the open $address" {
         page.body = renaming(facts, address, true)
@@ -412,7 +454,7 @@ priv fn note(facts: face.Facts, address: str) -> face.Page {
 priv const RAW_MOST: u64 = 200_000
 
 priv fn raw(facts: face.Facts, address: str) -> face.Page {
-    let page = face.Page { deeper: way(address), width: .Whole }
+    let page = face.Page { deeper: way(facts, address), width: .Whole }
     let .Some(seen) = facts.heard(look(address)) else {
         page.body = [.Looking(face.words("Opening…", "Đang mở…"))]
         return page
@@ -460,10 +502,12 @@ priv fn file(facts: face.Facts, path: str) -> face.Page {
 priv fn branches(move facts: face.Facts) -> Vec<face.Branch> {
     let .Some(shelf) = facts.heard(notes.Actions.Api.watch_shelf()) else { return [] }
     let out: Vec<face.Branch> = []
+    out.push(face.Branch { place: "/notes/$PROJECTS", title: FOR_PEOPLE, icon: .Some(.BookOpen) })
+    for one in shelf.projects { out.push(face.Branch { place: place_of(one.address), title: face.same(one.name), depth: 2, is_changed: one.notes.any({ note => note.is_changed }) }) }
     for one in shelf.pins {
         out.push(face.Branch { place: place_of(one.address), title: face.same(notes.rules.without_md(one.name)), icon: .Some(if one.is_note { .FileText } else { .Folder }), is_changed: one.is_changed })
     }
-    let here: str = match at(facts) { .Home | .Look | .File(_) => "", .Folder(address) => address, .Note(address) | .Raw(address) => folder_of(address) }
+    let here: str = match at(facts) { .Home | .Look | .Projects | .File(_) => "", .Folder(address) => address, .Note(address) | .Raw(address) => folder_of(address) }
     for place in shelf.places {
         if place.is_note {
             out.push(face.Branch { place: place_of(place.address), title: face.same(notes.rules.without_md(place.name)), icon: .Some(.FileText), is_changed: place.is_changed })
@@ -497,7 +541,10 @@ priv fn finds(move facts: face.Facts, move typed: str) -> Vec<face.Row> {
         for one in shelf.pins { known.push((one.address.clone(), one.name.clone(), one.path.clone())) }
         for one in alone_in(shelf) { known.push((one.address.clone(), one.name.clone(), one.path.clone())) }
     }
-    let near: str = match at(facts) { .Folder(address) => address, .Note(address) => folder_of(address), .Home | .Look | .File(_) | .Raw(_) => "" }
+    let near: str = match at(facts) { .Folder(address) => address, .Note(address) => folder_of(address), .Home | .Look | .Projects | .File(_) | .Raw(_) => "" }
+    if facts.heard(notes.Actions.Api.watch_shelf()) is .Some(shelf) {
+        for one in shelf.projects { if one.address != near { for note in one.notes { if !note.is_pinned { known.push((note.address.clone(), note.name.clone(), "${one.path}\\${note.name}")) } } } }
+    }
     if near != "" && facts.heard(watch(near)) is .Some(seen) { for one in seen.notes { if !one.is_pinned { known.push((one.address.clone(), one.name.clone(), "${seen.path}\\${one.name}")) } } }
     for (address, name, path) in known {
         if out.len() == 5 { break }

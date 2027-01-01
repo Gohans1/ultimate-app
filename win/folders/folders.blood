@@ -1,0 +1,164 @@
+namespace win.folders
+
+@derive(Eq, Show)
+pub enum News {
+    /// From now on nothing is missed, so this is the time to look at how things are.
+    Begun
+    /// The path of a folder that was made, renamed or deleted, with its old name or its new one.
+    Folder(str)
+    /// There were more changes at once than Windows keeps, and some are lost.
+    Lost
+}
+
+/// What the one who follows does between the news.
+@derive(Copy, Eq, Show)
+pub enum Turn {
+    Over
+    /// Nothing but waiting for news. The next turn comes in half a second at the latest.
+    Rest
+    /// It has more work, and gets the next turn as soon as the news of this moment are told.
+    Again
+}
+
+pub shareable service Folders {
+    /// The drives that are built in, such as `C:\`. Not sticks, discs, the drives of other computers and those of cloud programs.
+    fn drives() -> Vec<str>;
+    /// Tells `heard` of the folders anywhere below `starts`, until `turn` says that it is over, or nothing can be watched and it has
+    /// no more work. Keeps its thread, and gives way to every other one while `heard` and `turn` run.
+    fn follow(starts: Vec<str>, turn: || -> Turn, heard: |News| -> ());
+}
+
+priv shareable extern service FoldersApi {
+    fn drives() -> u32 = "GetLogicalDrives";
+    fn drive_kind(@ptr root: [u16]) -> u32 = "GetDriveTypeW";
+    fn volume(@ptr root: [u16], name: u64, name_room: u32, number: u64, longest: u64, flags: u64, @ptr mut system: [u16], system_room: u32) -> i32 = "GetVolumeInformationW";
+    fn open(@ptr path: [u16], access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn event(security: u64, is_manual: i32, is_set: i32, name: u64) -> u64 = "CreateEventW";
+    fn watch(folder: u64, into: u64, size: u32, is_deep: i32, what: u32, got: u64, overlapped: u64, done: u64) -> i32 = "ReadDirectoryChangesW";
+    fn wait(count: u32, @ptr events: [u64], is_all: i32, milliseconds: u32) -> u32 = "WaitForMultipleObjects";
+    fn result(folder: u64, overlapped: u64, mut got: u32, waits: i32) -> i32 = "GetOverlappedResult";
+    fn cancel(folder: u64, overlapped: u64) -> i32 = "CancelIoEx";
+    fn thread() -> u64 = "GetCurrentThread";
+    fn set_priority(thread: u64, priority: i32) -> i32 = "SetThreadPriority";
+}
+
+/// What a program provides on the real Windows, beside [[win.sys.Kernel]].
+pub bundle Live = { FoldersApi, Folders.Live }
+
+priv const FIXED: u32 = 3 // DRIVE_FIXED
+/// Room for some thousand names, so that what happens during a long look is not lost.
+priv const ROOM: u64 = 1 << 18
+priv const NAMES_OF_FOLDERS: u32 = 2 // FILE_NOTIFY_CHANGE_DIR_NAME
+
+/// Google Drive says that it is a fixed drive too, with FAT32, and asks the network for every folder.
+priv fn is_on_disk(root: str) -> bool needs { FoldersApi } {
+    let system: Vec<u16> = Vec.filled<u16>(32, 0)
+    if FoldersApi.volume(win.sys.wide(root), 0, 0, 0, 0, 0, mut system, 32) == 0 { return false }
+    let name = win.sys.from_wide(system)
+    name == "NTFS" || name == "ReFS"
+}
+
+/// One place that Windows watches. It writes into `news` and `state` at any time, so both stay where they are.
+priv linear struct Watch { path: str, folder: u64, event: u64, news: win.sys.Block, state: win.sys.Block }
+
+priv fn Watch.open(path: str) -> Watch needs { FoldersApi, win.sys.Kernel } fails { win.sys.OsError } {
+    // FILE_LIST_DIRECTORY; sharing everything; OPEN_EXISTING; FILE_FLAG_BACKUP_SEMANTICS and FILE_FLAG_OVERLAPPED
+    let folder = win.sys.check_handle(FoldersApi.open(win.sys.wide(path), 1, 7, 0, 3, 0x4200_0000, 0))?
+    errdefer win.sys.Kernel.close_handle(folder)
+    let event = win.sys.check_handle(FoldersApi.event(0, 1, 0, 0))?
+    let w = Watch { path: path.clone(), folder, event, news: win.sys.Block.new(ROOM), state: win.sys.Block.new(32) }
+    if (try w.ask()) is .Err(e) {
+        w.close()
+        fail e
+    }
+    w
+}
+
+/// Windows collects from the first call on, also between two of them.
+priv fn Watch.ask(w: Watch) needs { FoldersApi, win.sys.Kernel } fails { win.sys.OsError } {
+    for at in [0u64, 8, 16] { win.sys.store_u64(w.state.address + at, 0) }
+    win.sys.store_u64(w.state.address + 24, w.event) // hEvent of OVERLAPPED
+    win.sys.check(FoldersApi.watch(w.folder, w.news.address, ROOM.to_u32(), 1, NAMES_OF_FOLDERS, 0, w.state.address, 0))?
+}
+
+/// What came. Empty when some are lost, and none when the place is gone.
+priv fn Watch.take(w: Watch) -> Option<Vec<str>> needs { FoldersApi, win.sys.Kernel } {
+    let got: u32 = 0
+    if FoldersApi.result(w.folder, w.state.address, mut got, 0) == 0 { return .None }
+    let out = names_in(win.sys.load_bytes(w.news.address, got.to_u64()))
+    if (try w.ask()) is .Err(_) { return .None }
+    .Some(out)
+}
+
+priv fn Watch.close(move w: Watch) needs { FoldersApi, win.sys.Kernel } {
+    let Watch { path: _, folder, event, news, state } = move w
+    let _ = FoldersApi.cancel(folder, state.address)
+    // Only when this has ended does nobody write into the memory any more.
+    let got: u32 = 0
+    let _ = FoldersApi.result(folder, state.address, mut got, 1)
+    let _ = win.sys.Kernel.close_handle(folder)
+    let _ = win.sys.Kernel.close_handle(event)
+    win.sys.Block.free(move news)
+    win.sys.Block.free(move state)
+}
+
+/// The names in a list of `FILE_NOTIFY_INFORMATION`.
+fn names_in(list: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at + 12 <= list.len() {
+        let size = std.bytes.load_u32_le(list, at + 8).to_u64()
+        out.push(win.sys.from_wide(win.sys.units_of(list[at + 12..at + 12 + size])))
+        let next = std.bytes.load_u32_le(list, at).to_u64()
+        if next == 0 { break }
+        at += next
+    }
+    out
+}
+
+pub layer Folders.Live: Folders needs { FoldersApi, win.sys.Kernel } {
+    fn drives() -> Vec<str> {
+        let all = FoldersApi.drives()
+        let out: Vec<str> = []
+        for i in 0..26u32 {
+            if all >> i & 1 == 0 { continue }
+            let root = "${"ABCDEFGHIJKLMNOPQRSTUVWXYZ"[i.to_u64()..i.to_u64() + 1]}:\\"
+            if FoldersApi.drive_kind(win.sys.wide(root)) == FIXED && is_on_disk(root) { out.push(root) }
+        }
+        out
+    }
+    fn follow(starts: Vec<str>, turn: || -> Turn, heard: |News| -> ()) {
+        let all: Vec<Watch> = Vec.new_linear<Watch>()
+        for path in starts { if (try Watch.open(path)) is .Ok(w) { all.push_linear(move w) } }
+        // Also reads the disk only when nobody else does: THREAD_MODE_BACKGROUND_BEGIN and _END.
+        let _ = FoldersApi.set_priority(FoldersApi.thread(), 0x10000)
+        defer FoldersApi.set_priority(FoldersApi.thread(), 0x20000)
+        heard(.Begun)
+        let events: Vec<u64> = [w.event for w in all]
+        let places: Vec<u64> = [i for i in 0..all.len()]
+        loop {
+            let now = turn()
+            if now == .Over || (now == .Rest && events.is_empty()) { break }
+            if events.is_empty() { continue }
+            let which = FoldersApi.wait(events.len().to_u32(), events, 0, if now == .Again { 0 } else { 500 }).to_u64()
+            if which >= events.len() { continue }
+            let at = places[which]
+            match all[at].take() {
+                .Some(names) => if names.is_empty() { heard(.Lost) } else { for name in names { heard(.Folder("${all[at].path}$name")) } },
+                .None => { let _ = try events.remove(which); let _ = try places.remove(which) }
+            }
+        }
+        std.Vec.drain_with(move all) { move w => w.close() }
+    }
+}
+
+/// Tells `news`, one after the other, each followed by all the turns that it makes, and then the following is over.
+pub layer Folders.Test(drives: Vec<str>, news: Vec<News>): Folders {
+    fn drives() -> Vec<str> { drives.clone() }
+    fn follow(starts: Vec<str>, turn: || -> Turn, heard: |News| -> ()) {
+        for one in news {
+            heard(one.clone())
+            while turn() == .Again {}
+        }
+    }
+}

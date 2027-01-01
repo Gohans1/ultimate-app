@@ -1,0 +1,165 @@
+/// The folder `human` of every project on this computer: agents write there what a person should read. All of them are found
+/// without being chosen. The drives are looked through once after the start, and from then on Windows tells of new folders.
+namespace notes.engine
+
+priv const FOR_PEOPLE: str = "human"
+
+/// What is in the folder of a project.
+priv const SIGNS: [str; 9] = [".git", "AGENTS.md", "CLAUDE.md", "package.json", "workspace.blood", "package.blood", "Cargo.toml", "pyproject.toml", "go.mod"]
+
+/// Folders of Windows and of programs, with many thousand others in them. In small letters.
+priv const PASSED_OVER: [str; 6] = ["node_modules", "windows", "program files", "program files (x86)", "programdata", "appdata"]
+/// The same inside a project: what it makes.
+priv const MADE: [str; 6] = ["target", "dist", "build", "out", "venv", "__pycache__"]
+
+/// So long after a look through the drives the next one may come at the earliest, when news were lost.
+priv const LOOK_AGAIN_MS: i64 = 30 * 60 * 1000
+
+@derive(std.Default)
+priv struct Known {
+    found: Vec<notes.files.ProjectFolder> = []
+    /// The folders that the look through the drives has still to see. Empty when there is none.
+    waiting: Vec<str> = []
+    /// When the last look was over.
+    looked_at: i64 = 0
+    /// Something may have been missed, so another look is needed.
+    is_due: bool = false
+}
+
+/// As it was when the program ran last, so the pages have it at once.
+priv fn known_before(files: notes.files.NoteFiles) -> Known needs { notes.files.Disk } {
+    let roots = files.roots()
+    Known { found: [notes.files.ProjectFolder { project: root.name.clone(), path: root.path.clone() } for root in roots if root.is_project] }
+}
+
+/// Takes the state out while it works: whoever holds the lock may not use the disk. Hearing and looking take turns in one thread.
+priv fn hear(desk: Desk, known: std.sync.Mutex<Known>, news: win.folders.News) needs { notes.files.Disk, std.sys.Fs } {
+    let k = known.with { mut k => std.mem.take(mut k) }
+    if news is .Folder(path) { take_news(desk, mut k, path) } else { k.is_due = true }
+    known.with { mut old => old = k }
+}
+
+/// Looks into one more folder, so that news never wait for the whole look: a hard disk takes many minutes.
+priv fn look_on(desk: Desk, known: std.sync.Mutex<Known>, drives: Vec<str>) -> win.folders.Turn needs { notes.files.Disk, std.sys.Fs } {
+    let k = known.with { mut k => std.mem.take(mut k) }
+    let turn = next_look(desk, mut k, drives)
+    known.with { mut old => old = k }
+    turn
+}
+
+priv fn next_look(desk: Desk, mut k: Known, drives: Vec<str>) -> win.folders.Turn needs { notes.files.Disk, std.sys.Fs } {
+    if k.waiting.is_empty() {
+        if !k.is_due || (k.looked_at != 0 && now_ms() - k.looked_at < LOOK_AGAIN_MS) { return .Rest }
+        k.is_due = false
+        for i in 0..drives.len() { k.waiting.push(drives[drives.len() - 1 - i].clone()) }
+    }
+    let folder = k.waiting.pop() ?? return .Rest
+    let count = k.found.len()
+    look_into(folder, mut k)
+    if k.waiting.is_empty() {
+        k.looked_at = now_ms()
+        forget_gone(mut k)
+    }
+    if k.waiting.is_empty() || k.found.len() != count { keep(desk, k.found) }
+    if k.waiting.is_empty() { .Rest } else { .Again }
+}
+
+priv fn forget_gone(mut k: Known) needs { std.sys.Fs } { k.found.retain { one => std.sys.Fs.exists(one.path) ?? true } }
+
+priv fn keep(desk: Desk, found: Vec<notes.files.ProjectFolder>) needs { notes.files.Disk } {
+    // A file that cannot be written now is written after the next news.
+    if (try desk.files.keep_projects(found)) == .Ok(true) { touch(desk) }
+}
+
+/// A folder was made, renamed or deleted.
+priv fn take_news(desk: Desk, mut k: Known, path: str) needs { notes.files.Disk, std.sys.Fs } {
+    let (above, name) = parted(path)
+    let is_about_known = k.found.any({ one => one.path.lower().starts_with("${path.lower()}\\") || one.path.lower() == path.lower() })
+    let project = if name.lower() == FOR_PEOPLE || name == ".git" { above } else { path.clone() }
+    if !is_about_known && project == path && path.lower().split("\\").any({ part => is_in(PASSED_OVER, part) || is_in(MADE, part) }) { return }
+    let count = k.found.len()
+    forget_gone(mut k)
+    if folder_for_people(project, std.sys.Fs.list(project) ?? []) is .Some(one) { add(mut k.found, one) } else if k.found.len() == count { return }
+    keep(desk, k.found)
+}
+
+priv fn add(mut found: Vec<notes.files.ProjectFolder>, one: notes.files.ProjectFolder) {
+    if !found.any({ known => known.path.lower() == one.path.lower() }) { found.push(one.clone()) }
+}
+
+/// Links are not followed.
+priv fn look_into(folder: str, mut k: Known) needs { std.sys.Fs } {
+    let inside = std.sys.Fs.list(folder) ?? return
+    if folder_for_people(folder, inside) is .Some(one) { add(mut k.found, one) }
+    let is_project = has_sign(inside)
+    for one in inside {
+        if one.kind != .Dir { continue }
+        let name = one.name.lower()
+        if one.name == ".git" {
+            for tree in worktrees(below(folder, one.name)) { if folder_for_people(tree, std.sys.Fs.list(tree) ?? []) is .Some(own) { add(mut k.found, own) } }
+        }
+        if name.starts_with(".") || name.starts_with("$$") || name == FOR_PEOPLE || is_in(PASSED_OVER, name) || (is_project && is_in(MADE, name)) { continue }
+        k.waiting.push(below(folder, one.name))
+    }
+}
+
+priv fn is_in(names: [str], name: str) -> bool { names.any({ one => one == name }) }
+
+priv fn has_sign(inside: Vec<std.sys.DirEntry>) -> bool { inside.any({ one => is_in(SIGNS, one.name) }) }
+
+priv fn folder_for_people(folder: str, inside: Vec<std.sys.DirEntry>) -> Option<notes.files.ProjectFolder> needs { std.sys.Fs } {
+    if !has_sign(inside) { return .None }
+    for one in inside {
+        if one.kind == .Dir && one.name.lower() == FOR_PEOPLE { return .Some(notes.files.ProjectFolder { project: project_name(folder), path: below(folder, one.name) }) }
+    }
+    .None
+}
+
+/// The checkouts that Git knows beside the first one. They often lie in hidden folders, which nobody looks through.
+priv fn worktrees(git: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for one in std.sys.Fs.list("$git\\worktrees") ?? [] {
+        // `C:/work/garden-2/.git`
+        let text = (std.sys.Fs.read_text("$git\\worktrees\\${one.name}\\gitdir") ?? "").trim().replace("/", "\\")
+        if (try text.strip_suffix("\\.git")) is .Ok(folder) { out.push(folder.clone()) }
+    }
+    out
+}
+
+/// The name of its folder. A further checkout has that of the first one and the branch: `garden (roses)`.
+priv fn project_name(folder: str) -> str needs { std.sys.Fs } {
+    let (_, own) = parted(folder)
+    // `gitdir: C:/work/garden/.git/worktrees/garden-2`, in a file instead of a folder.
+    let text = (std.sys.Fs.read_text("$folder\\.git") ?? "").trim().replace("/", "\\")
+    let .Ok(git) = try text.strip_prefix("gitdir: ") else { return own }
+    let .Ok(end) = try git.find("\\.git\\worktrees\\") else { return own }
+    let (_, first) = parted(git[..end].clone())
+    let head = (std.sys.Fs.read_text("$git\\HEAD") ?? "").trim().clone()
+    let .Ok(branch) = try head.strip_prefix("ref: refs/heads/") else { return "$first ($own)" }
+    "$first (${branch.replace("/", "-")})"
+}
+
+priv fn below(folder: str, name: str) -> str { if folder.ends_with("\\") { "$folder$name" } else { "$folder\\$name" } }
+
+/// The folder that a path is in, and its last name.
+priv fn parted(path: str) -> (str, str) {
+    let parts = path.split("\\")
+    let name = parts[parts.len() - 1].clone()
+    (path[..path.len() - std.num.min(path.len(), name.len() + 1)].clone(), name)
+}
+
+/// What the notes of each project are, in the order of their names. Without those that have none, and a further checkout only
+/// when something else is in it.
+priv fn projects(files: notes.files.NoteFiles, pins: Vec<str>) -> Vec<notes.Project> needs { notes.files.Disk, std.tasks.Tasks } {
+    let out: Vec<notes.Project> = []
+    for root in files.roots() {
+        if !root.is_project { continue }
+        let listing = files.list(root.name, "") ?? continue
+        if listing.notes.is_empty() && listing.folders.is_empty() { continue }
+        if out.any({ known => files.are_alike(known.name, root.name) ?? false }) { continue }
+        let spot = Spot { root: root.name.clone(), parts: [] }
+        out.push(notes.Project { address: spot.address(), name: root.name.clone(), path: root.path.clone(), folders: entries(spot, listing.folders, [], pins), notes: entries(spot, listing.notes, listing.changed, pins) })
+    }
+    out.sort_by { a, b => a.name.lower().cmp(b.name.lower()) }
+    out
+}

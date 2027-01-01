@@ -1,7 +1,7 @@
 /// The folders people may reach, from `roots.json`: a name for addresses, and the folder's path.
 namespace notes.files
 
-priv struct RootFolder { name: Vec<u16>, path: Vec<u16> }
+priv struct RootFolder { name: Vec<u16>, path: Vec<u16>, is_project: bool = false }
 
 priv struct Roots { all: Vec<RootFolder> }
 
@@ -28,18 +28,66 @@ priv fn read_roots(path: [u16]) -> Roots needs { Windows } fails { BadRoots } {
 }
 
 /// None while the file is broken.
-priv fn roots_now(files: NoteFiles) -> Roots needs { Windows } { read_roots(files.roots_path) ?? Roots { all: [] } }
+priv fn roots_now(files: NoteFiles) -> Roots needs { Windows } { with_projects(files, read_roots(files.roots_path) ?? Roots { all: [] }) }
+
+/// The projects behind the roots that a person chose.
+priv fn with_projects(files: NoteFiles, chosen: Roots) -> Roots needs { Windows } {
+    let all = chosen.all.clone()
+    for one in (read_roots(files.projects_path) ?? Roots { all: [] }).all { all.push(RootFolder { is_project: true, ..one.clone() }) }
+    Roots { all }
+}
+
+/// A folder of a project that holds notes for the person, and what the project is called.
+@derive(std.Eq, std.Show)
+pub struct ProjectFolder { pub project: str, pub path: str }
+
+/// Allows exactly these folders beside those that the person chose. One that was there keeps its name, since pins and states go
+/// by it. True when it is another list than before.
+pub fn NoteFiles.keep_projects(files: NoteFiles, found: Vec<ProjectFolder>) -> bool needs { Disk } fails { NoteError } {
+    let held = take(files.locks, [files.roots_path.view_of()])
+    defer give(files.locks, held)
+    let old = (read_roots(files.projects_path) ?? Roots { all: [] }).all
+    let now = Roots { all: [] }
+    for one in old { if found.any({ f => same_ignoring_case(js.units(f.path), one.path) }) { now.all.push(one.clone()) } }
+    let is_same = old.len() == now.all.len()
+    let taken = Roots { all: (read_roots(files.roots_path) ?? Roots { all: [] }).all }
+    for one in now.all { taken.all.push(one.clone()) }
+    for one in found {
+        let path = js.units(one.path)
+        if now.all.any({ known => same_ignoring_case(known.path, path) }) { continue }
+        let root = RootFolder { name: js.units(free_among(taken, one.project)), path }
+        now.all.push(root.clone())
+        taken.all.push(root)
+    }
+    if is_same && old.len() == now.all.len() { return false }
+    write_roots_to(files.projects_path, now)?
+    true
+}
+
+/// Whether both folders hold the same notes with the same text: then somebody who reads one has read the other, as with two
+/// checkouts of one project.
+pub fn NoteFiles.are_alike(files: NoteFiles, one: str, other: str) -> bool needs { Disk } fails { NoteError } {
+    let most: u64 = 200
+    let (mine, _) = files.below(one, "", most)?
+    let (theirs, _) = files.below(other, "", most)?
+    if mine.len() != theirs.len() { return false }
+    for i in 0..mine.len() { if mine[i].path != theirs[i].path { return false } }
+    for note in mine { if files.read_text(one, note.path)? != files.read_text(other, note.path)? { return false } }
+    true
+}
 
 /// A broken file is left alone: whoever wrote it may still want what is in it.
 priv fn roots_to_change(files: NoteFiles) -> Roots needs { Windows } fails { NoteError } {
     read_roots(files.roots_path) catch { _ => fail .StateFailed { code: BROKEN } }
 }
 
-priv fn write_roots(files: NoteFiles, roots: Roots) needs { Windows, std.sys.Random, std.sys.Clock } fails { NoteError } {
+priv fn write_roots(files: NoteFiles, roots: Roots) needs { Windows, std.sys.Random, std.sys.Clock } fails { NoteError } { write_roots_to(files.roots_path, roots)? }
+
+priv fn write_roots_to(path: [u16], roots: Roots) needs { Windows, std.sys.Random, std.sys.Clock } fails { NoteError } {
     let fields: Vec<(str, js.Json)> = [(js.to_utf8(root.name), js.Json.String(root.path.clone())) for root in roots.all]
     let bytes = js.to_utf8(js.Json.stringify(js.Json.object(fields)))
-    make_folders(path_folder(files.roots_path)) catch { error => fail state_error(error) }
-    let _ = replace_file(files.roots_path, bytes, .Always) catch { error => fail state_error(error) }
+    make_folders(path_folder(path)) catch { error => fail state_error(error) }
+    let _ = replace_file(path, bytes, .Always) catch { error => fail state_error(error) }
 }
 
 priv fn root_path(roots: Roots, name: [u16]) -> Option<[u16]> {
