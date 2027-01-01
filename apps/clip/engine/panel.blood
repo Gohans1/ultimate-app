@@ -97,7 +97,10 @@ pub struct Panel {
     at: win.overlay.Point,
     scroll: i32 = 0,
     preview: Option<Preview> = .None,
-    /// How wide each character of the preview is.
+    /// How far the wheel has turned the list or the text that the panel has not scrolled yet, in pixels, and when it last did.
+    turned: f64 = 0.0,
+    turned_at: u64 = 0,
+    /// How wide each character is, in sixteenths of a pixel.
     widths: Map<u32, i32>,
     /// A picture on the whole screen, in front of the panel.
     large: Option<win.overlay.Picture> = .None,
@@ -274,10 +277,10 @@ fn Panel.look_at(mut p: Panel, i: u64) -> Preview needs { win.overlay.Overlay } 
 
 fn Panel.font(p: Panel) -> win.overlay.Font { win.overlay.Font { face: .Text, size: p.s(14), is_bold: false } }
 
-/// How wide a character is in that font. Windows needs some time to say it, so it is asked once.
+/// How wide a character is in that font, in sixteenths of a pixel. Windows needs some time to say it, so it is asked once.
 fn Panel.width_of(mut p: Panel, c: u32) -> i32 needs { win.overlay.Overlay } {
     if p.widths.lookup(c) is .Some(known) { return known }
-    let wide = win.overlay.Overlay.letters(std.text.from_scalar(c), p.font()).width
+    let wide = win.overlay.Overlay.letters(std.text.repeat(std.text.from_scalar(c), 16), p.font()).width
     p.widths.insert(c, wide)
     wide
 }
@@ -297,7 +300,7 @@ fn Panel.wrapped(mut p: Panel, text: str, width: i32) -> Vec<str> needs { win.ov
         let (word, before) = (0u64, 0i32)
         for c: u32 in raw.chars() {
             let wide = p.width_of(c)
-            if x + wide > width && line != "" && c != 32 {
+            if x + wide > width * 16 && line != "" && c != 32 {
                 if word > 0 {
                     let rest = line[word..].clone()
                     out.push(line[..word].clone())
@@ -377,9 +380,9 @@ fn Panel.short(mut p: Panel, text: str, width: i32) -> str needs { win.overlay.O
     let (x, at, end) = (0i32, 0u64, 0u64)
     for c in text.chars() {
         x += p.width_of(c)
-        if x > width { return "${text[..end].trim()}…" }
+        if x > width * 16 { return "${text[..end].trim()}…" }
         at += std.text.from_scalar(c).len()
-        if x + more <= width { end = at }
+        if x + more <= width * 16 { end = at }
     }
     text.clone()
 }
@@ -733,14 +736,9 @@ pub fn Panel.take(mut p: Panel, event: win.overlay.Event) -> Option<End> needs {
             p.at = win.overlay.Point { x, y }
             p.hovered = p.spot_at(p.at)
         },
-        .Wheeled { lines, notches: _, control: _ } => {
-            if p.at.x < p.area.left + p.s(LIST) {
-                p.roll(-lines * p.s(ROW) / 3)
-                p.hovered = p.spot_at(p.at)
-            } else if p.preview is .Some(now) {
-                let most = std.num.max(now.lines.len().to_i32() * p.line_height() + p.s(if colour_in(p.items[p.item() ?? 0].text) is .Some(_) { 132 } else { 0 }) - p.sheet().height(), 0)
-                p.preview = .Some(Preview { scroll: std.num.clamp(now.scroll - lines * p.line_height(), 0, most), ..now.clone() })
-            }
+        .Wheeled { points, notches: _, control: _ } => {
+            if p.turned == 0.0 { p.turned_at = std.sys.Clock.now() }
+            p.turned -= p.s(points).to_f64()
         },
         .Key { key, shift: _, control } => return p.key(key, control),
         .Typed { unit } => {
@@ -762,6 +760,36 @@ pub fn Panel.take(mut p: Panel, event: win.overlay.Event) -> Option<End> needs {
     .None
 }
 
+/// How fast the panel catches up with the wheel, as the window of the program does.
+const WHEEL_EASE_MS: f64 = 45.0
+
+/// Goes on a part of the way that the wheel has turned: a notch is a glide, not a jump.
+fn Panel.glide(mut p: Panel) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let part = 1.0 - std.f64.exp(-(now - p.turned_at).to_f64() / 1_000_000.0 / WHEEL_EASE_MS)
+    p.turned_at = now
+    let by = std.f64.round(p.turned * part)
+    if std.f64.abs(p.turned) < 2.0 { by = std.f64.round(p.turned); p.turned = 0.0 } else { p.turned -= by }
+    p.scroll_by(by.to_i32())
+}
+
+/// Scrolls what the pointer is over: the list, or the text beside it.
+fn Panel.scroll_by(mut p: Panel, by: i32) {
+    if p.at.x < p.area.left + p.s(LIST) {
+        p.roll(by)
+        p.hovered = p.spot_at(p.at)
+    } else if p.preview is .Some(now) {
+        let most = std.num.max(now.lines.len().to_i32() * p.line_height() + p.s(if colour_in(p.items[p.item() ?? 0].text) is .Some(_) { 132 } else { 0 }) - p.sheet().height(), 0)
+        p.preview = .Some(Preview { scroll: std.num.clamp(now.scroll + by, 0, most), ..now.clone() })
+    }
+}
+
+/// Letters are typed into the field at the top, and everything else is pressed.
+fn Panel.sign(p: Panel) -> win.overlay.Sign {
+    let is_field = p.at.y >= p.area.top && p.at.y < p.area.top + p.s(HEAD) && p.at.x >= p.area.left && p.at.x < p.tab(0).left - p.s(PAD)
+    if p.large is .None && is_field { .Text } else { .Arrow }
+}
+
 /// Whether the event can change what is seen. A mouse says that it moved a thousand times a second.
 fn Panel.is_same(p: Panel, event: win.overlay.Event, hovered: Option<Spot>) -> bool {
     if p.large is .Some(_) { return event is .Moved { .. } | .Tick | .Released { .. } | .SecondReleased { .. } | .Wheeled { .. } | .Typed { .. } }
@@ -771,13 +799,18 @@ fn Panel.is_same(p: Panel, event: win.overlay.Event, hovered: Option<Spot>) -> b
 fn run_panel(mut p: Panel) -> End needs { Hands, std.sys.Fs } {
     loop {
         let is_changed = false
-        let events: Vec<win.overlay.Event> = if p.large is .None && p.preview is .Some(now) && !now.is_sharp { win.overlay.Overlay.frame() } else { [win.overlay.Overlay.next()] }
+        let is_gliding = p.turned != 0.0
+        let events: Vec<win.overlay.Event> = if is_gliding || p.large is .None && p.preview is .Some(now) && !now.is_sharp { win.overlay.Overlay.frame() } else { [win.overlay.Overlay.next()] }
         for event in events {
             let hovered = p.hovered
             if p.take(event) is .Some(end) { return end }
             if !p.is_same(event, hovered) { is_changed = true }
         }
-        if events.is_empty() {
+        win.overlay.Overlay.point_with(p.sign())
+        if is_gliding {
+            p.glide()
+            is_changed = true
+        } else if events.is_empty() {
             p.sharpen()
             is_changed = true
         }
@@ -818,6 +851,7 @@ pub fn show_panel(folder: str, start: || -> str) -> u8 needs { Hands, std.sys.Fs
         if p.large is .None { return 0 }
     }
     p.show()
+    win.overlay.Overlay.point_with(p.sign())
     voice.Voice.say(.Opened)
     let end = run_panel(mut p)
     // What was in front before has the keyboard again when the program hears of the choice, and gets the paste.

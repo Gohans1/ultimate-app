@@ -67,19 +67,17 @@ priv fn write_canvas(c: Canvas, p: Picture) needs { DrawApi } {
 /// White on black, so that each channel is the coverage.
 priv fn draw_letters(text: str, font: Font) -> Letters needs { DrawApi, win.sys.Kernel } fails { win.sys.OsError } {
     let units = std.utf16.utf8_to_utf16(text)
-    let face = win.sys.wide(match font.face { .Text => "Segoe UI", .Code => "Consolas" })
-    let weight = if font.is_bold { 600 } else { 400 }
-    // DEFAULT_CHARSET, ANTIALIASED_QUALITY: ClearType would colour the edges.
-    let made = win.sys.check_handle(DrawApi.new_font(-font.size, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 4, 0, face))?
-    defer DrawApi.delete(made)
     let ruler = win.sys.check_handle(DrawApi.new_context(0))?
     defer DrawApi.delete_context(ruler)
+    let made = font_for(ruler, units, font)?
+    defer DrawApi.delete(made)
     let old_font = DrawApi.select(ruler, made)
     defer DrawApi.select(ruler, old_font)
     let size = [0i32, 0]
     win.sys.check(DrawApi.text_size(ruler, units, units.len().to_i32(), mut size))?
     if size[0] <= 0 || size[1] <= 0 { return Letters { width: 0, height: 0, coverage: [] } }
-    let canvas = new_canvas(Area.sized(0, 0, size[0], size[1]))?
+    let (width, height) = ((size[0] + FINE - 1) / FINE, (size[1] + FINE - 1) / FINE)
+    let canvas = new_canvas(Area.sized(0, 0, width * FINE, height * FINE))?
     defer drop_canvas(canvas)
     let canvas_font = DrawApi.select(canvas.context, made)
     defer DrawApi.select(canvas.context, canvas_font)
@@ -87,7 +85,45 @@ priv fn draw_letters(text: str, font: Font) -> Letters needs { DrawApi, win.sys.
     let _ = DrawApi.text_ground(canvas.context, 1) // TRANSPARENT
     win.sys.check(DrawApi.text(canvas.context, 0, 0, units, units.len().to_i32()))?
     let _ = DrawApi.flush()
-    let coverage: Vec<u8> = []
-    for p in read_canvas(canvas, canvas.area).pixels { coverage.push((p & 0xFF).to_u8()) }
-    Letters { width: size[0], height: size[1], coverage }
+    Letters { width, height, coverage: smaller(read_canvas(canvas, canvas.area).pixels, width.to_u64(), height.to_u64()) }
+}
+
+/// Windows puts each letter on a whole pixel and bends it to fit there, so words come out uneven. They are drawn so many times as
+/// large, and made small again.
+priv const FINE: i32 = 4
+
+priv fn smaller(large: Vec<u32>, width: u64, height: u64) -> Vec<u8> {
+    let fine = FINE.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(width * height)
+    let sums: Vec<u32> = Vec.filled(width, 0u32)
+    for y in 0..height {
+        for sum in mut sums { sum = 0 }
+        for row in 0..fine {
+            let from = (y * fine + row) * width * fine
+            for x in 0..width {
+                let at = from + x * fine
+                for p in large[at..at + fine] { sums[x] += p & 0xFF }
+            }
+        }
+        for sum in sums { out.push((sum / (fine * fine).to_u32()).to_u8()) }
+    }
+    out
+}
+
+/// Our own font, or one of Windows when a letter is missing in ours: that one finds signs of other languages by itself.
+priv fn font_for(ruler: u64, units: Vec<u16>, font: Font) -> u64 needs { DrawApi, win.sys.Kernel } fails { win.sys.OsError } {
+    let (own, other) = match font.face { .Text => (if font.is_bold { "Inter SemiBold" } else { "Inter" }, "Segoe UI"), .Code => ("JetBrains Mono", "Consolas") }
+    let made = font_named(own, font)?
+    let old = DrawApi.select(ruler, made)
+    let glyphs: Vec<u16> = Vec.filled(units.len(), 0u16)
+    let _ = DrawApi.glyphs(ruler, units, units.len().to_i32(), mut glyphs, 1) // GGI_MARK_NONEXISTING_GLYPHS
+    let _ = DrawApi.select(ruler, old)
+    if !glyphs.contains(0xFFFF) { return made }
+    let _ = DrawApi.delete(made)
+    font_named(other, font)?
+}
+
+priv fn font_named(name: str, font: Font) -> u64 needs { DrawApi, win.sys.Kernel } fails { win.sys.OsError } {
+    // DEFAULT_CHARSET, ANTIALIASED_QUALITY: ClearType would colour the edges.
+    win.sys.check_handle(DrawApi.new_font(-font.size * FINE, 0, 0, 0, if font.is_bold { 600 } else { 400 }, 0, 0, 0, 1, 0, 0, 4, 0, win.sys.wide(name)))?
 }
