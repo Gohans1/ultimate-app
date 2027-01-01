@@ -10,6 +10,7 @@ pub layer Home.At(path: str): Home {
 }
 
 const HISTORY: store.Kept<History> = store.Kept { name: "clip.history" }
+const RULES: store.Kept<clip.Rules> = store.Kept { name: "clip.rules" }
 const SHELF: action.Topic<clip.Shelf> = action.Topic { name: "clip.shelf" }
 
 /// The name of the tool, the second argument after [[win.overlay.ROLE]].
@@ -55,11 +56,50 @@ pub layer Live: clip.Actions needs { Home, action.Host, win.overlay.Stage, store
     fn copy_again(input: clip.Which) fails { action.Error } { put_back(input.id)? }
     fn pin(input: clip.Pin) fails { action.Error } { one.with { mut _o => pin_one(input.id, input.is_on)? } }
     fn remove(input: clip.Which) fails { action.Error } { one.with { mut _o => remove_one(input.id)? } }
-    fn clear() fails { action.Error } { one.with { mut _o => change({ mut h => h.all.retain { held => held.is_pinned } })? } }
+    fn clear() fails { action.Error } { one.with { mut _o => change({ mut h => h.all.retain { held => held.stays() } })? } }
+    fn forget_last(input: clip.Last) fails { action.Error } {
+        let since = std.time.wall_ns() / 1_000_000 - input.minutes.to_i64() * 60_000
+        one.with { mut _o => change({ mut h => h.all.retain { held => held.stays() || held.at < since } })? }
+    }
+    fn whole(input: clip.Which) -> clip.Whole fails { action.Error } {
+        let held = HISTORY.get()?.find(input.id) ?? fail gone()
+        if held.file == "" { return clip.Whole { id: held.id, text: held.text.clone() } }
+        clip.Whole { id: held.id, picture: page_picture(path_of(held.file)) ?? fail gone() }
+    }
+    fn rewrite(input: clip.Rewrite) fails { action.Error } {
+        check_text(input.text)?
+        one.with { mut _o =>
+            let held = HISTORY.get()?.find(input.id) ?? fail gone()
+            if held.file != "" { fail action.Error { reason: .Invalid, message: "a picture has no text", code: "clip.picture" } }
+            let text = breaks_as(input.text, held.text)
+            change({ mut h => h.rewrite(input.id, text) })?
+        }
+        if input.then_copy { put_back(input.id)? }
+    }
+    fn write(input: clip.Write) -> clip.Which fails { action.Error } {
+        check_text(input.text)?
+        let (at, text) = (std.time.wall_ns() / 1_000_000, breaks_as(input.text, ""))
+        one.with { mut _o =>
+            change({ mut h => h.add(Held { id: 0, at, text: text.clone(), is_pinned: true }, RULES.or_default()) })?
+            clip.Which { id: HISTORY.get()?.all[0].id }
+        }
+    }
+    fn rename(input: clip.Rename) fails { action.Error } {
+        let name = one_word_line(input.name)
+        one.with { mut _o => change({ mut h => h.with_one(input.id) { mut held => held.name = name.clone() } })? }
+    }
+    fn sort(input: clip.Sort) fails { action.Error } {
+        let group = one_word_line(input.group)
+        one.with { mut _o => change({ mut h => h.with_one(input.id) { mut held => held.group = group.clone() } })? }
+    }
+    fn set_rules(input: clip.Rules) fails { action.Error } {
+        let rules = RULES.edit { mut r => r = clip.Rules { most: std.num.clamp(input.most, 10, clip.MOST), most_pictures: std.num.clamp(input.most_pictures, 0, clip.MOST_PICTURES), ..input } }?
+        SHELF.publish(HISTORY.get()?.shelf(rules))
+    }
     fn listen(stop: action.Stop) {
         // The program may have been away for weeks.
         let now = std.time.wall_ns() / 1_000_000
-        let is_tidy: Result<(), action.Error> = one.with { mut _o => try change({ mut h => h.expire(now) }) }
+        let is_tidy: Result<(), action.Error> = one.with { mut _o => try change({ mut h => h.expire(now, RULES.or_default().days) }) }
         if is_tidy is .Err(e) { std.Log.log(.Warn, "clip", "what is old stays", [.Str("why", e.message)]) }
         let heard = try win.clipboard.Clipboard.listen(|| -> bool { stop.is_stopped() }, |copied| -> () {
             let kept: Result<(), action.Error> = one.with { mut _o => try keep(copied) }
@@ -70,7 +110,7 @@ pub layer Live: clip.Actions needs { Home, action.Host, win.overlay.Stage, store
 }
 
 fn read_shelf() -> Result<clip.Shelf, action.Error> needs { store.Store } {
-    match try HISTORY.get() { .Ok(h) => .Ok(h.shelf()), .Err(e) => .Err(e) }
+    match try HISTORY.get() { .Ok(h) => .Ok(h.shelf(RULES.or_default())), .Err(e) => .Err(e) }
 }
 
 /// The whole of it, into the clipboard.
@@ -83,10 +123,21 @@ fn put_back(id: u64) needs { Home, store.Store, win.clipboard.Clipboard, std.sys
 }
 
 fn pin_one(id: u64, is_on: bool) needs { Home, action.Host, store.Store, std.sys.Fs } fails { action.Error } {
-    change({ mut h => for held in mut h.all { if held.id == id { held.is_pinned = is_on } } })?
+    change({ mut h => h.with_one(id) { mut held => held.is_pinned = is_on } })?
 }
 
 fn remove_one(id: u64) needs { Home, action.Host, store.Store, std.sys.Fs } fails { action.Error } { change({ mut h => h.all.retain { held => held.id != id } })? }
+
+fn check_text(text: str) fails { action.Error } {
+    if text.trim() == "" { fail action.Error { reason: .Invalid, message: "there is no text", code: "clip.empty" } }
+    if text.len() > clip.LONGEST { fail action.Error { reason: .Invalid, message: "the text is too long to be kept here", code: "clip.long" } }
+}
+
+/// A name as it stands in a list.
+fn one_word_line(name: str) -> str {
+    let line = one_line(name)
+    line[..line.floor_char_boundary(std.num.min(line.len(), 80))].clone()
+}
 
 /// A line of the panel.
 fn hear(one: std.sync.Mutex<()>, line: str) needs { Home, action.Host, store.Store, win.clipboard.Clipboard, std.sys.Fs } {
@@ -113,22 +164,25 @@ fn path_of(file: str) -> str needs { Home } { std.path.join(Home.folder(), file)
 fn change(body: |mut History| -> ()) needs { Home, action.Host, store.Store, std.sys.Fs } fails { action.Error } {
     let before = HISTORY.or_default()
     let after = HISTORY.edit { mut h => body(mut h) }?
-    SHELF.publish(after.shelf())
+    SHELF.publish(after.shelf(RULES.or_default()))
     for file in after.dropped(before) { let _ = try std.sys.Fs.remove(path_of(file)) }
 }
 
 fn keep(copied: win.clipboard.Copied) needs { Home, action.Host, store.Store, std.sys.Fs, std.sys.Clock } fails { action.Error } {
     let at = std.time.wall_ns() / 1_000_000
+    let rules = RULES.or_default()
+    if !rules.is_on { return }
     match copied {
         .Text(text) => {
-            if text.trim() == "" || text.len() > LONGEST { return }
-            change({ mut h => h.expire(at); h.add(Held { id: 0, at, text: text.clone() }) })?
+            if text.trim() == "" || text.len() > clip.LONGEST { return }
+            change({ mut h => h.expire(at, rules.days); h.add(Held { id: 0, at, text: text.clone() }, rules) })?
         },
         .Picture(picture) => {
+            if !rules.keeps_pictures || rules.most_pictures == 0 { return }
             let (file, small) = write_picture(picture) catch {
                 _ => fail action.Error { reason: .Unavailable, message: "the picture cannot be written", next: "look whether there is room on the disk" }
             }
-            change({ mut h => h.expire(at); h.add(Held { id: 0, at, file: file.clone(), picture: .Some(clip.Picture { width: picture.width, height: picture.height, small: small.clone() }) }) })?
+            change({ mut h => h.expire(at, rules.days); h.add(Held { id: 0, at, file: file.clone(), picture: .Some(clip.Picture { width: picture.width, height: picture.height, small: small.clone() }) }, rules) })?
         },
     }
 }

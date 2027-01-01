@@ -1,14 +1,8 @@
 /// What is kept, and how much of it.
 namespace clip.engine
 
-pub const MOST: u64 = 200
-pub const MOST_PICTURES: u64 = 30
-/// Nobody looks for what is older, and it may hold anything. The usual time of such programs.
-pub const KEPT_DAYS: i64 = 30
 /// In bytes, all texts together. Every copy writes all of them to the disk.
 pub const MOST_TEXT: u64 = 2 << 20
-/// In bytes. A text that is longer is a file, and nobody looks for it here.
-pub const LONGEST: u64 = 512 << 10
 /// So much of a text goes to the page, in bytes.
 const SHOWN: u64 = 1000
 
@@ -21,7 +15,12 @@ pub struct Held {
     /// The name of the file with the whole picture. It is made from the picture, so the same one has the same name.
     file: str = "",
     is_pinned: bool = false,
+    name: str = "",
+    group: str = "",
 }
+
+/// See [[clip.Clip.stays]].
+fn Held.stays(one: Held) -> bool { one.is_pinned || one.name != "" || one.group != "" }
 
 @derive(Eq, std.Default, std.Json)
 pub struct History {
@@ -30,18 +29,23 @@ pub struct History {
     last: u64 = 0,
 }
 
-/// Puts it on top. The same thing copied before goes, and so does the oldest when there is too much. What is pinned stays.
-pub fn History.add(mut h: History, move new: Held) {
-    let (same, was_pinned) = for one in h.all { if one.text == new.text && one.file == new.file { break (one.id, one.is_pinned) } } else { (0u64, false) }
-    if same == 0 { h.last += 1 }
-    let all: Vec<Held> = [Held { id: if same == 0 { h.last } else { same }, is_pinned: was_pinned, ..new }]
-    let (pictures, text) = (if all[0].file == "" { 0u64 } else { 1 }, all[0].text.len())
+/// Puts it on top. The same thing copied before goes, with its name and its group, and so does the oldest when there is too much.
+/// What [[Held.stays]] does so.
+pub fn History.add(mut h: History, move new: Held, rules: clip.Rules = clip.Rules {}) {
+    let before = for one in h.all { if one.text == new.text && one.file == new.file { break Option<Held>.Some(one.clone()) } } else { .None }
+    let first = if before is .Some(one) { Held { id: one.id, is_pinned: one.is_pinned || new.is_pinned, name: one.name.clone(), group: one.group.clone(), ..new } } else {
+        h.last += 1
+        Held { id: h.last, ..new }
+    }
+    let same = first.id
+    let (pictures, text) = (if first.file == "" { 0u64 } else { 1 }, first.text.len())
+    let all: Vec<Held> = [first]
     for one in h.all {
         if one.id == same { continue }
-        if one.is_pinned { all.push(one.clone()); continue }
-        if all.len() >= MOST { continue }
+        if one.stays() { all.push(one.clone()); continue }
+        if all.len() >= rules.most.to_u64() { continue }
         if one.file != "" {
-            if pictures == MOST_PICTURES { continue }
+            if pictures >= rules.most_pictures.to_u64() { continue }
             pictures += 1
         }
         if text + one.text.len() > MOST_TEXT { continue }
@@ -51,11 +55,16 @@ pub fn History.add(mut h: History, move new: Held) {
     h.all = all
 }
 
-/// Forgets what is older than that. What is pinned stays.
-pub fn History.expire(mut h: History, now: i64) { h.all.retain { one => one.is_pinned || now - one.at <= KEPT_DAYS * 24 * 60 * 60 * 1000 } }
+/// Forgets what is older than the rules allow.
+pub fn History.expire(mut h: History, now: i64, days: u32) {
+    if days > 0 { h.all.retain { one => one.stays() || now - one.at <= days.to_i64() * 24 * 60 * 60 * 1000 } }
+}
 
-pub fn History.shelf(h: History) -> clip.Shelf {
-    clip.Shelf { clips: [clip.Clip { id: one.id, at: one.at, text: one.text[..one.text.floor_char_boundary(std.num.min(one.text.len(), SHOWN))].clone(), picture: one.picture.clone(), is_pinned: one.is_pinned } for one in h.all] }
+pub fn History.shelf(h: History, rules: clip.Rules) -> clip.Shelf {
+    clip.Shelf { rules, clips: [clip.Clip {
+        id: one.id, at: one.at, text: one.text[..one.text.floor_char_boundary(std.num.min(one.text.len(), SHOWN))].clone(), length: std.text.char_count(one.text),
+        picture: one.picture.clone(), is_pinned: one.is_pinned, name: one.name.clone(), group: one.group.clone(),
+    } for one in h.all] }
 }
 
 /// Enough of a text to fill the panel, in bytes.
@@ -64,13 +73,35 @@ const LOOKED_AT: u64 = 3000
 pub fn History.items(h: History) -> Vec<Item> {
     [Item {
         id: one.id, at: one.at, text: one.text[..one.text.floor_char_boundary(std.num.min(one.text.len(), LOOKED_AT))].clone(), length: std.text.char_count(one.text),
-        picture: one.picture.clone(), file: one.file.clone(), is_pinned: one.is_pinned,
+        picture: one.picture.clone(), file: one.file.clone(), is_pinned: one.is_pinned, name: one.name.clone(),
     } for one in h.all]
 }
 
 pub fn History.find(h: History, id: u64) -> Option<Held> {
     for one in h.all { if one.id == id { return .Some(one.clone()) } }
     .None
+}
+
+/// Changes the one with this number.
+fn History.with_one(mut h: History, id: u64, body: |mut Held| -> ()) { for one in mut h.all { if one.id == id { body(mut one) } } }
+
+/// Another text for one of them. Where another copy has the same text, the two become one.
+fn History.rewrite(mut h: History, id: u64, text: str) {
+    let twin = for one in h.all { if one.id != id && one.file == "" && one.text == text { break Option<Held>.Some(one.clone()) } } else { .None }
+    if twin is .Some(other) { h.all.retain { one => one.id != other.id } }
+    h.with_one(id) { mut one =>
+        one.text = text.clone()
+        let .Some(other) = twin else { return }
+        one.is_pinned = one.is_pinned || other.is_pinned
+        if one.name == "" { one.name = other.name.clone() }
+        if one.group == "" { one.group = other.group.clone() }
+    }
+}
+
+/// `text` with the line breaks that `before` has. A text without any gets those of Windows.
+fn breaks_as(text: str, before: str) -> str {
+    let plain = text.replace("\r\n", "\n")
+    if before.contains("\n") && !before.contains("\r\n") { plain } else { plain.replace("\n", "\r\n") }
 }
 
 /// The files that `before` needs and this does not.

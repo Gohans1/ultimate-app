@@ -16,7 +16,7 @@ fn hear_all() needs { clip.Actions } {
     clip.Actions.listen(action.Stop.of(source))
 }
 
-fn kept() -> Vec<str> needs { store.Store } { [if one.picture is .Some(p) { "${p.width} x ${p.height}" } else { one.text.clone() } for one in HISTORY.or_default().shelf().clips] }
+fn kept() -> Vec<str> needs { store.Store } { [if one.picture is .Some(p) { "${p.width} x ${p.height}" } else { one.text.clone() } for one in HISTORY.or_default().shelf(clip.Rules {}).clips] }
 
 test "the newest is on top, and what is copied again moves there" {
     provide { win.clipboard.Clipboard.Test([text("first"), dots(300, 100, 0xFF0000), text("  \n"), text("second"), text("first"), dots(300, 100, 0xFF0000)]), win.overlay.Stage.Test([]), Around } {
@@ -29,7 +29,7 @@ test "a press puts the whole thing into the clipboard again" {
     let long = std.text.repeat("dài ", 2000)
     provide { win.clipboard.Clipboard.Test([text(long), dots(300, 100, 0x336699)]), win.overlay.Stage.Test([]), Around } {
         hear_all()
-        let clips = HISTORY.or_default().shelf().clips
+        let clips = HISTORY.or_default().shelf(clip.Rules {}).clips
         assert clips[1].text.len() < long.len()
         for one in clips { clip.Actions.copy_again(clip.Which { id: one.id })? }
         assert win.clipboard.Clipboard.TestControl.held() == [dots(300, 100, 0x336699), text(long)]
@@ -50,6 +50,10 @@ test "what is removed is gone from the disk too, and then it cannot be copied" {
     }
 }
 
+/// What [[clip.Rules]] allow until somebody chooses otherwise.
+const MOST: u64 = 200
+const MOST_PICTURES: u64 = 30
+
 test "the oldest go when there is too much" {
     let h = History {}
     h.add(Held { id: 0, at: 0, text: "the first" })
@@ -65,9 +69,11 @@ test "the oldest go when there is too much" {
 test "what is older than thirty days goes, except what is pinned" {
     let day: i64 = 24 * 60 * 60 * 1000
     let h = History { all: [Held { id: 3, at: 10 * day, text: "new" }, Held { id: 2, at: 0, text: "old" }, Held { id: 1, at: 0, text: "mine", is_pinned: true }] }
-    h.expire(KEPT_DAYS * day)
+    h.expire(30 * day, 30)
     std.test.assert_eq("on the last day", h.all.len(), 3)
-    h.expire(KEPT_DAYS * day + 1)
+    h.expire(30 * day + 1, 0)
+    std.test.assert_eq("for ever", h.all.len(), 3)
+    h.expire(30 * day + 1, 30)
     std.test.assert_eq("after it", [one.text.clone() for one in h.all], ["new", "mine"])
 }
 
@@ -99,6 +105,70 @@ test "what the panel says is done: a paste comes after the whole thing is in the
         assert win.clipboard.Clipboard.TestControl.held() == [text(long)]
         std.test.assert_eq("pasted when it was there", win.clipboard.Clipboard.TestControl.pasted(), [1u64])
         assert [one.id for one in HISTORY.or_default().all if one.is_pinned] == [1u64]
+    }
+}
+
+test "a history from before there were names still opens" {
+    let h = std.json.decode<History>("{\"all\":[{\"id\":7,\"at\":5,\"text\":\"old\",\"picture\":null,\"file\":\"\",\"is_pinned\":true}],\"last\":7}")?
+    std.test.assert_eq("as it was", (h.all[0].id, h.all[0].text.clone(), h.all[0].name.clone(), h.all[0].stays()), (7u64, "old", "", true))
+}
+
+test "another text takes the place of the old one, with the line breaks that were there" {
+    provide { win.clipboard.Clipboard.Test([text("one\r\ntwo"), text("bare\nbreaks"), text("twin"), dots(3, 1, 0)]), win.overlay.Stage.Test([]), Around } {
+        hear_all()
+        clip.Actions.rewrite(clip.Rewrite { id: 1, text: "one\n2" })?
+        assert win.clipboard.Clipboard.TestControl.held().is_empty()
+        clip.Actions.rewrite(clip.Rewrite { id: 2, text: "bare\nbreak", then_copy: true })?
+        assert win.clipboard.Clipboard.TestControl.held() == [text("bare\nbreak")]
+        std.test.assert_eq("whole", clip.Actions.whole(clip.Which { id: 1 })?.text, "one\r\n2")
+        // It is the same as another one now, and nobody needs both.
+        clip.Actions.pin(clip.Pin { id: 3, is_on: true })?
+        clip.Actions.rewrite(clip.Rewrite { id: 2, text: "twin" })?
+        assert [(one.id, one.is_pinned) for one in HISTORY.or_default().all] == [(4u64, false), (2u64, true), (1u64, false)]
+        for (id, words, code) in [(1u64, " \n", "clip.empty"), (1u64, std.text.repeat("x", clip.LONGEST + 1), "clip.long"), (4u64, "x", "clip.picture"), (9u64, "x", "clip.gone")] {
+            let .Err(e) = try clip.Actions.rewrite(clip.Rewrite { id, text: words.clone() }) else { assert false; return }
+            std.test.assert_eq(code, e.code, code)
+        }
+    }
+}
+
+test "what has a name or a group stays, and keeps both when it is copied again" {
+    provide { win.clipboard.Clipboard.Test([text("named"), text("grouped"), text("neither")]), win.overlay.Stage.Test([]), Around } {
+        hear_all()
+        clip.Actions.rename(clip.Rename { id: 1, name: "  My\n name " })?
+        clip.Actions.sort(clip.Sort { id: 2, group: "Work" })?
+        clip.Actions.forget_last(clip.Last { minutes: 5 })?
+        std.test.assert_eq("kept", kept(), ["grouped", "named"])
+        hear_all()
+        clip.Actions.clear()?
+        assert [(one.name.clone(), one.group.clone()) for one in HISTORY.or_default().all] == [("", "Work"), ("My name", "")]
+        clip.Actions.sort(clip.Sort { id: 2, group: "" })?
+        clip.Actions.clear()?
+        std.test.assert_eq("out of the group", kept(), ["named"])
+    }
+}
+
+test "what the person writes here is pinned and on top" {
+    provide { win.clipboard.Clipboard.Test([text("copied")]), win.overlay.Stage.Test([]), Around } {
+        hear_all()
+        let id = clip.Actions.write(clip.Write { text: "a\nb" })?.id
+        let first = HISTORY.or_default().all[0].clone()
+        std.test.assert_eq("first", (first.id, first.text.clone(), first.is_pinned), (id, "a\r\nb", true))
+    }
+}
+
+test "the rules hold from the next copy on, and nothing new is kept while it is off" {
+    provide { win.clipboard.Clipboard.Test([text("a"), dots(3, 1, 0), text("b")]), win.overlay.Stage.Test([]), Around } {
+        clip.Actions.set_rules(clip.Rules { is_on: false })?
+        hear_all()
+        std.test.assert_eq("off", kept().len(), 0)
+        clip.Actions.set_rules(clip.Rules { keeps_pictures: false, most: 1 })?
+        std.test.assert_eq("no less than ten", RULES.or_default().most, 10)
+        hear_all()
+        std.test.assert_eq("no pictures", kept(), ["b", "a"])
+        clip.Actions.set_rules(clip.Rules {})?
+        hear_all()
+        std.test.assert_eq("as at first", kept(), ["b", "3 x 1", "a"])
     }
 }
 
