@@ -47,13 +47,30 @@ pub fn read_stdin() -> str needs { std.sys.Stdio } {
     std.text.from_utf8_lossy(bytes.view_of())
 }
 
-/// The magnifier, the drawing, the frozen screen or the sandbox, in a process of its own: its faults end there, and it gives all its memory back.
+/// The magnifier, the drawing, the frozen screen, the sandbox or what was copied, in a process of its own: its faults end there, and it gives all its memory back.
+/// Most of its life it waits for the line that lets it begin, with everything ready behind a hidden window.
 pub fn show_tool(words: [str]) -> u8 needs { voice.Voice, win.overlay.Overlay, win.clipboard.Clipboard, win.desktop.Pictures, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     if words.len() != 1 { return 2 }
     let code: u8 = 0
+    let folder = (try home()).ok()
+    win.overlay.Overlay.prepare()
+    // So that the sounds are made by the time somebody wants one.
+    tune(folder)
+    let first = std.sync.Channel.new<str>(1)
+    defer std.sync.Channel.release(move first)
     scope {
         let roles = fork { std.tasks.for_n_unordered(voice.ROLES, voice.ROLES) { role => voice.Voice.run(role) } }
-        code = begin_tool(words[0], win.overlay.first_line())
+        let reader = fork {
+            first.send(win.overlay.first_line())
+            win.overlay.Overlay.wake()
+        }
+        code = begin_tool(words[0], folder, || -> str {
+            win.overlay.Overlay.rest()
+            let line = first.recv() ?? ""
+            tune(folder)
+            line
+        })
+        reader.join()
         voice.Voice.finish()
         voice.Voice.stop()
         roles.join()
@@ -61,15 +78,22 @@ pub fn show_tool(words: [str]) -> u8 needs { voice.Voice, win.overlay.Overlay, w
     code
 }
 
-priv fn begin_tool(tool: str, start: str) -> u8 needs { voice.Voice, win.overlay.Overlay, win.clipboard.Clipboard, win.desktop.Pictures, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
-    let folder: Option<str> = try home()
-    // This process waited, for hours maybe, so the choice is read only now.
-    if folder is .Some(home) && (try { provide { std.Log.Null, store.disk.Live(std.path.join(home, "data"), []) } { host.SETTINGS.get()? } }) is .Ok(now) { voice.Voice.tune(shell.tuning_of(now)) }
+/// The loudness that the person wants. Hours may go by while a tool waits, so it is read again when the tool begins.
+priv fn tune(folder: Option<str>) needs { voice.Voice, std.sys.Fs } {
+    let .Some(home) = folder else { return }
+    if (try { provide { std.Log.Null, store.disk.Live(std.path.join(home, "data"), []) } { host.SETTINGS.get()? } }) is .Ok(now) { voice.Voice.tune(shell.tuning_of(now)) }
+}
+
+/// Where the pictures lie that were copied.
+fn clip_folder(home: str) -> str { std.path.join(home, "clipboard") }
+
+priv fn begin_tool(tool: str, folder: Option<str>, start: || -> str) -> u8 needs { voice.Voice, win.overlay.Overlay, win.clipboard.Clipboard, win.desktop.Pictures, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     match tool {
-        name if name == colour.engine.TOOL => colour.engine.pick_colours(start),
-        name if name == draw.engine.TOOL => draw.engine.draw_over(start),
-        name if name == shot.engine.TOOL => shot.engine.cut_screen(start),
-        // What lies in the sandbox is kept beside the other data.
+        name if name == colour.engine.TOOL => colour.engine.pick_colours(start()),
+        name if name == draw.engine.SHOT => draw.engine.shoot_screen(start),
+        // What was drawn and what lies in the sandbox is kept beside the other data.
+        name if name == draw.engine.TOOL => if folder is .Some(home) { draw.engine.draw_over(home, start) } else { 1 },
+        name if name == clip.engine.TOOL => if folder is .Some(home) { clip.engine.show_panel(clip_folder(home), start) } else { 1 },
         name if name == sand.engine.TOOL => if folder is .Some(home) { sand.engine.play(home, start) } else { 1 },
         _ => 2,
     }

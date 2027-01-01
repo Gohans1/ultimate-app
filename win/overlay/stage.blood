@@ -21,13 +21,15 @@ pub shareable service Stage {
     /// This tool only shows something from now on and is in nobody's way: others may come beside it.
     fn rest(tool: str);
     fn is_there(tool: str) -> bool;
+    /// Tells this tool [[Event.Asked]]. False when it is not there, or rests.
+    fn ask(tool: str) -> bool;
     /// Ends this tool if it is there.
     fn end(tool: str);
 }
 
 /// A tool whose process may live. Each call of `show` has its own number.
 @derive(Eq)
-priv struct Shown { tool: str, number: u64, is_resting: bool = false, is_over: bool = false }
+priv struct Shown { tool: str, number: u64, process: u32 = 0, is_resting: bool = false, is_over: bool = false }
 
 @derive(Eq)
 priv struct Shows { tools: Vec<Shown> = [], last: u64 = 0 }
@@ -37,16 +39,31 @@ priv const LOOK_NS: u64 = 100_000_000
 /// The same while it rests, perhaps for hours.
 priv const REST_NS: u64 = 250_000_000
 
-/// Ends every tool that `matches` names, and says whether there was one.
-priv fn end_all(mut s: Shows, matches: |Shown| -> bool) -> bool {
+/// Ends every tool that `matches` names, and says whether there was one. It hears of it at once by the message, and when it has
+/// no window yet by the end of its input.
+priv fn end_all(mut s: Shows, matches: |Shown| -> bool) -> bool needs { StageApi } {
     let was_there = false
     for i in 0..s.tools.len() {
         if !s.tools[i].is_over && matches(s.tools[i]) {
             s.tools[i].is_over = true
+            let _ = tell_window(s.tools[i].process, STOP)
             was_there = true
         }
     }
     was_there
+}
+
+/// Posts a message to the window of this tool. False when it has none.
+priv fn tell_window(process: u32, message: u32) -> bool needs { StageApi } {
+    if process == 0 { return false }
+    let window: u64 = 0
+    loop {
+        window = StageApi.find(0, window, win.sys.wide("UltimateOverlay"), 0)
+        if window == 0 { return false }
+        let owner = 0u32
+        let _ = StageApi.owner(window, mut owner)
+        if owner == process { return StageApi.post(window, message, 0, 0) != 0 }
+    }
 }
 
 /// How long to wait for the next line of this show, or nothing when it is over.
@@ -108,7 +125,12 @@ pub layer Stage.Live(role: Option<str>): Stage needs { std.sys.Process, StageApi
         let number = mine ?? return false
         defer forget(shown, number)
         while patience(shown, number) is .Some(_) && is_taken(shown, number) && !std.tasks.scope_cancelled() { StageApi.sleep(10) }
-        if patience(shown, number) is .Some(_) && !std.tasks.scope_cancelled() { run_tool(started(tool, start, waiting)?, shown, number, hear)? }
+        if patience(shown, number) is .Some(_) && !std.tasks.scope_cancelled() {
+            let child = started(tool, start, waiting)?
+            let process = child.pid()
+            shown.with { mut s => for i in 0..s.tools.len() { if s.tools[i].number == number { s.tools[i].process = process } } }
+            run_tool(move child, shown, number, hear)?
+        }
         true
     }
     fn prepare(tool: str) {
@@ -119,11 +141,18 @@ pub layer Stage.Live(role: Option<str>): Stage needs { std.sys.Process, StageApi
     }
     fn rest(tool: str) { shown.with { mut s => for i in 0..s.tools.len() { if s.tools[i].tool == tool { s.tools[i].is_resting = true } } } }
     fn is_there(tool: str) -> bool { shown.with { mut s => [t.tool == tool && !t.is_over for t in s.tools].contains(true) } }
+    fn ask(tool: str) -> bool {
+        let process = shown.with { mut s => for t in s.tools { if t.tool == tool && !t.is_over && !t.is_resting { break t.process } } else { 0 } }
+        tell_window(process, ASK)
+    }
     fn end(tool: str) { shown.with { mut s => { let _ = end_all(mut s, |t| -> bool { t.tool == tool }) } } }
 }
 
 priv shareable extern service StageApi {
     fn allow_front(process: u32) -> i32 = "AllowSetForegroundWindow";
+    fn find(parent: u64, after: u64, @ptr class: [u16], title: u64) -> u64 = "FindWindowExW";
+    fn owner(window: u64, mut process: u32) -> u32 = "GetWindowThreadProcessId";
+    fn post(window: u64, message: u32, w: u64, l: u64) -> i32 = "PostMessageW";
     fn sleep(milliseconds: u32) = "Sleep";
 }
 
@@ -193,14 +222,17 @@ priv fn hear_lines(mut told: std.bytes.Bytes, hear: |str| -> ()) {
 pub shareable service Stage.TestControl {
     /// Each tool that was shown with the first line it got, such as `color {"language":"en"}`.
     fn started() -> Vec<str>;
-    /// Each tool that was prepared, told to rest, or ended.
+    /// Each tool that was prepared, asked, told to rest, or ended.
     fn told() -> Vec<str>;
+    /// From now on this tool is there.
+    fn stand(tool: str);
 }
 
 /// Shows nothing: every tool says `lines` and ends.
 pub layer Stage.Test(lines: Vec<str>): Stage, Stage.TestControl {
     let shows: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
     let orders: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    let there: std.sync.Mutex<str> = std.sync.Mutex.new("")
 
     fn show(tool: str, start: str, hear: |str| -> ()) -> bool fails { std.sys.IoError } {
         shows.with { mut s => s.push("$tool $start") }
@@ -209,7 +241,13 @@ pub layer Stage.Test(lines: Vec<str>): Stage, Stage.TestControl {
     }
     fn prepare(tool: str) { orders.with { mut o => o.push("prepare $tool") } }
     fn rest(tool: str) { orders.with { mut o => o.push("rest $tool") } }
-    fn is_there(tool: str) -> bool { false }
+    fn is_there(tool: str) -> bool { there.with { mut t => t == tool } }
+    fn ask(tool: str) -> bool {
+        if !there.with({ mut t => t == tool }) { return false }
+        orders.with { mut o => o.push("ask $tool") }
+        true
+    }
+    fn stand(tool: str) { there.with { mut t => t = tool.clone() } }
     fn end(tool: str) { orders.with { mut o => o.push("end $tool") } }
     fn told() -> Vec<str> { orders.with { mut o => o.clone() } }
     fn started() -> Vec<str> { shows.with { mut s => s.clone() } }

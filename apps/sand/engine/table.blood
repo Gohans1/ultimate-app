@@ -157,9 +157,16 @@ pub fn Table.press(mut t: Table, button: Button) -> bool needs { voice.Voice } {
 
 /// What the person had chosen last, as it stands in a file.
 @derive(Copy, std.Json)
-pub struct Choices { kind: u32, size: i32, is_paused: bool, is_bar_up: bool }
+pub struct Choices {
+    kind: u32,
+    size: i32,
+    is_paused: bool,
+    is_bar_up: bool,
+    /// The bar is made before it is known in which language it is wanted, and mostly that is the one of the last time.
+    language: sand.Language = .En,
+}
 
-pub fn Table.choices(t: Table) -> str { std.json.encode(Choices { kind: t.chosen.kind, size: t.chosen.size, is_paused: t.chosen.is_paused, is_bar_up: t.bar.is_up() }) }
+pub fn Table.choices(t: Table) -> str { std.json.encode(Choices { kind: t.chosen.kind, size: t.chosen.size, is_paused: t.chosen.is_paused, is_bar_up: t.bar.is_up(), language: t.bar.language }) }
 
 pub fn Table.take_choices(mut t: Table, text: str) {
     let .Ok(c) = try std.json.decode<Choices>(text) else { return }
@@ -227,7 +234,7 @@ pub fn Table.take(mut t: Table, event: win.overlay.Event) -> bool needs { voice.
             0xDD => t.resize(1),
             _ => if button_of(key) is .Some(button) { return t.press(button) },
         },
-        .Typed { .. } | .Tick | .Stopped => {},
+        .Typed { .. } | .Asked | .Left | .Tick | .Stopped => {},
     }
     false
 }
@@ -260,21 +267,38 @@ fn play_on(mut t: Table) needs { voice.Voice, win.overlay.Overlay, std.tasks.Tas
     }
 }
 
+/// The sandbox as it was left, with its first picture behind the window that is still hidden. So opening only has to show it.
+fn ready(world: Option<Vec<u8>>, choices: Option<str>, language: sand.Language) -> Table needs { win.overlay.Overlay, std.tasks.Tasks, std.sys.Clock } {
+    let at = win.overlay.Overlay.pointer()
+    let t = Table.new(win.overlay.Overlay.screen(at.x, at.y), language, at, (std.sys.Clock.now() & 0xFFFFFFFF).to_u32())
+    if world is .Some(bytes) { let _ = t.world.take_bytes(bytes) }
+    if choices is .Some(text) { t.take_choices(text) }
+    t.show()
+    t
+}
+
 /// The whole life of the tool, for the arguments [[win.overlay.ROLE]] and [[sand.engine.TOOL]]. What lies there is kept in
-/// `folder`. `start` is an [[Order]] as JSON. The answer is the exit code.
-pub fn play(folder: str, start: str) -> u8 needs { voice.Voice, win.overlay.Overlay, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
-    let .Ok(order) = try std.json.decode<Order>(start) else { return 2 }
+/// `folder`. `start` waits for the first line, an [[Order]] as JSON, maybe for hours. The answer is the exit code.
+pub fn play(folder: str, start: || -> str) -> u8 needs { voice.Voice, win.overlay.Overlay, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    let (path, choices) = ("$folder\\sandbox.world", "$folder\\sandbox.json")
+    let bytes: Option<Vec<u8>> = (try std.sys.Fs.read(path)).ok()
+    let chosen: Option<str> = (try std.sys.Fs.read_text(choices)).ok()
+    let before: Option<Choices> = if chosen is .Some(text) { (try std.json.decode<Choices>(text)).ok() } else { .None }
+    let t = ready(bytes, chosen, if before is .Some(c) { c.language } else { .En })
+    let .Ok(order) = try std.json.decode<Order>(start()) else { return 2 }
+    t.at = win.overlay.Overlay.pointer()
+    let is_same = t.bar.screen == win.overlay.Overlay.screen(t.at.x, t.at.y) && t.bar.language == order.language
+    // What is ready belongs to another screen, so the window goes with it.
+    if !is_same { win.overlay.Overlay.close() }
     win.overlay.Overlay.open(.Live) catch { e => {
         say(.Failed { message: "$e" })
         return 1
     } }
-    let at = win.overlay.Overlay.pointer()
-    let t = Table.new(win.overlay.Overlay.screen(at.x, at.y), order.language, at, (std.sys.Clock.now() & 0xFFFFFFFF).to_u32())
-    let path = "$folder\\sandbox.world"
-    if (try std.sys.Fs.read(path)) is .Ok(bytes) { let _ = t.world.take_bytes(bytes) }
-    let choices = "$folder\\sandbox.json"
-    let chosen: Option<str> = try std.sys.Fs.read_text(choices)
-    if chosen is .Some(text) { t.take_choices(text) }
+    if !is_same { t = ready(bytes, chosen, order.language) }
+    t.from = t.at
+    t.is_moved = true
+    t.show()
+    win.overlay.Overlay.show(t.bar.area)
     voice.Voice.say(.Opened)
     play_on(mut t)
     // The person wants the screen back at once.

@@ -1,0 +1,736 @@
+/// The small panel beside the pointer: a list of what was copied, and a look at the chosen one.
+namespace clip.engine
+
+/// What the tool says to the program, one JSON value in each line.
+@derive(Eq, Show, std.Json)
+pub enum Word {
+    /// Into the clipboard, and from there to where the person was typing.
+    Paste { id: u64 },
+    Copy { id: u64 },
+    Pin { id: u64, is_on: bool },
+    Remove { id: u64 },
+    Failed { message: str },
+}
+
+/// One copy as the panel gets it.
+@derive(Eq, Show, std.Json)
+pub struct Item {
+    id: u64,
+    /// In milliseconds since 1970.
+    at: i64,
+    /// The beginning of the text.
+    text: str = "",
+    /// How many characters the whole text has.
+    length: u64 = 0,
+    picture: Option<clip.Picture> = .None,
+    file: str = "",
+    is_pinned: bool = false,
+}
+
+/// The first line that the tool reads.
+@derive(Eq, Show, std.Json)
+pub struct Order { language: clip.Language, items: Vec<Item> }
+
+pub fn say(word: Word) needs { std.sys.Stdio } {
+    // It fails when the program is gone. Then this process is about to end as well.
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(word)}\n"))
+}
+
+@derive(Copy, Eq, Show)
+pub enum Only { All, Texts, Pictures }
+
+const ONLIES: [Only; 3] = [.All, .Texts, .Pictures]
+
+/// What the pointer can be on. `place` counts in the list as it is shown.
+@derive(Copy, Eq, Show)
+pub enum Spot {
+    Tab { only: Only },
+    Row { place: u64 },
+    PinRow { place: u64 },
+    RemoveRow { place: u64 },
+    Pin,
+    Copy,
+    Remove,
+    Paste,
+}
+
+/// How it ends.
+@derive(Copy, Eq, Show)
+pub enum End { Away, Paste { id: u64 }, Copy { id: u64 } }
+
+/// A row as it was drawn once.
+struct Look { title: win.overlay.Letters, note: win.overlay.Letters, small: Option<win.overlay.Picture> }
+
+/// The signs, drawn once.
+struct Signs { search: win.overlay.Letters, pin: win.overlay.Letters, copy: win.overlay.Letters, remove: win.overlay.Letters }
+
+/// The chosen one at the right.
+/// Of a long text only the lines that were in sight are drawn.
+struct Preview { id: u64, lines: Vec<str>, drawn: Vec<Option<win.overlay.Letters>>, picture: Option<win.overlay.Picture>, is_sharp: bool, scroll: i32 }
+
+pub struct Panel {
+    screen: win.overlay.Screen,
+    language: clip.Language,
+    folder: str,
+    /// In milliseconds since 1970.
+    now: i64,
+    area: win.overlay.Area,
+    /// The empty panel with its shadow.
+    ground: win.overlay.Picture,
+    signs: Signs,
+    items: Vec<Item>,
+    looks: Vec<Option<Look>>,
+    /// For the search, each text without capitals and marks. Made when the first letter is typed.
+    bare: Vec<str> = [],
+    /// Which items are in the list now, by their place in `items`.
+    shown: Vec<u64> = [],
+    query: str = "",
+    units: Vec<u16> = [],
+    only: Only = .All,
+    chosen: u64 = 0,
+    hovered: Option<Spot> = .None,
+    at: win.overlay.Point,
+    scroll: i32 = 0,
+    preview: Option<Preview> = .None,
+    /// How wide each character of the preview is.
+    widths: Map<u32, i32>,
+    /// The press before this one, for the second press of two.
+    pressed: Option<(u64, u64)> = .None,
+}
+
+const WIDE: i32 = 740
+const HIGH: i32 = 500
+const SHADOW: i32 = 18
+const HEAD: i32 = 56
+const LIST: i32 = 296
+const ROW: i32 = 54
+const FOOT: i32 = 54
+const PAD: i32 = 12
+/// Two presses on the same row within this time paste it.
+const TWICE_NS: u64 = 450_000_000
+const MOST_LINES: u64 = 400
+
+const PIN: str = "120,170 120,220; 90,108 88,117 79,126 61,135 53,142 50,152 50,160 53,167 60,170 180,170 187,167 190,160 190,152 187,142 179,135 161,126 152,117 150,108 150,70 153,63 160,60 174,54 180,40 174,26 160,20 80,20 66,26 60,40 66,54 80,60 87,63 90,70 90,108"
+const COPY: str = "100,80 200,80 214,86 220,100 220,200 214,214 200,220 100,220 86,214 80,200 80,100 86,86 100,80; 40,160 26,154 20,140 20,40 26,26 40,20 140,20 154,26 160,40"
+const REMOVE: str = "30,60 210,60; 190,60 190,200 188,207 184,214 177,218 170,220 70,220 63,218 56,214 52,207 50,200 50,60; 80,60 80,40 82,33 86,26 93,22 100,20 140,20 147,22 154,26 158,33 160,40 160,60; 100,110 100,170; 140,110 140,170"
+const SEARCH: str = "190,110 187,131 179,150 167,167 150,179 131,187 110,190 89,187 70,179 53,167 41,150 33,131 30,110 33,89 41,70 53,53 70,41 89,33 110,30 131,33 150,41 167,53 179,70 187,89 190,110; 210,210 167,167"
+
+fn Panel.s(p: Panel, length: i32) -> i32 { p.screen.scaled(length) }
+fn Panel.say_in(p: Panel, en: str, vi: str) -> str { match p.language { .En => en.clone(), .Vi => vi.clone() } }
+
+/// With its corner near the pointer, and wholly on the screen.
+fn place_of(screen: win.overlay.Screen, at: win.overlay.Point) -> win.overlay.Area {
+    let (width, height, margin) = (screen.scaled(WIDE), screen.scaled(HIGH), screen.scaled(PAD))
+    let left = std.num.max(std.num.min(at.x - screen.scaled(40), screen.work.right - width - margin), screen.work.left + margin)
+    let top = std.num.max(std.num.min(at.y - screen.scaled(80), screen.work.bottom - height - margin), screen.work.top + margin)
+    win.overlay.Area.sized(left, top, width, height)
+}
+
+fn empty_panel(screen: win.overlay.Screen, area: win.overlay.Area) -> win.overlay.Picture {
+    let (round, shadow) = (screen.scaled(14), screen.scaled(SHADOW))
+    let p = win.overlay.Picture.clear(area.grown(shadow))
+    for y in p.area.top..p.area.bottom {
+        for x in p.area.left..p.area.right {
+            // How far outside the round box. Inside the panel covers it.
+            let dx = std.num.max(std.num.max(area.left + round - x, x + 1 - (area.right - round)), 0)
+            let dy = std.num.max(std.num.max(area.top + round - y, y + 1 - (area.bottom - round)), 0)
+            if dx == 0 && dy == 0 { continue }
+            let far = std.f32.hypot(dx.to_f32(), dy.to_f32()) - round.to_f32()
+            if far < -2.0 || far >= shadow.to_f32() { continue }
+            let near = 1.0 - std.f32.max(far, 0.0) / shadow.to_f32()
+            p.put(x, y, 0x000000, (near * near * 110.0).to_u32())
+        }
+    }
+    p.fill_round(area, round, win.overlay.EDGE)
+    p.fill_round(area.grown(-1), round - 1, win.overlay.GROUND)
+    p.fill(win.overlay.Area.sized(area.left + 1, area.top + screen.scaled(HEAD), area.width() - 2, 1), win.overlay.EDGE)
+    p.fill(win.overlay.Area.sized(area.left + screen.scaled(LIST), area.top + screen.scaled(HEAD), 1, area.height() - screen.scaled(HEAD) - 1), win.overlay.EDGE)
+    p
+}
+
+pub fn Panel.new(screen: win.overlay.Screen, at: win.overlay.Point, folder: str) -> Panel {
+    let area = place_of(screen, at)
+    let size = screen.scaled(18)
+    Panel {
+        screen, language: .En, folder: folder.clone(), now: 0, area, ground: empty_panel(screen, area),
+        signs: Signs { search: win.overlay.sign(SEARCH, size), pin: win.overlay.sign(PIN, size), copy: win.overlay.sign(COPY, size), remove: win.overlay.sign(REMOVE, size) },
+        items: [], looks: [], at, widths: Map.new(),
+    }
+}
+
+pub fn Panel.fill(mut p: Panel, move order: Order, now: i64) needs { win.overlay.Overlay } {
+    p.language = order.language
+    p.now = now
+    p.looks = [Option<Look>.None for _ in order.items]
+    p.items = order.items
+    p.sift()
+}
+
+/// Goes to where the pointer is now.
+pub fn Panel.move_to(mut p: Panel, at: win.overlay.Point) {
+    p.at = at
+    p.area = place_of(p.screen, at)
+    p.ground.area = p.area.grown(p.s(SHADOW))
+}
+
+fn Panel.list(p: Panel) -> win.overlay.Area { win.overlay.Area { left: p.area.left + 1, top: p.area.top + p.s(HEAD) + 1, right: p.area.left + p.s(LIST), bottom: p.area.bottom - p.s(6) } }
+fn Panel.sheet(p: Panel) -> win.overlay.Area { win.overlay.Area { left: p.area.left + p.s(LIST + 14), top: p.area.top + p.s(HEAD + 12), right: p.area.right - p.s(14), bottom: p.area.bottom - p.s(FOOT + 4) } }
+
+fn Panel.row(p: Panel, place: u64) -> win.overlay.Area {
+    let list = p.list()
+    win.overlay.Area.sized(list.left + p.s(6), list.top + p.s(6) + place.to_i32() * p.s(ROW) - p.scroll, list.width() - p.s(12), p.s(ROW - 2))
+}
+
+/// The two small buttons at the end of a row.
+fn Panel.in_row(p: Panel, place: u64, from_right: i32) -> win.overlay.Area {
+    let row = p.row(place)
+    win.overlay.Area.sized(row.right - p.s(6) - p.s(30) * (from_right + 1), row.top + (row.height() - p.s(28)) / 2, p.s(28), p.s(28))
+}
+
+fn Panel.foot(p: Panel, from_right: i32) -> win.overlay.Area {
+    let (top, high, wide) = (p.area.bottom - p.s(FOOT - 9), p.s(34), p.s(96))
+    if from_right == 0 { return win.overlay.Area.sized(p.area.right - p.s(PAD) - wide, top, wide, high) }
+    win.overlay.Area.sized(p.area.right - p.s(PAD) - wide - p.s(38) * from_right, top, p.s(34), high)
+}
+
+fn Panel.tab(p: Panel, i: u64) -> win.overlay.Area {
+    let wide = p.s(62)
+    win.overlay.Area.sized(p.area.right - p.s(PAD) - (3 - i.to_i32()) * (wide + p.s(4)) + p.s(4), p.area.top + p.s(12), wide, p.s(32))
+}
+
+pub fn Panel.spot_at(p: Panel, at: win.overlay.Point) -> Option<Spot> {
+    for i in 0..ONLIES.len() { if p.tab(i).has(at.x, at.y) { return .Some(.Tab { only: ONLIES[i] }) } }
+    if p.list().has(at.x, at.y) {
+        for place in 0..p.shown.len() {
+            if !p.row(place).has(at.x, at.y) { continue }
+            if p.in_row(place, 0).has(at.x, at.y) { return .Some(.RemoveRow { place }) }
+            if p.in_row(place, 1).has(at.x, at.y) { return .Some(.PinRow { place }) }
+            return .Some(.Row { place })
+        }
+        return .None
+    }
+    if p.shown.is_empty() { return .None }
+    for (i, spot) in [(0i32, Spot.Paste), (1i32, Spot.Remove), (2i32, Spot.Pin), (3i32, Spot.Copy)] { if p.foot(i).has(at.x, at.y) { return .Some(spot) } }
+    .None
+}
+
+/// Which item is chosen, by its place in `items`.
+fn Panel.item(p: Panel) -> Option<u64> { if p.chosen < p.shown.len() { .Some(p.shown[p.chosen]) } else { .None } }
+
+/// Makes the list anew for what is searched. What is pinned comes first.
+fn Panel.sift(mut p: Panel) needs { win.overlay.Overlay } {
+    let wanted = fold.plain(p.query.trim())
+    if wanted != "" && p.bare.len() != p.items.len() { p.bare = [fold.plain(one.text) for one in p.items] }
+    let found: Vec<u64> = []
+    for is_pinned in [true, false] {
+        for i in 0..p.items.len() {
+            let is_picture = p.items[i].picture is .Some(_)
+            let fits = match p.only { .All => true, .Texts => !is_picture, .Pictures => is_picture }
+            if fits && p.items[i].is_pinned == is_pinned && (wanted == "" || p.bare[i].contains(wanted)) { found.push(i) }
+        }
+    }
+    p.shown = found
+    p.choose(std.num.min(p.chosen, if p.shown.is_empty() { 0 } else { p.shown.len() - 1 }))
+}
+
+/// Chooses a row and brings it into sight.
+fn Panel.choose(mut p: Panel, place: u64) needs { win.overlay.Overlay } {
+    p.chosen = place
+    let (list, row) = (p.list(), p.row(place))
+    if row.top < list.top + p.s(6) { p.scroll -= list.top + p.s(6) - row.top }
+    if row.bottom > list.bottom { p.scroll += row.bottom - list.bottom }
+    p.roll(0)
+    if p.item() is .Some(i) {
+        if !(p.preview is .Some(now) && now.id == p.items[i].id) { p.preview = .Some(p.look_at(i)) }
+    } else { p.preview = .None }
+}
+
+/// Moves the list by so many pixels, as far as it goes.
+fn Panel.roll(mut p: Panel, by: i32) {
+    let most = std.num.max(p.shown.len().to_i32() * p.s(ROW) + p.s(6) - p.list().height(), 0)
+    p.scroll = std.num.clamp(p.scroll + by, 0, most)
+}
+
+fn Panel.line_height(p: Panel) -> i32 { p.s(20) }
+
+fn Panel.look_at(mut p: Panel, i: u64) -> Preview needs { win.overlay.Overlay } {
+    let one = p.items[i].clone()
+    if one.picture is .Some(picture) {
+        let small = small_of(picture)
+        return Preview { id: one.id, lines: [], drawn: [], picture: if small is .Some(s) { fitted(s, p.sheet(), picture.width, picture.height) } else { .None }, is_sharp: false, scroll: 0 }
+    }
+    let lines = p.wrapped(one.text, p.sheet().width())
+    Preview { id: one.id, drawn: [Option<win.overlay.Letters>.None for _ in lines], lines, picture: .None, is_sharp: true, scroll: 0 }
+}
+
+fn Panel.font(p: Panel) -> win.overlay.Font { win.overlay.Font { face: .Text, size: p.s(14), is_bold: false } }
+
+/// How wide a character is in that font. Windows needs some time to say it, so it is asked once.
+fn Panel.width_of(mut p: Panel, c: u32) -> i32 needs { win.overlay.Overlay } {
+    if p.widths.lookup(c) is .Some(known) { return known }
+    let wide = win.overlay.Overlay.letters(std.text.from_scalar(c), p.font()).width
+    p.widths.insert(c, wide)
+    wide
+}
+
+/// Asks for the letters of English and Vietnamese, while nobody waits.
+fn Panel.learn(mut p: Panel) needs { win.overlay.Overlay } {
+    for c in 32u32..127 { let _ = p.width_of(c) }
+    for c in "ăâđêôơưàảãáạằẳẵắặầẩẫấậèẻẽéẹềểễếệìỉĩíịòỏõóọồổỗốộờởỡớợùủũúụừửữứựỳỷỹýỵĂÂĐÊÔƠƯÀẢÁẠẤẬÉẾỆÍÓỐỘỚÚỨ…–“”".chars() { let _ = p.width_of(c) }
+}
+
+/// Breaks the text into lines that fit, at a space where there is one.
+fn Panel.wrapped(mut p: Panel, text: str, width: i32) -> Vec<str> needs { win.overlay.Overlay } {
+    let out: Vec<str> = []
+    for raw in std.text.split(text.replace("\r", "").replace("\t", "    "), "\n") {
+        let (line, x) = ("", 0i32)
+        // Where the last word began, in bytes, and how wide everything before it is.
+        let (word, before) = (0u64, 0i32)
+        for c: u32 in raw.chars() {
+            let wide = p.width_of(c)
+            if x + wide > width && line != "" && c != 32 {
+                if word > 0 {
+                    let rest = line[word..].clone()
+                    out.push(line[..word].clone())
+                    line = rest
+                    x -= before
+                } else {
+                    out.push(line.clone())
+                    line = ""
+                    x = 0
+                }
+                word = 0
+                before = 0
+            }
+            line.push_scalar(c)
+            x += wide
+            if c == 32 { word = line.len(); before = x }
+        }
+        out.push(line.clone())
+        if out.len() >= MOST_LINES { break }
+    }
+    out
+}
+
+/// In the place of the small picture comes the real one, once nobody waits for anything else.
+fn Panel.sharpen(mut p: Panel) needs { std.sys.Fs } {
+    let .Some(now) = p.preview else { return }
+    if now.is_sharp { return }
+    let .Some(i) = p.item() else { return }
+    let whole = whole_of(std.path.join(p.folder, p.items[i].file))
+    let picture = if whole is .Some(w) { fitted(w, p.sheet(), w.w, w.h) } else { now.picture.clone() }
+    p.preview = .Some(Preview { picture, is_sharp: true, ..now.clone() })
+}
+
+/// The row as it looks, drawn when it comes into sight for the first time.
+fn Panel.look(mut p: Panel, i: u64) -> Look needs { win.overlay.Overlay } {
+    if p.looks[i] is .Some(ready) { return ready.clone() }
+    let one = p.items[i].clone()
+    let wide = p.s(if one.is_pinned { LIST - 12 - 24 - 32 } else { LIST - 12 - 24 })
+    let (title, small) = if one.picture is .Some(picture) {
+        let thumb: Option<win.overlay.Picture> = if small_of(picture) is .Some(s) { .Some(filling(s, p.s(56), p.s(38))) } else { .None }
+        (p.say_in("Picture", "Ảnh"), thumb)
+    } else { (one_line(one.text), Option<win.overlay.Picture>.None) }
+    let what = if one.picture is .Some(picture) { "${picture.width} × ${picture.height}" } else { p.count(one.length) }
+    let note = win.overlay.Overlay.letters("${p.ago(one.at)} · $what", win.overlay.Font { face: .Text, size: p.s(12), is_bold: false })
+    let look = Look { title: win.overlay.Overlay.letters(p.short(title, wide), p.font()), note, small }
+    p.looks[i] = .Some(look.clone())
+    look
+}
+
+fn Panel.count(p: Panel, n: u64) -> str { if n == 1 { p.say_in("1 character", "1 ký tự") } else { p.say_in("$n characters", "$n ký tự") } }
+
+fn Panel.ago(p: Panel, at: i64) -> str {
+    let minutes = std.num.max((p.now - at) / 60_000, 0)
+    if minutes < 1 { return p.say_in("just now", "vừa xong") }
+    if minutes < 60 { return p.say_in("$minutes min", "$minutes phút") }
+    let hours = minutes / 60
+    if hours < 24 { return p.say_in("$hours h", "$hours giờ") }
+    let days = hours / 24
+    if days == 1 { p.say_in("yesterday", "hôm qua") } else { p.say_in("$days days", "$days ngày") }
+}
+
+/// The beginning of a text in one line.
+fn one_line(text: str) -> str {
+    let out = ""
+    for word in std.text.split_whitespace(text) {
+        if out != "" { out.push(" ") }
+        out.push(word)
+        if out.len() > 160 { break }
+    }
+    out
+}
+
+/// So much of it as fits, with a sign that there is more.
+fn Panel.short(mut p: Panel, text: str, width: i32) -> str needs { win.overlay.Overlay } {
+    let more = p.width_of(0x2026)
+    // `end` is where the sign would still fit.
+    let (x, at, end) = (0i32, 0u64, 0u64)
+    for c in text.chars() {
+        x += p.width_of(c)
+        if x > width { return "${text[..end].trim()}…" }
+        at += std.text.from_scalar(c).len()
+        if x + more <= width { end = at }
+    }
+    text.clone()
+}
+
+/// `#1e90ff` and the like.
+pub fn colour_in(text: str) -> Option<u32> {
+    let t = text.trim()
+    if t.len() != 7 || !t.starts_with("#") { return .None }
+    let colour: u32 = 0
+    for c in t[1..].chars() {
+        let digit = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { return .None }
+        colour = colour * 16 + digit
+    }
+    .Some(colour)
+}
+
+fn middle(area: win.overlay.Area, letters: win.overlay.Letters) -> (i32, i32) { (area.left + (area.width() - letters.width) / 2, area.top + (area.height() - letters.height) / 2) }
+
+const HOVER: u32 = 0x282726
+
+pub fn Panel.drawn(mut p: Panel) -> win.overlay.Picture needs { win.overlay.Overlay } {
+    let out = win.overlay.Picture { area: p.ground.area, pixels: p.ground.pixels.clone() }
+    let plain = p.font()
+    let small = win.overlay.Font { face: .Text, size: p.s(12), is_bold: false }
+    // The head: what is searched, and the three kinds.
+    let middle_y = p.area.top + p.s(28)
+    out.write(p.area.left + p.s(16), middle_y - p.signs.search.height / 2, p.signs.search, win.overlay.FAINT)
+    let x = p.area.left + p.s(44)
+    if p.query == "" {
+        let hint = win.overlay.Overlay.letters(p.say_in("Type to search", "Gõ để tìm"), plain)
+        out.write(x, middle_y - hint.height / 2, hint, win.overlay.FAINT)
+    } else {
+        let typed = win.overlay.Overlay.letters(p.query, plain)
+        out.write(x, middle_y - typed.height / 2, typed, win.overlay.TEXT)
+        x += typed.width + 1
+    }
+    out.fill(win.overlay.Area.sized(x - p.s(2), middle_y - p.s(9), std.num.max(p.s(1), 1), p.s(18)), win.overlay.SOFT)
+    for i in 0..ONLIES.len() {
+        let only = ONLIES[i]
+        let tab = p.tab(i)
+        if only == p.only { out.fill_round(tab, p.s(8), win.overlay.CHOSEN) } else if p.hovered == .Some(.Tab { only }) { out.fill_round(tab, p.s(8), HOVER) }
+        let name = win.overlay.Overlay.letters(match only { .All => p.say_in("All", "Tất cả"), .Texts => p.say_in("Text", "Chữ"), .Pictures => p.say_in("Pictures", "Ảnh") }, small)
+        let (nx, ny) = middle(tab, name)
+        out.write(nx, ny, name, if only == p.only { win.overlay.TEXT } else { win.overlay.FAINT })
+    }
+    p.draw_list(mut out)
+    p.draw_preview(mut out)
+    out
+}
+
+/// A picture of its own, so that nothing of a row is drawn beside the list.
+fn Panel.draw_list(mut p: Panel, mut out: win.overlay.Picture) needs { win.overlay.Overlay } {
+    let list = p.list()
+    let part = win.overlay.Picture.clear(list)
+    for place in 0..p.shown.len() {
+        let row = p.row(place)
+        if row.bottom <= list.top || row.top >= list.bottom { continue }
+        let i = p.shown[place]
+        let look = p.look(i)
+        let is_hovered = match p.hovered { .Some(.Row { place: at }) | .Some(.PinRow { place: at }) | .Some(.RemoveRow { place: at }) => at == place, _ => false }
+        let ground = if place == p.chosen { win.overlay.CHOSEN } else if is_hovered { HOVER } else { win.overlay.GROUND }
+        if ground != win.overlay.GROUND { part.fill_round(row, p.s(8), ground) }
+        let x = row.left + p.s(12)
+        if look.small is .Some(s) {
+            let thumb = win.overlay.Picture { area: s.area.moved(x, row.top + (row.height() - s.area.height()) / 2), pixels: s.pixels.clone() }
+            part.lay_round(thumb, p.s(5))
+            x += s.area.width() + p.s(10)
+        } else if colour_in(p.items[i].text) is .Some(colour) {
+            let box = win.overlay.Area.sized(x, row.top + (row.height() - p.s(28)) / 2, p.s(28), p.s(28))
+            part.fill_round(box, p.s(6), win.overlay.FAINT)
+            part.fill_round(box.grown(-1), p.s(6) - 1, colour)
+            x += p.s(38)
+        }
+        part.write(x, row.top + p.s(7), look.title, win.overlay.TEXT)
+        part.write(x, row.top + p.s(28), look.note, win.overlay.FAINT)
+        let is_pinned = p.items[i].is_pinned
+        if is_hovered {
+            // The buttons lie over the end of a long text.
+            part.fill(win.overlay.Area { left: p.in_row(place, 1).left - p.s(4), top: row.top + p.s(4), right: row.right - p.s(4), bottom: row.bottom - p.s(4) }, ground)
+            for (from, sign, spot) in [(0i32, p.signs.remove.clone(), Spot.RemoveRow { place }), (1i32, p.signs.pin.clone(), Spot.PinRow { place })] {
+                let button = p.in_row(place, from)
+                let is_on = p.hovered == .Some(spot)
+                if is_on { part.fill_round(button, p.s(6), win.overlay.SHEET) }
+                let (sx, sy) = middle(button, sign)
+                part.write(sx, sy, sign, if is_on || from == 1 && is_pinned { win.overlay.TEXT } else { win.overlay.FAINT })
+            }
+        } else if is_pinned {
+            let button = p.in_row(place, 0)
+            part.fill_round(button, p.s(6), ground)
+            let (sx, sy) = middle(button, p.signs.pin)
+            part.write(sx, sy, p.signs.pin, win.overlay.SOFT)
+        }
+    }
+    if p.shown.is_empty() {
+        let nothing = if p.items.is_empty() { p.say_in("Nothing copied yet", "Chưa copy gì") } else { p.say_in("Nothing fits", "Không thấy gì") }
+        let letters = win.overlay.Overlay.letters(nothing, win.overlay.Font { face: .Text, size: p.s(14), is_bold: false })
+        let (x, y) = middle(list, letters)
+        part.write(x, y, letters, win.overlay.FAINT)
+    }
+    // How far down the list is.
+    let all = p.shown.len().to_i32() * p.s(ROW) + p.s(6)
+    if all > list.height() {
+        let long = std.num.max(list.height() * list.height() / all, p.s(24))
+        let top = list.top + (list.height() - long) * p.scroll / (all - list.height())
+        part.fill_round(win.overlay.Area.sized(list.right - p.s(5), top, p.s(3), long), p.s(1), 0x575653)
+    }
+    out.lay(part)
+}
+
+fn Panel.draw_preview(mut p: Panel, mut out: win.overlay.Picture) needs { win.overlay.Overlay } {
+    let .Some(i) = p.item() else { return }
+    let one = p.items[i].clone()
+    let sheet = p.sheet()
+    if p.preview is .Some(now) {
+        if now.picture is .Some(picture) { out.lay_round(picture, p.s(6)) }
+        if !now.lines.is_empty() {
+            let part = win.overlay.Picture.clear(sheet)
+            let y = sheet.top - now.scroll
+            if colour_in(one.text) is .Some(colour) {
+                part.fill_round(win.overlay.Area.sized(sheet.left, y, sheet.width(), p.s(120)), p.s(10), colour)
+                y += p.s(132)
+            }
+            let drawn = now.drawn.clone()
+            for at in 0..now.lines.len() {
+                if y + p.line_height() > sheet.top && y < sheet.bottom {
+                    if drawn[at] is .None { drawn[at] = .Some(win.overlay.Overlay.letters(now.lines[at], p.font())) }
+                    if drawn[at] is .Some(line) { part.write(sheet.left, y, line, win.overlay.TEXT) }
+                }
+                y += p.line_height()
+            }
+            out.lay(part)
+            p.preview = .Some(Preview { drawn, ..now.clone() })
+        }
+    }
+    let small = win.overlay.Font { face: .Text, size: p.s(12), is_bold: false }
+    out.fill(win.overlay.Area { left: p.area.left + p.s(LIST) + 1, top: p.area.bottom - p.s(FOOT), right: p.area.right - 1, bottom: p.area.bottom - p.s(FOOT) + 1 }, win.overlay.EDGE)
+    let note = p.look(i).note
+    out.write(sheet.left, p.foot(0).top + (p.foot(0).height() - note.height) / 2, note, win.overlay.FAINT)
+    for (from, sign, spot) in [(1i32, p.signs.remove.clone(), Spot.Remove), (2i32, p.signs.pin.clone(), Spot.Pin), (3i32, p.signs.copy.clone(), Spot.Copy)] {
+        let button = p.foot(from)
+        let is_on = spot == .Pin && one.is_pinned
+        if is_on || p.hovered == .Some(spot) { out.fill_round(button, p.s(8), win.overlay.CHOSEN) }
+        let (sx, sy) = middle(button, sign)
+        out.write(sx, sy, sign, if is_on { win.overlay.TEXT } else { win.overlay.SOFT })
+    }
+    let paste = p.foot(0)
+    out.fill_round(paste, p.s(8), if p.hovered == .Some(.Paste) { 0xFFFCF0 } else { win.overlay.TEXT })
+    let word = win.overlay.Overlay.letters(p.say_in("Paste  ↵", "Dán  ↵"), win.overlay.Font { face: .Text, size: p.s(13), is_bold: true })
+    let (x, y) = middle(paste, word)
+    out.write(x, y, word, win.overlay.SHEET)
+    let name = match p.hovered {
+        .Some(.Remove) => p.say_in("Forget  (Delete)", "Xoá  (Delete)"),
+        .Some(.Pin) => if one.is_pinned { p.say_in("Unpin  (Ctrl P)", "Bỏ ghim  (Ctrl P)") } else { p.say_in("Pin  (Ctrl P)", "Ghim  (Ctrl P)") },
+        .Some(.Copy) => p.say_in("Copy only  (Ctrl C)", "Chỉ copy  (Ctrl C)"),
+        _ => return,
+    }
+    let button = match p.hovered { .Some(.Remove) => p.foot(1), .Some(.Pin) => p.foot(2), _ => p.foot(3) }
+    out.lay(win.overlay.tip(win.overlay.Overlay.letters(name, small), button, button, p.screen, false))
+}
+
+/// Brings onto the screen what the panel looks like now.
+pub fn Panel.show(mut p: Panel) needs { win.overlay.Overlay } {
+    let now = p.drawn()
+    win.overlay.Overlay.write(now)
+    win.overlay.Overlay.show(now.area)
+}
+
+bundle Hands = { voice.Voice, win.overlay.Overlay, std.sys.Stdio, std.sys.Clock }
+
+fn Panel.pin(mut p: Panel, place: u64) needs { Hands } {
+    if place >= p.shown.len() { return }
+    let i = p.shown[place]
+    p.items[i].is_pinned = !p.items[i].is_pinned
+    // Its name has less room beside the sign.
+    p.looks[i] = .None
+    say(.Pin { id: p.items[i].id, is_on: p.items[i].is_pinned })
+    voice.Voice.say(.Switched)
+    // It goes to another place, and stays the chosen one if it was.
+    let id = p.items[p.item() ?? i].id
+    p.sift()
+    for at in 0..p.shown.len() { if p.items[p.shown[at]].id == id { p.choose(at) } }
+}
+
+fn Panel.remove(mut p: Panel, place: u64) needs { Hands } {
+    if place >= p.shown.len() { return }
+    let i = p.shown[place]
+    say(.Remove { id: p.items[i].id })
+    let _ = p.items.try_remove(i)
+    let _ = p.looks.try_remove(i)
+    if i < p.bare.len() { let _ = p.bare.try_remove(i) }
+    if place < p.chosen { p.chosen -= 1 }
+    p.sift()
+    voice.Voice.say(.Pressed)
+}
+
+fn Panel.search(mut p: Panel) needs { win.overlay.Overlay } {
+    p.query = std.utf16.utf16_to_utf8_lossy(p.units)
+    p.chosen = 0
+    p.scroll = 0
+    p.sift()
+}
+
+fn Panel.turn_to(mut p: Panel, only: Only) needs { Hands } {
+    if p.only == only { return }
+    p.only = only
+    p.chosen = 0
+    p.scroll = 0
+    p.sift()
+    voice.Voice.say(.Chosen)
+}
+
+fn Panel.step(mut p: Panel, by: i32) needs { Hands } {
+    if p.shown.is_empty() { return }
+    let to = std.num.clamp(p.chosen.to_i32() + by, 0, p.shown.len().to_i32() - 1).to_u64()
+    if to != p.chosen { p.choose(to); voice.Voice.say(.Chosen) }
+}
+
+fn Panel.press(mut p: Panel, spot: Spot) -> Option<End> needs { Hands } {
+    let id = if p.item() is .Some(i) { p.items[i].id } else { 0 }
+    match spot {
+        .Tab { only } => p.turn_to(only),
+        .Row { place } => {
+            let now = std.sys.Clock.now()
+            let id = p.items[p.shown[place]].id
+            let is_second = if p.pressed is .Some((before, at)) { before == id && now - at < TWICE_NS } else { false }
+            if is_second { return .Some(.Paste { id }) }
+            p.pressed = .Some((id, now))
+            if place != p.chosen { p.choose(place); voice.Voice.say(.Chosen) }
+        },
+        .PinRow { place } => p.pin(place),
+        .RemoveRow { place } => p.remove(place),
+        .Pin => p.pin(p.chosen),
+        .Remove => p.remove(p.chosen),
+        .Copy => return .Some(.Copy { id }),
+        .Paste => return .Some(.Paste { id }),
+    }
+    .None
+}
+
+fn Panel.key(mut p: Panel, key: u32, control: bool) -> Option<End> needs { Hands } {
+    let id: Option<u64> = if p.item() is .Some(i) { .Some(p.items[i].id) } else { .None }
+    match key {
+        0x1B => { // Esc
+            if p.query == "" { return .Some(.Away) }
+            p.units.clear()
+            p.search()
+        },
+        0x0D => if id is .Some(id) { return .Some(.Paste { id }) }, // Enter
+        0x26 => p.step(-1), // up
+        0x28 => p.step(1), // down
+        0x21 => p.step(-7), // page up
+        0x22 => p.step(7), // page down
+        0x2E => p.remove(p.chosen), // Delete
+        0x09 => p.turn_to(match p.only { .All => .Texts, .Texts => .Pictures, .Pictures => .All }), // Tab
+        0x43 => if control && id is .Some(id) { return .Some(.Copy { id }) },
+        0x50 => if control { p.pin(p.chosen) },
+        _ => {},
+    }
+    .None
+}
+
+/// What happened. `.Some` when the panel has to go.
+pub fn Panel.take(mut p: Panel, event: win.overlay.Event) -> Option<End> needs { Hands } {
+    match event {
+        .Left | .Stopped => return .Some(.Away),
+        .Pressed { x, y, shift: _ } => {
+            p.at = win.overlay.Point { x, y }
+            // The shadow still belongs to the window.
+            if !p.area.has(x, y) { return .Some(.Away) }
+            p.hovered = p.spot_at(p.at)
+            if p.hovered is .Some(spot) {
+                let end = p.press(spot)
+                p.hovered = p.spot_at(p.at)
+                return end
+            }
+        },
+        .Moved { x, y, shift: _ } => {
+            p.at = win.overlay.Point { x, y }
+            p.hovered = p.spot_at(p.at)
+        },
+        .Wheeled { notches, control: _ } => {
+            if p.at.x < p.area.left + p.s(LIST) {
+                p.roll(-notches * p.s(ROW))
+                p.hovered = p.spot_at(p.at)
+            } else if p.preview is .Some(now) {
+                let most = std.num.max(now.lines.len().to_i32() * p.line_height() + p.s(if colour_in(p.items[p.item() ?? 0].text) is .Some(_) { 132 } else { 0 }) - p.sheet().height(), 0)
+                p.preview = .Some(Preview { scroll: std.num.clamp(now.scroll - notches * 3 * p.line_height(), 0, most), ..now.clone() })
+            }
+        },
+        .Key { key, shift: _, control } => return p.key(key, control),
+        .Typed { unit } => {
+            if unit == 8 { let _ = try p.units.pop() } else if unit == 127 { p.units.clear() } else if unit >= 32 { p.units.push(unit) } else { return .None }
+            p.search()
+        },
+        // Nothing tells when the pointer goes away.
+        .Tick => {
+            p.at = win.overlay.Overlay.pointer()
+            p.hovered = p.spot_at(p.at)
+        },
+        .Released { .. } | .SecondPressed { .. } | .SecondReleased { .. } | .Asked => {},
+    }
+    .None
+}
+
+/// Whether the event can change what is seen. A mouse says that it moved a thousand times a second.
+fn Panel.is_same(p: Panel, event: win.overlay.Event, hovered: Option<Spot>) -> bool {
+    match event { .Moved { .. } | .Tick | .Released { .. } => p.hovered == hovered, _ => false }
+}
+
+fn run_panel(mut p: Panel) -> End needs { Hands, std.sys.Fs } {
+    loop {
+        let is_changed = false
+        let events: Vec<win.overlay.Event> = if p.preview is .Some(now) && !now.is_sharp { win.overlay.Overlay.frame() } else { [win.overlay.Overlay.next()] }
+        for event in events {
+            let hovered = p.hovered
+            if p.take(event) is .Some(end) { return end }
+            if !p.is_same(event, hovered) { is_changed = true }
+        }
+        if events.is_empty() {
+            p.sharpen()
+            is_changed = true
+        }
+        if is_changed { p.show() }
+    }
+}
+
+/// The whole life of the tool, for the arguments [[win.overlay.ROLE]] and [[clip.engine.TOOL]]. The pictures lie in `folder`.
+/// `start` waits for the first line, an [[Order]] as JSON, maybe for hours. The answer is the exit code.
+pub fn show_panel(folder: str, start: || -> str) -> u8 needs { Hands, std.sys.Fs } {
+    let at = win.overlay.Overlay.pointer()
+    let p = Panel.new(win.overlay.Overlay.screen(at.x, at.y), at, folder)
+    p.learn()
+    // A click beside the panel belongs to whatever lies there.
+    let all = win.overlay.Overlay.area()
+    win.overlay.Overlay.write(win.overlay.Picture.clear(all))
+    win.overlay.Overlay.show(all)
+    let .Ok(order) = try std.json.decode<Order>(start()) else { return 2 }
+    win.overlay.Overlay.open(.Live) catch { e => {
+        say(.Failed { message: "$e" })
+        return 1
+    } }
+    let now = win.overlay.Overlay.pointer()
+    let screen = win.overlay.Overlay.screen(now.x, now.y)
+    if win.overlay.Overlay.area() != all {
+        win.overlay.Overlay.write(win.overlay.Picture.clear(win.overlay.Overlay.area()))
+        win.overlay.Overlay.show(win.overlay.Overlay.area())
+    }
+    if screen.dpi != p.screen.dpi { p = Panel.new(screen, now, folder) }
+    p.screen = screen
+    p.move_to(now)
+    p.fill(move order, std.time.wall_ns() / 1_000_000)
+    p.show()
+    voice.Voice.say(.Opened)
+    let end = run_panel(mut p)
+    // What was in front before has the keyboard again when the program hears of the choice, and gets the paste.
+    win.overlay.Overlay.close()
+    match end {
+        .Away => voice.Voice.say(.Closed),
+        .Paste { id } => { say(.Paste { id }); voice.Voice.say(.Done) },
+        .Copy { id } => { say(.Copy { id }); voice.Voice.say(.Done) },
+    }
+    0
+}

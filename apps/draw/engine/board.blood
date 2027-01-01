@@ -3,7 +3,7 @@ namespace draw.engine
 
 /// The first line that the tool reads.
 @derive(Copy, Eq, Show, std.Json)
-pub struct Order { language: draw.Language, settings: draw.Settings }
+pub struct Order { language: draw.Language, clears: bool }
 
 /// What the tool says to the program, one JSON value in each line.
 @derive(Eq, Show, std.Json)
@@ -13,14 +13,20 @@ pub enum Word {
     Saved { name: str },
     /// The picture could not be saved, and the drawing goes on.
     NotSaved,
+    /// The same for a part of the screen that was to go into the clipboard.
+    NotCopied { message: str },
+    /// The drawing could not be written down for the next time.
+    NotKept,
     Failed { message: str },
+    /// The screen could not be captured.
+    NotShot { message: str },
 }
 
 /// A shape that is being drawn.
 pub struct Stroke { start: win.overlay.Point, shape: Shape, pieces: Vec<Piece> }
 
 /// A text that is being typed, in the units in which Windows gives it.
-pub struct Typing { shape: Shape, units: Vec<u16>, size: i32, picture: win.overlay.Picture }
+pub struct Typing { shape: Shape, units: Vec<u16>, picture: win.overlay.Picture }
 
 pub struct Board {
     sheet: Sheet,
@@ -33,9 +39,11 @@ pub struct Board {
     has_erased: bool = false,
     stroke: Option<Stroke> = .None,
     typing: Option<Typing> = .None,
+    /// The window has to go.
+    is_stopped: bool = false,
 }
 
-pub bundle Around = { voice.Voice, win.overlay.Overlay, win.desktop.Pictures, std.sys.Stdio, std.sys.Fs }
+pub bundle Around = { voice.Voice, win.overlay.Overlay, win.clipboard.Clipboard, win.desktop.Pictures, std.sys.Stdio, std.sys.Fs }
 
 pub fn say(word: Word) needs { std.sys.Stdio } {
     // It fails when the program is gone. Then this process is about to end as well.
@@ -80,7 +88,7 @@ pub fn together(areas: Vec<win.overlay.Area>) -> win.overlay.Area {
 }
 
 /// How thick a line is at 100 %.
-pub fn thickness(line: draw.Line, tool: Tool) -> i32 {
+pub fn thickness(line: Line, tool: Tool) -> i32 {
     let pen = match line { .Thin => 3, .Medium => 5, .Thick => 9 }
     if tool == .Marker { pen * 4 } else { pen }
 }
@@ -168,9 +176,21 @@ pub fn Board.begin_text(mut b: Board) needs { win.overlay.Overlay } {
     let size = screen.scaled(match b.chosen.line { .Thin => 18, .Medium => 26, .Thick => 40 })
     // The middle of the first line is where the pointer was.
     let at = win.overlay.Point { x: b.at.x, y: b.at.y - size * 2 / 3 }
-    let shape = Shape { form: .Text { at, text: "", lines: [] }, colour: b.chosen.ink.number(), thick: 0, opacity: 255 }
-    b.typing = .Some(Typing { shape, units: [], size, picture: win.overlay.Picture.clear(win.overlay.Area {}) })
+    let shape = Shape { form: .Text { at, text: "", lines: [] }, colour: b.chosen.ink.number(), thick: size, opacity: 255 }
+    b.typing = .Some(Typing { shape, units: [], picture: win.overlay.Picture.clear(win.overlay.Area {}) })
     b.retype()
+}
+
+/// The text as it is drawn. An empty line is as high as the others.
+pub fn lines_of(text: str, size: i32) -> Vec<win.overlay.Letters> needs { win.overlay.Overlay } {
+    let font = win.overlay.Font { face: .Text, size, is_bold: true }
+    let height = win.overlay.Overlay.letters("Ag", font).height
+    let lines: Vec<win.overlay.Letters> = []
+    for line in std.text.split(text, "\n") {
+        let l = win.overlay.Overlay.letters(line, font)
+        lines.push(if l.height == 0 { win.overlay.Letters { width: 0, height, coverage: [] } } else { l })
+    }
+    lines
 }
 
 /// Draws the text that is being typed, with the place where the next letter goes.
@@ -180,13 +200,8 @@ pub fn Board.retype(mut b: Board) needs { win.overlay.Overlay } {
     match move typing {
         .Some(t) => {
             let text = std.utf16.utf16_to_utf8_lossy(t.units)
-            let font = win.overlay.Font { face: .Text, size: t.size, is_bold: true }
-            let height = win.overlay.Overlay.letters("Ag", font).height
-            let lines: Vec<win.overlay.Letters> = []
-            for line in std.text.split(text, "\n") {
-                let l = win.overlay.Overlay.letters(line, font)
-                lines.push(if l.height == 0 { win.overlay.Letters { width: 0, height, coverage: [] } } else { l })
-            }
+            let lines = lines_of(text, t.shape.thick)
+            let height = lines[lines.len() - 1].height
             let last = lines[lines.len() - 1].width
             let colour = t.shape.colour
             match move t.shape.form {
@@ -263,6 +278,7 @@ pub fn Board.press(mut b: Board, button: Button) -> bool needs { Around } {
             if !areas.is_empty() { voice.Voice.say(.Pressed) }
             b.rebuild(areas)
         },
+        .Shoot => return b.shoot(),
         .Save => b.save(),
         .Done => return true,
     }
@@ -275,9 +291,33 @@ pub fn Board.press(mut b: Board, button: Button) -> bool needs { Around } {
 /// lies below by one step of 255.
 priv fn Board.bare(b: Board, area: win.overlay.Area) needs { win.overlay.Overlay } {
     let picture = b.sheet.seen(area, 0, 0)
-    for i in 0..picture.pixels.len() { if picture.pixels[i] == win.overlay.HELD { picture.pixels[i] = 0 } }
+    for p in mut picture.pixels { if p == win.overlay.HELD { p = 0 } }
     win.overlay.Overlay.write(picture)
     win.overlay.Overlay.show(area)
+}
+
+/// Lets the person cut a part out of what is on the screens, with the drawing and without the bar. True when the window has to go.
+pub fn Board.shoot(mut b: Board) -> bool needs { Around } {
+    b.is_down = false
+    b.end_stroke()
+    b.end_text()
+    let all = win.overlay.Overlay.area()
+    b.bare(all)
+    let photo = win.overlay.Overlay.photograph(all) catch { e => {
+        b.paint([all])
+        voice.Voice.say(.Refused)
+        say(.NotCopied { message: "$e" })
+        return false
+    } }
+    let cut = cut_out_of(move photo, b.bar.language)
+    b.is_stopped = cut is .Stopped
+    if b.is_stopped { return true }
+    b.at = win.overlay.Overlay.pointer()
+    b.chosen.hovered = b.bar.button_at(b.at)
+    b.bar.draw(b.chosen)
+    b.paint([all])
+    if cut is .Part { picture } { voice.Voice.say(if copy_part(picture) { .Done } else { .Refused }) }
+    false
 }
 
 /// Saves the screen of the bar as it is, only without the bar.
@@ -291,6 +331,7 @@ pub fn Board.save(mut b: Board) needs { Around } {
     say(match name { .Some(n) => .Saved { name: n }, .None => .NotSaved })
 }
 
+/// True when the person has finished, or the window has to go.
 pub fn Board.take(mut b: Board, event: win.overlay.Event) -> bool needs { Around } {
     match event {
         .Pressed { x, y, shift: _ } => {
@@ -336,7 +377,12 @@ pub fn Board.take(mut b: Board, event: win.overlay.Event) -> bool needs { Around
             if button_of(key, control, b.chosen.line) is .Some(button) { return b.press(button) }
         },
         .Typed { unit } => b.type(unit),
-        .SecondPressed { .. } | .SecondReleased { .. } | .Wheeled { .. } | .Tick | .Stopped => {},
+        .Asked => return b.shoot(),
+        .Stopped => {
+            b.is_stopped = true
+            return true
+        },
+        .SecondPressed { .. } | .SecondReleased { .. } | .Wheeled { .. } | .Left | .Tick => {},
     }
     false
 }
@@ -349,39 +395,65 @@ pub fn Board.make_way(mut b: Board) needs { win.overlay.Overlay } {
     b.draw_bar()
 }
 
-/// Lets the person draw. True when the drawing is to stay.
-pub fn draw_on(order: Order, area: win.overlay.Area) -> bool needs { Around } {
+/// The drawing as it was left, with the bar, all in the window that is still hidden. So opening only has to show it.
+pub fn Board.ready(kept: Kept) -> Board needs { win.overlay.Overlay } {
     let at = win.overlay.Overlay.pointer()
-    let bar = Bar.new(win.overlay.Overlay.screen(at.x, at.y), order.language)
-    let b = Board { sheet: Sheet.new(area), bar, chosen: Chosen { tool: .Pen, ink: order.settings.ink, line: order.settings.line }, at }
-    b.draw_bar()
-    loop {
-        let event = win.overlay.Overlay.next()
-        if event == .Stopped { return false }
-        if b.take(event) { voice.Voice.say(.Closed); break }
-    }
-    if order.settings.clears || b.drawing.shapes.is_empty() { return false }
-    b.bare(area)
-    true
+    let sheet = Sheet.new(win.overlay.Overlay.area())
+    let drawing = Drawing.of(kept.shapes())
+    sheet.rebuild(drawing.shapes, sheet.under.area)
+    let bar = Bar.new(win.overlay.Overlay.screen(at.x, at.y), kept.language)
+    let b = Board { sheet, drawing, bar, chosen: Chosen { tool: kept.tool, ink: kept.ink, line: kept.line }, at }
+    b.bar.draw(b.chosen)
+    b.paint([b.sheet.under.area])
+    b
 }
 
-/// The whole life of the tool, for the arguments [[win.overlay.ROLE]] and [[draw.engine.TOOL]]. `start` is an [[Order]] as JSON.
-/// The answer is the exit code.
-pub fn draw_over(start: str) -> u8 needs { voice.Voice, win.overlay.Overlay, win.desktop.Pictures, std.sys.Stdio, std.sys.Fs } {
-    let read = try std.json.decode<Order>(start)
-    if read is .Ok(order) {
-        win.overlay.Overlay.open(.Live) catch { e => {
-            say(.Failed { message: "$e" })
-            return 1
-        } }
-        voice.Voice.say(.Opened)
-        if draw_on(order, win.overlay.Overlay.area()) {
-            win.overlay.Overlay.let_through()
-            say(.Stays)
-            while win.overlay.Overlay.next() != .Stopped {}
-        }
-        win.overlay.Overlay.close()
-        return 0
+/// The window is open. What was made ready is shown, or made anew when the screens, the place of the pointer or the language are
+/// others by now.
+pub fn Board.begin(mut b: Board, language: draw.Language) needs { win.overlay.Overlay } {
+    b.at = win.overlay.Overlay.pointer()
+    let (area, screen) = (win.overlay.Overlay.area(), win.overlay.Overlay.screen(b.at.x, b.at.y))
+    let is_same = b.sheet.under.area == area
+    if is_same && b.bar.screen == screen && b.bar.language == language {
+        win.overlay.Overlay.show(b.bar.area)
+        return
     }
-    2
+    if !is_same {
+        b.sheet = Sheet.new(area)
+        b.sheet.rebuild(b.drawing.shapes, area)
+    }
+    b.bar = Bar.new(screen, language)
+    b.bar.draw(b.chosen)
+    b.paint([area])
+}
+
+/// The whole life of the tool, for the arguments [[win.overlay.ROLE]] and [[draw.engine.TOOL]]. The drawing is kept in `folder`. `start`
+/// waits for the first line, an [[Order]] as JSON, maybe for hours. The answer is the exit code.
+pub fn draw_over(folder: str, start: || -> str) -> u8 needs { Around } {
+    let path = "$folder\\drawing.json"
+    let b = Board.ready(read_kept(path))
+    let .Ok(order) = try std.json.decode<Order>(start()) else { return 2 }
+    win.overlay.Overlay.open(.Live) catch { e => {
+        say(.Failed { message: "$e" })
+        return 1
+    } }
+    b.begin(order.language)
+    voice.Voice.say(.Opened)
+    while !b.take(win.overlay.Overlay.next()) {}
+    b.end_stroke()
+    b.end_text()
+    let stays = !order.clears && !b.is_stopped && !b.drawing.shapes.is_empty()
+    // The person wants the screen back at once.
+    if stays {
+        b.bare(b.sheet.under.area)
+        win.overlay.Overlay.let_through()
+    } else { win.overlay.Overlay.close() }
+    if !b.is_stopped { voice.Voice.say(.Closed) }
+    if (try write_kept(Kept.of(b), path)) is .Err(_) { say(.NotKept) }
+    if stays {
+        say(.Stays)
+        while win.overlay.Overlay.next() != .Stopped {}
+        win.overlay.Overlay.close()
+    }
+    0
 }

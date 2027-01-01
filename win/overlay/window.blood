@@ -12,6 +12,7 @@ priv fn overlay_message(window: u64, message: u32, w: u64, l: u64) -> u64 needs 
         _ => false,
     }
     if has_to_go { let _ = WindowApi.post(window, STOP, 0, 0) }
+    if message == 0x8 { let _ = WindowApi.post(window, LEFT, 0, 0) } // WM_KILLFOCUS
     if message == 0x10 { 0 } else { WindowApi.default(window, message, w, l) }
 }
 
@@ -21,44 +22,67 @@ priv const ESC: u32 = 0x1B
 priv struct Opened {
     window: u64,
     /// The window that had the keyboard before.
-    before: u64,
+    before: u64 = 0,
     canvas: Canvas,
     /// 2 with see-through pixels, 4 without.
-    how: u32,
-    watch: Watch,
+    how: u32 = 2,
+    /// Nothing while it only waits for `open`.
+    watch: Option<Watch> = .None,
     /// Room for a `MSG`.
     message: u64,
+    is_shown: bool = false,
 }
 
-priv fn open_window(below: Below) -> Opened needs { Inside } fails { win.sys.OsError } {
-    let _ = WindowApi.dpi_awareness(0xFFFFFFFFFFFFFFFC) // per monitor, version 2: real pixels
-    // SM_XVIRTUALSCREEN and the three after it: all screens together.
-    let area = Area.sized(WindowApi.metric(76), WindowApi.metric(77), WindowApi.metric(78), WindowApi.metric(79))
+/// SM_XVIRTUALSCREEN and the three after it: all screens together, in real pixels.
+priv fn all_screens() -> Area needs { WindowApi } {
+    let _ = WindowApi.dpi_awareness(0xFFFFFFFFFFFFFFFC) // per monitor, version 2
+    Area.sized(WindowApi.metric(76), WindowApi.metric(77), WindowApi.metric(78), WindowApi.metric(79))
+}
+
+/// The window before anybody asked for it: most of the time that it takes to open goes into this. It is hidden, holds no key
+/// and has no timer, so it costs nothing but memory.
+priv fn make_hidden() -> Opened needs { Inside } fails { win.sys.OsError } {
+    let area = all_screens()
     let canvas = new_canvas(area)?
     errdefer drop_canvas(canvas)
-    match below {
-        .Frozen => copy_screen(canvas)?,
-        .Live => write_canvas(canvas, Picture { area, pixels: Vec.filled((area.width() * area.height()).to_u64(), HELD) }),
-    }
+    write_canvas(canvas, Picture { area, pixels: Vec.filled((area.width() * area.height()).to_u64(), HELD) })
     let message = win.sys.check_handle(win.sys.Kernel.alloc(0x40, 48))?
     errdefer win.sys.Kernel.free(message)
+    let window = make_window(area)?
+    errdefer WindowApi.destroy(window)
+    let made = Opened { window, canvas, message }
+    update(made, area)?
+    // Windows would hide the taskbar behind a window as large as the screen, and the person may want to draw on it.
+    let _ = WindowApi.mark(window, win.sys.wide("NonRudeHWND"), 1)
+    made
+}
+
+/// From here on the window can come onto the screen, which it does with the first `show`.
+priv fn begin_window(made: Opened, below: Below) -> Opened needs { Inside } fails { win.sys.OsError } {
+    if below is .Frozen { copy_screen(made.canvas)? }
     let before = WindowApi.front()
     let watch = start_watch()?
     errdefer end_watch(watch)
-    let window = make_window(area)?
-    errdefer WindowApi.destroy(window)
-    win.sys.store_u64(watch.state + WINDOW, window)
+    win.sys.store_u64(watch.state + WINDOW, made.window)
     // Another program may hold Esc for itself. It still comes as a key while the window has the keyboard.
-    let _ = WindowApi.register_hotkey(window, 1, 0x4000, ESC) // MOD_NOREPEAT
-    let _ = WindowApi.hear_session(window, 0)
-    let _ = win.sys.check_handle(WindowApi.set_timer(window, 1, 500, 0))?
-    let opened = Opened { window, before, canvas, how: if below is .Frozen { 4 } else { 2 }, watch, message }
-    update(opened, area)?
-    // Windows would hide the taskbar behind a window as large as the screen, and the person may want to draw on it.
-    let _ = WindowApi.mark(window, win.sys.wide("NonRudeHWND"), 1)
-    let _ = WindowApi.set_shown(window, 5) // SW_SHOW
-    let _ = WindowApi.to_front(window)
-    opened
+    let _ = WindowApi.register_hotkey(made.window, 1, 0x4000, ESC) // MOD_NOREPEAT
+    let _ = WindowApi.hear_session(made.window, 0)
+    let _ = win.sys.check_handle(WindowApi.set_timer(made.window, 1, 500, 0))?
+    Opened { before, how: if below is .Frozen { 4 } else { 2 }, watch: .Some(watch), ..made }
+}
+
+/// Takes the messages of the hidden window until `wake_window`. Whoever sends one to all windows waits for the answer.
+priv fn rest_hidden(o: Opened) needs { Inside } {
+    while WindowApi.get(o.message, 0, 0, 0) > 0 {
+        if win.sys.load_u32(o.message + 8) == WAKE { return }
+        let _ = WindowApi.dispatch(o.message)
+    }
+}
+
+/// The first picture and the window come together, so that nobody sees an empty one.
+priv fn bring_up(o: Opened) needs { Inside } {
+    let _ = WindowApi.set_shown(o.window, 5) // SW_SHOW
+    let _ = WindowApi.to_front(o.window)
 }
 
 /// Copies what is on the screens now.
@@ -77,7 +101,9 @@ priv fn make_window(area: Area) -> u64 needs { WindowApi, win.sys.Kernel } fails
     win.sys.store_text(name.address, "UltimateOverlay")
     let cursor = WindowApi.cursor(0, 32515) // IDC_CROSS
     let class = WindowApi.register(WindowClass { message: WindowApi.message(), module, cursor, name: name.address })
-    if class == 0 { fail win.sys.OsError.of(win.sys.Kernel.last_error()) }
+    // It stays when the window had to be made anew for other screens. ERROR_CLASS_ALREADY_EXISTS
+    let error = if class == 0 { win.sys.Kernel.last_error() } else { 0 }
+    if error != 0 && error != 1410 { fail win.sys.OsError.of(error) }
     // WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST; WS_POPUP
     win.sys.check_handle(WindowApi.create(0x80088, name.address, 0, 0x80000000, area.left, area.top, area.width(), area.height(), 0, 0, module, 0))?
 }
@@ -110,16 +136,16 @@ priv fn update(o: Opened, area: Area) needs { Inside } fails { win.sys.OsError }
 
 priv fn next_event(o: Opened) -> Event needs { Inside } {
     loop {
-        beat(o.watch)
+        beat(o)
         if WindowApi.get(o.message, 0, 0, 0) <= 0 { return .Stopped }
-        beat(o.watch)
+        beat(o)
         if event_of(o) is .Some(event) { return event }
     }
 }
 
 priv fn events_of_frame(o: Opened) -> Vec<Event> needs { Inside } {
     let _ = DrawApi.shown()
-    beat(o.watch)
+    beat(o)
     let events: Vec<Event> = []
     while WindowApi.take(o.message, 0, 0, 0, 1) != 0 { // PM_REMOVE
         if win.sys.load_u32(o.message + 8) == 0x12 { events.push(.Stopped) } // WM_QUIT
@@ -147,6 +173,8 @@ priv fn event_of(o: Opened) -> Option<Event> needs { Inside } {
         0x312 => .Some(.Key { key: ESC, shift: false, control: false }), // WM_HOTKEY
         0x113 => .Some(.Tick), // WM_TIMER
         STOP => .Some(.Stopped),
+        ASK => .Some(.Asked),
+        LEFT => .Some(.Left),
         _ => { let _ = WindowApi.dispatch(o.message); .None },
     }
 }
@@ -207,7 +235,7 @@ priv fn copy_text(window: u64, text: str) needs { ClipboardApi, win.sys.Kernel }
 priv fn close_window(o: Opened) needs { Inside } {
     if o.before != 0 && WindowApi.front() == o.window { let _ = WindowApi.to_front(o.before) }
     let _ = WindowApi.destroy(o.window)
-    end_watch(o.watch)
+    if o.watch is .Some(watch) { end_watch(watch) }
     drop_canvas(o.canvas)
     let _ = win.sys.Kernel.free(o.message)
 }
@@ -222,9 +250,22 @@ pub layer Overlay.Live: Overlay needs { Inside, ClipboardApi } {
     let state: std.sync.Mutex<Option<Opened>> = std.sync.Mutex.new<Option<Opened>>(.None)
     defer drop_overlay(move state)
 
+    fn prepare() {
+        if held(state) is .Some(_) { return }
+        // Then `open` makes the window, and says why if it cannot.
+        let made = (try make_hidden()).ok()
+        state.with { mut s => s = made }
+    }
+    fn rest() { if held(state) is .Some(o) { rest_hidden(o) } }
+    fn wake() { if held(state) is .Some(o) { let _ = WindowApi.post(o.window, WAKE, 0, 0) } }
     fn open(below: Below) fails { win.sys.OsError } {
-        let o = open_window(below)?
-        state.with { mut s => s = .Some(o) }
+        let waiting = state.with { mut s => std.mem.take(mut s) }
+        let made = if waiting is .Some(o) && o.canvas.area == all_screens() { o } else {
+            if waiting is .Some(old) { close_window(old) }
+            make_hidden()?
+        }
+        let opened = begin_window(made, below) catch { e => { close_window(made); fail e } }
+        state.with { mut s => s = .Some(opened) }
     }
     fn next() -> Event {
         match held(state) { .Some(o) => next_event(o), .None => .Stopped }
@@ -243,8 +284,16 @@ pub layer Overlay.Live: Overlay needs { Inside, ClipboardApi } {
     }
     fn write(picture: Picture) { if held(state) is .Some(o) { write_canvas(o.canvas, picture) } }
     fn show(area: Area) {
+        let (now, is_first) = state.with { mut s =>
+            // Before `open` the pictures only get ready behind the hidden window.
+            let is_first = s is .Some(o) && !o.is_shown && o.watch is .Some(_)
+            if is_first && s is .Some(o) { s = .Some(Opened { is_shown: true, ..o }) }
+            (s, is_first)
+        }
+        let o = now ?? return
         // Fails when a screen went away, and then `Stopped` is on its way.
-        if held(state) is .Some(o) { let _ = try update(o, area) }
+        let _ = try update(o, if is_first && o.how == 4 { o.canvas.area } else { area })
+        if is_first { bring_up(o) }
     }
     fn letters(text: str, font: Font) -> Letters {
         draw_letters(text, font) ?? Letters { width: 0, height: 0, coverage: [] }

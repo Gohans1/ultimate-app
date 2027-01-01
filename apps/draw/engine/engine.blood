@@ -1,14 +1,15 @@
 namespace draw.engine
 
-/// The name of the tool, the second argument after [[win.overlay.ROLE]].
+/// The names of the two tools, the second argument after [[win.overlay.ROLE]].
 pub const TOOL: str = "draw"
+pub const SHOT: str = "shot"
 
 pub const SETTINGS: store.Kept<draw.Settings> = store.Kept { name: "draw.settings" }
 
 /// Each picture, when it was saved.
 pub const SAVED: action.Topic<draw.Saved> = action.Topic { name: "draw.saved" }
 
-/// Shown for as long as a finished drawing stays.
+/// Shown for as long as a finished drawing can be seen.
 pub const STAYS: str = "draw.stays"
 
 pub bundle Whole = { Live }
@@ -16,6 +17,8 @@ pub bundle Whole = { Live }
 pub layer Live: draw.Actions needs { action.Host, store.Store, win.overlay.Stage, win.desktop.Pictures, std.sys.Clock, std.tasks.Tasks } {
     // What the next drawing begins with. `start` puts it down, and `board` takes it.
     let next: std.sync.Mutex<Option<Order>> = std.sync.Mutex.new<Option<Order>>(.None)
+    // The same for `shoot` and `cut`.
+    let next_shot: std.sync.Mutex<Option<draw.Start>> = std.sync.Mutex.new<Option<draw.Start>>(.None)
 
     fn settings(out: action.Stream<draw.Settings>) fails { action.Error } { SETTINGS.watch(out)? }
     fn set(input: action.Patch<draw.Settings>) -> draw.Settings fails { action.Error } { SETTINGS.change(input)? }
@@ -24,12 +27,22 @@ pub layer Live: draw.Actions needs { action.Host, store.Store, win.overlay.Stage
             win.overlay.Stage.end(TOOL)
             return
         }
-        let order = Order { language: input.language, settings: SETTINGS.get()? }
+        let order = Order { language: input.language, clears: SETTINGS.get()?.clears }
         next.with { mut n => n = .Some(order) }
         action.Host.start(draw.Actions.Api.board())
     }
     fn saved(out: action.Stream<draw.Saved>) { out.pass_on(SAVED) }
     fn clear() { win.overlay.Stage.end(TOOL) }
+    fn shoot(input: draw.Start) fails { action.Error } {
+        // Whoever draws wants the drawing in the picture, and only its own tool can take the bar out.
+        if win.overlay.Stage.ask(TOOL) { return }
+        if win.overlay.Stage.is_there(SHOT) {
+            win.overlay.Stage.end(SHOT)
+            return
+        }
+        next_shot.with { mut n => n = .Some(input) }
+        action.Host.start(draw.Actions.Api.cut())
+    }
     fn show(input: draw.Saved) fails { action.Error } {
         // Only a file of this folder: the name comes from outside.
         let is_name = input.name.ends_with(".png") && !input.name.contains("\\") && !input.name.contains("/") && !input.name.contains(":")
@@ -49,9 +62,15 @@ pub layer Live: draw.Actions needs { action.Host, store.Store, win.overlay.Stage
         let shown = try win.overlay.Stage.show(TOOL, std.json.encode(order), |line| -> () { hear(line) })
         if shown is .Err(e) { tell(cannot_draw()) }
     }
+    fn cut(stop: action.Stop) {
+        let order = next_shot.with { mut n => std.mem.take(mut n) } ?? { win.overlay.Stage.prepare(SHOT); return }
+        defer win.overlay.Stage.prepare(SHOT)
+        let shown = try win.overlay.Stage.show(SHOT, std.json.encode(order), |line| -> () { hear(line) })
+        if shown is .Err(_) { tell(cannot_shoot()) }
+    }
 }
 
-/// A line of the tool.
+/// A line of either tool.
 pub fn hear(line: str) needs { action.Host, win.overlay.Stage, std.sys.Clock } {
     match try std.json.decode<Word>(line) {
         .Ok(.Stays) => {
@@ -59,7 +78,7 @@ pub fn hear(line: str) needs { action.Host, win.overlay.Stage, std.sys.Clock } {
             action.Host.show(action.Status {
                 name: STAYS, mood: .Working, since: std.time.wall_ns() / 1_000_000,
                 text: action.Words { en: "Drawing, stays on the screen", vi: "Hình vẽ, đang ở trên màn hình" },
-                offers: [draw.Actions.Api.clear().offer(action.Words { en: "Clear", vi: "Xoá" })],
+                offers: [draw.Actions.Api.clear().offer(action.Words { en: "Hide", vi: "Ẩn" })],
             })
         },
         // Whoever follows shows a button for it too.
@@ -67,11 +86,16 @@ pub fn hear(line: str) needs { action.Host, win.overlay.Stage, std.sys.Clock } {
             tell(action.Words { en: "Saved in Pictures\\$FOLDER.", vi: "Đã lưu vào Pictures\\$FOLDER." })
         },
         .Ok(.NotSaved) => tell(action.Words { en: "The picture could not be saved. Check that there is room on the disk.", vi: "Không lưu được ảnh. Hãy xem ổ đĩa còn chỗ không." }),
+        .Ok(.NotCopied { .. }) => tell(action.Words { en: "The picture could not be copied: another program was using the clipboard. Take it again.", vi: "Chưa copy được ảnh vì chương trình khác đang dùng bộ nhớ tạm. Hãy chụp lại." }),
+        .Ok(.NotKept) => tell(action.Words { en: "The drawing could not be saved. Next time it is as it was before. Check that there is room on the disk.", vi: "Không lưu được hình vẽ. Lần sau nó sẽ như trước lúc vẽ. Hãy xem ổ đĩa còn chỗ không." }),
         .Ok(.Failed { .. }) => tell(cannot_draw()),
+        .Ok(.NotShot { .. }) => tell(cannot_shoot()),
         .Err(_) => {},
     }
 }
 
 pub fn cannot_draw() -> action.Words { action.Words { en: "The drawing tools could not open. Try again.", vi: "Không mở được công cụ vẽ. Hãy thử lại." } }
+
+pub fn cannot_shoot() -> action.Words { action.Words { en: "The screen could not be captured. Try again.", vi: "Không chụp được màn hình. Hãy thử lại." } }
 
 pub fn tell(text: action.Words) needs { action.Host } { action.NOTICES.publish(action.Notice { app: "draw", text: text.clone() }) }

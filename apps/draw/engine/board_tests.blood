@@ -4,24 +4,39 @@ pub const WIDE: win.overlay.Screen = win.overlay.Screen { area: win.overlay.Area
 pub const NOON: win.desktop.WallTime = win.desktop.WallTime { year: 2027, month: 1, day: 2, hour: 12, minute: 0, second: 0 }
 pub const RED: u32 = 0xFFE5484D
 
-pub struct Outcome { stays: bool, seen: win.overlay.Picture, said: str, file: Vec<u8>, heard: Vec<str> }
+pub struct Outcome {
+    stays: bool,
+    seen: win.overlay.Picture,
+    said: str,
+    file: Vec<u8>,
+    heard: Vec<str>,
+    /// What is in the clipboard.
+    taken: Vec<win.clipboard.Copied>,
+    kept: str,
+}
 
-/// What there is to look at after `events` happened.
-@inline pub fn play(settings: draw.Settings, events: Vec<win.overlay.Event>) -> Outcome needs { std.test.Asserts } {
+/// What there is to look at after the tool was there and `events` happened, when `kept` was left from the last time.
+@inline pub fn play_on(kept: str, clears: bool, events: Vec<win.overlay.Event>) -> Outcome needs { std.test.Asserts } {
     let screens: Vec<win.overlay.Screen> = [WIDE]
     let (below, pointer) = (win.overlay.Picture.clear(WIDE.area), win.overlay.Point { x: 500, y: 200 })
-    provide { win.overlay.Overlay.Test(screens, below, pointer, events), win.desktop.Pictures.Test("C:\\Pictures", NOON), std.sys.Stdio.Capture, std.sys.MemFs, voice.Voice.Test } {
-        assert (try win.overlay.Overlay.open(.Live)) is .Ok(_)
-        let stays = draw_on(Order { language: .En, settings }, WIDE.area)
+    provide { win.overlay.Overlay.Test(screens, below, pointer, events), win.clipboard.Clipboard.Test([]), win.desktop.Pictures.Test("C:\\Pictures", NOON), std.sys.Stdio.Capture, std.sys.MemFs, voice.Voice.Test } {
+        assert (try std.sys.Fs.make_dir_all("C:\\home")) is .Ok(_)
+        assert (try std.sys.Fs.write("C:\\home\\drawing.json", std.bytes.of_str(kept))) is .Ok(_)
+        std.test.assert_eq("exit code", draw_over("C:\\home", || -> str { std.json.encode(Order { language: .En, clears }) }), 0)
+        let said = std.sys.Stdio.Capture.stdout_text() ?? ""
         Outcome {
-            stays,
+            stays: said.contains("Stays"),
             seen: win.overlay.Overlay.TestControl.seen(WIDE.area),
-            said: std.sys.Stdio.Capture.stdout_text() ?? "",
+            said,
             file: std.sys.Fs.read("C:\\Pictures\\Ultimate\\2027-01-02 12.00.00.png") ?? [],
             heard: ["$deed" for deed in voice.Voice.TestControl.said()],
+            taken: win.clipboard.Clipboard.TestControl.held(),
+            kept: std.sys.Fs.read_text("C:\\home\\drawing.json") ?? "",
         }
     }
 }
+
+@inline pub fn play(clears: bool, events: Vec<win.overlay.Event>) -> Outcome needs { std.test.Asserts } { play_on("", clears, events) }
 
 pub fn pixel(seen: win.overlay.Picture, x: i32, y: i32) -> u32 { seen.at(x, y) }
 pub fn key(key: u32) -> win.overlay.Event { .Key { key, shift: false, control: false } }
@@ -42,7 +57,7 @@ pub fn middle_of(bar: Bar, button: Button) -> win.overlay.Point {
     for p in bar.buttons { if p.button == button { return at((p.area.left + p.area.right) / 2, (p.area.top + p.area.bottom) / 2) } }
     at(-1, -1)
 }
-pub const KEEPS: draw.Settings = draw.Settings { clears: false }
+pub const KEEPS: bool = false
 
 test "a stroke is on the screen, and stays when it is to stay" {
     let out = play(KEEPS, all([drag([at(100, 100), at(200, 100)]), [key(0x1B)]]))
@@ -55,12 +70,12 @@ test "a stroke is on the screen, and stays when it is to stay" {
 }
 
 test "nothing stays when it is to go, when nothing was drawn, or when the screen changes" {
-    assert !play(draw.Settings {}, all([drag([at(100, 100), at(200, 100)]), [key(0x1B)]])).stays
+    assert !play(true, all([drag([at(100, 100), at(200, 100)]), [key(0x1B)]])).stays
     assert !play(KEEPS, [key(0x1B)]).stays
     assert !play(KEEPS, all([drag([at(100, 100), at(200, 100)]), [.Stopped]])).stays
 }
 
-test "keys choose tool, colour and line, and undo and Delete work" {
+test "keys choose tool, colour and line, and undo and C work" {
     let marker = all([[key(0x4D), key(0x34), key(0xDD)], drag([at(100, 100), at(200, 100)]), [key(0x1B)]])
     let out = play(KEEPS, marker)
     // 45 % of blue, 36 pixels thick.
@@ -69,7 +84,7 @@ test "keys choose tool, colour and line, and undo and Delete work" {
     let two = all([drag([at(100, 100), at(200, 100)]), drag([at(100, 150), at(200, 150)])])
     let one = play(KEEPS, all([two.clone(), [control(0x5A), key(0x1B)]]))
     std.test.assert_eq("only the first", (pixel(one.seen, 150, 100), pixel(one.seen, 150, 150)), (RED, 0u32))
-    let back = play(KEEPS, all([two.clone(), [key(0x2E), control(0x5A), key(0x1B)]]))
+    let back = play(KEEPS, all([two.clone(), [key(0x43), control(0x5A), key(0x1B)]]))
     std.test.assert_eq("both came back", (pixel(back.seen, 150, 100), pixel(back.seen, 150, 150)), (RED, RED))
     assert !play(KEEPS, all([two.clone(), [key(0x2E), key(0x1B)]])).stays
     // The eraser crosses only the upper one, between two places where the mouse was seen.
@@ -104,14 +119,49 @@ pub fn blue_x(bar: Bar) -> i32 { middle_of(bar, .Ink { ink: .Blue }).x }
 
 test "Save writes the screen without the bar and never over another file" {
     let out = play(KEEPS, all([drag([at(100, 100), at(200, 100)]), [control(0x53), control(0x53), key(0x1B)]]))
-    std.test.assert_eq("told", out.said, "{\"Saved\":{\"name\":\"2027-01-02 12.00.00.png\"}}\n{\"Saved\":{\"name\":\"2027-01-02 12.00.00 (2).png\"}}\n")
+    std.test.assert_eq("told", out.said.replace("\"Stays\"\n", ""), "{\"Saved\":{\"name\":\"2027-01-02 12.00.00.png\"}}\n{\"Saved\":{\"name\":\"2027-01-02 12.00.00 (2).png\"}}\n")
     let picture = image.png_decode(out.file, image.Caps {}, .Libpng)?
     std.test.assert_eq("size", (picture.w, picture.h), (1000u32, 400u32))
 }
 
 test "a choice, a saved picture and the end are heard, and what changes nothing is not" {
     let out = play(KEEPS, all([[key(0x2E), key(0x4D), key(0x4D)], drag([at(100, 100), at(200, 100)]), [control(0x53), key(0x2E), key(0x1B)]]))
-    std.test.assert_eq("heard", out.heard, ["Deed.Chosen", "Deed.Done", "Deed.Pressed", "Deed.Closed"])
+    std.test.assert_eq("heard", out.heard, ["Deed.Opened", "Deed.Chosen", "Deed.Done", "Deed.Pressed", "Deed.Closed"])
+}
+
+test "the next time the drawing is there again, with the tool, the colour and the line" {
+    let first = play(true, all([drag([at(100, 100), at(200, 100)]), [key(0x54), .Pressed { x: 300, y: 100, shift: false }, .Released { x: 300, y: 100 }], typed("ab"), [key(0x1B), key(0x50), key(0x34), key(0xDD), key(0x1B)]]))
+    let again = play_on(first.kept, KEEPS, all([drag([at(100, 200), at(200, 200)]), [key(0x1B)]]))
+    std.test.assert_eq("the line", pixel(again.seen, 150, 100), RED)
+    std.test.assert_eq("the text", pixel(again.seen, 310, 100), RED)
+    std.test.assert_eq("a new line in the blue of the last time", pixel(again.seen, 150, 200), 0xFF2F7DD1)
+    let back = play_on(first.kept, KEEPS, [control(0x5A), key(0x1B)])
+    std.test.assert_eq("undo takes the text, and then the line is left", (pixel(back.seen, 150, 100), pixel(back.seen, 310, 100)), (RED, 0u32))
+    let none = play_on(first.kept, true, [key(0x43), key(0x1B)])
+    assert !play_on(none.kept, KEEPS, [key(0x1B)]).stays
+}
+
+test "a file that cannot be read, or only in part, hinders no drawing" {
+    assert !play_on("{\"drawn\":7", KEEPS, [key(0x1B)]).stays
+    let odd = "{\"language\":\"en\",\"drawn\":[{\"kind\":\"box\",\"points\":[1],\"colour\":0,\"thick\":5,\"opacity\":255},{\"kind\":\"line\",\"points\":[100,100,200,100],\"colour\":15026253,\"thick\":5,\"opacity\":900}]}"
+    std.test.assert_eq("what is whole is there", pixel(play_on(odd, KEEPS, [key(0x1B)]).seen, 150, 100), RED)
+}
+
+test "a screenshot in the middle holds the drawing without the bar, and the drawing goes on" {
+    let ways: Vec<win.overlay.Event> = [key(0x53), .Asked]
+    for way in ways {
+        let out = play(KEEPS, all([drag([at(100, 100), at(200, 100)]), [way, key(0x0D)], drag([at(100, 150), at(200, 150)]), [key(0x1B)]]))
+        assert out.taken.len() == 1
+        if out.taken[0] is .Picture(p) {
+            std.test.assert_eq("the whole screen", (p.width, p.height), (1000u32, 400u32))
+            std.test.assert_eq("the line, and nothing where the bar was", (p.pixels[100 * 1000 + 150] & 0xFFFFFF, p.pixels[350 * 1000 + 500] & 0xFFFFFF), (RED & 0xFFFFFF, 0u32))
+        } else { assert false }
+        std.test.assert_eq("both lines", (pixel(out.seen, 150, 100), pixel(out.seen, 150, 150)), (RED, RED))
+        std.test.assert_eq("heard", out.heard, ["Deed.Opened", "Deed.Done", "Deed.Closed"])
+    }
+    let not = play(KEEPS, all([drag([at(100, 100), at(200, 100)]), [key(0x53), key(0x1B)], drag([at(100, 150), at(200, 150)]), [key(0x1B)]]))
+    assert not.taken.is_empty()
+    std.test.assert_eq("Esc ends only the screenshot", pixel(not.seen, 150, 150), RED)
 }
 
 test "a square and a line with Shift" {
@@ -134,7 +184,7 @@ test "every sign of the bar can be drawn" {
 
 test "the tool answers an exit code to a wrong first line" {
     let screens: Vec<win.overlay.Screen> = [WIDE]
-    provide { win.overlay.Overlay.Test(screens, win.overlay.Picture.clear(WIDE.area), at(0, 0), []), win.desktop.Pictures.Test("C:\\", NOON), std.sys.Stdio.Capture, std.sys.MemFs, voice.Voice.Test } {
-        std.test.assert_eq("exit code", draw_over(""), 2)
+    provide { win.overlay.Overlay.Test(screens, win.overlay.Picture.clear(WIDE.area), at(0, 0), []), win.clipboard.Clipboard.Test([]), win.desktop.Pictures.Test("C:\\", NOON), std.sys.Stdio.Capture, std.sys.MemFs, voice.Voice.Test } {
+        std.test.assert_eq("exit code", draw_over("C:", || -> str { "" }), 2)
     }
 }

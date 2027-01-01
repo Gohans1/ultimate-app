@@ -1,18 +1,16 @@
-/// The tool: a process of its own that lays the frozen screen over the living one until a part of it is chosen.
-namespace shot.engine
+/// The frozen screen, out of which the person cuts a picture: on its own, or in the middle of a drawing.
+namespace draw.engine
 
-/// The first line that the tool reads.
-@derive(Copy, Eq, Show, std.Json)
-pub struct Order { language: shot.Language }
-
-/// What the tool says to the program, one JSON value in each line.
-@derive(Eq, Show, std.Json)
-pub enum Word {
-    Failed { message: str },
-    NotCopied { message: str },
+/// How the cutting ended.
+pub enum Cut {
+    Part { picture: win.clipboard.Picture },
+    /// The person wants no picture.
+    Nothing,
+    /// The window has to go.
+    Stopped,
 }
 
-/// After so many half seconds without mouse or keys it ends by itself.
+/// After so many half seconds without mouse or keys the screen goes on by itself.
 const PATIENCE: u32 = 120
 
 /// The line around the chosen part lies outside it, this many pixels thick.
@@ -50,7 +48,7 @@ fn Cutter.look(c: Cutter, area: win.overlay.Area) -> win.overlay.Picture {
         let (first, last) = ((part.left - c.all.area.left).to_u64(), (part.right - c.all.area.left).to_u64())
         let (open, shut) = ((start - c.all.area.left).to_u64(), (end - c.all.area.left).to_u64())
         for p in from[line + first..line + open] { pixels.push(dimmed(p)) }
-        for p in from[line + open..line + shut] { pixels.push(p) }
+        for p in from[line + open..line + shut] { pixels.push(p | 0xFF000000) }
         for p in from[line + shut..line + last] { pixels.push(dimmed(p)) }
     }
     let p = win.overlay.Picture { area: part, pixels }
@@ -84,7 +82,7 @@ fn label_at(words: str, screen: win.overlay.Screen, place: |i32, i32| -> (i32, i
     p
 }
 
-fn help(language: shot.Language, screen: win.overlay.Screen) -> win.overlay.Picture needs { win.overlay.Overlay } {
+fn help(language: draw.Language, screen: win.overlay.Screen) -> win.overlay.Picture needs { win.overlay.Overlay } {
     let words = match language { .Vi => "Kéo chuột để chọn vùng.  Bấm một cái: cả màn hình.  Esc: thôi.", .En => "Drag to choose a part.  Click: the whole screen.  Esc: cancel." }
     label_at(words, screen, |width, _height| -> (i32, i32) { (screen.area.left + (screen.area.width() - width) / 2, screen.area.top + screen.scaled(24)) })
 }
@@ -123,8 +121,8 @@ fn Cutter.meant(c: Cutter) -> win.overlay.Area needs { win.overlay.Overlay } {
     if c.chosen.width() <= least && c.chosen.height() <= least { screen.area } else { c.chosen }
 }
 
-/// Waits until a part is chosen. None when the person wants no picture.
-fn Cutter.choose(mut c: Cutter) -> Option<win.overlay.Area> needs { win.overlay.Overlay } {
+/// Waits until a part is chosen.
+fn Cutter.choose(mut c: Cutter) -> Cut needs { win.overlay.Overlay } {
     let quiet = 0u32
     let is_given_up = false
     loop {
@@ -132,7 +130,7 @@ fn Cutter.choose(mut c: Cutter) -> Option<win.overlay.Area> needs { win.overlay.
         let events: Vec<win.overlay.Event> = if c.from is .Some(_) { win.overlay.Overlay.frame() } else { [win.overlay.Overlay.next()] }
         for event in events {
             quiet = if event == .Tick { quiet + 1 } else { 0 }
-            if quiet >= PATIENCE { return .None }
+            if quiet >= PATIENCE { return .Nothing }
             match event {
                 .Moved { x, y, shift: _ } => c.at = win.overlay.Point { x, y },
                 .Pressed { x, y, shift: _ } => if !is_given_up {
@@ -142,14 +140,15 @@ fn Cutter.choose(mut c: Cutter) -> Option<win.overlay.Area> needs { win.overlay.
                 .Released { x, y } => if c.from is .Some(from) {
                     c.at = win.overlay.Point { x, y }
                     c.chosen = between(from, c.at)
-                    return .Some(c.meant())
+                    return .Part { picture: cut_out(c.all, c.meant()) }
                 },
                 // The window stays until the button is up, or that would open a menu in what lies below.
                 .SecondPressed { .. } => is_given_up = true,
-                .SecondReleased { .. } => return .None,
-                .Key { key: 0x1B, .. } | .Stopped => return .None, // Esc
-                .Key { key: 0x0D, .. } => return .Some(win.overlay.Overlay.screen(c.at.x, c.at.y).area), // Enter
-                .Key { .. } | .Typed { .. } | .Wheeled { .. } | .Tick => {},
+                .SecondReleased { .. } => return .Nothing,
+                .Stopped => return .Stopped,
+                .Key { key: 0x1B, .. } | .Asked => return .Nothing, // Esc
+                .Key { key: 0x0D, .. } => return .Part { picture: cut_out(c.all, win.overlay.Overlay.screen(c.at.x, c.at.y).area) }, // Enter
+                .Key { .. } | .Typed { .. } | .Wheeled { .. } | .Left | .Tick => {},
             }
         }
         if !is_given_up { c.drag() }
@@ -168,30 +167,36 @@ fn cut_out(all: win.overlay.Picture, area: win.overlay.Area) -> win.clipboard.Pi
     win.clipboard.Picture { width: part.width().to_u32(), height: part.height().to_u32(), pixels }
 }
 
-fn say(word: Word) needs { std.sys.Stdio } {
-    // It fails when the program is gone. Then this process is about to end as well.
-    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(word)}\n"))
+/// Shows `all`, which is a picture of all screens, until the person has chosen a part of it. What the window showed before is gone then.
+pub fn cut_out_of(move all: win.overlay.Picture, language: draw.Language) -> Cut needs { win.overlay.Overlay } {
+    let at = win.overlay.Overlay.pointer()
+    let c = Cutter { all, at, label: help(language, win.overlay.Overlay.screen(at.x, at.y)) }
+    win.overlay.Overlay.write(c.look(c.all.area))
+    win.overlay.Overlay.show(c.all.area)
+    c.choose()
 }
 
-/// The whole life of the tool, for the arguments [[win.overlay.ROLE]] and [[shot.engine.TOOL]]. `start` is an [[Order]] as JSON. The answer is the exit code.
-pub fn cut_screen(start: str) -> u8 needs { win.overlay.Overlay, win.clipboard.Clipboard, std.sys.Stdio } {
-    let .Ok(order) = try std.json.decode<Order>(start) else { return 2 }
-    cut_one(order)
+/// Puts the picture into the clipboard. False when another program would not let go of it.
+pub fn copy_part(picture: win.clipboard.Picture) -> bool needs { win.clipboard.Clipboard, std.sys.Stdio } {
+    win.clipboard.Clipboard.put(.Picture(picture.clone())) catch { e => {
+        say(.NotCopied { message: "$e" })
+        return false
+    } }
+    true
 }
 
-fn cut_one(order: Order) -> u8 needs { win.overlay.Overlay, win.clipboard.Clipboard, std.sys.Stdio } {
+/// The whole life of the tool that only takes a picture, for the arguments [[win.overlay.ROLE]] and [[SHOT]]. `start` waits for its first
+/// line, a [[draw.Start]] as JSON. The answer is the exit code.
+pub fn shoot_screen(start: || -> str) -> u8 needs { win.overlay.Overlay, win.clipboard.Clipboard, std.sys.Stdio } {
+    let .Ok(order) = try std.json.decode<draw.Start>(start()) else { return 2 }
     win.overlay.Overlay.open(.Frozen) catch { e => {
-        say(.Failed { message: "$e" })
+        say(.NotShot { message: "$e" })
         return 1
     } }
-    let at = win.overlay.Overlay.pointer()
-    let area = win.overlay.Overlay.area()
-    let c = Cutter { all: win.overlay.Overlay.read(area), at, label: help(order.language, win.overlay.Overlay.screen(at.x, at.y)) }
-    win.overlay.Overlay.write(c.look(area))
-    win.overlay.Overlay.show(area)
-    let chosen = c.choose()
+    let all = win.overlay.Overlay.read(win.overlay.Overlay.area())
+    let cut = cut_out_of(move all, order.language)
     // First the screen is free again, then comes what takes time.
     win.overlay.Overlay.close()
-    if chosen is .Some(part) { win.clipboard.Clipboard.put(.Picture(cut_out(c.all, part))) catch { e => say(.NotCopied { message: "$e" }) } }
+    if cut is .Part { picture } { let _ = copy_part(picture) }
     0
 }
