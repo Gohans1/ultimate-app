@@ -29,7 +29,12 @@ pub struct Item {
 
 /// The first line that the tool reads.
 @derive(Eq, Show, std.Json)
-pub struct Order { language: clip.Language, items: Vec<Item> }
+pub struct Order {
+    language: clip.Language,
+    items: Vec<Item>,
+    /// The picture to show on the whole screen, without the panel.
+    large: Option<u64> = .None,
+}
 
 pub fn say(word: Word) needs { std.sys.Stdio } {
     // It fails when the program is gone. Then this process is about to end as well.
@@ -94,6 +99,10 @@ pub struct Panel {
     preview: Option<Preview> = .None,
     /// How wide each character of the preview is.
     widths: Map<u32, i32>,
+    /// A picture on the whole screen, in front of the panel.
+    large: Option<win.overlay.Picture> = .None,
+    /// Only that picture was wanted, so the panel does not come after it.
+    is_alone: bool = false,
     /// The press before this one, for the second press of two.
     pressed: Option<(u64, u64)> = .None,
 }
@@ -390,6 +399,8 @@ pub fn colour_in(text: str) -> Option<u32> {
 fn middle(area: win.overlay.Area, letters: win.overlay.Letters) -> (i32, i32) { (area.left + (area.width() - letters.width) / 2, area.top + (area.height() - letters.height) / 2) }
 
 const HOVER: u32 = 0x282726
+/// Behind a large picture: nearly black, and what lies there shows through a little.
+const DARK: u32 = 0xE0000000
 
 pub fn Panel.drawn(mut p: Panel) -> win.overlay.Picture needs { win.overlay.Overlay } {
     let out = win.overlay.Picture { area: p.ground.area, pixels: p.ground.pixels.clone() }
@@ -531,8 +542,70 @@ fn Panel.draw_preview(mut p: Panel, mut out: win.overlay.Picture) needs { win.ov
     out.lay(win.overlay.tip(win.overlay.Overlay.letters(name, small), button, button, p.screen, false))
 }
 
+/// The chosen picture on a dark ground. A text has none.
+fn Panel.enlarge(mut p: Panel) needs { Hands, std.sys.Fs } {
+    let .Some(i) = p.item() else { return }
+    let one = p.items[i].clone()
+    let .Some(picture) = one.picture else { return }
+    let from = whole_of(std.path.join(p.folder, one.file))
+    if from is .None { from = small_of(picture) }
+    let .Some(whole) = from else { return }
+    let .Some(sized) = fitted(whole, p.screen.area.grown(-p.s(24)), picture.width, picture.height) else { return }
+    let out = win.overlay.Picture.clear(p.screen.area)
+    for pixel in mut out.pixels { pixel = DARK }
+    out.lay(sized)
+    p.large = .Some(out)
+}
+
+/// Back to the panel.
+fn Panel.shrink(mut p: Panel) needs { Hands } {
+    p.large = .None
+    let empty = win.overlay.Picture.clear(p.screen.area)
+    win.overlay.Overlay.write(empty)
+    if p.is_alone { return }
+    let now = p.drawn()
+    win.overlay.Overlay.write(now)
+    win.overlay.Overlay.show(p.screen.area)
+    voice.Voice.say(.Closed)
+}
+
+/// What happened while a picture fills the screen: the arrows go to the next one, and every other key or press takes it away.
+fn Panel.take_large(mut p: Panel, event: win.overlay.Event) -> Option<End> needs { Hands, std.sys.Fs } {
+    match event {
+        .Left | .Stopped => return .Some(.Away),
+        .Key { key: 0x0D, .. } => if p.item() is .Some(i) { return .Some(.Paste { id: p.items[i].id }) },
+        .Key { key: 0x43, control: true, .. } => if p.item() is .Some(i) { return .Some(.Copy { id: p.items[i].id }) },
+        .Key { key, .. } if key >= 0x25 && key <= 0x28 => p.next_picture(if key <= 0x26 { -1 } else { 1 }),
+        .Key { key: 0x10 | 0x11 | 0x12, .. } => {}, // Shift, Ctrl and Alt alone
+        .Key { .. } | .Pressed { .. } | .SecondPressed { .. } => {
+            p.shrink()
+            if p.is_alone { return .Some(.Away) }
+        },
+        _ => {},
+    }
+    .None
+}
+
+fn Panel.next_picture(mut p: Panel, by: i32) needs { Hands, std.sys.Fs } {
+    let place = p.chosen.to_i32() + by
+    while place >= 0 && place < p.shown.len().to_i32() {
+        if p.items[p.shown[place.to_u64()]].picture is .Some(_) {
+            p.choose(place.to_u64())
+            p.enlarge()
+            voice.Voice.say(.Chosen)
+            return
+        }
+        place += by
+    }
+}
+
 /// Brings onto the screen what the panel looks like now.
 pub fn Panel.show(mut p: Panel) needs { win.overlay.Overlay } {
+    if p.large is .Some(picture) {
+        win.overlay.Overlay.write(picture)
+        win.overlay.Overlay.show(picture.area)
+        return
+    }
     let now = p.drawn()
     win.overlay.Overlay.write(now)
     win.overlay.Overlay.show(now.area)
@@ -633,7 +706,8 @@ fn Panel.key(mut p: Panel, key: u32, control: bool) -> Option<End> needs { Hands
 }
 
 /// What happened. `.Some` when the panel has to go.
-pub fn Panel.take(mut p: Panel, event: win.overlay.Event) -> Option<End> needs { Hands } {
+pub fn Panel.take(mut p: Panel, event: win.overlay.Event) -> Option<End> needs { Hands, std.sys.Fs } {
+    if p.large is .Some(_) { return p.take_large(event) }
     match event {
         .Left | .Stopped => return .Some(.Away),
         .Pressed { x, y, shift: _ } => {
@@ -646,6 +720,14 @@ pub fn Panel.take(mut p: Panel, event: win.overlay.Event) -> Option<End> needs {
                 p.hovered = p.spot_at(p.at)
                 return end
             }
+            if p.sheet().has(x, y) { p.enlarge() }
+        },
+        // The left button chooses and pastes, and the right one looks closer.
+        .SecondPressed { x, y } => {
+            p.at = win.overlay.Point { x, y }
+            if !p.area.has(x, y) { return .Some(.Away) }
+            if p.spot_at(p.at) is .Some(.Row { place }) { if place != p.chosen { p.choose(place) } }
+            p.enlarge()
         },
         .Moved { x, y, shift: _ } => {
             p.at = win.overlay.Point { x, y }
@@ -662,6 +744,11 @@ pub fn Panel.take(mut p: Panel, event: win.overlay.Event) -> Option<End> needs {
         },
         .Key { key, shift: _, control } => return p.key(key, control),
         .Typed { unit } => {
+            // No search begins with a space.
+            if unit == 32 && p.units.is_empty() {
+                p.enlarge()
+                return .None
+            }
             if unit == 8 { let _ = try p.units.pop() } else if unit == 127 { p.units.clear() } else if unit >= 32 { p.units.push(unit) } else { return .None }
             p.search()
         },
@@ -670,20 +757,21 @@ pub fn Panel.take(mut p: Panel, event: win.overlay.Event) -> Option<End> needs {
             p.at = win.overlay.Overlay.pointer()
             p.hovered = p.spot_at(p.at)
         },
-        .Released { .. } | .SecondPressed { .. } | .SecondReleased { .. } | .Asked => {},
+        .Released { .. } | .SecondReleased { .. } | .Asked => {},
     }
     .None
 }
 
 /// Whether the event can change what is seen. A mouse says that it moved a thousand times a second.
 fn Panel.is_same(p: Panel, event: win.overlay.Event, hovered: Option<Spot>) -> bool {
-    match event { .Moved { .. } | .Tick | .Released { .. } => p.hovered == hovered, _ => false }
+    if p.large is .Some(_) { return event is .Moved { .. } | .Tick | .Released { .. } | .SecondReleased { .. } | .Wheeled { .. } | .Typed { .. } }
+    match event { .Moved { .. } | .Tick | .Released { .. } | .SecondReleased { .. } => p.hovered == hovered, _ => false }
 }
 
 fn run_panel(mut p: Panel) -> End needs { Hands, std.sys.Fs } {
     loop {
         let is_changed = false
-        let events: Vec<win.overlay.Event> = if p.preview is .Some(now) && !now.is_sharp { win.overlay.Overlay.frame() } else { [win.overlay.Overlay.next()] }
+        let events: Vec<win.overlay.Event> = if p.large is .None && p.preview is .Some(now) && !now.is_sharp { win.overlay.Overlay.frame() } else { [win.overlay.Overlay.next()] }
         for event in events {
             let hovered = p.hovered
             if p.take(event) is .Some(end) { return end }
@@ -721,7 +809,14 @@ pub fn show_panel(folder: str, start: || -> str) -> u8 needs { Hands, std.sys.Fs
     if screen.dpi != p.screen.dpi { p = Panel.new(screen, now, folder) }
     p.screen = screen
     p.move_to(now)
+    let large = order.large
     p.fill(move order, std.time.wall_ns() / 1_000_000)
+    if large is .Some(id) {
+        p.is_alone = true
+        for place in 0..p.shown.len() { if p.items[p.shown[place]].id == id { p.choose(place) } }
+        p.enlarge()
+        if p.large is .None { return 0 }
+    }
     p.show()
     voice.Voice.say(.Opened)
     let end = run_panel(mut p)
