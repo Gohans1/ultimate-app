@@ -1,0 +1,96 @@
+namespace screen.engine
+
+priv const ROOM: win.overlay.Area = win.overlay.Area { left: 0, top: 0, right: 1000, bottom: 700 }
+
+priv fn press(x: i32, y: i32) -> win.overlay.Event { .Pressed { x, y, shift: false } }
+priv fn move_to(x: i32) -> win.overlay.Event { .Moved { x, y: 300, shift: false } }
+priv fn up(x: i32) -> win.overlay.Event { .Released { x, y: 300 } }
+priv fn key(key: u32) -> win.overlay.Event { .Key { key, shift: false, control: false } }
+
+/// What the bar tells the program when the screen is at 75 %, the pointer at `at`, and this happens. 4 pixels are one percent.
+@inline priv fn told(at: win.overlay.Point, events: Vec<win.overlay.Event>) -> Vec<Word> needs { std.test.Asserts } {
+    let screens: Vec<win.overlay.Screen> = [win.overlay.Screen { area: ROOM, work: ROOM, dpi: 96 }]
+    provide { win.overlay.Overlay.Test(screens, win.overlay.Picture.clear(ROOM), at, events), voice.Voice.Test, std.sys.Stdio.Capture } {
+        std.test.assert_eq("exit code", show_bar(|| -> str { "{\"level\":75}" }), 0)
+        assert !win.overlay.Overlay.TestControl.is_open()
+        let words: Vec<Word> = []
+        for line in std.text.split((std.sys.Stdio.Capture.stdout_text() ?? "").trim(), "\n") { if (try std.json.decode<Word>(line)) is .Ok(word) { words.push(word) } }
+        words
+    }
+}
+
+priv const MIDDLE: win.overlay.Point = win.overlay.Point { x: 500, y: 300 }
+
+test "the knob is under the pointer: a press changes nothing, a pull shows each level, and the last one stays" {
+    std.test.assert_eq("only pressed", told(MIDDLE, [press(500, 300), up(500)]), [Word.Keeps { level: 75 }])
+    std.test.assert_eq("pulled", told(MIDDLE, [press(500, 300), move_to(520), move_to(480), up(480)]), [Word.Shows { level: 80 }, .Shows { level: 70 }, .Keeps { level: 70 }])
+    std.test.assert_eq("no further than it goes", told(MIDDLE, [press(500, 300), move_to(20), move_to(990), up(990)]), [Word.Shows { level: 50 }, .Shows { level: 100 }, .Keeps { level: 100 }])
+}
+
+test "a level that is held still is told again, so that it does not go back" {
+    std.test.assert_eq("held", told(MIDDLE, [.Tick, press(500, 300), move_to(520), .Tick, up(520)]), [Word.Shows { level: 80 }, .Shows { level: 80 }, .Keeps { level: 80 }])
+}
+
+test "a press anywhere else takes it away, and then nothing happens any more" {
+    assert told(MIDDLE, [press(500, 400), key(0x25)]).is_empty()
+    assert told(MIDDLE, [.Left, key(0x25)]).is_empty()
+    assert told(MIDDLE, [key(0x1B), key(0x25)]).is_empty()
+}
+
+test "another window that comes in the middle of a pull does not undo it" {
+    std.test.assert_eq("kept", told(MIDDLE, [press(500, 300), move_to(520), .Left]), [Word.Shows { level: 80 }, .Keeps { level: 80 }])
+}
+
+test "the wheel and the arrows change it too" {
+    std.test.assert_eq("told", told(MIDDLE, [.Wheeled { notches: -2, points: -200, control: false }, key(0x27)]), [Word.Keeps { level: 65 }, .Keeps { level: 66 }])
+}
+
+test "in a corner the whole bar stays on the screen" {
+    let screen = win.overlay.Screen { area: ROOM, work: ROOM, dpi: 144 }
+    let corners: Vec<(i32, i32)> = [(0, 0), (999, 0), (0, 699), (999, 699)]
+    for (x, y) in corners {
+        let area = Bar.new(screen, win.overlay.Point { x, y }, 100).area
+        std.test.assert_eq("inside", area.shared(ROOM), area)
+    }
+}
+
+priv bundle Program = { std.tasks.PoolTasks, std.sys.Clock.Live, std.Log.Null, store.Store.Memory, action.Host.Live, win.screen.Display.Test, Guard.Test }
+
+/// Runs the slider as the program does after `adjust`, and answers what is kept then.
+priv fn slide() -> screen.Settings needs { screen.Actions, store.Store } fails { action.Error } {
+    screen.Actions.adjust()?
+    run_bar()
+    SETTINGS.get()?
+}
+
+priv fn run_bar() needs { screen.Actions } {
+    let source = std.tasks.CancelSource.new()
+    screen.Actions.bar(action.Stop.of(source))
+    std.tasks.CancelSource.close(move source)
+}
+
+test "where the slider stays is kept for the mode in use, and only that" {
+    provide { Program, win.overlay.Stage.Test(["{\"Shows\":{\"level\":80}}", "{\"Keeps\":{\"level\":70}}"]), Live } {
+        let _ = change("{\"is_on\":true,\"mode\":\"gaming\",\"gaming\":90,\"browsing\":60}")?
+        std.test.assert_eq("kept", slide()?, screen.Settings { is_on: true, mode: .Gaming, gaming: 70, browsing: 60 })
+        std.test.assert_eq("it began at", win.overlay.Stage.TestControl.started(), ["screen {\"level\":90}"])
+    }
+}
+
+test "to move the slider switches the dimmer on" {
+    provide { Program, win.overlay.Stage.Test(["{\"Shows\":{\"level\":80}}"]), Live } {
+        std.test.assert_eq("moved", slide()?, screen.Settings { is_on: true, browsing: 80 })
+    }
+}
+
+test "a press that moves nothing leaves the dimmer off" {
+    provide { Program, win.overlay.Stage.Test(["{\"Keeps\":{\"level\":100}}"]), Live } { std.test.assert_eq("pressed", slide()?, screen.Settings {}) }
+}
+
+test "when the program starts the slider only gets ready" {
+    provide { Program, win.overlay.Stage.Test([]), Live } {
+        run_bar()
+        assert win.overlay.Stage.TestControl.started().is_empty()
+        std.test.assert_eq("ready", win.overlay.Stage.TestControl.told(), ["prepare screen"])
+    }
+}

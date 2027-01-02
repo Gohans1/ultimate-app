@@ -87,40 +87,43 @@ priv fn names_mode(input: action.Patch<screen.Settings>) -> bool {
 
 pub bundle Whole = { Live, Guard.Live }
 
-pub layer Live: screen.Actions needs { Around } {
+pub layer Live: screen.Actions needs { Around, win.overlay.Stage } {
     // One is enough, since whoever hears it looks at everything.
     let pokes: std.sync.Channel<()> = std.sync.Channel.new<()>(1)
     defer release_pokes(move pokes)
     let wanted: std.sync.Mutex<Wanted> = std.sync.Mutex.new(Wanted {})
     // What League said since it was last read, and nothing while it is not followed.
     let matches: std.sync.Mutex<Vec<league.Match>> = std.sync.Mutex.new([])
+    // Whether somebody wants the slider. `adjust` says so, and `bar` takes it.
+    let is_asked: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
 
     fn settings(out: action.Stream<screen.Settings>) fails { action.Error } { SETTINGS.watch(out)? }
-    fn set(input: action.Patch<screen.Settings>) -> screen.Settings fails { action.Error } {
-        wanted.with { mut w =>
-            let settings = SETTINGS.change(input)?
-            let goes_on = follows(w.settings) && follows(settings)
-            w = Wanted { settings, forget: w.forget, is_chosen: goes_on && (w.is_chosen || names_mode(input)) }
-            let work = screen.Actions.Api.dim()
-            // Off starts it again too, for a screen that did not take its brightness back.
-            if !w.settings.is_on { action.Host.stop(work) }
-            action.Host.start(work)
-            let following = screen.Actions.Api.follow()
-            if follows(w.settings) { action.Host.start(following) } else { action.Host.stop(following) }
-            poke(pokes)
-            action.Host.clear(FORGOTTEN.name)
-            w.settings
-        }
-    }
+    fn set(input: action.Patch<screen.Settings>) -> screen.Settings fails { action.Error } { change_settings(wanted, pokes, input)? }
     fn preview(input: screen.Preview) fails { action.Error } {
         wanted.with { mut w =>
             if !w.settings.is_on {
                 fail action.Error { reason: .Conflict, message: "the dimmer is off", next: "switch it on with `screen.set` and `is_on`", code: "screen.off" }
             }
-            w.preview = .Some(input.level)
-            w.until = std.sys.Clock.now() + PREVIEW_NS
+            w.show(input.level)
         }
         poke(pokes)
+    }
+    fn adjust() fails { action.Error } {
+        if win.overlay.Stage.is_there(TOOL) {
+            win.overlay.Stage.end(TOOL)
+            return
+        }
+        is_asked.with { mut a => a = true }
+        action.Host.start(screen.Actions.Api.bar())
+    }
+    fn bar(stop: action.Stop) {
+        // All background work begins with the program, and then nobody wants the slider yet.
+        if !is_asked.with({ mut a => std.mem.replace(mut a, false) }) { win.overlay.Stage.prepare(TOOL); return }
+        defer win.overlay.Stage.prepare(TOOL)
+        // While the dimmer is off the screen is as bright as it can be.
+        let level: screen.Level = wanted.with { mut w => if w.settings.is_on { w.settings.level() } else { 100 } }
+        let shown = try win.overlay.Stage.show(TOOL, std.json.encode(Order { level }), |line| -> () { hear_bar(wanted, pokes, line) })
+        if shown is .Err(_) { tell(CANNOT_OPEN) }
     }
     fn forget(input: screen.Forget) fails { action.Error } {
         if ![number_of(o) == input.monitor for o in load_held()?].contains(true) {
@@ -180,6 +183,55 @@ pub layer Live: screen.Actions needs { Around } {
         matches.with { mut m => m = [] }
     }
 }
+
+/// Shows the level for a moment without keeping it.
+priv fn Wanted.show(mut w: Wanted, level: screen.Level) needs { std.sys.Clock } {
+    w.preview = .Some(level)
+    w.until = std.sys.Clock.now() + PREVIEW_NS
+}
+
+priv fn change_settings(wanted: std.sync.Mutex<Wanted>, pokes: std.sync.Channel<()>, input: action.Patch<screen.Settings>) -> screen.Settings needs { Around } fails { action.Error } {
+    wanted.with { mut w =>
+        let settings = SETTINGS.change(input)?
+        let goes_on = follows(w.settings) && follows(settings)
+        w = Wanted { settings, forget: w.forget, is_chosen: goes_on && (w.is_chosen || names_mode(input)) }
+        let work = screen.Actions.Api.dim()
+        // Off starts it again too, for a screen that did not take its brightness back.
+        if !w.settings.is_on { action.Host.stop(work) }
+        action.Host.start(work)
+        let following = screen.Actions.Api.follow()
+        if follows(w.settings) { action.Host.start(following) } else { action.Host.stop(following) }
+        poke(pokes)
+        action.Host.clear(FORGOTTEN.name)
+        w.settings
+    }
+}
+
+/// A line of the slider. To move it switches the dimmer on.
+priv fn hear_bar(wanted: std.sync.Mutex<Wanted>, pokes: std.sync.Channel<()>, line: str) needs { Around } {
+    let .Ok(word) = try std.json.decode<Word>(line) else { return }
+    let level = match word { .Shows { level } | .Keeps { level } => level, .Failed { .. } => { tell(CANNOT_OPEN); return } }
+    let now = wanted.with { mut w => w.settings }
+    if word is .Shows { .. } && now.is_on {
+        wanted.with { mut w => w.show(level) }
+        poke(pokes)
+        return
+    }
+    // A press that moved nothing.
+    if level == (if now.is_on { now.level() } else { 100 }) {
+        wanted.with { mut w => w.preview = .None }
+        poke(pokes)
+        return
+    }
+    let percent: u32 = level
+    let field = match now.mode { .Gaming => "gaming", .Browsing => "browsing" }
+    let done = try change_settings(wanted, pokes, action.Patch { fields: "{\"is_on\":true,\"$field\":$percent}" })
+    if done is .Err(e) { tell(action.Words { en: "The brightness is not kept: ${e.message}.", vi: "Chưa lưu được độ sáng: ${e.message}." }) }
+}
+
+priv const CANNOT_OPEN: action.Words = action.Words { en: "The slider could not be shown. Try again.", vi: "Không mở được thanh độ sáng. Hãy thử lại." }
+
+priv fn tell(text: action.Words) needs { action.Host } { action.NOTICES.publish(action.Notice { app: "screen", text: text.clone() }) }
 
 priv fn follows(settings: screen.Settings) -> bool { settings.is_on && settings.follows_matches }
 

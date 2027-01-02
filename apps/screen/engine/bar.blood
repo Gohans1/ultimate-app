@@ -1,0 +1,172 @@
+/// The slider beside the pointer, in a process of its own. Its knob comes up under the pointer, so that one press and a pull change the brightness.
+namespace screen.engine
+
+/// The name of the tool, the second argument after [[win.overlay.ROLE]].
+pub const TOOL: str = "screen"
+
+/// What the tool says to the program, one JSON value in each line.
+@derive(Eq, Show, std.Json)
+pub enum Word {
+    /// While the knob is held.
+    Shows { level: screen.Level },
+    /// It stays at this.
+    Keeps { level: screen.Level },
+    Failed { message: str },
+}
+
+/// The first line that the tool reads.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Order { level: screen.Level }
+
+priv fn tell_program(word: Word) needs { std.sys.Stdio } {
+    // It fails when the program is gone. Then this process is about to end as well.
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(word)}\n"))
+}
+
+priv const LEAST: i32 = 50
+priv const MOST: i32 = 100
+/// How far a notch of the wheel goes, in percent.
+priv const NOTCH: i32 = 5
+
+// In pixels at 100 %.
+priv const WIDE: i32 = 336
+priv const HIGH: i32 = 44
+priv const SHADOW: i32 = 14
+priv const MARGIN: i32 = 12
+/// Where the knob is at the darkest, from the left edge, and how far it goes from there.
+priv const FROM: i32 = 54
+priv const RUN: i32 = 200
+priv const KNOB: i32 = 9
+/// The part of the line that the knob has not reached.
+priv const TRACK: u32 = 0x575653
+priv const SUN: str = "160,120 155,140 140,155 120,160 100,155 85,140 80,120 85,100 100,85 120,80 140,85 155,100 160,120; 120,40 121,40; 120,200 121,200; 40,120 41,120; 200,120 201,120; 63,63 64,63; 177,63 178,63; 63,177 64,177; 177,177 178,177"
+
+struct Bar {
+    screen: win.overlay.Screen,
+    area: win.overlay.Area,
+    sun: win.overlay.Letters,
+    level: i32,
+    /// While the button is down: how far the pointer is from the middle of the knob.
+    held: Option<i32> = .None,
+}
+
+priv fn Bar.s(b: Bar, length: i32) -> i32 { b.screen.scaled(length) }
+
+/// From the left edge to the middle of the knob.
+priv fn knob_at(screen: win.overlay.Screen, level: i32) -> i32 { screen.scaled(FROM) + (screen.scaled(RUN) * (level - LEAST) + (MOST - LEAST) / 2) / (MOST - LEAST) }
+
+priv fn Bar.knob(b: Bar) -> i32 { b.area.left + knob_at(b.screen, b.level) }
+
+/// The knob is under the pointer, unless that would take a part of the bar off the screen.
+fn Bar.new(screen: win.overlay.Screen, at: win.overlay.Point, level: i32) -> Bar {
+    let (width, height, margin) = (screen.scaled(WIDE), screen.scaled(HIGH), screen.scaled(MARGIN))
+    let left = std.num.max(std.num.min(at.x - knob_at(screen, level), screen.work.right - width - margin), screen.work.left + margin)
+    let top = std.num.max(std.num.min(at.y - height / 2, screen.work.bottom - height - margin), screen.work.top + margin)
+    Bar { screen, area: win.overlay.Area.sized(left, top, width, height), sun: win.overlay.sign(SUN, screen.scaled(18)), level }
+}
+
+priv fn Bar.drawn(b: Bar) -> win.overlay.Picture needs { win.overlay.Overlay } {
+    let out = win.overlay.floating(b.area, b.area.height() / 2, b.s(SHADOW))
+    let (middle, from, knob) = (b.area.top + b.area.height() / 2, b.area.left + b.s(FROM), b.knob())
+    out.write(b.area.left + b.s(16), middle - b.sun.height / 2, b.sun, win.overlay.SOFT)
+    let thick = b.s(4)
+    out.fill_round(win.overlay.Area.sized(from, middle - thick / 2, b.s(RUN), thick), thick / 2, TRACK)
+    out.fill_round(win.overlay.Area { left: from, top: middle - thick / 2, right: knob, bottom: middle - thick / 2 + thick }, thick / 2, win.overlay.TEXT)
+    // A ring of the ground sets it off from the line.
+    out.fill_round(win.overlay.circle(knob, middle, b.s(KNOB + 2)), b.s(KNOB + 2), win.overlay.GROUND)
+    out.fill_round(win.overlay.circle(knob, middle, b.s(KNOB)), b.s(KNOB), win.overlay.TEXT)
+    let number = win.overlay.Overlay.letters("${b.level} %", win.overlay.Font { face: .Text, size: b.s(13), is_bold: false })
+    out.write(b.area.right - b.s(18) - number.width, middle - number.height / 2, number, win.overlay.TEXT)
+    out
+}
+
+priv fn Bar.show(b: Bar) needs { win.overlay.Overlay } {
+    let now = b.drawn()
+    win.overlay.Overlay.write(now)
+    win.overlay.Overlay.show(now.area)
+}
+
+priv bundle Hands = { win.overlay.Overlay, std.sys.Stdio }
+
+priv fn Bar.turn(mut b: Bar, level: i32) needs { Hands } {
+    let now = std.num.clamp(level, LEAST, MOST)
+    if now == b.level { return }
+    b.level = now
+    b.show()
+    b.tell()
+}
+
+/// The level as it is now: one that will stay, unless the knob is held.
+priv fn Bar.tell(b: Bar) needs { Hands } {
+    let level = screen.Level(b.level.to_u32())
+    tell_program(if b.held is .Some(_) { .Shows { level } } else { .Keeps { level } })
+}
+
+priv fn Bar.pull(mut b: Bar, x: i32) needs { Hands } {
+    let by = b.held ?? return
+    let run = b.s(RUN)
+    let along = std.num.clamp(x - by - b.area.left - b.s(FROM), 0, run)
+    b.turn(LEAST + (along * (MOST - LEAST) + run / 2) / run)
+}
+
+priv fn Bar.let_go(mut b: Bar) needs { Hands } {
+    if b.held is .None { return }
+    b.held = .None
+    b.tell()
+}
+
+/// What happened. True when the bar has to go.
+priv fn Bar.take(mut b: Bar, event: win.overlay.Event) -> bool needs { Hands } {
+    match event {
+        .Left | .Stopped => { b.let_go(); return true },
+        .Pressed { x, y, shift: _ } => {
+            // The shadow still belongs to the window.
+            if !b.area.has(x, y) { return true }
+            let off = x - b.knob()
+            // On the knob nothing jumps.
+            b.held = .Some(if -b.s(KNOB) <= off && off <= b.s(KNOB) { off } else { 0 })
+            b.pull(x)
+        },
+        .Moved { x, .. } => b.pull(x),
+        .Released { .. } => b.let_go(),
+        .SecondPressed { x, y } => if !b.area.has(x, y) { return true },
+        .Wheeled { notches, .. } => b.turn(b.level + notches * NOTCH),
+        .Key { key, .. } => match key {
+            0x1B | 0x0D => { b.let_go(); return true }, // Esc, Enter
+            0x25 | 0x28 => b.turn(b.level - 1), // left, down
+            0x27 | 0x26 => b.turn(b.level + 1), // right, up
+            _ => {},
+        },
+        // The program shows a level only for a moment unless it hears of it again.
+        .Tick => if b.held is .Some(_) { b.tell() },
+        .SecondReleased { .. } | .Typed { .. } | .Asked => {},
+    }
+    false
+}
+
+/// The whole life of the tool, for the arguments [[win.overlay.ROLE]] and [[screen.engine.TOOL]]. `start` waits for the first line, an
+/// [[Order]] as JSON, maybe for hours. The answer is the exit code.
+pub fn show_bar(start: || -> str) -> u8 needs { voice.Voice, Hands } {
+    // A click beside the bar belongs to whatever lies there.
+    let all = win.overlay.Overlay.area()
+    win.overlay.Overlay.write(win.overlay.Picture.clear(all))
+    win.overlay.Overlay.show(all)
+    let .Ok(order) = try std.json.decode<Order>(start()) else { return 2 }
+    win.overlay.Overlay.open(.Live) catch { e => {
+        tell_program(.Failed { message: "$e" })
+        return 1
+    } }
+    if win.overlay.Overlay.area() != all {
+        win.overlay.Overlay.write(win.overlay.Picture.clear(win.overlay.Overlay.area()))
+        win.overlay.Overlay.show(win.overlay.Overlay.area())
+    }
+    let at = win.overlay.Overlay.pointer()
+    let b = Bar.new(win.overlay.Overlay.screen(at.x, at.y), at, order.level.to_i32())
+    b.show()
+    win.overlay.Overlay.point_with(.Arrow)
+    voice.Voice.say(.Opened)
+    while !b.take(win.overlay.Overlay.next()) {}
+    win.overlay.Overlay.close()
+    voice.Voice.say(.Closed)
+    0
+}
